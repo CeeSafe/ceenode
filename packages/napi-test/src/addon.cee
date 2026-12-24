@@ -278,6 +278,51 @@ fn isCounter(call: Call) -> Result<Value, Failure> =>
 
 fn raiseRange(call: Call) -> Result<Value, Failure> => Err(call.env().throwRangeError("ERR_TEST_RANGE", "out of range"));
 
+/// [the string's UTF-16 units as an array, its UTF-8 as a new Uint8Array].
+/// Safety: the new array's memory is written before any JavaScript runs.
+fn units(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let source = call.argument(0);
+    let list = source.asUtf16()?;
+    let out = env.array(2)?;
+    let array = env.array(list.length)?;
+    for (i in 0..list.length) { array.setAt(truncate<u32>(i), env.uint32(list[i] as u32)?)?; }
+    out.setAt(0, array)?;
+    let bytes = source.utf8()?;
+    let made = unsafe { env.uint8ArrayOf(bytes.length)? };
+    made.bytes.copyFrom(bytes.view());
+    out.setAt(1, made.view)?;
+    return Ok(out);
+}
+
+/// The bytes any buffer or view shows, as an array; null for other values.
+/// Safety: they are copied out before any JavaScript runs.
+fn contentsOf(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let bytes = unsafe { call.argument(0).contents()? } ?? { return env.null_(); };
+    let out = env.array(bytes.length)?;
+    for (i in 0..bytes.length) { out.setAt(truncate<u32>(i), env.uint32(bytes[i] as u32)?)?; }
+    return Ok(out);
+}
+
+fn isUint8(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).isUint8Array()?);
+
+fn setUint32(call: Call) -> Result<Value, Failure> =>
+    call.env().boolean(call.argument(0).setUint32(call.argument(1).asUint32()? as usize, call.argument(2).asUint32()?)?);
+
+/// Calls the function, and answers what it threw, with the exception cleared, or "none".
+fn caught(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    return match (call.argument(0).call(env.undefined()?, [])) {
+        Ok(_) => env.string("none"),
+        Err(Failure.Pending) => {
+            env.clearPending()?;
+            env.string("cleared")
+        }
+        Err(failure) => Err(failure),
+    };
+}
+
 struct Addon {}
 
 impl Methods for Addon {
@@ -320,6 +365,11 @@ impl Methods for Addon {
         35 => Method { name: c"construct", call: construct },
         36 => Method { name: c"isCounter", call: isCounter },
         37 => Method { name: c"raiseRange", call: raiseRange },
+        38 => Method { name: c"units", call: units },
+        39 => Method { name: c"contentsOf", call: contentsOf },
+        40 => Method { name: c"isUint8", call: isUint8 },
+        41 => Method { name: c"setUint32", call: setUint32 },
+        42 => Method { name: c"caught", call: caught },
         _ => null,
     };
 }

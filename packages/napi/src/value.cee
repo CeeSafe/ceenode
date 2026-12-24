@@ -80,9 +80,17 @@ public struct Value<region s> {
     }
 
     /// The text of a string; a lone surrogate becomes U+FFFD.
+    public fn asString(this) -> Result<String, Failure> {
+        return match (String.fromUtf8(this.utf8()?)) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(Failure.Refused(napi_generic_failure)), // N-API promises UTF-8
+        };
+    }
+
+    /// A string's UTF-8, as V8 writes it, a lone surrogate as U+FFFD; not checked again.
     /// Safety: as kind; the buffer has room for the length N-API gave and the zero byte it adds, and the vector's length
     /// is what it wrote.
-    public fn asString(this) -> Result<String, Failure> {
+    public fn utf8(this) -> Result<Vector<u8>, Failure> {
         var length: usize = 0;
         check(
             unsafe { napi_get_value_string_utf8(
@@ -99,10 +107,24 @@ public struct Value<region s> {
             this.scope.env, this.raw, bytes.viewMut().ptr as *mut CChar, length + 1, borrow mut written as *mut usize,
         ) })?;
         unsafe { bytes.setLength(written); }
-        return match (String.fromUtf8(bytes)) {
-            Ok(text) => Ok(text),
-            Err(_) => Err(Failure.Refused(napi_generic_failure)), // N-API promises UTF-8
-        };
+        return Ok(bytes);
+    }
+
+    /// A string's UTF-16 units, as they are: lone surrogates stay.
+    /// Safety: as asString; the buffer has room for the length N-API gave and the zero unit it adds, and the vector's
+    /// length is what it wrote.
+    public fn asUtf16(this) -> Result<Vector<u16>, Failure> {
+        var length: usize = 0;
+        check(unsafe { napi_get_value_string_utf16(
+            this.scope.env, this.raw, 0 as *mut u16, 0, borrow mut length as *mut usize,
+        ) })?;
+        var units = Vector<u16>.withCapacity(length + 1)?;
+        var written: usize = 0;
+        check(unsafe { napi_get_value_string_utf16(
+            this.scope.env, this.raw, units.viewMut().ptr as *mut u16, length + 1, borrow mut written as *mut usize,
+        ) })?;
+        unsafe { units.setLength(written); }
+        return Ok(units);
     }
 
     /// The text of `String(this)`, as V8's Utf8Value gives it; what a getter or toString throws is the failure.
@@ -220,6 +242,92 @@ public struct Value<region s> {
         let items = unsafe { SliceMut.fromRaw(view.data as *mut f64, view.length) };
         items[index] = value;
         return Ok(true);
+    }
+
+    /// Sets element `index` of a Uint32Array; false, with nothing set, when it has none.
+    /// Safety: as setFloat64.
+    public fn setUint32(this, index: usize, value: u32) -> Result<bool, Failure> {
+        let view = this.elements(napi_uint32_array)? ?? { return Ok(false); };
+        if (index >= view.length) { return Ok(false); }
+        let items = unsafe { SliceMut.fromRaw(view.data as *mut u32, view.length) };
+        items[index] = value;
+        return Ok(true);
+    }
+
+    /// Whether this is a Uint8Array, a Buffer among them.
+    /// Safety: as elements.
+    public fn isUint8Array(this) -> Result<bool, Failure> {
+        var isView = false;
+        check(unsafe { napi_is_typedarray(this.scope.env, this.raw, borrow mut isView as *mut bool) })?;
+        if (!isView) { return Ok(false); }
+        var actual = napi_int8_array;
+        var length: usize = 0;
+        var data = 0 as *mut void;
+        var buffer = 0 as *mut napi_value__;
+        var offset: usize = 0;
+        check(unsafe { napi_get_typedarray_info(
+            this.scope.env,
+            this.raw,
+            borrow mut actual as *mut napi_typedarray_type,
+            borrow mut length as *mut usize,
+            borrow mut data as *mut *mut void,
+            borrow mut buffer as *mut *mut napi_value__,
+            borrow mut offset as *mut usize,
+        ) })?;
+        return Ok(actual == napi_uint8_array);
+    }
+
+    /// The bytes of an ArrayBuffer, or of what a typed array or a DataView sees of one; null for any other value. A
+    /// SharedArrayBuffer is not one, for N-API, but a view of one is.
+    /// Safety: as memory. N-API gives a view's data from its first byte, and its length in elements, of the sizes here.
+    public unsafe fn contents(this) -> Result<SliceMut<s, u8>?, Failure> {
+        let env = this.scope.env;
+        var data = 0 as *mut void;
+        var length: usize = 0;
+        var yes = false;
+        check(napi_is_arraybuffer(env, this.raw, borrow mut yes as *mut bool))?;
+        if (yes) {
+            check(napi_get_arraybuffer_info(env, this.raw, borrow mut data as *mut *mut void, borrow mut length as *mut usize))?;
+        } else {
+            var buffer = 0 as *mut napi_value__;
+            var offset: usize = 0;
+            check(napi_is_typedarray(env, this.raw, borrow mut yes as *mut bool))?;
+            if (yes) {
+                var type_ = napi_int8_array;
+                var count: usize = 0;
+                check(napi_get_typedarray_info(
+                    env,
+                    this.raw,
+                    borrow mut type_ as *mut napi_typedarray_type,
+                    borrow mut count as *mut usize,
+                    borrow mut data as *mut *mut void,
+                    borrow mut buffer as *mut *mut napi_value__,
+                    borrow mut offset as *mut usize,
+                ))?;
+                let size: usize = match (type_) {
+                    napi_int8_array | napi_uint8_array | napi_uint8_clamped_array => 1,
+                    napi_int16_array | napi_uint16_array | napi_float16_array => 2,
+                    napi_int32_array | napi_uint32_array | napi_float32_array => 4,
+                    napi_float64_array | napi_bigint64_array | napi_biguint64_array => 8,
+                    _ => { return Err(Failure.Refused(napi_invalid_arg)); },
+                };
+                length = count.checkedMul(size) ?? { return Err(Failure.Refused(napi_invalid_arg)); };
+            } else {
+                check(napi_is_dataview(env, this.raw, borrow mut yes as *mut bool))?;
+                if (!yes) { return Ok(null); }
+                check(napi_get_dataview_info(
+                    env,
+                    this.raw,
+                    borrow mut length as *mut usize,
+                    borrow mut data as *mut *mut void,
+                    borrow mut buffer as *mut *mut napi_value__,
+                    borrow mut offset as *mut usize,
+                ))?;
+            }
+        }
+        if (length == 0) { return Ok(Some([])); }
+        if (data.isNull()) { return Err(Failure.Refused(napi_invalid_arg)); }
+        return Ok(Some(SliceMut.fromRaw(data as *mut u8, length)));
     }
 
     /// Element `index` of a Uint32Array; null when it has none.

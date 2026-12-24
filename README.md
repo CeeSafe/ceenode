@@ -15,6 +15,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `credentials` (`process.getuid()`, `setuid()`, `getgroups()`, `os.tmpdir()`, HOME and NODE_PATH for modules) | `binding_credentials.cc` | Node 24.13.1: the same output, as root and not, and in secure mode, where the C++ differs |
 | `performance` (`perf_hooks`: histograms, `monitorEventLoopDelay`, `performance.now()` and `timeOrigin`, `nodeTiming`, `eventLoopUtilization`) | `binding_performance.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `fs_event_wrap` (`fs.watch()`, `fs.promises.watch()`) | `binding_fs_event_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `encoding_binding` (`TextEncoder`, `TextDecoder` for UTF-8, `url.domainToASCII()` and `domainToUnicode()`) | `edge_encoding.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
   Callbacks from the event loop enter through `Host`, in an `AsyncContext` that `async_hooks` sees, as Node's own do.
@@ -25,10 +26,10 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 With these bindings Node's suite gives the C++ build's totals (332 fail, 321 skip) less the tests these pass and it fails:
 `async-hooks/test-signalwrap` and eight of perf_hooks' (`test-perf-hooks-timerify-histogram-async` and `-sync`,
 `test-perf-hooks-worker-timeorigin`, `test-performance-nodetiming` and `-uvmetricsinfo`, `sequential/test-perf-hooks`,
-`sequential/test-performance-eventloopdelay`), so 323 or fewer. The tests that differ from run to run are races that the C++ build has
-as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
-`test-worker-fshandles-*`, `test-tls-connect-abort-controller`, `test-run-watch-run-duration` and
-`test-eventtarget-memoryleakwarning`.
+`sequential/test-performance-eventloopdelay`), so 323, and a few more when a race is lost. The tests that differ from run
+to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
+`test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
+`test-run-watch-run-duration` and `test-eventtarget-memoryleakwarning`.
 
 Known gaps:
 - In the C++ `messaging` binding: a `BlockList`, `SocketAddress` or histogram posted to a worker does not arrive.
@@ -56,6 +57,15 @@ Known gaps:
   closing handle returns `UV_EINVAL`, where Node's reuses the handle and libuv aborts. A ref'd watcher is missing from
   `process._getActiveHandles()`, as with `signal_wrap`, and the permission model's read check is not made.
 - `hasRef()` on a closing handle gives libuv's ref, as Node's does, in every handle here.
+- `encoding_binding` decodes UTF-8 as the Encoding Standard does, one U+FFFD for each bad sequence as far as it is a
+  valid start, where Edge.js's C++ gives one for each byte of a sequence cut short; and it encodes a lone surrogate as
+  U+FFFD, where the C++ returns undefined (so `new TextEncoder().encode('\ud800')` is undefined there). IDNA is ada's,
+  through its C API, as Node's is ada's C++. Where Node stops the process (`decodeUTF8()` with no arguments, an
+  `encodeInto` destination that is not a Uint8Array) it throws. A SharedArrayBuffer is told apart as V8 would, by its
+  `byteLength` getter, as N-API has no test for one. Decoding a megabyte takes up to a quarter longer than Node's
+  simdutf; encoding one is faster than Node. Of Node's encoding tests, four fail on both builds, in Edge.js's C++ `icu`
+  binding (UTF-16 and Shift_JIS); the web-platform tests for encoding and URLs can die as a Worker's vm contexts are
+  torn down, also on both builds, so `check.sh` runs them on their own.
 - N-API's functions are plain functions, with a `prototype`, where Node's methods have none, and its classes lack
   `arguments` and `caller`.
 - Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain
@@ -69,10 +79,10 @@ regenerate the patch, and add its checks to `check.sh`.
 
     docker run --rm --init -v ceenode-work:/work -v "$PWD:/ceenode:ro" ceenode-tools bash /ceenode/edge/build.sh
     docker run --rm --init -v ceenode-work:/work -v "$PWD:/ceenode:ro" ceenode-tools bash /ceenode/edge/check.sh
-    docker run --rm --init --memory=10g -e TEST_JOBS=6 --shm-size=1g -v ceenode-work:/work -v "$PWD:/ceenode:ro" -v "$PWD/baseline/results:/results" ceenode-tools bash /ceenode/edge/suite.sh
+    docker run --rm --init --memory=6g -e TEST_JOBS=4 --shm-size=1g -v ceenode-work:/work -v "$PWD:/ceenode:ro" -v "$PWD/baseline/results:/results" ceenode-tools bash /ceenode/edge/suite.sh
 
-The cap and the six jobs keep the suite from running the machine out of memory; tests that differ from the C++ build
-are run again one at a time either way. These need the image, the sources and the C++ build, which are made as under "Running it again"; `suite.sh` compares with
+The cap and the four jobs keep the suite from running the machine out of memory (its tests take up to 5.8 GB at once,
+and a cap counts the file cache too); tests that differ from the C++ build are run again one at a time either way. These need the image, the sources and the C++ build, which are made as under "Running it again"; `suite.sh` compares with
 the logs that `baseline.sh` leaves.
 
 ## Baseline (2026-12-24, Linux x64 in Docker)

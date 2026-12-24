@@ -21,10 +21,10 @@ index 58d164cc..0f2b76be 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..e875af4c 100644
+index d6364884..15720b21 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -65,3 +65,18 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -65,3 +65,19 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_spawn_sync.cc"
    "${EDGE_ROOT}/src/edge_timers_host.cc"
  )
@@ -35,6 +35,7 @@ index d6364884..e875af4c 100644
 +    "${EDGE_ROOT}/src/edge_os.cc"
 +    "${EDGE_ROOT}/src/edge_string_decoder.cc"
 +    "${EDGE_ROOT}/src/edge_signal_wrap.cc"
++    "${EDGE_ROOT}/src/edge_encoding.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -65,6 +66,18 @@ index 6bc4b604..8388d3c9 100644
  
    napi_env env = nullptr;
    unofficial_napi_env_owner env_owner = nullptr;
+diff --git a/src/edge_encoding.h b/src/edge_encoding.h
+index 3cc9b7cb..9b1f885b 100644
+--- a/src/edge_encoding.h
++++ b/src/edge_encoding.h
+@@ -3,6 +3,6 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallEncodingBinding(napi_env env);
++extern "C" napi_value EdgeInstallEncodingBinding(napi_env env);  // or CeeSafe's
+ 
+ #endif  // EDGE_ENCODING_H_
 diff --git a/src/edge_environment_runtime.cc b/src/edge_environment_runtime.cc
 index 1d8786a1..7d8045b7 100644
 --- a/src/edge_environment_runtime.cc

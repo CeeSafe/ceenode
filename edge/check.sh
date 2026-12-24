@@ -17,6 +17,7 @@ same signal_wrap "$N" signal-wrap-dump.js
 same credentials "$N" credentials-dump.js
 same performance "$N" performance-dump.js
 same fs_event_wrap "$N" fs-event-wrap-dump.js
+same encoding_binding "$N" encoding-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -29,6 +30,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/credentials-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/performance-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/fs-event-wrap-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/encoding-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -38,14 +40,29 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # test-performance-gc needs GC callbacks (N-API has none), and test-http2-perf_hooks gets zero counts from Edge.js's
 # C++ http2. The sequential ones time the loop, so they run one at a time.
 # fs.watch's sequential and pummel tests run one at a time too, as they share the system's inotify limits.
+# Of the encoding tests, four fail on both builds in Edge.js's C++ icu binding (UTF-16 errors are not TypeErrors, and
+# an unsupported encoding is not refused), so they are left out.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(whatwg-encoding|global-encoder|url-domain-ascii-unicode|whatwg-webstreams-encoding|webstream-encoding-inspect|punycode).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(perf|performance|histogram|eventloop|.*perf_hooks|.*timerify).*)\.js$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
+  | grep -vE 'test-whatwg-encoding-custom-(fatal-streaming|textdecoder|textdecoder-fatal|textdecoder-utf16-surrogates)$' \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
 { ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch).*)\.js$/sequential\/\1/p'
   ls test/pummel | sed -nE 's/^(test-fs-watch.*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
+# The encoding and URL web-platform tests run each file in a vm context in a Worker. Edge.js's C++ frees memory it never
+# allocated as a Worker's contexts are torn down (DestroyContextifyScriptInstance), on both builds, and the process
+# can die of it. So these run on their own: a failure counts, and only a death by a signal is tried again, twice.
+for t in wpt/test-encoding wpt/test-url; do
+  for try in 1 2 3; do
+    "$S" "test/$t.js" > /tmp/wpt.txt 2>&1; r=$?
+    [ $r -lt 128 ] && break
+    echo "$t: killed by signal $((r - 128)) in try $try"
+  done
+  [ $r = 0 ] && echo "$t: ok" || { tail -20 /tmp/wpt.txt; echo "$t: failed ($r)"; bad=1; }
+done
 [ $bad = 0 ] && echo "ALL OK" || echo "FAILED"
 exit $bad

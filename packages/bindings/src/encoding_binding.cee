@@ -1,0 +1,393 @@
+import napi;
+
+// `internalBinding('encoding_binding')`: what TextEncoder, TextDecoder's UTF-8 and url.domainToASCII() run on. It
+// follows Node's encoding_binding.cc: encodeInto writes whole characters only, a lone surrogate as U+FFFD, and leaves
+// [read, written] in the binding's encodeIntoResults; decodeUTF8 takes off a BOM unless told not to, and with `fatal`
+// refuses bytes that are not UTF-8 as simdutf does. IDNA is ada's, the library Node's binding calls, through its C API.
+// Where Node CHECKs its arguments and stops the process, this throws a TypeError.
+
+/// ada_c.h's ada_owned_string, which ada returns by value: a header's type cannot be a value here, so this is its own
+/// struct, laid out as C lays out that one, and the three functions are declared without the header.
+@repr(C)
+struct AdaOwned {
+    data: *CChar;
+    length: usize;
+}
+
+extern "C" {
+    fn ada_idna_to_ascii(input: *CChar, length: usize) -> AdaOwned;
+    fn ada_idna_to_unicode(input: *CChar, length: usize) -> AdaOwned;
+    fn ada_free_owned_string(owned: AdaOwned);
+}
+
+/// Each env's encodeIntoResults, which lib/internal/encoding.js reads after each encodeInto: the array the binding was
+/// made with, whatever has since been set on the binding, as Node keeps its own.
+struct Results {
+    env: u64;
+    array: usize;
+}
+
+static RESULTS: Mutex<Vector<Results>> = Mutex<Vector<Results>>.constant(Vector<Results>.empty());
+
+/// The env's array, if it has one.
+/// Safety: a registered address is a Reference's box, which only `forgetResults` frees, from the env's teardown, on the
+/// env's thread: the one thread that looks the env up. It is lent for no longer than the env is in a call.
+fn resultsOf<region a>(env: u64) -> (borrow(a) Reference)? {
+    var guard = RESULTS.lock();
+    let list = guard.data();
+    for (i in 0..list.length) {
+        if (list[i].env == env) { return Some(unsafe { Ptr.toBorrow(list[i].array as *Reference) }); }
+    }
+    return null;
+}
+
+/// Keeps `array` as the env's, in place of one before it, as a binding made again (in a new context) makes its own.
+/// Safety: as resultsOf; the cleanup hook is added before the box is registered, and the box is freed on every path
+/// where it is not.
+fn keepResults(host: Host, env: u64, array: Value) -> Result<void, Failure> {
+    let raw = Box.intoRaw(Box.create(Reference.of(array)?)?);
+    let hooked = unsafe { host.addCleanup(forgetResults, raw as *mut void) };
+    if (hooked is Err(e)) {
+        let freed: Box<Reference> = unsafe { Box.fromRaw(raw) };
+        return Err(e);
+    }
+    var old: usize = 0;
+    {
+        var guard = RESULTS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].env == env) {
+                old = list[i].array;
+                list[i].array = raw as usize;
+                break;
+            }
+        }
+        if (old == 0) {
+            let pushed = list.push(Results { env: env, array: raw as usize });
+            if (pushed is Err(e)) {
+                unsafe { host.removeCleanup(forgetResults, raw as *mut void); }
+                let freed: Box<Reference> = unsafe { Box.fromRaw(raw) };
+                return Err(Failure.OutOfMemory(e));
+            }
+        }
+    }
+    if (old != 0) {
+        unsafe { host.removeCleanup(forgetResults, old as *mut void); }
+        let freed: Box<Reference> = unsafe { Box.fromRaw(old as *mut Reference) };
+    }
+    return Ok();
+}
+
+/// The env is being torn down: its array goes while the env can still delete the reference.
+/// Safety: `data` is the box keepResults registered and hooked; it is taken out of the registry first.
+@callback
+fn forgetResults(data: *mut void) {
+    {
+        var guard = RESULTS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].array == data as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let freed: Box<Reference> = unsafe { Box.fromRaw(data as *mut Reference) };
+}
+
+/// The string argument Node CHECKs for.
+fn stringArgument<region s>(call: Call<s>, name: StringView) -> Result<Value<s>, Failure> {
+    let value = call.argument(0);
+    if (value.kind()? != Kind.String) {
+        return Err(call.env().throwTypeError("ERR_INVALID_ARG_TYPE", name));
+    }
+    return Ok(value);
+}
+
+/// The UTF-8 of one character, `code`, at the start of `out`; how many bytes, which fit.
+fn putUtf8(out: SliceMut<u8>, at: usize, code: u32, size: usize) {
+    if (size == 1) {
+        out[at] = truncate<u8>(code);
+    } else if (size == 2) {
+        out[at] = truncate<u8>(0xc0 | code >> 6);
+        out[at + 1] = truncate<u8>(0x80 | code & 0x3f);
+    } else if (size == 3) {
+        out[at] = truncate<u8>(0xe0 | code >> 12);
+        out[at + 1] = truncate<u8>(0x80 | code >> 6 & 0x3f);
+        out[at + 2] = truncate<u8>(0x80 | code & 0x3f);
+    } else {
+        out[at] = truncate<u8>(0xf0 | code >> 18);
+        out[at + 1] = truncate<u8>(0x80 | code >> 12 & 0x3f);
+        out[at + 2] = truncate<u8>(0x80 | code >> 6 & 0x3f);
+        out[at + 3] = truncate<u8>(0x80 | code & 0x3f);
+    }
+}
+
+/// How many UTF-16 units and bytes `units` give `out`, as V8's WriteUtf8V2 with kReplaceInvalidUtf8: whole characters
+/// only, as many as fit, a lone surrogate as U+FFFD.
+struct Encoded { read: usize; written: usize; }
+
+fn encodeUnits(units: Slice<u16>, out: SliceMut<u8>) -> Encoded {
+    var read: usize = 0;
+    var written: usize = 0;
+    while (read < units.length) {
+        var code = units[read] as u32;
+        var taken: usize = 1;
+        if (code >= 0xd800 && code <= 0xdfff) {
+            if (code <= 0xdbff && read + 1 < units.length && units[read + 1] >= 0xdc00 && units[read + 1] <= 0xdfff) {
+                code = 0x10000 + ((code - 0xd800) << 10) + (units[read + 1] as u32 - 0xdc00);
+                taken = 2;
+            } else {
+                code = 0xfffd;
+            }
+        }
+        let size: usize = if (code < 0x80) 1 else if (code < 0x800) 2 else if (code < 0x10000) 3 else 4;
+        if (written + size > out.length) { break; }
+        putUtf8(out, written, code, size);
+        read += taken;
+        written += size;
+    }
+    return Encoded { read: read, written: written };
+}
+
+/// encodeInto(source, dest): as much of the string as fits, in UTF-8, into the Uint8Array; [read, written] into
+/// encodeIntoResults.
+/// Safety: the destination's bytes are borrowed only after the source is read, and while no JavaScript runs.
+fn encodeInto(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let source = stringArgument(call, "The \"source\" argument must be of type string")?;
+    let dest = call.argument(1);
+    if (!dest.isUint8Array()?) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"dest\" argument must be an instance of Uint8Array"));
+    }
+    let units = source.asUtf16()?;
+    let done = encodeUnits(units.view(), unsafe { dest.memory()? });
+    let results = resultsOf(env.id()) ?? { return env.undefined(); };
+    let array = results.value(env)?;
+    let _ = array.setUint32(0, truncate<u32>(done.read))?;
+    let _ = array.setUint32(1, truncate<u32>(done.written))?;
+    return env.undefined();
+}
+
+/// encodeUtf8String(source): a Uint8Array, not a Buffer, of the string's UTF-8, a lone surrogate as U+FFFD, as V8
+/// writes it.
+/// Safety: the new array's memory is written before any JavaScript runs.
+fn encodeUtf8String(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let source = stringArgument(call, "The \"source\" argument must be of type string")?;
+    let bytes = source.utf8()?;
+    let made = unsafe { env.uint8ArrayOf(bytes.length)? };
+    made.bytes.copyFrom(bytes.view());
+    return Ok(made.view);
+}
+
+/// Where the run of ASCII from `at` ends, read eight bytes at a time.
+fn asciiFrom(bytes: Slice<u8>, at: usize) -> usize {
+    var i = at;
+    while (i + 8 <= bytes.length && bytes.readLE<u64>(i) & 0x8080808080808080 == 0) { i += 8; }
+    while (i < bytes.length && bytes[i] < 0x80) { i += 1; }
+    return i;
+}
+
+/// The bytes a sequence that starts with `first` has, and the range its second byte must be in; 0 for a byte that
+/// starts none. These are the WHATWG Encoding Standard's, which refuse overlong forms, surrogates and what is past
+/// U+10FFFF, as simdutf's validation does.
+struct Lead { size: usize; low: u8; high: u8; }
+
+fn leadOf(first: u8) -> Lead {
+    if (first >= 0xc2 && first <= 0xdf) { return Lead { size: 2, low: 0x80, high: 0xbf }; }
+    if (first >= 0xe0 && first <= 0xef) {
+        return Lead { size: 3, low: if (first == 0xe0) 0xa0 else 0x80, high: if (first == 0xed) 0x9f else 0xbf };
+    }
+    if (first >= 0xf0 && first <= 0xf4) {
+        return Lead { size: 4, low: if (first == 0xf0) 0x90 else 0x80, high: if (first == 0xf4) 0x8f else 0xbf };
+    }
+    return Lead { size: 0, low: 0, high: 0 };
+}
+
+fn notUtf8(env: Env) -> Failure =>
+    env.throwTypeError("ERR_ENCODING_INVALID_ENCODED_DATA", "The encoded data was not valid for encoding utf-8");
+
+/// The string that `bytes` are in UTF-8, as the WHATWG Encoding Standard decodes it, which is V8's NewFromUtf8: each
+/// bad sequence, as far as it is a valid start, is one U+FFFD, and the byte that broke it is read again. A string of
+/// ASCII, or of characters up to U+00FF, is made one byte to a character, as V8 makes it. With `fatal`, a bad sequence
+/// throws instead, as simdutf's validation refuses exactly what this replaces.
+fn decodeText<region s>(env: Env<s>, bytes: Slice<u8>, fatal: bool) -> Result<Value<s>, Failure> {
+    let start = asciiFrom(bytes, 0);
+    if (start == bytes.length) { return text(env, LATIN1, bytes); }
+    if (bytes.length > MAX_LENGTH) {
+        return Err(env.throwError("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters"));
+    }
+    // A byte gives at most one unit: a sequence of four gives two.
+    var units = Vector<u16>.create();
+    units.resize(bytes.length, 0)?;
+    let out = units.viewMut();
+    var n: usize = 0;
+    var widest: u32 = 0;
+    var i: usize = 0;
+    while (i < bytes.length) {
+        let first = bytes[i];
+        if (first < 0x80) {
+            out[n] = first as u16;
+            n += 1;
+            i += 1;
+            continue;
+        }
+        let lead = leadOf(first);
+        if (lead.size == 0) {
+            if (fatal) { return Err(notUtf8(env)); }
+            out[n] = 0xfffd;
+            n += 1;
+            widest = 0xfffd;
+            i += 1;
+            continue;
+        }
+        var code = (first as u32) & (0xffu32 >> (truncate<u32>(lead.size) + 1));
+        var taken: usize = 1;
+        while (taken < lead.size) {
+            if (i + taken >= bytes.length) { break; }
+            let next = bytes[i + taken];
+            let low = if (taken == 1) lead.low else 0x80;
+            let high = if (taken == 1) lead.high else 0xbf;
+            if (next < low || next > high) { break; }
+            code = code << 6 | (next as u32 & 0x3f);
+            taken += 1;
+        }
+        if (taken < lead.size) {
+            if (fatal) { return Err(notUtf8(env)); }
+            out[n] = 0xfffd;
+            n += 1;
+            widest = 0xfffd;
+            i += taken;
+            continue;
+        }
+        if (code >= 0x10000) {
+            out[n] = truncate<u16>(0xd800 + ((code - 0x10000) >> 10));
+            out[n + 1] = truncate<u16>(0xdc00 + ((code - 0x10000) & 0x3ff));
+            n += 2;
+            widest = code;
+        } else {
+            out[n] = truncate<u16>(code);
+            n += 1;
+            if (code > widest) { widest = code; }
+        }
+        i += lead.size;
+    }
+    if (n > MAX_LENGTH) {
+        return Err(env.throwError("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters"));
+    }
+    let decoded = out[0..n];
+    if (widest <= 0xff) {
+        var narrow = Vector<u8>.create();
+        narrow.resize(n, 0)?;
+        let bytesOut = narrow.viewMut();
+        for (k in 0..n) { bytesOut[k] = truncate<u8>(decoded[k]); }
+        return env.latin1(narrow.view());
+    }
+    return env.utf16(decoded);
+}
+
+/// The bytes that decodeUTF8 reads, borrowed: those of an ArrayBuffer or a view, or of a SharedArrayBuffer through a
+/// Uint8Array over it, as N-API has no other way in. Null for anything else.
+/// Safety: as Value.memory: the caller makes its string from them before any JavaScript can run. The check that a value
+/// is a SharedArrayBuffer is its byteLength getter, whose brand check throws for anything else.
+fn bytesOf<region s>(env: Env<s>, input: Value<s>) -> Result<SliceMut<s, u8>?, Failure> {
+    if (unsafe { input.contents()? } is Some(bytes)) { return Ok(Some(bytes)); }
+    if (!input.isObject()) { return Ok(null); }
+    let global = env.global()?;
+    let shared = global.get(c"SharedArrayBuffer")?;
+    if (shared.kind()? != Kind.Function) { return Ok(null); }
+    let object = global.get(c"Object")?;
+    let descriptor = object.get(c"getOwnPropertyDescriptor")?.call(object, [shared.get(c"prototype")?, env.string("byteLength")?][..])?;
+    let getter = descriptor.get(c"get")?;
+    match (getter.call(input, [])) {
+        Ok(_) => {}
+        Err(Failure.Pending) => {
+            env.clearPending()?;
+            return Ok(null);
+        }
+        Err(failure) => { return Err(failure); }
+    }
+    let view = global.get(c"Uint8Array")?.construct([input][..])?;
+    return unsafe { view.contents() };
+}
+
+/// decodeUTF8(input, ignoreBOM, fatal): the string the bytes are in UTF-8. A BOM is taken off unless `ignoreBOM` is
+/// true; with `fatal` true, bytes that are not UTF-8 throw, else each bad sequence becomes U+FFFD.
+fn decodeUTF8(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ignoreBom = isTrueValue(call.argument(1))?;
+    let fatal = isTrueValue(call.argument(2))?;
+    let all = bytesOf(env, call.argument(0))? ?? {
+        return Err(env.throwTypeError(
+            "ERR_INVALID_ARG_TYPE",
+            "The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.",
+        ));
+    };
+    var bytes: Slice<u8> = all;
+    if (!ignoreBom && bytes.length >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf) {
+        bytes = bytes[3..bytes.length];
+    }
+    if (bytes.length == 0) { return env.string(""); }
+    return decodeText(env, bytes, fatal);
+}
+
+/// Whether the value is `true` itself, as V8's IsTrue.
+fn isTrueValue(value: Value) -> Result<bool, Failure> => Ok(value.kind()? == Kind.Boolean && value.asBool()?);
+
+/// What ada gives, as a string, and its memory freed.
+/// Safety: ada gives `length` bytes at `data`, or none, which are its own until ada_free_owned_string; N-API copies them.
+fn adaString<region s>(env: Env<s>, owned: AdaOwned) -> Result<Value<s>, Failure> {
+    let bytes: Slice<u8> = if (owned.data.isNull() || owned.length == 0) [] else unsafe {
+        Slice.fromRaw(owned.data as *u8, owned.length)
+    };
+    let made = env.decoded(bytes);
+    unsafe { ada_free_owned_string(owned); }
+    return made;
+}
+
+/// toASCII(domain): the domain in ASCII, by UTS #46 as the WHATWG URL Standard has it; "" when it is not valid.
+/// Safety: ada reads `length` bytes of the text, which lives for the call.
+fn toASCII(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let text_ = stringArgument(call, "The \"input\" argument must be of type string")?.asString()?;
+    let bytes = text_.view().bytes();
+    return adaString(env, unsafe { ada_idna_to_ascii(bytes.ptr as *CChar, bytes.length) });
+}
+
+/// toUnicode(domain): the domain with its punycode labels decoded.
+/// Safety: as toASCII.
+fn toUnicode(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let text_ = stringArgument(call, "The \"input\" argument must be of type string")?.asString()?;
+    let bytes = text_.view().bytes();
+    return adaString(env, unsafe { ada_idna_to_unicode(bytes.ptr as *CChar, bytes.length) });
+}
+
+struct Encoding {}
+
+impl Methods for Encoding {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"encodeInto", call: encodeInto },
+        1 => Method { name: c"encodeUtf8String", call: encodeUtf8String },
+        2 => Method { name: c"decodeUTF8", call: decodeUTF8 },
+        3 => Method { name: c"toASCII", call: toASCII },
+        4 => Method { name: c"toUnicode", call: toUnicode },
+        _ => null,
+    };
+}
+
+/// The binding, with encodeIntoResults after the methods, as Node's BindingData sets it on the object its template made.
+fn encodingBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<Encoding>()?;
+    let results = env.typedArray(Typed.Uint32, env.arrayBuffer(8)?, 0, 2)?;
+    binding.set(c"encodeIntoResults", results)?;
+    keepResults(env.host(), env.id(), results)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallEncodingBinding")
+unsafe fn installEncoding(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, encodingBinding) as *mut napi_value__;

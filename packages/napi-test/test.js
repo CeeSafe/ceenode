@@ -195,6 +195,32 @@ async function main() {
   for (const other of [o, {}, 1, 'x', Object.create(made)]) assert.strictEqual(a.isCounter(other), false);
   assert.throws(() => a.raiseRange(), { name: 'RangeError', code: 'ERR_TEST_RANGE', message: 'out of range' });
 
+  // Strings as UTF-16 and UTF-8; the bytes of buffers and views; Uint8Arrays; a pending exception cleared.
+  const [list, utf8] = a.units('a\u00e9\ud83d\ude00\ud800');
+  assert.deepStrictEqual(list, [0x61, 0xe9, 0xd83d, 0xde00, 0xd800]);
+  assert.ok(utf8 instanceof Uint8Array && !Buffer.isBuffer(utf8) && utf8.buffer.byteLength === utf8.length);
+  assert.deepStrictEqual([...utf8], [0x61, 0xc3, 0xa9, 0xf0, 0x9f, 0x98, 0x80, 0xef, 0xbf, 0xbd]);
+  assert.deepStrictEqual(a.units(''), [[], new Uint8Array(0)]);
+  const ab = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer;
+  assert.deepStrictEqual(a.contentsOf(ab), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepStrictEqual(a.contentsOf(new Uint16Array(ab, 2, 2)), [3, 4, 5, 6]);
+  assert.deepStrictEqual(a.contentsOf(new DataView(ab, 7)), [8]);
+  assert.deepStrictEqual(a.contentsOf(new Float64Array(ab)), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepStrictEqual(a.contentsOf(Buffer.from('hi')), [0x68, 0x69]);
+  assert.deepStrictEqual(a.contentsOf(new ArrayBuffer(0)), []);
+  assert.deepStrictEqual(a.contentsOf(new Uint8Array(new SharedArrayBuffer(2))), [0, 0]);
+  for (const other of [{}, [1], 'ab', 5, null, new SharedArrayBuffer(2)]) assert.strictEqual(a.contentsOf(other), null);
+  assert.strictEqual(a.isUint8(new Uint8Array(0)), true);
+  assert.strictEqual(a.isUint8(Buffer.alloc(1)), true);
+  for (const other of [new Int8Array(1), new Uint8ClampedArray(1), new ArrayBuffer(1), {}, null]) assert.strictEqual(a.isUint8(other), false);
+  const words = new Uint32Array(2);
+  assert.strictEqual(a.setUint32(words, 1, 4294967295), true);
+  assert.strictEqual(a.setUint32(words, 2, 1), false);
+  assert.strictEqual(a.setUint32(new Int32Array(2), 0, 1), false);
+  assert.deepStrictEqual([...words], [0, 4294967295]);
+  assert.strictEqual(a.caught(() => { throw new Error('x'); }), 'cleared');
+  assert.strictEqual(a.caught(() => {}), 'none');
+
   // Cleanup hooks run at the env's teardown, unless taken back.
   const { Worker } = require('node:worker_threads');
   const cleanedBefore = a.cleaned();
