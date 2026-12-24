@@ -1,0 +1,245 @@
+import napi;
+
+// `internalBinding('string_decoder')`: turns bytes that arrive in pieces into strings, and keeps what a piece cuts short
+// for the next one. It follows Node's string_decoder.cc.
+//
+// What is kept lives in a Buffer that belongs to lib/string_decoder.js, which JavaScript can write anything to. So it is
+// copied, and checked, before it is used.
+
+/// The numbers of the encodings, their places in `encodings`: Edge.js's own, which its other bindings are given as well.
+const ASCII: u8 = 0;
+const UTF8: u8 = 1;
+const BASE64: u8 = 2;
+const BASE64URL: u8 = 3;
+const UTF16LE: u8 = 4;
+const HEX: u8 = 5;
+const LATIN1: u8 = 7;
+
+/// Where the state's parts are in the Buffer; the kept bytes are at 0.
+const KEPT_END: usize = 4;
+const MISSING: usize = 4;
+const BUFFERED: usize = 5;
+const ENCODING: usize = 6;
+const SIZE: usize = 7;
+
+/// V8's String::kMaxLength.
+const MAX_LENGTH: usize = 0x1fffffe8;
+
+struct State {
+    /// The first `buffered` bytes of a character, or of a base64 group, that needs `missing` more.
+    kept: [u8; 4];
+    missing: usize;
+    buffered: usize;
+    encoding: u8;
+
+    fn load(value: Value) -> Result<State, Failure> {
+        let bytes = value.bytes()?;
+        if (bytes.length < SIZE || bytes[ENCODING] > LATIN1) { return Err(invalid(value.env())); }
+        var state = State {
+            kept: [0u8; 4],
+            missing: bytes[MISSING] as usize,
+            buffered: bytes[BUFFERED] as usize,
+            encoding: bytes[ENCODING],
+        };
+        if (state.missing + state.buffered > KEPT_END) { return Err(invalid(value.env())); }
+        state.kept[..].copyFrom(bytes[0..KEPT_END]);
+        return Ok(state);
+    }
+
+    fn store(borrow this, value: Value) -> Result<void, Failure> {
+        var bytes = [0u8; 7];
+        bytes[0..KEPT_END].copyFrom(this.kept[..]);
+        bytes[MISSING] = truncate<u8>(this.missing);
+        bytes[BUFFERED] = truncate<u8>(this.buffered);
+        bytes[ENCODING] = this.encoding;
+        return value.write(bytes[..]);
+    }
+
+    /// Keeps the next bytes of `input`, as many as there are and are missing, and gives how many.
+    fn fill(borrow mut this, input: Slice<u8>) -> usize {
+        var count = if (input.length < this.missing) input.length else this.missing;
+        if (this.encoding == UTF8) {
+            // A byte that does not continue the character ends it there, and starts another.
+            for (i in 0..count) {
+                if (input[i] & 0xc0 != 0x80) {
+                    this.missing = i;
+                    count = i;
+                    break;
+                }
+            }
+        }
+        this.kept[this.buffered..this.buffered + count].copyFrom(input[0..count]);
+        this.buffered += count;
+        this.missing -= count;
+        return count;
+    }
+
+    /// Sets how many bytes at the end of `input`, which is not empty, wait for the next piece, and how many they need.
+    fn cut(borrow mut this, input: Slice<u8>) {
+        let tail = match (this.encoding) {
+            UTF8 => cutCharacter(input),
+            UTF16LE => cutUnits(input),
+            _ => Tail { has: input.length % 3, needs: (3 - input.length % 3) % 3 }, // base64
+        };
+        this.kept[0..tail.has].copyFrom(input[input.length - tail.has..input.length]);
+        this.buffered = tail.has;
+        this.missing = tail.needs;
+    }
+}
+
+fn invalid(env: Env) -> Failure =>
+    env.throwTypeError("ERR_INVALID_STATE", "the state of the StringDecoder is not valid");
+
+/// The bytes at the end of a piece that begin something, and how many more it needs; zeros when nothing is cut short.
+struct Tail {
+    has: usize;
+    needs: usize;
+}
+
+fn cutCharacter(input: Slice<u8>) -> Tail {
+    for (has in 1usize..4) {
+        if (has > input.length) { break; }
+        let byte = input[input.length - has];
+        if (byte & 0xc0 == 0x80) { continue; }
+        let length: usize = if (byte & 0xe0 == 0xc0) 2 else if (byte & 0xf0 == 0xe0) 3 else if (byte & 0xf8 == 0xf0) 4
+            else 0;
+        if (length > has) { return Tail { has: has, needs: length - has }; }
+        break;
+    }
+    return Tail { has: 0, needs: 0 };
+}
+
+/// Half a unit, or the first of a surrogate pair.
+fn cutUnits(input: Slice<u8>) -> Tail {
+    if (input.length % 2 == 1) { return Tail { has: 1, needs: 1 }; }
+    let count: usize = if (input[input.length - 1] & 0xfc == 0xd8) 2 else 0;
+    return Tail { has: count, needs: count };
+}
+
+/// The string that `bytes` are in `encoding`.
+fn text<region s>(env: Env<s>, encoding: u8, bytes: Slice<u8>) -> Result<Value<s>, Failure> {
+    let length = match (encoding) {
+        UTF16LE => bytes.length / 2,
+        HEX => bytes.length * 2,
+        BASE64 | BASE64URL => (bytes.length + 2) / 3 * 4,
+        _ => bytes.length,
+    };
+    if (length > MAX_LENGTH) {
+        return Err(
+            env.throwError("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters"),
+        );
+    }
+    if (encoding == UTF8) { return env.decoded(bytes); }
+    if (encoding == LATIN1) { return env.latin1(bytes); }
+    if (encoding == UTF16LE) {
+        var units = Vector<u16>.withCapacity(length)?;
+        for (i in 0..length) { units.push(bytes.readLE<u16>(i * 2))?; }
+        return env.utf16(units.view());
+    }
+    var out = Vector<u8>.withCapacity(length)?;
+    if (encoding == ASCII) {
+        for (byte in bytes) { out.push(byte & 0x7f)?; }
+    } else if (encoding == HEX) {
+        let digits = "0123456789abcdef".bytes();
+        for (byte in bytes) {
+            out.push(digits[(byte >> 4) as usize])?;
+            out.push(digits[(byte & 15) as usize])?;
+        }
+    } else {
+        base64(bytes, encoding == BASE64URL, mut out)?;
+    }
+    return env.latin1(out.view());
+}
+
+/// Base64, padded; or base64url, which is not.
+fn base64(bytes: Slice<u8>, url: bool, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    let digits = (if (url) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        else "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/").bytes();
+    var at: usize = 0;
+    while (at < bytes.length) {
+        let left = if (bytes.length - at < 3) bytes.length - at else 3;
+        var group: u32 = 0;
+        for (i in 0usize..3) { group = group << 8 | (if (i < left) bytes[at + i] as u32 else 0); }
+        for (i in 0u32..4) {
+            if (i as usize <= left) {
+                out.push(digits[(group >> (18 - 6 * i) & 63) as usize])?;
+            } else if (!url) {
+                out.push('=' as u8)?;
+            }
+        }
+        at += left;
+    }
+    return Ok();
+}
+
+/// decode(state, view): the string that the kept bytes and the view's make, but for what the view's end cuts short.
+fn decode(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let holder = call.argument(0);
+    var state = State.load(holder)?;
+    let input = call.argument(1).bytes()?;
+    if (state.encoding == ASCII || state.encoding == LATIN1 || state.encoding == HEX) {
+        return text(env, state.encoding, input.view());
+    }
+    var whole = Vector<u8>.withCapacity(input.length + KEPT_END)?;
+    var rest = input.view();
+    if (state.missing > 0) {
+        rest = rest[state.fill(rest)..rest.length];
+        if (state.missing > 0) {
+            state.store(holder)?;
+            return env.string("");
+        }
+        whole.extend(state.kept[0..state.buffered])?;
+    }
+    state.buffered = 0;
+    if (rest.length > 0) {
+        state.cut(rest);
+        whole.extend(rest[0..rest.length - state.buffered])?;
+    }
+    state.store(holder)?;
+    // The kept bytes always end a character, so that decoding them with the rest is as decoding them apart.
+    return text(env, state.encoding, whole.view());
+}
+
+/// flush(state): the string that the kept bytes make by themselves. Half a UTF-16 unit makes none.
+fn flush(call: Call) -> Result<Value, Failure> {
+    let holder = call.argument(0);
+    var state = State.load(holder)?;
+    let count = if (state.encoding == UTF16LE) state.buffered / 2 * 2 else state.buffered;
+    state.missing = 0;
+    state.buffered = 0;
+    state.store(holder)?;
+    return text(call.env(), state.encoding, state.kept[0..count]);
+}
+
+struct StringDecoder {}
+
+impl Methods for StringDecoder {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"decode", call: decode },
+        1 => Method { name: c"flush", call: flush },
+        _ => null,
+    };
+}
+
+fn stringDecoder(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.set(c"kIncompleteCharactersStart", env.int32(0)?)?;
+    binding.set(c"kIncompleteCharactersEnd", env.uint32(truncate<u32>(KEPT_END))?)?;
+    binding.set(c"kMissingBytes", env.uint32(truncate<u32>(MISSING))?)?;
+    binding.set(c"kBufferedBytes", env.uint32(truncate<u32>(BUFFERED))?)?;
+    binding.set(c"kEncodingField", env.uint32(truncate<u32>(ENCODING))?)?;
+    binding.set(c"kNumFields", env.uint32(truncate<u32>(SIZE))?)?;
+    binding.set(c"kSize", env.uint32(truncate<u32>(SIZE))?)?;
+    let names = ["ascii", "utf8", "base64", "base64url", "utf16le", "hex", "buffer", "latin1"];
+    let encodings = env.array(names.length)?;
+    for (i in 0..names.length) { encodings.setAt(truncate<u32>(i), env.string(names[i])?)?; }
+    binding.set(c"encodings", encodings)?;
+    binding.methods<StringDecoder>()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallStringDecoderBinding")
+unsafe fn installStringDecoder(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, stringDecoder) as *mut napi_value__;

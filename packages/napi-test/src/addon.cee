@@ -86,6 +86,23 @@ fn bufferTwice(call: Call) -> Result<Value, Failure> {
     return call.env().buffer(bytes.view());
 }
 
+fn latin1(call: Call) -> Result<Value, Failure> => call.env().latin1(call.argument(0).bytes()?.view());
+
+/// The string of an array of UTF-16 units.
+fn utf16(call: Call) -> Result<Value, Failure> {
+    let list = call.argument(0);
+    var units = Vector<u16>.create();
+    for (i in 0u32..list.length()?) { units.push(truncate<u16>(list.at(i)?.asUint32()?))?; }
+    return call.env().utf16(units.view());
+}
+
+/// Writes the second argument's bytes over the first's.
+fn overwrite(call: Call) -> Result<Value, Failure> {
+    let bytes = call.argument(1).bytes()?;
+    call.argument(0).write(bytes.view())?;
+    return Ok(call.argument(0));
+}
+
 fn kindOf(call: Call) -> Result<Value, Failure> => call.env().string(match (call.argument(0).kind()?) {
     Kind.Undefined => "undefined",
     Kind.Null => "null",
@@ -138,6 +155,9 @@ impl Methods for Addon {
         8 => Method { name: c"callIt", call: callIt },
         9 => Method { name: c"countArguments", call: countArguments },
         10 => Method { name: c"sum", call: sum },
+        11 => Method { name: c"latin1", call: latin1 },
+        12 => Method { name: c"utf16", call: utf16 },
+        13 => Method { name: c"overwrite", call: overwrite },
         _ => null,
     };
 }

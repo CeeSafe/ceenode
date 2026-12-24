@@ -9,6 +9,8 @@ def sub(name, old, new):
 sub("src/edge_os.h", "napi_value EdgeInstallOsBinding(napi_env env);\nnapi_value EdgeGetOsConstants(napi_env env);\n",
     '// C names: edge_os.cc defines these, or CeeSafe does (EDGE_CEESAFE_BINDINGS).\nextern "C" {\n'
     "napi_value EdgeInstallOsBinding(napi_env env);\nnapi_value EdgeGetOsConstants(napi_env env);\n}\n")
+sub("src/edge_string_decoder.h", "napi_value EdgeInstallStringDecoderBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallStringDecoderBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(napi_env env);\n",
     'extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe\'s\n')
 p = root / "src/bindings/CMakeLists.txt"
@@ -18,6 +20,7 @@ p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
 if(EDGE_CEESAFE_BINDINGS)
   list(REMOVE_ITEM EDGE_NATIVE_BINDING_SOURCES
     "${EDGE_ROOT}/src/edge_os.cc"
+    "${EDGE_ROOT}/src/edge_string_decoder.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"

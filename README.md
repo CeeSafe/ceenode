@@ -10,15 +10,17 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 |---|---|---|
 | `os`, and the `os` constants | `edge_os.cc` | the C++ build: the same output |
 | `block_list` (`net.BlockList`, `net.SocketAddress`) | `binding_block_list.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `string_decoder` | `edge_string_decoder.cc` | Node 24.13.1: the same output |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
 - `packages/bindings`: the bindings, built as one static library that Edge.js links.
 - `packages/napi-test`: an addon that tests the first (`run.sh`, `SAN=1` for sanitizers), and what must not compile (`misuse.sh`).
 - `edge`: the patch to Edge.js (written by `make-patch.py`), `build.sh`, `check.sh` (minutes) and `suite.sh` (Node's whole suite).
 
-With both bindings Node's suite gives the same totals as the C++ build: 332 fail, 321 skip. The tests that differ from
+With these bindings Node's suite gives the same totals as the C++ build: 332 fail, 321 skip. The tests that differ from
 run to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
-`test-worker-fshandles-*`, `test-tls-connect-abort-controller` and `test-run-watch-run-duration`.
+`test-worker-fshandles-*`, `test-tls-connect-abort-controller`, `test-run-watch-run-duration` and
+`test-eventtarget-memoryleakwarning`.
 
 Known gap, in the C++ `messaging` binding: a `BlockList` or `SocketAddress` posted to a worker does not arrive.
 
@@ -63,6 +65,10 @@ Full tables: `baseline/results/summary.txt`. Every gap by name: `baseline/result
 
 From Git Bash on Windows, set `MSYS_NO_PATHCONV=1` and give the folder as `D:/path/to/ceenode` in place of `$PWD`. Sources and the build live in the `ceenode-work` volume (4.7 GB).
 `baseline/module-categories` is copied from the test suite Edge.js uses.
+
+## License
+
+MIT, in `LICENSE`.
 
 ## From others
 

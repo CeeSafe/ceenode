@@ -5,7 +5,7 @@ ceenode builds on these projects, all under the MIT license that follows.
 - **Edge.js** (https://github.com/wasmerio/edgejs): the patch in `edge/`, the test lists in `baseline/module-categories/`, and
   the behaviour that `packages/bindings` keeps. Copyright (c) 2026-present Wasmer, Inc. and its affiliates.
 - **Node.js** (https://github.com/nodejs/node): the declarations generated from its N-API headers in `packages/napi/src/`, and
-  `node_sockaddr.cc`, which `block_list.cee` follows. Copyright Node.js contributors. Copyright Joyent, Inc. and other
+  `node_sockaddr.cc` and `string_decoder.cc`, which `block_list.cee` and `string_decoder.cee` follow. Copyright Node.js contributors. Copyright Joyent, Inc. and other
   Node contributors.
 - **libuv** (https://github.com/libuv/libuv): the declarations generated from its headers in `packages/bindings/src/uv.cee`.
   Copyright (c) 2015-present libuv project contributors.

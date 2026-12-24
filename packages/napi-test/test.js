@@ -43,6 +43,18 @@ async function main() {
   assert.throws(() => a.echo(1), { name: 'TypeError', message: 'a string was expected' });
   assert.deepStrictEqual(a.bufferTwice(Buffer.from('ab')), Buffer.from('abab'));
   assert.deepStrictEqual(a.bufferTwice(Buffer.alloc(0)), Buffer.alloc(0));
+  assert.strictEqual(a.latin1(Buffer.from([0x61, 0, 0x80, 0xff])), 'a\0\x80\xff');
+  assert.strictEqual(a.latin1(Buffer.alloc(0)), '');
+  assert.strictEqual(a.utf16([0x61, 0, 0xd83d, 0xde00, 0xdc00]), 'a\0😀\udc00');
+  assert.strictEqual(a.utf16([]), '');
+  const block = Buffer.from('abcdef');
+  assert.strictEqual(a.overwrite(block, Buffer.from('XY')).toString(), 'XYcdef');
+  assert.strictEqual(a.overwrite(block.subarray(1, 3), Buffer.from('12')).toString(), '12');
+  assert.throws(() => a.overwrite(block.subarray(1, 3), Buffer.from('123')), { code: 'ERR_NAPI' });
+  assert.strictEqual(a.overwrite(block, block.subarray(2)).toString(), '2defef'); // the same memory
+  a.overwrite(Buffer.alloc(0), Buffer.alloc(0));
+  assert.strictEqual(block.toString(), '2defef');
+  for (const wrong of [{}, 'ab', null, new ArrayBuffer(4)]) assert.throws(() => a.overwrite(wrong, block), { code: 'ERR_NAPI' });
   const kinds = [undefined, null, true, 1, 's', Symbol('s'), {}, () => {}, 1n];
   assert.deepStrictEqual(kinds.map(a.kindOf),
     ['undefined', 'null', 'boolean', 'number', 'string', 'symbol', 'object', 'function', 'bigint']);

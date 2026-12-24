@@ -179,6 +179,15 @@ public struct Value<region s> {
         return Ok();
     }
 
+    /// Writes `bytes` at the start of a Buffer or a Uint8Array; refused, with nothing written, when they do not fit.
+    /// Safety: as bytes, and `bytes` is not the same memory: a borrow of that can only come from `memory`.
+    public fn write(this, bytes: Slice<u8>) -> Result<void, Failure> {
+        let own = unsafe { this.memory()? };
+        if (bytes.length > own.length) { return Err(Failure.Refused(napi_invalid_arg)); }
+        own[0..bytes.length].copyFrom(bytes);
+        return Ok();
+    }
+
     /// A copy of a Buffer's or a Uint8Array's bytes.
     /// Safety: as kind; N-API gives the live bytes of the view, and nothing runs before they are copied.
     public fn bytes(this) -> Result<Vector<u8>, Failure> {
@@ -196,6 +205,7 @@ public struct Value<region s> {
         check(napi_get_buffer_info(
             this.scope.env, this.raw, borrow mut data as *mut *mut void, borrow mut length as *mut usize,
         ))?;
+        if (length == 0) { return Ok([]); } // whose address may be null
         return Ok(SliceMut.fromRaw(data as *mut u8, length));
     }
 }
