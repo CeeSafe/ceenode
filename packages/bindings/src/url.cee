@@ -1,0 +1,443 @@
+import napi;
+
+// `internalBinding('url')`: what WHATWG URL (`new URL()`, its setters, `URL.canParse()`), `url.format()` of a URL,
+// `url.domainToASCII()` and `url.pathToFileURL()` run on. It follows Node's node_url.cc: parse and update leave the
+// URL's components in the binding's urlComponents, for lib/internal/url.js to slice the href by, and give the href.
+// The parser is ada, the library Node's binding calls, through its C API. Where Node CHECKs its arguments and stops the
+// process, this throws a TypeError.
+
+/// ada_c.h's ada_string: a view into a URL ada keeps, live until the URL changes or is freed. Declared without the
+/// header, as AdaOwned is.
+@repr(C)
+struct AdaView {
+    data: *CChar;
+    length: usize;
+}
+
+/// ada_c.h's ada_url_components, each an offset into the href, or 0xffffffff for one that is not there.
+@repr(C)
+struct AdaComponents {
+    protocol_end: u32;
+    username_end: u32;
+    host_start: u32;
+    host_end: u32;
+    port: u32;
+    pathname_start: u32;
+    search_start: u32;
+    hash_start: u32;
+}
+
+extern "C" {
+    fn ada_parse(input: *CChar, length: usize) -> *mut void;
+    fn ada_parse_with_base(input: *CChar, input_length: usize, base: *CChar, base_length: usize) -> *mut void;
+    fn ada_can_parse(input: *CChar, length: usize) -> bool;
+    fn ada_can_parse_with_base(input: *CChar, input_length: usize, base: *CChar, base_length: usize) -> bool;
+    fn ada_free(url: *mut void);
+    fn ada_is_valid(url: *mut void) -> bool;
+    fn ada_get_origin(url: *mut void) -> AdaOwned;
+    fn ada_get_href(url: *mut void) -> AdaView;
+    fn ada_get_hostname(url: *mut void) -> AdaView;
+    fn ada_get_scheme_type(url: *mut void) -> u8;
+    fn ada_get_components(url: *mut void) -> *AdaComponents;
+    fn ada_has_hostname(url: *mut void) -> bool;
+    fn ada_set_href(url: *mut void, input: *CChar, length: usize) -> bool;
+    fn ada_set_host(url: *mut void, input: *CChar, length: usize) -> bool;
+    fn ada_set_hostname(url: *mut void, input: *CChar, length: usize) -> bool;
+    fn ada_set_protocol(url: *mut void, input: *CChar, length: usize) -> bool;
+    fn ada_set_username(url: *mut void, input: *CChar, length: usize) -> bool;
+    fn ada_set_password(url: *mut void, input: *CChar, length: usize) -> bool;
+    fn ada_set_port(url: *mut void, input: *CChar, length: usize) -> bool;
+    fn ada_set_pathname(url: *mut void, input: *CChar, length: usize) -> bool;
+    fn ada_set_search(url: *mut void, input: *CChar, length: usize);
+    fn ada_set_hash(url: *mut void, input: *CChar, length: usize);
+}
+
+/// A component's offset when it is not there.
+const OMITTED: u32 = 0xffffffff;
+
+/// A URL as ada parsed it, which may have failed; freed when this goes.
+struct Url {
+    raw: *mut void;
+
+    /// Safety: `raw` is what ada_parse gave, freed only here.
+    drop {
+        unsafe { ada_free(this.raw); }
+    }
+}
+
+impl Url {
+    /// `input` parsed, against `base` if there is one, as the WHATWG URL Standard parses.
+    /// Safety: ada reads the bytes for the call only, and gives a URL to free even when parsing fails.
+    fn parse(input: Slice<u8>, base: Slice<u8>?) -> Url {
+        let raw = match (base) {
+            Some(b) => unsafe { ada_parse_with_base(input.ptr as *CChar, input.length, b.ptr as *CChar, b.length) },
+            null => unsafe { ada_parse(input.ptr as *CChar, input.length) },
+        };
+        return Url { raw: raw };
+    }
+
+    /// Safety: the URL is live while this is.
+    fn valid(borrow this) -> bool => unsafe { ada_is_valid(this.raw) };
+
+    /// A copy of the href.
+    /// Safety: ada's view lives until the URL changes, and is copied first.
+    fn href(borrow this) -> Result<Vector<u8>, Failure> => copied(unsafe { ada_get_href(this.raw) });
+
+    /// A copy of the hostname, without the brackets' contents changed: "[::1]" for an IPv6 host.
+    /// Safety: as href.
+    fn hostname(borrow this) -> Result<Vector<u8>, Failure> => copied(unsafe { ada_get_hostname(this.raw) });
+
+    /// The offsets of the href's parts.
+    /// Safety: ada keeps the components in the URL, which is live while this is; they are copied out.
+    fn components(borrow this) -> AdaComponents {
+        let c = unsafe { Ptr.toBorrow(ada_get_components(this.raw)) };
+        return AdaComponents {
+            protocol_end: c.protocol_end,
+            username_end: c.username_end,
+            host_start: c.host_start,
+            host_end: c.host_end,
+            port: c.port,
+            pathname_start: c.pathname_start,
+            search_start: c.search_start,
+            hash_start: c.hash_start,
+        };
+    }
+
+    /// ada::scheme::type: 0 http, 1 not special, 2 https, 3 ws, 4 ftp, 5 wss, 6 file.
+    /// Safety: as valid.
+    fn scheme(borrow this) -> u8 => unsafe { ada_get_scheme_type(this.raw) };
+
+    /// Whether it has a host, even an empty one, as "file:///" does.
+    /// Safety: as valid.
+    fn hasHostname(borrow this) -> bool => unsafe { ada_has_hostname(this.raw) };
+}
+
+/// The bytes of ada's view, copied.
+/// Safety: ada gives `length` bytes at `data`, or none.
+fn copied(view: AdaView) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.create();
+    if (!view.data.isNull() && view.length > 0) {
+        out.extend(unsafe { Slice.fromRaw(view.data as *u8, view.length) })?;
+    }
+    return Ok(out);
+}
+
+/// The string argument at `index` that Node CHECKs for, as UTF-8, a lone surrogate as U+FFFD, as Node's Utf8Value.
+fn textAt(call: Call, index: usize, name: StringView) -> Result<Vector<u8>, Failure> {
+    let value = call.argument(index);
+    if (value.kind()? != Kind.String) {
+        return Err(call.env().throwTypeError("ERR_INVALID_ARG_TYPE", name));
+    }
+    return value.utf8();
+}
+
+/// The argument at `index` as UTF-8 if it is a string, which is how Node takes a base.
+fn textIfString(call: Call, index: usize) -> Result<Vector<u8>?, Failure> {
+    let value = call.argument(index);
+    if (value.kind()? != Kind.String) { return Ok(null); }
+    return Ok(Some(value.utf8()?));
+}
+
+/// Node's ThrowInvalidURL: a TypeError "Invalid URL", code ERR_INVALID_URL, with the input and the base given.
+fn invalidUrl(env: Env, input: Slice<u8>, base: Slice<u8>?) -> Failure {
+    return match (invalidUrlError(env, input, base)) {
+        Ok(error) => env.throw_(error),
+        Err(failure) => failure,
+    };
+}
+
+fn invalidUrlError<region s>(env: Env<s>, input: Slice<u8>, base: Slice<u8>?) -> Result<Value<s>, Failure> {
+    let error = env.typeError("ERR_INVALID_URL", "Invalid URL")?;
+    error.set(c"input", env.decoded(input)?)?;
+    if (base is Some(b)) { error.set(c"base", env.decoded(b)?)?; }
+    return Ok(error);
+}
+
+/// The URL's components and scheme into the env's urlComponents, as Node's UpdateComponents.
+/// Safety: the array is a Uint32Array of 9 over its own buffer, made by the binding; its bytes are written while no
+/// JavaScript runs, in the machine's order, which is the array's.
+fn putComponents(env: Env, url: borrow Url) -> Result<void, Failure> {
+    let kept = envArrayOf(env.id(), URL_COMPONENTS) ?? { return Ok(); };
+    let array = kept.value(env)?;
+    let bytes = unsafe { array.contents()? } ?? { return Ok(); };
+    if (bytes.length < 36) { return Ok(); }
+    let c = url.components();
+    bytes.writeLE(0, c.protocol_end);
+    bytes.writeLE(4, c.username_end);
+    bytes.writeLE(8, c.host_start);
+    bytes.writeLE(12, c.host_end);
+    bytes.writeLE(16, c.port);
+    bytes.writeLE(20, c.pathname_start);
+    bytes.writeLE(24, c.search_start);
+    bytes.writeLE(28, c.hash_start);
+    bytes.writeLE(32, url.scheme() as u32);
+    return Ok();
+}
+
+/// The href, with its components into urlComponents first.
+fn answer<region s>(env: Env<s>, url: borrow Url) -> Result<Value<s>, Failure> {
+    putComponents(env, url)?;
+    return env.decoded(url.href()?.view());
+}
+
+/// parse(input, base, raiseException): the href of `input` parsed against `base`, if `base` is a string. When either
+/// does not parse: undefined, or with `raiseException` true, ERR_INVALID_URL.
+fn parse(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let input = textAt(call, 0, "The \"input\" argument must be of type string")?;
+    let raise = call.count() > 2 && isTrueValue(call.argument(2))?;
+    var base = Vector<u8>.create();
+    var hasBase = false;
+    if (textIfString(call, 1)? is Some(b)) {
+        base = b;
+        hasBase = true;
+    }
+    let baseView: Slice<u8>? = if (hasBase) Some(base.view()) else null;
+    let url = Url.parse(input.view(), baseView);
+    if (!url.valid()) {
+        if (raise) { return Err(invalidUrl(env, input.view(), baseView)); }
+        return env.undefined();
+    }
+    return answer(env, borrow url);
+}
+
+/// canParse(input, base): whether `input` parses, against `base` if it is a string.
+/// Safety: ada reads the bytes for the call only.
+fn canParse(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let input = textAt(call, 0, "The \"input\" argument must be of type string")?;
+    let i = input.view();
+    let can = match (textIfString(call, 1)?) {
+        Some(base) => unsafe {
+            ada_can_parse_with_base(i.ptr as *CChar, i.length, base.view().ptr as *CChar, base.view().length)
+        },
+        null => unsafe { ada_can_parse(i.ptr as *CChar, i.length) },
+    };
+    return env.boolean(can);
+}
+
+/// update(href, action, value): the href with one part set, as the URL's setter for it sets it: 0 protocol, 1 host,
+/// 2 hostname, 3 port, 4 username, 5 password, 6 pathname, 7 search, 8 hash, 9 href. False when the setter refuses.
+/// Safety: ada reads the new value for the call only, on a URL this call owns.
+fn update(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let href = textAt(call, 0, "The \"href\" argument must be of type string")?;
+    if (call.argument(1).kind()? != Kind.Number) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"actionType\" argument must be of type number"));
+    }
+    let action = call.argument(1).asUint32()?;
+    let value = textAt(call, 2, "The \"value\" argument must be of type string")?;
+    let url = Url.parse(href.view(), null);
+    if (!url.valid()) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"href\" argument must be a valid URL"));
+    }
+    let v = value.view().ptr as *CChar;
+    let n = value.view().length;
+    let raw = url.raw;
+    let done = match (action) {
+        0 => unsafe { ada_set_protocol(raw, v, n) },
+        1 => unsafe { ada_set_host(raw, v, n) },
+        2 => unsafe { ada_set_hostname(raw, v, n) },
+        3 => unsafe { ada_set_port(raw, v, n) },
+        4 => unsafe { ada_set_username(raw, v, n) },
+        5 => unsafe { ada_set_password(raw, v, n) },
+        6 => unsafe { ada_set_pathname(raw, v, n) },
+        7 => {
+            unsafe { ada_set_search(raw, v, n); }
+            true
+        }
+        8 => {
+            unsafe { ada_set_hash(raw, v, n); }
+            true
+        }
+        9 => unsafe { ada_set_href(raw, v, n) },
+        _ => { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"actionType\" argument must be from 0 to 9")); }
+    };
+    if (!done) { return env.boolean(false); }
+    return answer(env, borrow url);
+}
+
+/// The half-open range [from, to) of the href taken out, or put in place of by `with`.
+fn spliced(href: Slice<u8>, from: usize, to: usize, with: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.withCapacity(href.length - (to - from) + with.length)?;
+    out.extend(href[0..from])?;
+    out.extend(with)?;
+    out.extend(href[to..href.length])?;
+    return Ok(out);
+}
+
+/// format(href, hash, unicode, search, auth): the href without its fragment unless `hash`, its query unless `search`,
+/// and its username and password unless `auth`, and with its host in Unicode if `unicode`: what Node's ada::url gives
+/// when those parts are cleared and its host is set to ada's to_unicode of it. Each is true only if it is `true`.
+/// Safety: ada reads the hostname for the call only; what it gives is freed by adaText.
+fn format(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() < 5) {
+        return Err(env.throwTypeError(
+            "ERR_MISSING_ARGS",
+            "The \"href\", \"hash\", \"unicode\", \"search\", and \"auth\" arguments must be specified",
+        ));
+    }
+    let input = textAt(call, 0, "The \"href\" argument must be of type string")?;
+    let hash = isTrueValue(call.argument(1))?;
+    let unicode = isTrueValue(call.argument(2))?;
+    let search = isTrueValue(call.argument(3))?;
+    let auth = isTrueValue(call.argument(4))?;
+    let url = Url.parse(input.view(), null);
+    if (!url.valid()) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"href\" argument must be a valid URL"));
+    }
+    var href = url.href()?;
+    let c = url.components();
+    // From the end, so that the offsets before each cut still hold.
+    if (!hash && c.hash_start != OMITTED) {
+        href = spliced(href.view(), c.hash_start as usize, href.length, [])?;
+    }
+    if (!search && c.search_start != OMITTED) {
+        let end = if (c.hash_start != OMITTED && hash) c.hash_start as usize else href.length;
+        href = spliced(href.view(), c.search_start as usize, end, [])?;
+    }
+    let credentials = c.host_end > c.host_start && href[c.host_start as usize] == 0x40; // '@'
+    let hostStart = if (credentials) c.host_start as usize + 1 else c.host_start as usize;
+    if (unicode && url.hasHostname()) {
+        let host = url.hostname()?;
+        let owned = unsafe { ada_idna_to_unicode(host.view().ptr as *CChar, host.length) };
+        let wide = adaBytes(owned)?;
+        href = spliced(href.view(), hostStart, c.host_end as usize, wide.view())?;
+    }
+    if (!auth && credentials) {
+        // "user:pass@" runs from after the "//" to the '@'.
+        href = spliced(href.view(), c.protocol_end as usize + 2, hostStart, [])?;
+    }
+    return env.decoded(href.view());
+}
+
+/// What ada gives, copied, and its memory freed.
+/// Safety: as adaString.
+fn adaBytes(owned: AdaOwned) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.create();
+    let pushed: Result<void, AllocError> = if (owned.data.isNull() || owned.length == 0) Ok() else
+        out.extend(unsafe { Slice.fromRaw(owned.data as *u8, owned.length) });
+    unsafe { ada_free_owned_string(owned); }
+    pushed?;
+    return Ok(out);
+}
+
+/// getOrigin(input): the URL's origin, as `URL.prototype.origin` serializes it; ERR_INVALID_URL when it does not parse.
+/// Safety: ada gives the origin to free, which adaString frees.
+fn getOrigin(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let input = textAt(call, 0, "The \"input\" argument must be of type string")?;
+    let url = Url.parse(input.view(), null);
+    if (!url.valid()) { return Err(env.throwTypeError("ERR_INVALID_URL", "Invalid URL")); }
+    return adaString(env, unsafe { ada_get_origin(url.raw) });
+}
+
+/// The host of "ws://x" with its hostname set to `input`, as Node's domainToASCII and domainToUnicode parse a domain;
+/// null when the setter refuses it.
+/// Safety: ada reads the input for the call only, on a URL this call owns.
+fn asHostname(input: Slice<u8>) -> Result<Vector<u8>?, Failure> {
+    let url = Url.parse("ws://x".bytes(), null);
+    if (!unsafe { ada_set_hostname(url.raw, input.ptr as *CChar, input.length) }) { return Ok(null); }
+    return Ok(Some(url.hostname()?));
+}
+
+/// domainToASCII(domain): the domain as a URL's host has it, punycode for what is not ASCII; "" when it is no host.
+fn domainToASCII(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let input = textAt(call, 0, "The \"input\" argument must be of type string")?;
+    if (input.length == 0) { return env.string(""); }
+    let host = asHostname(input.view())? ?? { return env.string(""); };
+    return env.decoded(host.view());
+}
+
+/// domainToUnicode(domain): domainToASCII's host with its punycode decoded.
+/// Safety: ada reads the host for the call only; adaString frees what it gives.
+fn domainToUnicode(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let input = textAt(call, 0, "The \"input\" argument must be of type string")?;
+    if (input.length == 0) { return env.string(""); }
+    let host = asHostname(input.view())? ?? { return env.string(""); };
+    return adaString(env, unsafe { ada_idna_to_unicode(host.view().ptr as *CChar, host.length) });
+}
+
+/// The bytes of a path that pathToFileURL percent-encodes, as Node's table has them: the ASCII the URL parser would
+/// read as something else, or drop.
+fn encodedInPath(byte: u8) -> bool {
+    for (special in "\u{0}\t\n\r \"#%?[\\]^|~".bytes()) { if (byte == special) { return true; } }
+    return false;
+}
+
+/// "file://" and the path, those bytes percent-encoded, and on Windows each backslash a slash.
+fn pathChars(path: Slice<u8>, windows: bool) -> Result<Vector<u8>, Failure> {
+    let digits = "0123456789ABCDEF".bytes();
+    var out = Vector<u8>.withCapacity(path.length + 7)?;
+    out.extend("file://".bytes())?;
+    for (byte in path) {
+        if (windows && byte == 0x5c) {
+            out.push(0x2f)?;
+        } else if (encodedInPath(byte)) {
+            out.push(0x25)?;
+            out.push(digits[(byte >> 4) as usize])?;
+            out.push(digits[(byte & 0xf) as usize])?;
+        } else {
+            out.push(byte)?;
+        }
+    }
+    return Ok(out);
+}
+
+/// pathToFileURL(path, windows, hostname): the file URL of an absolute path, which lib/ has resolved; on Windows with
+/// a hostname, a UNC path's host. ERR_INVALID_URL when the URL does not parse.
+/// Safety: ada reads the hostname for the call only, on a URL this call owns.
+fn pathToFileURL(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let path = textAt(call, 0, "The \"path\" argument must be of type string")?;
+    if (call.argument(1).kind()? != Kind.Boolean) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"windows\" argument must be of type boolean"));
+    }
+    let windows = call.argument(1).asBool()?;
+    if (path.length == 0) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"path\" argument must not be empty"));
+    }
+    let url = Url.parse(pathChars(path.view(), windows)?.view(), null);
+    if (!url.valid()) { return Err(invalidUrl(env, path.view(), null)); }
+    if (windows && call.count() > 2 && call.argument(2).kind()? != Kind.Undefined) {
+        let hostname = textAt(call, 2, "The \"hostname\" argument must be of type string")?;
+        if (!unsafe { ada_set_hostname(url.raw, hostname.view().ptr as *CChar, hostname.length) }) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"hostname\" argument must be a valid host"));
+        }
+    }
+    return answer(env, borrow url);
+}
+
+struct UrlMethods {}
+
+impl Methods for UrlMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"domainToASCII", call: domainToASCII },
+        1 => Method { name: c"domainToUnicode", call: domainToUnicode },
+        2 => Method { name: c"format", call: format },
+        3 => Method { name: c"getOrigin", call: getOrigin },
+        4 => Method { name: c"parse", call: parse },
+        5 => Method { name: c"pathToFileURL", call: pathToFileURL },
+        6 => Method { name: c"update", call: update },
+        7 => Method { name: c"canParse", call: canParse },
+        _ => null,
+    };
+}
+
+/// The binding, with urlComponents after the methods, as Node's BindingData sets it on the object its template made.
+fn urlBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<UrlMethods>()?;
+    let components = env.typedArray(Typed.Uint32, env.arrayBuffer(36)?, 0, 9)?;
+    binding.set(c"urlComponents", components)?;
+    keepEnvArray(env.host(), env.id(), URL_COMPONENTS, components)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallUrlBinding")
+unsafe fn installUrl(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, urlBinding) as *mut napi_value__;

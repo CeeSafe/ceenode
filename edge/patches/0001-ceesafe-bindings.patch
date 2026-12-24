@@ -21,10 +21,16 @@ index 58d164cc..0f2b76be 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..15720b21 100644
+index d6364884..af90ee1a 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -65,3 +65,19 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,26 @@ set(EDGE_NATIVE_BINDING_SOURCES
+   "${EDGE_ROOT}/src/edge_cares_wrap.cc"
+   "${EDGE_ROOT}/src/edge_udp_wrap.cc"
+   "${EDGE_ROOT}/src/edge_url.cc"
++  "${EDGE_ROOT}/src/edge_url_path.cc"
+   "${EDGE_ROOT}/src/edge_url_pattern.cc"
+   "${EDGE_ROOT}/src/edge_util.cc"
    "${EDGE_ROOT}/src/edge_spawn_sync.cc"
    "${EDGE_ROOT}/src/edge_timers_host.cc"
  )
@@ -36,6 +42,7 @@ index d6364884..15720b21 100644
 +    "${EDGE_ROOT}/src/edge_string_decoder.cc"
 +    "${EDGE_ROOT}/src/edge_signal_wrap.cc"
 +    "${EDGE_ROOT}/src/edge_encoding.cc"
++    "${EDGE_ROOT}/src/edge_url.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -234,6 +241,117 @@ index 599e8754..b5141182 100644
 +extern "C" napi_value EdgeInstallStringDecoderBinding(napi_env env);  // or CeeSafe's
  
  #endif  // EDGE_STRING_DECODER_H_
+diff --git a/src/edge_url.cc b/src/edge_url.cc
+index 99668153..ab359bb1 100644
+--- a/src/edge_url.cc
++++ b/src/edge_url.cc
+@@ -439,17 +439,3 @@ napi_value EdgeInstallUrlBinding(napi_env env) {
+   return binding;
+ }
+ 
+-namespace edge_url {
+-
+-std::string PathToFileURLString(std::string_view absolute_path) {
+-#if defined(_WIN32)
+-  constexpr bool windows = true;
+-#else
+-  constexpr bool windows = false;
+-#endif
+-  auto out = ada::parse<ada::url_aggregator>(EncodePathChars(absolute_path, windows), nullptr);
+-  if (!out) return std::string();
+-  return std::string(out->get_href());
+-}
+-
+-}  // namespace edge_url
+diff --git a/src/edge_url.h b/src/edge_url.h
+index bf94d2ee..6e7c62e4 100644
+--- a/src/edge_url.h
++++ b/src/edge_url.h
+@@ -6,7 +6,7 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallUrlBinding(napi_env env);
++extern "C" napi_value EdgeInstallUrlBinding(napi_env env);  // or CeeSafe's
+ napi_value EdgeInstallUrlPatternBinding(napi_env env);
+ 
+ namespace edge_url {
+diff --git a/src/edge_url_path.cc b/src/edge_url_path.cc
+new file mode 100644
+index 00000000..21cdd1ee
+--- /dev/null
++++ b/src/edge_url_path.cc
+@@ -0,0 +1,70 @@
++// edge_url::PathToFileURLString, for the module loader: from edge_url.cc, whose binding CeeSafe has.
++#include "edge_url.h"
++
++#include <string>
++#include <string_view>
++
++#include "ada.h"
++
++namespace {
++
++constexpr char kHexDigits[] = "0123456789ABCDEF";
++
++bool IsUnreserved(unsigned char c) {
++  switch (c) {
++    case '\0':
++    case '\t':
++    case '\n':
++    case '\r':
++    case ' ':
++    case '"':
++    case '#':
++    case '%':
++    case '?':
++    case '[':
++    case '\\':
++    case ']':
++    case '^':
++    case '|':
++    case '~':
++      return false;
++    default:
++      return true;
++  }
++}
++
++std::string EncodePathChars(std::string_view input, bool windows) {
++  std::string encoded = "file://";
++  encoded.reserve(input.size() + 7);
++  for (unsigned char ch : input) {
++    if (windows && ch == '\\') {
++      encoded.push_back('/');
++      continue;
++    }
++    if (IsUnreserved(ch)) {
++      encoded.push_back(static_cast<char>(ch));
++      continue;
++    }
++    encoded.push_back('%');
++    encoded.push_back(kHexDigits[(ch >> 4) & 0xF]);
++    encoded.push_back(kHexDigits[ch & 0xF]);
++  }
++  return encoded;
++}
++
++}  // namespace
++
++namespace edge_url {
++
++std::string PathToFileURLString(std::string_view absolute_path) {
++#if defined(_WIN32)
++  constexpr bool windows = true;
++#else
++  constexpr bool windows = false;
++#endif
++  auto out = ada::parse<ada::url_aggregator>(EncodePathChars(absolute_path, windows), nullptr);
++  if (!out) return std::string();
++  return std::string(out->get_href());
++}
++
++}  // namespace edge_url
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
 index 2f0cb465..27dd84f6 100644
 --- a/src/internal_binding/binding_initializers.h

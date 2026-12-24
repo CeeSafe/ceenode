@@ -20,81 +20,6 @@ extern "C" {
     fn ada_free_owned_string(owned: AdaOwned);
 }
 
-/// Each env's encodeIntoResults, which lib/internal/encoding.js reads after each encodeInto: the array the binding was
-/// made with, whatever has since been set on the binding, as Node keeps its own.
-struct Results {
-    env: u64;
-    array: usize;
-}
-
-static RESULTS: Mutex<Vector<Results>> = Mutex<Vector<Results>>.constant(Vector<Results>.empty());
-
-/// The env's array, if it has one.
-/// Safety: a registered address is a Reference's box, which only `forgetResults` frees, from the env's teardown, on the
-/// env's thread: the one thread that looks the env up. It is lent for no longer than the env is in a call.
-fn resultsOf<region a>(env: u64) -> (borrow(a) Reference)? {
-    var guard = RESULTS.lock();
-    let list = guard.data();
-    for (i in 0..list.length) {
-        if (list[i].env == env) { return Some(unsafe { Ptr.toBorrow(list[i].array as *Reference) }); }
-    }
-    return null;
-}
-
-/// Keeps `array` as the env's, in place of one before it, as a binding made again (in a new context) makes its own.
-/// Safety: as resultsOf; the cleanup hook is added before the box is registered, and the box is freed on every path
-/// where it is not.
-fn keepResults(host: Host, env: u64, array: Value) -> Result<void, Failure> {
-    let raw = Box.intoRaw(Box.create(Reference.of(array)?)?);
-    let hooked = unsafe { host.addCleanup(forgetResults, raw as *mut void) };
-    if (hooked is Err(e)) {
-        let freed: Box<Reference> = unsafe { Box.fromRaw(raw) };
-        return Err(e);
-    }
-    var old: usize = 0;
-    {
-        var guard = RESULTS.lock();
-        let list = guard.data();
-        for (i in 0..list.length) {
-            if (list[i].env == env) {
-                old = list[i].array;
-                list[i].array = raw as usize;
-                break;
-            }
-        }
-        if (old == 0) {
-            let pushed = list.push(Results { env: env, array: raw as usize });
-            if (pushed is Err(e)) {
-                unsafe { host.removeCleanup(forgetResults, raw as *mut void); }
-                let freed: Box<Reference> = unsafe { Box.fromRaw(raw) };
-                return Err(Failure.OutOfMemory(e));
-            }
-        }
-    }
-    if (old != 0) {
-        unsafe { host.removeCleanup(forgetResults, old as *mut void); }
-        let freed: Box<Reference> = unsafe { Box.fromRaw(old as *mut Reference) };
-    }
-    return Ok();
-}
-
-/// The env is being torn down: its array goes while the env can still delete the reference.
-/// Safety: `data` is the box keepResults registered and hooked; it is taken out of the registry first.
-@callback
-fn forgetResults(data: *mut void) {
-    {
-        var guard = RESULTS.lock();
-        let list = guard.data();
-        for (i in 0..list.length) {
-            if (list[i].array == data as usize) {
-                let _ = list.swapRemove(i);
-                break;
-            }
-        }
-    }
-    let freed: Box<Reference> = unsafe { Box.fromRaw(data as *mut Reference) };
-}
-
 /// The string argument Node CHECKs for.
 fn stringArgument<region s>(call: Call<s>, name: StringView) -> Result<Value<s>, Failure> {
     let value = call.argument(0);
@@ -162,7 +87,7 @@ fn encodeInto(call: Call) -> Result<Value, Failure> {
     }
     let units = source.asUtf16()?;
     let done = encodeUnits(units.view(), unsafe { dest.memory()? });
-    let results = resultsOf(env.id()) ?? { return env.undefined(); };
+    let results = envArrayOf(env.id(), ENCODE_INTO_RESULTS) ?? { return env.undefined(); };
     let array = results.value(env)?;
     let _ = array.setUint32(0, truncate<u32>(done.read))?;
     let _ = array.setUint32(1, truncate<u32>(done.written))?;
@@ -383,7 +308,7 @@ fn encodingBinding(env: Env) -> Result<Value, Failure> {
     binding.methods<Encoding>()?;
     let results = env.typedArray(Typed.Uint32, env.arrayBuffer(8)?, 0, 2)?;
     binding.set(c"encodeIntoResults", results)?;
-    keepResults(env.host(), env.id(), results)?;
+    keepEnvArray(env.host(), env.id(), ENCODE_INTO_RESULTS, results)?;
     return Ok(binding);
 }
 

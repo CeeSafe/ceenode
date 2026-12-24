@@ -220,6 +220,8 @@ async function main() {
   assert.deepStrictEqual([...words], [0, 4294967295]);
   assert.strictEqual(a.caught(() => { throw new Error('x'); }), 'cleared');
   assert.strictEqual(a.caught(() => {}), 'none');
+  assert.throws(() => a.typeErrorWith(5), (e) => e instanceof TypeError && e.code === 'ERR_TEST' &&
+    e.message === 'made' && e.extra === 5 && Object.keys(e).join() === 'code,extra');
 
   // Cleanup hooks run at the env's teardown, unless taken back.
   const { Worker } = require('node:worker_threads');

@@ -16,6 +16,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `performance` (`perf_hooks`: histograms, `monitorEventLoopDelay`, `performance.now()` and `timeOrigin`, `nodeTiming`, `eventLoopUtilization`) | `binding_performance.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `fs_event_wrap` (`fs.watch()`, `fs.promises.watch()`) | `binding_fs_event_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `encoding_binding` (`TextEncoder`, `TextDecoder` for UTF-8, `url.domainToASCII()` and `domainToUnicode()`) | `edge_encoding.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `url` (`URL`, its setters, `URL.canParse()`, `url.format()` of a URL, `url.pathToFileURL()`, `url.domainToASCII()`) | `edge_url.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
   Callbacks from the event loop enter through `Host`, in an `AsyncContext` that `async_hooks` sees, as Node's own do.
@@ -29,7 +30,8 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `sequential/test-performance-eventloopdelay`), so 323, and a few more when a race is lost. The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
-`test-run-watch-run-duration` and `test-eventtarget-memoryleakwarning`.
+`sequential/test-watch-mode`, `test-run-watch-*` (when the out-of-memory fixtures below fill the cap) and
+`test-eventtarget-memoryleakwarning`.
 
 Known gaps:
 - In the C++ `messaging` binding: a `BlockList`, `SocketAddress` or histogram posted to a worker does not arrive.
@@ -66,6 +68,15 @@ Known gaps:
   simdutf; encoding one is faster than Node. Of Node's encoding tests, four fail on both builds, in Edge.js's C++ `icu`
   binding (UTF-16 and Shift_JIS); the web-platform tests for encoding and URLs can die as a Worker's vm contexts are
   torn down, also on both builds, so `check.sh` runs them on their own.
+- `url` parses with ada through its C API, as Node's parses with ada's C++. `format` takes the parts out of the href by
+  ada's offsets and puts the host through ada's `to_unicode`, which is what Node's `ada::url` serializes, as the C API
+  has only the other URL type; a flag is true only if it is `true`, where Edge.js's C++ takes `1` or `'true'` for the
+  default. `getOrigin`'s error has no `input`, as Node's has none. Where Node stops the process (an argument of the
+  wrong kind, a `format` or `update` of an href that does not parse, an `update` action past 9, an empty path, a Windows
+  hostname the URL refuses) it throws. If code run with `--expose-internals` detaches `urlComponents`' buffer, the
+  components are no longer written, where Node writes into the memory it keeps. `canParse` has no V8 fast path, which N-API cannot make, and
+  `test-whatwg-url-canparse` fails on both builds for want of `--allow-natives-syntax`. The module loader's
+  `pathToFileURL`, which is C++ in Node too, stays C++: the patch moves it out of `edge_url.cc` into a file of its own.
 - N-API's functions are plain functions, with a `prototype`, where Node's methods have none, and its classes lack
   `arguments` and `caller`.
 - Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain
@@ -81,8 +92,9 @@ regenerate the patch, and add its checks to `check.sh`.
     docker run --rm --init -v ceenode-work:/work -v "$PWD:/ceenode:ro" ceenode-tools bash /ceenode/edge/check.sh
     docker run --rm --init --memory=6g -e TEST_JOBS=4 --shm-size=1g -v ceenode-work:/work -v "$PWD:/ceenode:ro" -v "$PWD/baseline/results:/results" ceenode-tools bash /ceenode/edge/suite.sh
 
-The cap and the four jobs keep the suite from running the machine out of memory (its tests take up to 5.8 GB at once,
-and a cap counts the file cache too); tests that differ from the C++ build are run again one at a time either way. These need the image, the sources and the C++ build, which are made as under "Running it again"; `suite.sh` compares with
+The cap and the four jobs keep the suite from running the machine out of memory: `report/test-report-fatalerror-oomerror-*`
+run a fixture with `--max-heap-size=20`, which Node stops at 18 MB and Edge.js lets grow to gigabytes, on both builds.
+Tests that differ from the C++ build are run again one at a time either way. These need the image, the sources and the C++ build, which are made as under "Running it again"; `suite.sh` compares with
 the logs that `baseline.sh` leaves.
 
 ## Baseline (2026-12-24, Linux x64 in Docker)

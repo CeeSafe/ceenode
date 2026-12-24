@@ -1,0 +1,85 @@
+import napi;
+
+// The arrays a binding writes its answers into, one for each env, as Node's BindingData keeps its own: the array the
+// binding was made with, whatever has since been set on the binding. lib/ reads them after each call.
+
+/// Which array: encoding_binding's encodeIntoResults, or url's urlComponents.
+const ENCODE_INTO_RESULTS: u8 = 0;
+const URL_COMPONENTS: u8 = 1;
+
+struct EnvArray {
+    env: u64;
+    slot: u8;
+    array: usize;
+}
+
+static ENV_ARRAYS: Mutex<Vector<EnvArray>> = Mutex<Vector<EnvArray>>.constant(Vector<EnvArray>.empty());
+
+/// The env's array in `slot`, if it has one.
+/// Safety: a registered address is a Reference's box, which only `forgetEnvArray` frees, from the env's teardown, on
+/// the env's thread: the one thread that looks the env up. It is lent for no longer than the env is in a call.
+fn envArrayOf<region a>(env: u64, slot: u8) -> (borrow(a) Reference)? {
+    var guard = ENV_ARRAYS.lock();
+    let list = guard.data();
+    for (i in 0..list.length) {
+        if (list[i].env == env && list[i].slot == slot) {
+            return Some(unsafe { Ptr.toBorrow(list[i].array as *Reference) });
+        }
+    }
+    return null;
+}
+
+/// Keeps `array` as the env's in `slot`, in place of one before it, as a binding made again (in a new context) makes
+/// its own.
+/// Safety: as envArrayOf; the cleanup hook is added before the box is registered, and the box is freed on every path
+/// where it is not.
+fn keepEnvArray(host: Host, env: u64, slot: u8, array: Value) -> Result<void, Failure> {
+    let raw = Box.intoRaw(Box.create(Reference.of(array)?)?);
+    let hooked = unsafe { host.addCleanup(forgetEnvArray, raw as *mut void) };
+    if (hooked is Err(e)) {
+        let freed: Box<Reference> = unsafe { Box.fromRaw(raw) };
+        return Err(e);
+    }
+    var old: usize = 0;
+    {
+        var guard = ENV_ARRAYS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].env == env && list[i].slot == slot) {
+                old = list[i].array;
+                list[i].array = raw as usize;
+                break;
+            }
+        }
+        if (old == 0) {
+            let pushed = list.push(EnvArray { env: env, slot: slot, array: raw as usize });
+            if (pushed is Err(e)) {
+                unsafe { host.removeCleanup(forgetEnvArray, raw as *mut void); }
+                let freed: Box<Reference> = unsafe { Box.fromRaw(raw) };
+                return Err(Failure.OutOfMemory(e));
+            }
+        }
+    }
+    if (old != 0) {
+        unsafe { host.removeCleanup(forgetEnvArray, old as *mut void); }
+        let freed: Box<Reference> = unsafe { Box.fromRaw(old as *mut Reference) };
+    }
+    return Ok();
+}
+
+/// The env is being torn down: its array goes while the env can still delete the reference.
+/// Safety: `data` is the box keepEnvArray registered and hooked; it is taken out of the registry first.
+@callback
+fn forgetEnvArray(data: *mut void) {
+    {
+        var guard = ENV_ARRAYS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].array == data as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let freed: Box<Reference> = unsafe { Box.fromRaw(data as *mut Reference) };
+}

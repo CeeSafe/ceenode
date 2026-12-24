@@ -13,6 +13,98 @@ sub("src/edge_string_decoder.h", "napi_value EdgeInstallStringDecoderBinding(nap
     'extern "C" napi_value EdgeInstallStringDecoderBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_encoding.h", "napi_value EdgeInstallEncodingBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallEncodingBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_url.h", "napi_value EdgeInstallUrlBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallUrlBinding(napi_env env);  // or CeeSafe\'s\n')
+# The module loader's pathToFileURL is not the binding's: it moves to a file of its own, which both builds compile, and
+# edge_url.cc keeps only the binding.
+sub("src/edge_url.cc", """namespace edge_url {
+
+std::string PathToFileURLString(std::string_view absolute_path) {
+#if defined(_WIN32)
+  constexpr bool windows = true;
+#else
+  constexpr bool windows = false;
+#endif
+  auto out = ada::parse<ada::url_aggregator>(EncodePathChars(absolute_path, windows), nullptr);
+  if (!out) return std::string();
+  return std::string(out->get_href());
+}
+
+}  // namespace edge_url
+""", "")
+(root / "src/edge_url_path.cc").write_text("""// edge_url::PathToFileURLString, for the module loader: from edge_url.cc, whose binding CeeSafe has.
+#include "edge_url.h"
+
+#include <string>
+#include <string_view>
+
+#include "ada.h"
+
+namespace {
+
+constexpr char kHexDigits[] = "0123456789ABCDEF";
+
+bool IsUnreserved(unsigned char c) {
+  switch (c) {
+    case '\\0':
+    case '\\t':
+    case '\\n':
+    case '\\r':
+    case ' ':
+    case '"':
+    case '#':
+    case '%':
+    case '?':
+    case '[':
+    case '\\\\':
+    case ']':
+    case '^':
+    case '|':
+    case '~':
+      return false;
+    default:
+      return true;
+  }
+}
+
+std::string EncodePathChars(std::string_view input, bool windows) {
+  std::string encoded = "file://";
+  encoded.reserve(input.size() + 7);
+  for (unsigned char ch : input) {
+    if (windows && ch == '\\\\') {
+      encoded.push_back('/');
+      continue;
+    }
+    if (IsUnreserved(ch)) {
+      encoded.push_back(static_cast<char>(ch));
+      continue;
+    }
+    encoded.push_back('%');
+    encoded.push_back(kHexDigits[(ch >> 4) & 0xF]);
+    encoded.push_back(kHexDigits[ch & 0xF]);
+  }
+  return encoded;
+}
+
+}  // namespace
+
+namespace edge_url {
+
+std::string PathToFileURLString(std::string_view absolute_path) {
+#if defined(_WIN32)
+  constexpr bool windows = true;
+#else
+  constexpr bool windows = false;
+#endif
+  auto out = ada::parse<ada::url_aggregator>(EncodePathChars(absolute_path, windows), nullptr);
+  if (!out) return std::string();
+  return std::string(out->get_href());
+}
+
+}  // namespace edge_url
+""", encoding="utf8")
+sub("src/bindings/CMakeLists.txt", '  "${EDGE_ROOT}/src/edge_url.cc"\n',
+    '  "${EDGE_ROOT}/src/edge_url.cc"\n  "${EDGE_ROOT}/src/edge_url_path.cc"\n')
 sub("src/edge_signal_wrap.h", "napi_value EdgeInstallSignalWrapBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallSignalWrapBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(napi_env env);\n",
@@ -141,6 +233,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_string_decoder.cc"
     "${EDGE_ROOT}/src/edge_signal_wrap.cc"
     "${EDGE_ROOT}/src/edge_encoding.cc"
+    "${EDGE_ROOT}/src/edge_url.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"

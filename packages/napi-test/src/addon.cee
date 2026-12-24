@@ -323,6 +323,14 @@ fn caught(call: Call) -> Result<Value, Failure> {
     };
 }
 
+/// Throws a TypeError made with a code, given a property first.
+fn typeErrorWith(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let error = env.typeError("ERR_TEST", "made")?;
+    error.set(c"extra", call.argument(0))?;
+    return Err(env.throw_(error));
+}
+
 struct Addon {}
 
 impl Methods for Addon {
@@ -370,6 +378,7 @@ impl Methods for Addon {
         40 => Method { name: c"isUint8", call: isUint8 },
         41 => Method { name: c"setUint32", call: setUint32 },
         42 => Method { name: c"caught", call: caught },
+        43 => Method { name: c"typeErrorWith", call: typeErrorWith },
         _ => null,
     };
 }
