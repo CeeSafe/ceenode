@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Check Edge.js built with CeeSafe's bindings: each binding's output, misuse and memory, then Node's tests of it.
+# `os` is compared with the C++ build; `block_list` with Node itself, which the C++ differs from.
+set -uo pipefail
+C=/work/edgejs/build-edge/edge; S=/work/edgejs/build-cee/edge; N=/work/node-v24.13.1-linux-x64/bin/node
+T=/ceenode/packages/bindings/test; bad=0
+export EDGE_BYTECODE_CACHE=0
+d=$(mktemp -d)
+same() { # name, the binary that is right, script
+  "$2" --no-warnings --expose-internals "$T/$3" > "$d/want" && "$S" --no-warnings --expose-internals "$T/$3" > "$d/got" \
+    && [ -s "$d/want" ] && diff "$d/want" "$d/got" && echo "same $1: $(wc -l < "$d/got") lines" || { echo "DIFFERS $1"; bad=1; }
+}
+same os "$C" os-dump.js
+same block_list "$N" block-list-dump.js
+"$S" --no-warnings --expose-internals --expose-gc $T/block-list-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/os-leak.js || bad=1
+# test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
+cd /work/node-src-24.13.1 && ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress).*)\.js$/parallel\/\1/p' \
+  | grep -v test-os-fast | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
+[ $bad = 0 ] && echo "ALL OK" || echo "FAILED"
+exit $bad

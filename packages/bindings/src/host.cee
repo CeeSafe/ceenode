@@ -1,0 +1,6 @@
+// The host's types, as its declarations of our exports spell them.
+@header("js_native_api_types.h")
+extern "C" {
+    struct napi_env__;
+    struct napi_value__;
+}

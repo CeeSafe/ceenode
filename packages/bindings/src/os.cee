@@ -1,0 +1,313 @@
+import napi;
+
+// `internalBinding('os')`: what lib/os.js runs on. A function that fails says how in the context object it is given,
+// and returns undefined; lib/os.js throws from that.
+
+@header("uv.h")
+extern "C" {
+    /// Its `address` and `netmask` are unions of a sockaddr_in and a sockaddr_in6, which only their place is needed of.
+    struct uv_interface_address_s {
+        name: *mut CChar;
+        phys_addr: [u8; 6];
+        is_internal: i32;
+    }
+    @cvalue("offsetof(struct uv_interface_address_s, address)")
+    const ADDRESS_AT: usize = 20;
+    @cvalue("offsetof(struct uv_interface_address_s, netmask)")
+    const NETMASK_AT: usize = 48;
+    struct sockaddr;
+    struct sockaddr_in6 {
+        sin6_scope_id: u32;
+    }
+    @cvalue("offsetof(struct sockaddr, sa_family)")
+    const FAMILY_AT: usize = 0;
+    const AF_INET: i32;
+    const AF_INET6: i32;
+}
+
+/// The C string at `p` as a string, or as a Buffer of its bytes; empty when it is null.
+/// Safety: `p` is null, or points to bytes that end in a zero byte and that nothing changes during the call.
+unsafe fn given<region s>(env: Env<s>, p: *CChar, asBuffer: bool) -> Result<Value<s>, Failure> {
+    let bytes = p as *u8;
+    var length: usize = 0;
+    if (!p.isNull()) {
+        while (bytes.add(length).read() != 0) { length += 1; }
+    }
+    let text = if (length == 0) "".bytes() else Slice.fromRaw(bytes, length);
+    return if (asBuffer) env.buffer(text) else env.decoded(text);
+}
+
+/// The text in `buffer` up to its first zero byte.
+fn upToZero(buffer: Slice<u8>) -> Slice<u8> {
+    for (i in 0..buffer.length) {
+        if (buffer[i] == 0) { return buffer[0..i]; }
+    }
+    return buffer;
+}
+
+/// Tells lib/os.js what failed, in the context it passed.
+/// Safety: libuv's names and messages end in a zero byte and are static; those it makes for an error it does not know
+/// are never freed.
+fn failed<region s>(context: Value<s>, syscall: StringView, error: i32) -> Result<Value<s>, Failure> {
+    let env = context.env();
+    if (context.isObject()) {
+        context.set(c"syscall", env.string(syscall)?)?;
+        context.set(c"code", unsafe { given(env, uv_err_name(error), false) }?)?;
+        context.set(c"message", unsafe { given(env, uv_strerror(error), false) }?)?;
+        context.set(c"errno", env.int32(error)?)?;
+    }
+    return env.undefined();
+}
+
+/// Safety: it takes nothing and gives a number.
+fn getAvailableParallelism(call: Call) -> Result<Value, Failure> =>
+    call.env().uint32(unsafe { uv_available_parallelism() });
+
+/// Safety: as getAvailableParallelism.
+fn getFreeMem(call: Call) -> Result<Value, Failure> => call.env().number(round<f64>(unsafe { uv_get_free_memory() }));
+
+/// Safety: as getAvailableParallelism.
+fn getTotalMem(call: Call) -> Result<Value, Failure> => call.env().number(round<f64>(unsafe { uv_get_total_memory() }));
+
+/// Fills the array it is given with the three load averages.
+/// Safety: libuv writes three numbers.
+fn getLoadAvg(call: Call) -> Result<Value, Failure> {
+    var averages = [0.0f64; 3];
+    unsafe { uv_loadavg(borrow mut averages[0] as *mut f64); }
+    for (i in 0u32..3) { call.argument(0).setAt(i, call.env().number(averages[i as usize])?)?; }
+    return call.env().undefined();
+}
+
+/// Safety: libuv writes one number.
+fn getUptime(call: Call) -> Result<Value, Failure> {
+    var seconds: f64 = 0.0;
+    let error = unsafe { uv_uptime(borrow mut seconds as *mut f64) };
+    return if (error != 0) failed(call.argument(0), "uv_uptime", error) else call.env().number(seconds);
+}
+
+/// Safety: libuv writes at most `length` bytes, and leaves in it how many without the zero byte.
+fn getHostname(call: Call) -> Result<Value, Failure> {
+    var buffer = [0u8; 256]; // UV_MAXHOSTNAMESIZE
+    var length = buffer.length;
+    let error = unsafe { uv_os_gethostname(
+        borrow mut buffer[0] as *mut u8 as *mut CChar,
+        borrow mut length as *mut usize,
+    ) };
+    return if (error != 0) failed(
+        call.argument(0),
+        "uv_os_gethostname",
+        error,
+    ) else call.env().decoded(buffer[0..length]);
+}
+
+/// Safety: as getHostname.
+fn getHomeDirectory(call: Call) -> Result<Value, Failure> {
+    var buffer = [0u8; 4096]; // PATH_MAX
+    var length = buffer.length;
+    let error = unsafe { uv_os_homedir(
+        borrow mut buffer[0] as *mut u8 as *mut CChar,
+        borrow mut length as *mut usize,
+    ) };
+    return if (error != 0) failed(call.argument(0), "uv_os_homedir", error) else call.env().decoded(buffer[0..length]);
+}
+
+/// [sysname, version, release, machine].
+/// Safety: `names` is a live C local that libuv fills.
+fn getOSInformation(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var names: uv_utsname_s;
+    let error = unsafe { uv_os_uname(borrow mut names as *mut uv_utsname_s) };
+    if (error != 0) { return failed(call.argument(0), "uv_os_uname", error); }
+    let list = env.array(4)?;
+    list.setAt(0, env.decoded(upToZero(names.sysname[..]))?)?;
+    list.setAt(1, env.decoded(upToZero(names.version[..]))?)?;
+    list.setAt(2, env.decoded(upToZero(names.release[..]))?)?;
+    list.setAt(3, env.decoded(upToZero(names.machine[..]))?)?;
+    return Ok(list);
+}
+
+/// A list that libuv made, freed on every way out.
+struct Cpus {
+    first: *mut uv_cpu_info_s;
+    count: i32;
+    /// Safety: libuv made the list, of `count`, and only this frees it.
+    drop { unsafe { uv_free_cpu_info(this.first, this.count); } }
+}
+
+/// Seven values for each CPU: its model, speed and times.
+/// Safety: libuv gives `count` records, which `cpus` keeps for as long as they are read.
+fn getCPUs(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var cpus = Cpus { first: 0 as *mut uv_cpu_info_s, count: 0 };
+    let error = unsafe { uv_cpu_info(
+        borrow mut cpus.first as *mut *mut uv_cpu_info_s,
+        borrow mut cpus.count as *mut i32,
+    ) };
+    if (error != 0) { return env.undefined(); }
+    let count = truncate<u32>(cpus.count);
+    let list = env.array(count as usize * 7)?;
+    for (i in 0..count) {
+        let cpu = unsafe { Ptr.toBorrow(cpus.first.add(i as usize)) };
+        let times = borrow cpu.cpu_times;
+        list.setAt(i * 7, unsafe { given(env, cpu.model, false) }?)?;
+        let numbers = [
+            cpu.speed as f64, round<f64>(times.user), round<f64>(times.nice), round<f64>(times.sys),
+            round<f64>(times.idle), round<f64>(times.irq),
+        ];
+        for (n in 0u32..6) { list.setAt(i * 7 + 1 + n, env.number(numbers[n as usize])?)?; }
+    }
+    return Ok(list);
+}
+
+/// A list that libuv made, freed on every way out.
+struct Interfaces {
+    first: *mut uv_interface_address_s;
+    count: i32;
+    /// Safety: as Cpus.
+    drop { unsafe { uv_free_interface_addresses(this.first, this.count); } }
+}
+
+/// An IPv4 or IPv6 address as text.
+/// Safety: `address` points to a live sockaddr_in or sockaddr_in6, and libuv writes at most 46 bytes with a zero byte.
+unsafe fn addressText<region s>(env: Env<s>, address: *sockaddr) -> Result<Value<s>, Failure> {
+    var buffer = [0u8; 46]; // INET6_ADDRSTRLEN
+    let _ = uv_ip_name(address, borrow mut buffer[0] as *mut u8 as *mut CChar, buffer.length);
+    return env.decoded(upToZero(buffer[..]));
+}
+
+/// "02:42:ac:11:00:05".
+fn hardwareText<region s>(env: Env<s>, address: [u8; 6]) -> Result<Value<s>, Failure> {
+    let digits = "0123456789abcdef".bytes();
+    var text = [':' as u8; 17];
+    for (i in 0..address.length) {
+        text[i * 3] = digits[(address[i] >> 4) as usize];
+        text[i * 3 + 1] = digits[(address[i] & 15) as usize];
+    }
+    return env.decoded(text[..]);
+}
+
+/// Seven values for each address: interface, address, netmask, family, MAC, whether it is internal, and scope id.
+/// Safety: libuv gives `count` records, which `interfaces` keeps for as long as they are read. The C compiler checks
+/// where each record's addresses are, and the family says which kind they hold.
+fn getInterfaceAddresses(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var interfaces = Interfaces { first: 0 as *mut uv_interface_address_s, count: 0 };
+    let error = unsafe { uv_interface_addresses(
+        borrow mut interfaces.first as *mut *mut uv_interface_address_s, borrow mut interfaces.count as *mut i32,
+    ) };
+    if (error == UV_ENOSYS as i32) { return env.undefined(); }
+    if (error != 0) { return failed(call.argument(0), "uv_interface_addresses", error); }
+    let count = truncate<u32>(interfaces.count);
+    let list = env.array(count as usize * 7)?;
+    for (i in 0..count) {
+        let record = unsafe { interfaces.first.add(i as usize) };
+        let interface_ = unsafe { Ptr.toBorrow(record) };
+        let address = unsafe { (record as *u8).add(ADDRESS_AT) };
+        let netmask = unsafe { (record as *u8).add(NETMASK_AT) };
+        let family = unsafe { (address.add(FAMILY_AT) as *u16).read() } as i32;
+        let known = family == AF_INET || family == AF_INET6;
+        let at = i * 7;
+        list.setAt(at, unsafe { given(env, interface_.name, false) }?)?;
+        list.setAt(at + 1, if (known) unsafe { addressText(env, address as *sockaddr) }?
+            else env.string("<unknown sa family>")?)?;
+        list.setAt(at + 2, if (known) unsafe { addressText(env, netmask as *sockaddr) }? else env.string("")?)?;
+        list.setAt(at + 3, env.string(if (family == AF_INET) "IPv4" else if (known) "IPv6" else "unknown")?)?;
+        list.setAt(at + 4, hardwareText(env, interface_.phys_addr)?)?;
+        list.setAt(at + 5, env.boolean(interface_.is_internal != 0)?)?;
+        let scope = if (family == AF_INET6) truncate<i32>(
+            unsafe { Ptr.toBorrow(address as *sockaddr_in6) }.sin6_scope_id,
+        )
+            else -1;
+        list.setAt(at + 6, env.int32(scope)?)?;
+    }
+    return Ok(list);
+}
+
+/// The process a priority call means. Zero is this process: given to the system as it is, it would be this thread.
+/// Safety: as getAvailableParallelism.
+fn processOf(pid: i32) -> i32 => if (pid == 0) unsafe { uv_os_getpid() } else pid;
+
+/// setPriority(pid, priority, context) gives libuv's error, 0 when there is none.
+/// Safety: it takes and gives numbers.
+fn setPriority(call: Call) -> Result<Value, Failure> {
+    let pid = processOf(call.argument(0).asInt32()?);
+    let error = unsafe { uv_os_setpriority(pid, call.argument(1).asInt32()?) };
+    if (error != 0) { failed(call.argument(2), "uv_os_setpriority", error)?; }
+    return call.env().int32(error);
+}
+
+/// getPriority(pid, context).
+/// Safety: libuv writes one number.
+fn getPriority(call: Call) -> Result<Value, Failure> {
+    let pid = processOf(call.argument(0).asInt32()?);
+    var priority: i32 = 0;
+    let error = unsafe { uv_os_getpriority(pid, borrow mut priority as *mut i32) };
+    return if (error != 0) failed(call.argument(1), "uv_os_getpriority", error) else call.env().int32(priority);
+}
+
+/// The strings of a uv_passwd_t, freed on every way out.
+struct PasswordEntry {
+    entry: *mut uv_passwd_s;
+    /// Safety: libuv filled the entry, and only this frees what it holds.
+    drop { unsafe { uv_os_free_passwd(this.entry); } }
+}
+
+/// getUserInfo(options, context): { uid, gid, username, homedir, shell }, the last three Buffers when
+/// `options.encoding` is 'buffer'. The options are the user's, so reading them may throw.
+/// Safety: `user` is a live C local that libuv fills, and `filled` keeps its strings until they are copied.
+fn getUserInfo(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let options = call.argument(0);
+    let asBuffer = options.isObject() && options.has(c"encoding")? && options.get(c"encoding")?.isText("buffer")?;
+    var user: uv_passwd_s;
+    let error = unsafe { uv_os_get_passwd(borrow mut user as *mut uv_passwd_s) };
+    if (error != 0) { return failed(call.argument(1), "uv_os_get_passwd", error); }
+    let filled = PasswordEntry { entry: borrow mut user as *mut uv_passwd_s };
+    let info = env.nullObject()?;
+    info.set(c"uid", env.uint32(truncate<u32>(user.uid))?)?;
+    info.set(c"gid", env.uint32(truncate<u32>(user.gid))?)?;
+    info.set(c"username", unsafe { given(env, user.username, asBuffer) }?)?;
+    info.set(c"homedir", unsafe { given(env, user.homedir, asBuffer) }?)?;
+    info.set(c"shell", if (user.shell.isNull()) env.null_()? else unsafe { given(env, user.shell, asBuffer) }?)?;
+    return Ok(info);
+}
+
+struct Os {}
+
+impl Methods for Os {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getAvailableParallelism", call: getAvailableParallelism },
+        1 => Method { name: c"getCPUs", call: getCPUs },
+        2 => Method { name: c"getFreeMem", call: getFreeMem },
+        3 => Method { name: c"getHomeDirectory", call: getHomeDirectory },
+        4 => Method { name: c"getHostname", call: getHostname },
+        5 => Method { name: c"getInterfaceAddresses", call: getInterfaceAddresses },
+        6 => Method { name: c"getLoadAvg", call: getLoadAvg },
+        7 => Method { name: c"getOSInformation", call: getOSInformation },
+        8 => Method { name: c"getPriority", call: getPriority },
+        9 => Method { name: c"getTotalMem", call: getTotalMem },
+        10 => Method { name: c"getUptime", call: getUptime },
+        11 => Method { name: c"getUserInfo", call: getUserInfo },
+        12 => Method { name: c"setPriority", call: setPriority },
+        _ => null,
+    };
+}
+
+/// Whether the high byte of a number comes first in memory.
+/// Safety: it reads the first byte of a live local.
+fn isBigEndian() -> bool {
+    let number: u16 = 0x0102;
+    return unsafe { (borrow number as *u16 as *u8).read() } == 1;
+}
+
+fn os(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<Os>()?;
+    binding.set(c"isBigEndian", env.boolean(isBigEndian())?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallOsBinding")
+unsafe fn installOs(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, os) as *mut napi_value__;

@@ -1,0 +1,122 @@
+// CeeSafe values that JavaScript objects own: they are dropped when the object is collected, or with the env.
+
+/// Its address marks the objects of this program, so that another program's in the same process (an addon with its own
+/// CeeSafe) are never taken for ours: type ids are unique in one program only.
+static ANCHOR: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: `tag` is a live C local, and N-API only reads it.
+fn tagFor<T: Any>(tag: borrow mut napi_type_tag) {
+    tag.lower = typeId<T>().bits();
+    tag.upper = (borrow ANCHOR as *AtomicU32) as usize as u64;
+}
+
+/// Safety: `data` is the box Value.attach<T> gave to N-API, which calls this once, when the object is gone.
+@callback
+fn finalize<T: Any>(env: *mut napi_env__, data: *mut void, hint: *mut void) {
+    let state: Box<T> = unsafe { Box.fromRaw(data as *mut T) };
+}
+
+/// The native side of a JavaScript object.
+public struct Native {
+    /// Gives `state` to `object`, which owns it from now on. An object has one state, of one type, for good.
+    /// Safety: `finalize<T>` takes back exactly this box. Wrapping comes before tagging: an object that something else
+    /// wrapped is refused before it can get our tag, so a T's tag is only ever on an object that holds a T.
+    public fn attach<T: Any>(object: Value, state: T) -> Result<void, Failure> {
+        let env = object.scope.env;
+        let raw = Box.intoRaw(Box.create(state)?);
+        let wrapped = unsafe { napi_wrap(
+            env,
+            object.raw,
+            raw as *mut void,
+            finalize<T>,
+            0 as *mut void,
+            0 as *mut *mut napi_ref__,
+        ) };
+        if (wrapped != napi_ok) {
+            let refused: Box<T> = unsafe { Box.fromRaw(raw) };
+            return check(wrapped);
+        }
+        var tag: napi_type_tag;
+        tagFor<T>(mut tag);
+        let tagged = unsafe { napi_type_tag_object(env, object.raw, borrow tag as *napi_type_tag) };
+        if (tagged != napi_ok) {
+            var back = 0 as *mut void;
+            if (unsafe { napi_remove_wrap(env, object.raw, borrow mut back as *mut *mut void) } == napi_ok) {
+                let refused: Box<T> = unsafe { Box.fromRaw(raw) }; // N-API does not finalize a removed wrap
+            }
+            return check(tagged);
+        }
+        return Ok();
+    }
+
+    /// The T that `object` owns; refused when it owns none, or another type's. Calls can nest, so it is lent shared: state
+    /// that changes is a Cell or a RefCell.
+    /// Safety: the tag says the wrap is a T of this program. The handle keeps the object, and so the T, for the scope,
+    /// and nothing here removes a wrap that succeeded.
+    public fn of<region s, T: Any>(object: Value<s>) -> Result<borrow(s) T, Failure> {
+        let env = object.scope.env;
+        var tag: napi_type_tag;
+        tagFor<T>(mut tag);
+        var ours = false;
+        check(
+            unsafe { napi_check_object_type_tag(
+                env,
+                object.raw,
+                borrow tag as *napi_type_tag,
+                borrow mut ours as *mut bool,
+            ) },
+        )?;
+        if (!ours) { return Err(Failure.Refused(napi_invalid_arg)); }
+        var data = 0 as *mut void;
+        check(unsafe { napi_unwrap(env, object.raw, borrow mut data as *mut *mut void) })?;
+        return Ok(unsafe { Ptr.toBorrow(data as *T) });
+    }
+}
+
+/// A JavaScript class whose methods are CeeSafe's.
+public interface Class: Methods {
+    fn name() -> CStr<static>;
+    /// `new C(…)`: `call.receiver()` is the new object, which gets its state with Native.attach.
+    fn construct(call: Call) -> Result<void, Failure>;
+}
+
+/// Safety: as arrive.
+@callback
+fn construct<C: Class>(env: *mut napi_env__, info: *mut napi_callback_info__) -> *mut napi_value__ {
+    var scope = Scope.of(env);
+    if (unsafe { received(env, info, mut scope) }.isNull()) { return 0 as *mut napi_value__; }
+    var target = 0 as *mut napi_value__;
+    let status = unsafe { napi_get_new_target(env, info, borrow mut target as *mut *mut napi_value__) };
+    let call = Call { scope: borrow scope };
+    if (status != napi_ok || target.isNull()) {
+        call.env().settle(call.env().throwTypeError("ERR_CONSTRUCT_CALL_REQUIRED", "a class is constructed with new"));
+        return 0 as *mut napi_value__;
+    }
+    match (C.construct(call)) {
+        Ok(_) => { return call.receiver().raw; }
+        Err(failure) => {
+            call.env().settle(failure);
+            return 0 as *mut napi_value__;
+        }
+    }
+}
+
+/// Makes the class C, to be set on a binding under its name.
+/// Safety: as Env.undefined; `construct<C>` is a function of the program and the class has no data.
+public fn defineClass<region s, C: Class>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let name = C.name();
+    var raw = 0 as *mut napi_value__;
+    let status = unsafe { napi_define_class(
+        env.scope.env,
+        name.ptr(),
+        name.length(),
+        construct<C>,
+        0 as *mut void,
+        0,
+        0 as *napi_property_descriptor,
+        borrow mut raw as *mut *mut napi_value__,
+    ) };
+    let class_ = env.made(status, raw)?;
+    class_.get(c"prototype")?.methods<C>()?;
+    return Ok(class_);
+}

@@ -1,0 +1,89 @@
+/// Something done off JavaScript's thread, whose result settles a promise. It crosses threads, so it is Send as well: it can
+/// hold no Value, Env or Reference.
+public interface Work {
+    /// On a thread of the pool, where there is no JavaScript.
+    fn run(borrow mut this);
+    /// Back on JavaScript's thread: the promise's value, or a failure that rejects it.
+    fn finish<region s>(this, env: Env<s>) -> Result<Value<s>, Failure>;
+}
+
+struct Job<W> {
+    work: W?;
+    handle: *mut napi_async_work__;
+    deferred: *mut napi_deferred__;
+}
+
+/// Safety: `data` is the Job<W> that `start` queued; until `complete` runs, only this thread uses it.
+@callback
+fn execute<W: Work + Send>(env: *mut napi_env__, data: *mut void) {
+    let job = unsafe { Ptr.toBorrowMut(data as *mut Job<W>) };
+    match (borrow mut job.work) {
+        Some(work) => { work.run(); }
+        null => {}
+    }
+}
+
+/// Safety: N-API calls this once, after `execute` returned or was cancelled, on JavaScript's thread and in a handle
+/// scope. The job is taken back here and nowhere else, and settling the promise uses its deferred up.
+@callback
+fn complete<W: Work + Send>(raw: *mut napi_env__, status: napi_status, data: *mut void) {
+    var job: Box<Job<W>> = unsafe { Box.fromRaw(data as *mut Job<W>) };
+    let scope = Scope.of(raw);
+    let env = Env { scope: borrow scope };
+    let _ = unsafe { napi_delete_async_work(raw, job.handle) };
+    let work = job.work.take() ?? { return; };
+    let result = if (status == napi_ok) work.finish(env) else Err(Failure.Refused(status));
+    match (result) {
+        Ok(value) => { let _ = unsafe { napi_resolve_deferred(raw, job.deferred, value.raw) }; }
+        Err(failure) => {
+            env.settle(failure);
+            var error = 0 as *mut napi_value__;
+            unsafe {
+                let _ = napi_get_and_clear_last_exception(raw, borrow mut error as *mut *mut napi_value__);
+                let _ = napi_reject_deferred(raw, job.deferred, error);
+            }
+        }
+    }
+}
+
+/// Runs `work` on the thread pool; the promise that is returned settles with what it finishes with.
+/// Safety: the job is a box of its own that only `complete<W>` takes back, or this when nothing was queued. A promise
+/// whose work could not be queued is never settled, and the caller gets the failure instead.
+public fn start<region s, W: Work + Send>(env: Env<s>, name: StringView, work: W) -> Result<Value<s>, Failure> {
+    let label = env.string(name)?;
+    var job = Box.create(Job<W> {
+        work: Some(work),
+        handle: 0 as *mut napi_async_work__,
+        deferred: 0 as *mut napi_deferred__,
+    })?;
+    var raw = 0 as *mut napi_value__;
+    let promised = unsafe { napi_create_promise(
+        env.scope.env,
+        borrow mut job.deferred as *mut *mut napi_deferred__,
+        borrow mut raw as *mut *mut napi_value__,
+    ) };
+    let promise = env.made(promised, raw)?;
+    let data = Box.intoRaw(job);
+    var handle = 0 as *mut napi_async_work__;
+    var status = unsafe { napi_create_async_work(
+        env.scope.env,
+        0 as *mut napi_value__,
+        label.raw,
+        execute<W>,
+        complete<W>,
+        data as *mut void,
+        borrow mut handle as *mut *mut napi_async_work__,
+    ) };
+    if (status == napi_ok) {
+        unsafe {
+            Ptr.toBorrowMut(data).handle = handle; // before it is queued: from then on the job is the pool's
+            status = napi_queue_async_work(env.scope.env, handle);
+        }
+    }
+    if (status != napi_ok) {
+        let unqueued: Box<Job<W>> = unsafe { Box.fromRaw(data) };
+        if (!handle.isNull()) { let _ = unsafe { napi_delete_async_work(env.scope.env, handle) }; }
+        return Err(Failure.Refused(status));
+    }
+    return Ok(promise);
+}

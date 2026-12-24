@@ -1,0 +1,3 @@
+out/
+# Raw test logs, made again by baseline/baseline.sh and edge/suite.sh. The summaries are kept.
+baseline/results/*/

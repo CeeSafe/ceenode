@@ -1,0 +1,311 @@
+import napi;
+
+// The tables of `os.constants`, in the order Edge.js's C++ had them: their keys are enumerated.
+
+@header("signal.h")
+extern "C" {
+    const SIGHUP: i32;
+    const SIGINT: i32;
+    const SIGQUIT: i32;
+    const SIGILL: i32;
+    const SIGTRAP: i32;
+    const SIGABRT: i32;
+    const SIGIOT: i32;
+    const SIGBUS: i32;
+    const SIGFPE: i32;
+    const SIGKILL: i32;
+    const SIGSEGV: i32;
+    const SIGALRM: i32;
+    const SIGTERM: i32;
+    const SIGUSR1: i32;
+    const SIGUSR2: i32;
+    const SIGPIPE: i32;
+    const SIGCHLD: i32;
+    const SIGCONT: i32;
+    const SIGSTOP: i32;
+    const SIGTSTP: i32;
+    const SIGTTIN: i32;
+    const SIGTTOU: i32;
+    const SIGURG: i32;
+    const SIGXCPU: i32;
+    const SIGXFSZ: i32;
+    const SIGVTALRM: i32;
+    const SIGPROF: i32;
+    const SIGWINCH: i32;
+    const SIGIO: i32;
+    const SIGSYS: i32;
+}
+
+// Linux has three signals more, with these numbers on every architecture ceesafec builds for. ('@cfg' takes no constants.)
+const SIGSTKFLT: i32 = 16;
+const SIGPOLL: i32 = 29;
+const SIGPWR: i32 = 30;
+
+@header("errno.h")
+extern "C" {
+    const E2BIG: i32;
+    const EACCES: i32;
+    const EADDRNOTAVAIL: i32;
+    const EADDRINUSE: i32;
+    const EAFNOSUPPORT: i32;
+    const EAGAIN: i32;
+    const EALREADY: i32;
+    const EBADF: i32;
+    const EBADMSG: i32;
+    const EBUSY: i32;
+    const ECANCELED: i32;
+    const ECHILD: i32;
+    const ECONNABORTED: i32;
+    const ECONNREFUSED: i32;
+    const ECONNRESET: i32;
+    const EDEADLK: i32;
+    const EDESTADDRREQ: i32;
+    const EDOM: i32;
+    const EDQUOT: i32;
+    const EEXIST: i32;
+    const EFAULT: i32;
+    const EFBIG: i32;
+    const EHOSTUNREACH: i32;
+    const EIDRM: i32;
+    const EILSEQ: i32;
+    const EINPROGRESS: i32;
+    const EINTR: i32;
+    const EINVAL: i32;
+    const EIO: i32;
+    const EISCONN: i32;
+    const EISDIR: i32;
+    const ELOOP: i32;
+    const EMFILE: i32;
+    const EMLINK: i32;
+    const EMSGSIZE: i32;
+    const EMULTIHOP: i32;
+    const ENAMETOOLONG: i32;
+    const ENETDOWN: i32;
+    const ENETRESET: i32;
+    const ENETUNREACH: i32;
+    const ENFILE: i32;
+    const ENOBUFS: i32;
+    const ENODATA: i32;
+    const ENODEV: i32;
+    const ENOENT: i32;
+    const ENOEXEC: i32;
+    const ENOLCK: i32;
+    const ENOLINK: i32;
+    const ENOMEM: i32;
+    const ENOMSG: i32;
+    const ENOPROTOOPT: i32;
+    const ENOSPC: i32;
+    const ENOSR: i32;
+    const ENOSTR: i32;
+    const ENOSYS: i32;
+    const ENOTCONN: i32;
+    const ENOTDIR: i32;
+    const ENOTEMPTY: i32;
+    const ENOTSOCK: i32;
+    const ENOTSUP: i32;
+    const ENOTTY: i32;
+    const ENXIO: i32;
+    const EOPNOTSUPP: i32;
+    const EOVERFLOW: i32;
+    const EPROTONOSUPPORT: i32;
+    const EPERM: i32;
+    const EPIPE: i32;
+    const EPROTO: i32;
+    const EPROTOTYPE: i32;
+    const ERANGE: i32;
+    const EROFS: i32;
+    const ESPIPE: i32;
+    const ESRCH: i32;
+    const ESTALE: i32;
+    const ETIME: i32;
+    const ETIMEDOUT: i32;
+    const ETXTBSY: i32;
+    const EWOULDBLOCK: i32;
+    const EXDEV: i32;
+}
+
+@header("dlfcn.h")
+extern "C" {
+    const RTLD_LAZY: i32;
+    const RTLD_NOW: i32;
+    const RTLD_GLOBAL: i32;
+    const RTLD_LOCAL: i32;
+}
+
+struct Constant<region n> {
+    name: CStr<n>;
+    value: i32;
+}
+
+fn setAll(object: Value, constants: Slice<Constant>) -> Result<void, Failure> {
+    for (constant in constants) { object.set(constant.name, object.env().int32(constant.value)?)?; }
+    return Ok();
+}
+
+/// `internalBinding('constants').os`.
+fn osConstants(env: Env) -> Result<Value, Failure> {
+    let all = env.nullObject()?;
+
+    let signals = env.nullObject()?;
+    setAll(signals, [
+        Constant { name: c"SIGHUP", value: SIGHUP },
+        Constant { name: c"SIGINT", value: SIGINT },
+        Constant { name: c"SIGQUIT", value: SIGQUIT },
+        Constant { name: c"SIGILL", value: SIGILL },
+        Constant { name: c"SIGTRAP", value: SIGTRAP },
+        Constant { name: c"SIGABRT", value: SIGABRT },
+        Constant { name: c"SIGIOT", value: SIGIOT },
+        Constant { name: c"SIGBUS", value: SIGBUS },
+        Constant { name: c"SIGFPE", value: SIGFPE },
+        Constant { name: c"SIGKILL", value: SIGKILL },
+        Constant { name: c"SIGSEGV", value: SIGSEGV },
+        Constant { name: c"SIGALRM", value: SIGALRM },
+        Constant { name: c"SIGTERM", value: SIGTERM },
+        Constant { name: c"SIGUSR1", value: SIGUSR1 },
+        Constant { name: c"SIGUSR2", value: SIGUSR2 },
+        Constant { name: c"SIGPIPE", value: SIGPIPE },
+        Constant { name: c"SIGCHLD", value: SIGCHLD },
+    ][..])?;
+    if (cfg("target.linux")) {
+        setAll(signals, [
+            Constant { name: c"SIGSTKFLT", value: SIGSTKFLT },
+        ][..])?;
+    }
+    setAll(signals, [
+        Constant { name: c"SIGCONT", value: SIGCONT },
+        Constant { name: c"SIGSTOP", value: SIGSTOP },
+        Constant { name: c"SIGTSTP", value: SIGTSTP },
+        Constant { name: c"SIGTTIN", value: SIGTTIN },
+        Constant { name: c"SIGTTOU", value: SIGTTOU },
+        Constant { name: c"SIGURG", value: SIGURG },
+        Constant { name: c"SIGXCPU", value: SIGXCPU },
+        Constant { name: c"SIGXFSZ", value: SIGXFSZ },
+        Constant { name: c"SIGVTALRM", value: SIGVTALRM },
+        Constant { name: c"SIGPROF", value: SIGPROF },
+        Constant { name: c"SIGWINCH", value: SIGWINCH },
+        Constant { name: c"SIGIO", value: SIGIO },
+    ][..])?;
+    if (cfg("target.linux")) {
+        setAll(signals, [
+            Constant { name: c"SIGPOLL", value: SIGPOLL },
+            Constant { name: c"SIGPWR", value: SIGPWR },
+        ][..])?;
+    }
+    setAll(signals, [
+        Constant { name: c"SIGSYS", value: SIGSYS },
+    ][..])?;
+    signals.freeze()?;
+    all.set(c"signals", signals)?;
+
+    let priority = env.nullObject()?;
+    setAll(priority, [
+        Constant { name: c"PRIORITY_LOW", value: UV_PRIORITY_LOW },
+        Constant { name: c"PRIORITY_BELOW_NORMAL", value: UV_PRIORITY_BELOW_NORMAL },
+        Constant { name: c"PRIORITY_NORMAL", value: UV_PRIORITY_NORMAL },
+        Constant { name: c"PRIORITY_ABOVE_NORMAL", value: UV_PRIORITY_ABOVE_NORMAL },
+        Constant { name: c"PRIORITY_HIGH", value: UV_PRIORITY_HIGH },
+        Constant { name: c"PRIORITY_HIGHEST", value: UV_PRIORITY_HIGHEST },
+    ][..])?;
+    all.set(c"priority", priority)?;
+
+    let errors = env.nullObject()?;
+    setAll(errors, [
+        Constant { name: c"E2BIG", value: E2BIG },
+        Constant { name: c"EACCES", value: EACCES },
+        Constant { name: c"EADDRNOTAVAIL", value: EADDRNOTAVAIL },
+        Constant { name: c"EADDRINUSE", value: EADDRINUSE },
+        Constant { name: c"EAFNOSUPPORT", value: EAFNOSUPPORT },
+        Constant { name: c"EAGAIN", value: EAGAIN },
+        Constant { name: c"EALREADY", value: EALREADY },
+        Constant { name: c"EBADF", value: EBADF },
+        Constant { name: c"EBADMSG", value: EBADMSG },
+        Constant { name: c"EBUSY", value: EBUSY },
+        Constant { name: c"ECANCELED", value: ECANCELED },
+        Constant { name: c"ECHILD", value: ECHILD },
+        Constant { name: c"ECONNABORTED", value: ECONNABORTED },
+        Constant { name: c"ECONNREFUSED", value: ECONNREFUSED },
+        Constant { name: c"ECONNRESET", value: ECONNRESET },
+        Constant { name: c"EDEADLK", value: EDEADLK },
+        Constant { name: c"EDESTADDRREQ", value: EDESTADDRREQ },
+        Constant { name: c"EDOM", value: EDOM },
+        Constant { name: c"EDQUOT", value: EDQUOT },
+        Constant { name: c"EEXIST", value: EEXIST },
+        Constant { name: c"EFAULT", value: EFAULT },
+        Constant { name: c"EFBIG", value: EFBIG },
+        Constant { name: c"EHOSTUNREACH", value: EHOSTUNREACH },
+        Constant { name: c"EIDRM", value: EIDRM },
+        Constant { name: c"EILSEQ", value: EILSEQ },
+        Constant { name: c"EINPROGRESS", value: EINPROGRESS },
+        Constant { name: c"EINTR", value: EINTR },
+        Constant { name: c"EINVAL", value: EINVAL },
+        Constant { name: c"EIO", value: EIO },
+        Constant { name: c"EISCONN", value: EISCONN },
+        Constant { name: c"EISDIR", value: EISDIR },
+        Constant { name: c"ELOOP", value: ELOOP },
+        Constant { name: c"EMFILE", value: EMFILE },
+        Constant { name: c"EMLINK", value: EMLINK },
+        Constant { name: c"EMSGSIZE", value: EMSGSIZE },
+        Constant { name: c"EMULTIHOP", value: EMULTIHOP },
+        Constant { name: c"ENAMETOOLONG", value: ENAMETOOLONG },
+        Constant { name: c"ENETDOWN", value: ENETDOWN },
+        Constant { name: c"ENETRESET", value: ENETRESET },
+        Constant { name: c"ENETUNREACH", value: ENETUNREACH },
+        Constant { name: c"ENFILE", value: ENFILE },
+        Constant { name: c"ENOBUFS", value: ENOBUFS },
+        Constant { name: c"ENODATA", value: ENODATA },
+        Constant { name: c"ENODEV", value: ENODEV },
+        Constant { name: c"ENOENT", value: ENOENT },
+        Constant { name: c"ENOEXEC", value: ENOEXEC },
+        Constant { name: c"ENOLCK", value: ENOLCK },
+        Constant { name: c"ENOLINK", value: ENOLINK },
+        Constant { name: c"ENOMEM", value: ENOMEM },
+        Constant { name: c"ENOMSG", value: ENOMSG },
+        Constant { name: c"ENOPROTOOPT", value: ENOPROTOOPT },
+        Constant { name: c"ENOSPC", value: ENOSPC },
+        Constant { name: c"ENOSR", value: ENOSR },
+        Constant { name: c"ENOSTR", value: ENOSTR },
+        Constant { name: c"ENOSYS", value: ENOSYS },
+        Constant { name: c"ENOTCONN", value: ENOTCONN },
+        Constant { name: c"ENOTDIR", value: ENOTDIR },
+        Constant { name: c"ENOTEMPTY", value: ENOTEMPTY },
+        Constant { name: c"ENOTSOCK", value: ENOTSOCK },
+        Constant { name: c"ENOTSUP", value: ENOTSUP },
+        Constant { name: c"ENOTTY", value: ENOTTY },
+        Constant { name: c"ENXIO", value: ENXIO },
+        Constant { name: c"EOPNOTSUPP", value: EOPNOTSUPP },
+        Constant { name: c"EOVERFLOW", value: EOVERFLOW },
+        Constant { name: c"EPROTONOSUPPORT", value: EPROTONOSUPPORT },
+        Constant { name: c"EPERM", value: EPERM },
+        Constant { name: c"EPIPE", value: EPIPE },
+        Constant { name: c"EPROTO", value: EPROTO },
+        Constant { name: c"EPROTOTYPE", value: EPROTOTYPE },
+        Constant { name: c"ERANGE", value: ERANGE },
+        Constant { name: c"EROFS", value: EROFS },
+        Constant { name: c"ESPIPE", value: ESPIPE },
+        Constant { name: c"ESRCH", value: ESRCH },
+        Constant { name: c"ESTALE", value: ESTALE },
+        Constant { name: c"ETIME", value: ETIME },
+        Constant { name: c"ETIMEDOUT", value: ETIMEDOUT },
+        Constant { name: c"ETXTBSY", value: ETXTBSY },
+        Constant { name: c"EWOULDBLOCK", value: EWOULDBLOCK },
+        Constant { name: c"EXDEV", value: EXDEV },
+    ][..])?;
+    all.set(c"errno", errors)?;
+
+    let dlopen = env.nullObject()?;
+    setAll(dlopen, [
+        Constant { name: c"RTLD_LAZY", value: RTLD_LAZY },
+        Constant { name: c"RTLD_NOW", value: RTLD_NOW },
+        Constant { name: c"RTLD_GLOBAL", value: RTLD_GLOBAL },
+        Constant { name: c"RTLD_LOCAL", value: RTLD_LOCAL },
+    ][..])?;
+    all.set(c"dlopen", dlopen)?;
+
+    all.set(c"UV_UDP_REUSEADDR", env.uint32(UV_UDP_REUSEADDR as u32)?)?;
+    return Ok(all);
+}
+
+/// Safety: `enter`'s; the host's InitConstants calls this with its env.
+@export("EdgeGetOsConstants")
+unsafe fn installOsConstants(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, osConstants) as *mut napi_value__;

@@ -1,0 +1,582 @@
+fail	everything else	abort/test-abort-fatal-error
+fail	async hooks / context	async-hooks/test-async-exec-resource-match
+fail	heap snapshot / GC / v8	async-hooks/test-async-local-storage-gcable
+fail	async hooks / context	async-hooks/test-crypto-pbkdf2
+fail	async hooks / context	async-hooks/test-crypto-randomBytes
+fail	async hooks / context	async-hooks/test-destroy-not-blocked
+fail	async hooks / context	async-hooks/test-disable-in-init
+fail	async hooks / context	async-hooks/test-emit-after-on-destroyed
+fail	async hooks / context	async-hooks/test-emit-before-on-destroyed
+fail	async hooks / context	async-hooks/test-enable-in-init
+fail	async hooks / context	async-hooks/test-httpparser.request
+fail	async hooks / context	async-hooks/test-httpparser.response
+fail	async hooks / context	async-hooks/test-improper-order
+fail	async hooks / context	async-hooks/test-improper-unwind
+fail	async hooks / context	async-hooks/test-late-hook-enable
+fail	async hooks / context	async-hooks/test-no-assert-when-disabled
+fail	async hooks / context	async-hooks/test-signalwrap
+fail	async hooks / context	async-hooks/test-statwatcher
+fail	permission model	es-module/test-cjs-legacyMainResolve-permission
+fail	module loading	es-module/test-esm-cjs-load-error-note
+fail	module loading	es-module/test-esm-custom-exports
+fail	module loading	es-module/test-esm-detect-ambiguous
+fail	module loading	es-module/test-esm-tla-syntax-errors-not-recognized-as-tla-error
+fail	module loading	es-module/test-esm-wasm-source-phase-not-defined-dynamic
+fail	module loading	es-module/test-esm-wasm-source-phase-not-defined-static
+fail	module loading	es-module/test-require-module-errors
+skip	TypeScript stripping	es-module/test-typescript
+skip	TypeScript stripping	es-module/test-typescript-commonjs
+skip	TypeScript stripping	es-module/test-typescript-eval
+skip	TypeScript stripping	es-module/test-typescript-module
+skip	TypeScript stripping	es-module/test-typescript-transform
+fail	module loading	es-module/test-wasm-web-api
+skip	inspector / debugger	known_issues/test-inspector-instrumentation-breakpoint
+fail	everything else	known_issues/test-stdin-is-always-net.socket
+fail	vm	known_issues/test-vm-function-declaration-uses-define
+fail	everything else	message/assert_throws_stack
+fail	everything else	message/internal_assert
+fail	everything else	message/internal_assert_fail
+fail	module loading	module-hooks/test-async-loader-hooks-never-settling-load-cjs
+fail	module loading	module-hooks/test-async-loader-hooks-never-settling-load-esm-no-warning
+fail	module loading	module-hooks/test-async-loader-hooks-never-settling-load-esm-with-warning
+fail	module loading	module-hooks/test-async-loader-hooks-never-settling-race-cjs
+fail	module loading	module-hooks/test-async-loader-hooks-never-settling-race-esm
+fail	module loading	module-hooks/test-async-loader-hooks-never-settling-resolve-cjs
+fail	module loading	module-hooks/test-async-loader-hooks-never-settling-resolve-esm-no-warning
+fail	module loading	module-hooks/test-async-loader-hooks-never-settling-resolve-esm-with-warning
+fail	module loading	module-hooks/test-async-loader-hooks-throw-bigint
+fail	module loading	module-hooks/test-async-loader-hooks-throw-function
+fail	module loading	module-hooks/test-async-loader-hooks-throw-object
+fail	module loading	module-hooks/test-async-loader-hooks-throw-string
+fail	permission model	module-hooks/test-async-loader-hooks-with-worker-permission-allowed
+fail	permission model	module-hooks/test-async-loader-hooks-with-worker-permission-restricted
+fail	permission model	module-hooks/test-async-loader-hooks-without-worker-permission
+fail	everything else	parallel/test-abortsignal-drop-settled-signals
+fail	everything else	parallel/test-accessor-properties
+fail	async hooks / context	parallel/test-async-hooks-close-during-destroy
+fail	async hooks / context	parallel/test-async-hooks-enable-recursive
+fail	async hooks / context	parallel/test-async-hooks-promise
+fail	async hooks / context	parallel/test-async-hooks-promise-triggerid
+fail	async hooks / context	parallel/test-async-hooks-recursive-stack-runInAsyncScope
+fail	async hooks / context	parallel/test-async-hooks-top-level-clearimmediate
+fail	async hooks / context	parallel/test-async-wrap-uncaughtexception
+fail	everything else	parallel/test-binding-constants
+fail	everything else	parallel/test-blob-createobjecturl
+fail	everything else	parallel/test-blob-file-backed
+fail	module loading	parallel/test-buffer-constructor-node-modules-paths
+fail	everything else	parallel/test-buffer-write-fast
+fail	everything else	parallel/test-cli-eval
+fail	everything else	parallel/test-cli-node-options
+fail	everything else	parallel/test-cli-node-print-help
+fail	permission model	parallel/test-cli-permission-deny-fs
+fail	permission model	parallel/test-cli-permission-multiple-allow
+fail	everything else	parallel/test-common
+fail	heap snapshot / GC / v8	parallel/test-common-gc
+fail	permission model	parallel/test-compile-cache-api-permission
+fail	permission model	parallel/test-compile-cache-permission-disallowed
+skip	TypeScript stripping	parallel/test-compile-cache-typescript-commonjs
+skip	TypeScript stripping	parallel/test-compile-cache-typescript-esm
+skip	TypeScript stripping	parallel/test-compile-cache-typescript-strip-miss
+skip	TypeScript stripping	parallel/test-compile-cache-typescript-strip-sourcemaps
+skip	TypeScript stripping	parallel/test-compile-cache-typescript-transform
+skip	everything else	parallel/test-config-file
+skip	everything else	parallel/test-config-json-schema
+fail	heap snapshot / GC / v8	parallel/test-cppheap-stats
+fail	everything else	parallel/test-crypto-fips
+fail	everything else	parallel/test-crypto-x509
+fail	everything else	parallel/test-datetime-change-notify
+fail	inspector / debugger	parallel/test-debug-v8-fast-api
+skip	inspector / debugger	parallel/test-debugger-address
+skip	inspector / debugger	parallel/test-debugger-auto-resume
+skip	inspector / debugger	parallel/test-debugger-backtrace
+skip	inspector / debugger	parallel/test-debugger-break
+skip	inspector / debugger	parallel/test-debugger-breakpoint-exists
+skip	inspector / debugger	parallel/test-debugger-clear-breakpoints
+skip	inspector / debugger	parallel/test-debugger-exceptions
+skip	inspector / debugger	parallel/test-debugger-exec
+skip	inspector / debugger	parallel/test-debugger-exec-scope
+skip	inspector / debugger	parallel/test-debugger-extract-function-name
+skip	inspector / debugger	parallel/test-debugger-heap-profiler
+skip	inspector / debugger	parallel/test-debugger-help
+skip	inspector / debugger	parallel/test-debugger-invalid-json
+skip	inspector / debugger	parallel/test-debugger-list
+skip	inspector / debugger	parallel/test-debugger-low-level
+skip	inspector / debugger	parallel/test-debugger-object-type-remote-object
+skip	inspector / debugger	parallel/test-debugger-pid
+skip	inspector / debugger	parallel/test-debugger-preserve-breaks
+skip	inspector / debugger	parallel/test-debugger-profile
+skip	inspector / debugger	parallel/test-debugger-profile-command
+skip	inspector / debugger	parallel/test-debugger-random-port
+skip	inspector / debugger	parallel/test-debugger-random-port-with-inspect-port
+skip	inspector / debugger	parallel/test-debugger-repeat-last
+skip	inspector / debugger	parallel/test-debugger-restart-message
+skip	inspector / debugger	parallel/test-debugger-run-after-quit-restart
+skip	inspector / debugger	parallel/test-debugger-sb-before-load
+skip	inspector / debugger	parallel/test-debugger-scripts
+skip	inspector / debugger	parallel/test-debugger-set-context-line-number
+skip	inspector / debugger	parallel/test-debugger-unavailable-port
+skip	inspector / debugger	parallel/test-debugger-use-strict
+skip	inspector / debugger	parallel/test-debugger-watch-validation
+skip	inspector / debugger	parallel/test-debugger-watchers
+skip	inspector / debugger	parallel/test-debugger-websocket-secret-mismatch
+fail	everything else	parallel/test-disable-proto-delete
+fail	everything else	parallel/test-disable-proto-throw
+skip	everything else	parallel/test-disable-sigusr1
+fail	everything else	parallel/test-domain-async-id-map-leak
+skip	everything else	parallel/test-domain-dep0097
+fail	everything else	parallel/test-dotenv
+fail	everything else	parallel/test-dotenv-edge-cases
+fail	everything else	parallel/test-dotenv-node-options
+fail	everything else	parallel/test-env-newprotomethod-remove-unnecessary-prototypes
+fail	everything else	parallel/test-err-name-deprecation
+fail	everything else	parallel/test-error-reporting
+skip	module loading	parallel/test-esm-loader-hooks-inspect-brk
+skip	module loading	parallel/test-esm-loader-hooks-inspect-wait
+fail	everything else	parallel/test-eval-disallow-code-generation-from-strings
+fail	everything else	parallel/test-eventtarget
+fail	everything else	parallel/test-experimental-shared-value-conveyor
+fail	everything else	parallel/test-force-repl
+fail	everything else	parallel/test-fs-error-messages
+fail	everything else	parallel/test-fs-filehandle
+fail	everything else	parallel/test-fs-promises-file-handle-close
+skip	everything else	parallel/test-fs-promises-file-handle-readFile
+fail	everything else	parallel/test-fs-readdir-ucs2
+skip	everything else	parallel/test-fs-readfile
+fail	everything else	parallel/test-fs-realpath-pipe
+fail	everything else	parallel/test-fs-write
+skip	everything else	parallel/test-fs-write-buffer-large
+fail	everything else	parallel/test-h2leak-destroy-session-on-socket-ended
+skip	inspector / debugger	parallel/test-heap-prof-basic
+skip	inspector / debugger	parallel/test-heap-prof-dir-absolute
+skip	inspector / debugger	parallel/test-heap-prof-dir-name
+skip	inspector / debugger	parallel/test-heap-prof-dir-relative
+skip	inspector / debugger	parallel/test-heap-prof-exec-argv
+skip	inspector / debugger	parallel/test-heap-prof-exit
+skip	inspector / debugger	parallel/test-heap-prof-interval
+skip	inspector / debugger	parallel/test-heap-prof-invalid-args
+skip	inspector / debugger	parallel/test-heap-prof-loop-drained
+skip	inspector / debugger	parallel/test-heap-prof-name
+skip	inspector / debugger	parallel/test-heap-prof-sigint
+fail	heap snapshot / GC / v8	parallel/test-heapdump-async-hooks-init-promise
+fail	heap snapshot / GC / v8	parallel/test-heapsnapshot-near-heap-limit-by-api-in-worker
+fail	heap snapshot / GC / v8	parallel/test-heapsnapshot-near-heap-limit-worker
+fail	heap snapshot / GC / v8	parallel/test-http-agent-domain-reused-gc
+fail	everything else	parallel/test-http-client-leaky-with-double-response
+fail	everything else	parallel/test-http-server-connections-checking-leak
+fail	everything else	parallel/test-http2-client-destroy
+fail	everything else	parallel/test-http2-createwritereq
+fail	everything else	parallel/test-http2-perf_hooks
+fail	everything else	parallel/test-https-server-connections-checking-leak
+skip	everything else	parallel/test-icu-env
+skip	everything else	parallel/test-inspect-address-in-use
+skip	everything else	parallel/test-inspect-async-hook-setup-at-inspect
+skip	everything else	parallel/test-inspect-publish-uid
+skip	everything else	parallel/test-inspect-support-for-node_options
+skip	inspector / debugger	parallel/test-inspector
+skip	inspector / debugger	parallel/test-inspector-already-activated-cli
+skip	inspector / debugger	parallel/test-inspector-async-call-stack
+skip	inspector / debugger	parallel/test-inspector-async-call-stack-abort
+skip	inspector / debugger	parallel/test-inspector-async-context-brk
+skip	inspector / debugger	parallel/test-inspector-async-hook-after-done
+skip	inspector / debugger	parallel/test-inspector-async-hook-setup-at-inspect-brk
+skip	inspector / debugger	parallel/test-inspector-async-hook-setup-at-signal
+skip	inspector / debugger	parallel/test-inspector-async-stack-traces-promise-then
+skip	inspector / debugger	parallel/test-inspector-async-stack-traces-set-interval
+skip	inspector / debugger	parallel/test-inspector-bindings
+skip	inspector / debugger	parallel/test-inspector-break-e
+skip	inspector / debugger	parallel/test-inspector-break-when-eval
+skip	inspector / debugger	parallel/test-inspector-close-worker
+skip	inspector / debugger	parallel/test-inspector-connect-main-thread
+skip	inspector / debugger	parallel/test-inspector-connect-to-main-thread
+skip	inspector / debugger	parallel/test-inspector-console
+skip	inspector / debugger	parallel/test-inspector-console-top-frame
+skip	inspector / debugger	parallel/test-inspector-contexts
+skip	inspector / debugger	parallel/test-inspector-debug-async-hook
+skip	inspector / debugger	parallel/test-inspector-debug-brk-flag
+skip	inspector / debugger	parallel/test-inspector-debug-end
+skip	inspector / debugger	parallel/test-inspector-emit-protocol-event
+skip	inspector / debugger	parallel/test-inspector-enabled
+skip	inspector / debugger	parallel/test-inspector-esm
+skip	inspector / debugger	parallel/test-inspector-exception
+skip	inspector / debugger	parallel/test-inspector-exit-worker-in-wait-for-connection
+skip	inspector / debugger	parallel/test-inspector-exit-worker-in-wait-for-connection2
+skip	inspector / debugger	parallel/test-inspector-has-idle
+skip	inspector / debugger	parallel/test-inspector-heap-allocation-tracker
+skip	inspector / debugger	parallel/test-inspector-heapdump
+skip	inspector / debugger	parallel/test-inspector-host-warning
+skip	inspector / debugger	parallel/test-inspector-inspect-brk-node
+skip	inspector / debugger	parallel/test-inspector-invalid-args
+skip	inspector / debugger	parallel/test-inspector-invalid-protocol
+skip	inspector / debugger	parallel/test-inspector-ip-detection
+skip	inspector / debugger	parallel/test-inspector-module
+skip	inspector / debugger	parallel/test-inspector-multisession-js
+skip	inspector / debugger	parallel/test-inspector-multisession-ws
+skip	inspector / debugger	parallel/test-inspector-network-arbitrary-data
+skip	inspector / debugger	parallel/test-inspector-network-content-type
+skip	inspector / debugger	parallel/test-inspector-network-data-received
+skip	inspector / debugger	parallel/test-inspector-network-data-sent
+skip	inspector / debugger	parallel/test-inspector-network-fetch
+skip	inspector / debugger	parallel/test-inspector-network-http
+skip	inspector / debugger	parallel/test-inspector-network-http2
+skip	inspector / debugger	parallel/test-inspector-network-websocket
+skip	inspector / debugger	parallel/test-inspector-not-blocked-on-idle
+skip	inspector / debugger	parallel/test-inspector-open
+skip	inspector / debugger	parallel/test-inspector-open-coverage
+skip	inspector / debugger	parallel/test-inspector-open-port-integer-overflow
+skip	inspector / debugger	parallel/test-inspector-overwrite-config
+skip	inspector / debugger	parallel/test-inspector-port-zero
+skip	inspector / debugger	parallel/test-inspector-port-zero-cluster
+skip	inspector / debugger	parallel/test-inspector-promises
+skip	inspector / debugger	parallel/test-inspector-reported-host
+skip	inspector / debugger	parallel/test-inspector-resource-name-to-url
+skip	inspector / debugger	parallel/test-inspector-runtime-evaluate-with-timeout
+skip	inspector / debugger	parallel/test-inspector-scriptparsed-context
+skip	inspector / debugger	parallel/test-inspector-stop-profile-after-done
+skip	inspector / debugger	parallel/test-inspector-stress-http
+skip	inspector / debugger	parallel/test-inspector-strip-types
+skip	inspector / debugger	parallel/test-inspector-tracing-domain
+skip	inspector / debugger	parallel/test-inspector-vm-global-accessors-getter-sideeffect
+skip	inspector / debugger	parallel/test-inspector-vm-global-accessors-sideeffects
+skip	inspector / debugger	parallel/test-inspector-wait
+skip	inspector / debugger	parallel/test-inspector-wait-for-connection
+skip	inspector / debugger	parallel/test-inspector-waiting-for-disconnect
+skip	inspector / debugger	parallel/test-inspector-worker-target
+fail	module loading	parallel/test-internal-module-wrap
+fail	module loading	parallel/test-internal-util-isinsidenodemodules
+fail	everything else	parallel/test-intl-v8BreakIterator
+fail	everything else	parallel/test-max-old-space-size-percentage
+fail	everything else	parallel/test-messageport-hasref
+fail	module loading	parallel/test-module-print-timing
+skip	TypeScript stripping	parallel/test-module-strip-types
+fail	module loading	parallel/test-module-version
+fail	everything else	parallel/test-node-output-console
+fail	everything else	parallel/test-node-output-errors
+skip	everything else	parallel/test-node-output-eval
+fail	everything else	parallel/test-node-output-sourcemaps
+fail	heap snapshot / GC / v8	parallel/test-node-output-v8-warning
+fail	everything else	parallel/test-node-output-vm
+fail	everything else	parallel/test-os-fast
+fail	everything else	parallel/test-perf-hooks-histogram
+fail	everything else	parallel/test-perf-hooks-histogram-fast-calls
+fail	everything else	parallel/test-perf-hooks-timerify-histogram-async
+fail	everything else	parallel/test-perf-hooks-timerify-histogram-sync
+fail	workers	parallel/test-perf-hooks-worker-timeorigin
+fail	heap snapshot / GC / v8	parallel/test-performance-gc
+fail	everything else	parallel/test-performance-nodetiming
+fail	everything else	parallel/test-performance-nodetiming-uvmetricsinfo
+fail	permission model	parallel/test-permission-allow-addons-cli
+fail	permission model	parallel/test-permission-allow-child-process-cli
+skip	inspector / debugger	parallel/test-permission-allow-inspector
+fail	permission model	parallel/test-permission-allow-wasi-cli
+fail	permission model	parallel/test-permission-allow-worker-cli
+fail	permission model	parallel/test-permission-child-process-cli
+fail	permission model	parallel/test-permission-child-process-inherit-flags
+fail	permission model	parallel/test-permission-fs-absolute-path
+fail	permission model	parallel/test-permission-fs-read
+fail	permission model	parallel/test-permission-fs-read-entrypoint
+fail	permission model	parallel/test-permission-fs-relative-path
+fail	permission model	parallel/test-permission-fs-repeat-path
+fail	permission model	parallel/test-permission-fs-require
+fail	permission model	parallel/test-permission-fs-symlink
+fail	permission model	parallel/test-permission-fs-symlink-target-write
+fail	permission model	parallel/test-permission-fs-traversal-path
+fail	permission model	parallel/test-permission-fs-wildcard
+fail	permission model	parallel/test-permission-fs-write
+fail	permission model	parallel/test-permission-fs-write-report
+fail	permission model	parallel/test-permission-fs-write-v8
+fail	permission model	parallel/test-permission-has
+skip	inspector / debugger	parallel/test-permission-inspector
+skip	inspector / debugger	parallel/test-permission-inspector-brk
+fail	permission model	parallel/test-permission-no-addons
+skip	permission model	parallel/test-permission-sqlite-load-extension
+fail	permission model	parallel/test-permission-wasi
+fail	permission model	parallel/test-permission-worker-threads-cli
+skip	everything else	parallel/test-process-env-sideeffects
+fail	permission model	parallel/test-process-execve-permission-fail
+fail	everything else	parallel/test-process-hrtime
+fail	everything else	parallel/test-process-hrtime-bigint
+fail	everything else	parallel/test-process-load-env-file
+fail	everything else	parallel/test-process-versions
+fail	async hooks / context	parallel/test-promise-hook-create-hook
+fail	async hooks / context	parallel/test-promise-hook-exceptions
+fail	async hooks / context	parallel/test-promise-hook-on-after
+fail	async hooks / context	parallel/test-promise-hook-on-before
+fail	async hooks / context	parallel/test-promise-hook-on-init
+fail	async hooks / context	parallel/test-promise-hook-on-resolve
+fail	everything else	parallel/test-promise-swallowed-event
+fail	everything else	parallel/test-promises-unhandled-symbol-rejections
+fail	everything else	parallel/test-queue-microtask-uncaught-asynchooks
+skip	everything else	parallel/test-repl-custom-eval-previews
+skip	inspector / debugger	parallel/test-repl-inspector
+skip	everything else	parallel/test-repl-preview
+skip	everything else	parallel/test-repl-preview-newlines
+skip	everything else	parallel/test-repl-preview-timeout
+skip	everything else	parallel/test-repl-strict-mode-previews
+skip	everything else	parallel/test-repl-top-level-await
+fail	everything else	parallel/test-repl-underscore
+skip	everything else	parallel/test-runner-coverage-source-map
+skip	everything else	parallel/test-runner-coverage-thresholds
+skip	everything else	parallel/test-runner-inspect
+fail	everything else	parallel/test-runner-reporters
+skip	inspector / debugger	parallel/test-set-process-debug-port
+fail	ShadowRealm	parallel/test-shadow-realm
+fail	ShadowRealm	parallel/test-shadow-realm-allowed-builtin-modules
+fail	ShadowRealm	parallel/test-shadow-realm-custom-loaders
+fail	ShadowRealm	parallel/test-shadow-realm-globals
+fail	ShadowRealm	parallel/test-shadow-realm-import-value-resolve
+fail	ShadowRealm	parallel/test-shadow-realm-module
+fail	ShadowRealm	parallel/test-shadow-realm-preload-module
+fail	ShadowRealm	parallel/test-shadow-realm-prepare-stack-trace
+fail	startup snapshot	parallel/test-snapshot-api
+fail	startup snapshot	parallel/test-snapshot-argv1
+fail	startup snapshot	parallel/test-snapshot-basic
+fail	startup snapshot	parallel/test-snapshot-child-process-sync
+fail	startup snapshot	parallel/test-snapshot-cjs-main
+fail	startup snapshot	parallel/test-snapshot-config
+skip	startup snapshot	parallel/test-snapshot-console
+skip	startup snapshot	parallel/test-snapshot-coverage
+fail	startup snapshot	parallel/test-snapshot-cwd
+fail	startup snapshot	parallel/test-snapshot-dns-lookup-localhost
+fail	startup snapshot	parallel/test-snapshot-dns-lookup-localhost-promise
+fail	startup snapshot	parallel/test-snapshot-dns-resolve-localhost
+fail	startup snapshot	parallel/test-snapshot-dns-resolve-localhost-promise
+fail	startup snapshot	parallel/test-snapshot-error
+fail	startup snapshot	parallel/test-snapshot-eval
+fail	startup snapshot	parallel/test-snapshot-gzip
+fail	startup snapshot	parallel/test-snapshot-namespaced-builtin
+fail	startup snapshot	parallel/test-snapshot-net
+fail	startup snapshot	parallel/test-snapshot-reproducible
+fail	startup snapshot	parallel/test-snapshot-stack-trace-limit
+fail	startup snapshot	parallel/test-snapshot-stack-trace-limit-mutation
+fail	startup snapshot	parallel/test-snapshot-typescript
+fail	startup snapshot	parallel/test-snapshot-umd
+fail	startup snapshot	parallel/test-snapshot-warning
+fail	startup snapshot	parallel/test-snapshot-weak-reference
+fail	startup snapshot	parallel/test-snapshot-worker
+skip	everything else	parallel/test-source-map-enable
+skip	SQLite / web storage	parallel/test-sqlite
+skip	SQLite / web storage	parallel/test-sqlite-aggregate-function
+skip	SQLite / web storage	parallel/test-sqlite-authz
+skip	SQLite / web storage	parallel/test-sqlite-backup
+skip	SQLite / web storage	parallel/test-sqlite-config
+skip	SQLite / web storage	parallel/test-sqlite-custom-functions
+skip	SQLite / web storage	parallel/test-sqlite-data-types
+skip	SQLite / web storage	parallel/test-sqlite-database-sync
+skip	SQLite / web storage	parallel/test-sqlite-database-sync-dispose
+skip	SQLite / web storage	parallel/test-sqlite-named-parameters
+skip	SQLite / web storage	parallel/test-sqlite-session
+skip	SQLite / web storage	parallel/test-sqlite-statement-sync
+skip	SQLite / web storage	parallel/test-sqlite-statement-sync-columns
+skip	SQLite / web storage	parallel/test-sqlite-template-tag
+skip	SQLite / web storage	parallel/test-sqlite-timeout
+skip	SQLite / web storage	parallel/test-sqlite-transactions
+skip	SQLite / web storage	parallel/test-sqlite-typed-array-and-data-view
+fail	everything else	parallel/test-startup-empty-regexp-statics
+fail	everything else	parallel/test-startup-large-pages
+fail	everything else	parallel/test-stdin-pause-resume
+fail	everything else	parallel/test-stdio-pipe-redirect
+fail	everything else	parallel/test-strace-openat-openssl
+fail	everything else	parallel/test-structuredClone-domexception
+fail	everything else	parallel/test-structuredClone-global
+fail	everything else	parallel/test-sync-io-option
+fail	everything else	parallel/test-throw-error-with-getter-throw-traced
+fail	everything else	parallel/test-throw-undefined-or-null-traced
+fail	everything else	parallel/test-tick-processor-arguments
+fail	everything else	parallel/test-timers-fast-calls
+fail	everything else	parallel/test-timers-now
+fail	everything else	parallel/test-tls-cnnic-whitelist
+fail	everything else	parallel/test-tls-connect-abort-controller
+skip	everything else	parallel/test-tls-enable-trace
+skip	everything else	parallel/test-tls-enable-trace-cli
+skip	everything else	parallel/test-tls-get-ca-certificates-node-use-system-ca
+skip	everything else	parallel/test-tls-get-ca-certificates-system-without-flag
+fail	everything else	parallel/test-trace-env
+fail	everything else	parallel/test-trace-env-stack
+fail	trace events	parallel/test-trace-events-all
+fail	trace events	parallel/test-trace-events-api
+fail	trace events	parallel/test-trace-events-async-hooks
+fail	trace events	parallel/test-trace-events-async-hooks-dynamic
+fail	trace events	parallel/test-trace-events-async-hooks-worker
+fail	trace events	parallel/test-trace-events-binding
+fail	trace events	parallel/test-trace-events-bootstrap
+fail	trace events	parallel/test-trace-events-category-used
+fail	trace events	parallel/test-trace-events-console
+skip	trace events	parallel/test-trace-events-dynamic-enable
+skip	trace events	parallel/test-trace-events-dynamic-enable-workers-disabled
+fail	trace events	parallel/test-trace-events-environment
+fail	trace events	parallel/test-trace-events-file-pattern
+fail	trace events	parallel/test-trace-events-fs-async
+fail	trace events	parallel/test-trace-events-fs-sync
+fail	trace events	parallel/test-trace-events-get-category-enabled-buffer
+fail	trace events	parallel/test-trace-events-http
+fail	trace events	parallel/test-trace-events-metadata
+fail	trace events	parallel/test-trace-events-net
+fail	trace events	parallel/test-trace-events-net-abstract-socket
+fail	trace events	parallel/test-trace-events-none
+fail	trace events	parallel/test-trace-events-process-exit
+fail	trace events	parallel/test-trace-events-promises
+fail	trace events	parallel/test-trace-events-threadpool
+fail	trace events	parallel/test-trace-events-v8
+fail	trace events	parallel/test-trace-events-vm
+fail	trace events	parallel/test-trace-events-worker-metadata
+fail	trace events	parallel/test-trace-events-worker-metadata-with-name
+fail	everything else	parallel/test-trace-exit-stack-limit
+skip	everything else	parallel/test-tz-version
+skip	everything else	parallel/test-util-getcallsites
+fail	everything else	parallel/test-util-inspect
+fail	everything else	parallel/test-util-types
+fail	everything else	parallel/test-uv-binding-constant
+fail	heap snapshot / GC / v8	parallel/test-v8-collect-gc-profile
+fail	heap snapshot / GC / v8	parallel/test-v8-collect-gc-profile-exit-before-stop
+fail	heap snapshot / GC / v8	parallel/test-v8-collect-gc-profile-in-worker
+fail	heap snapshot / GC / v8	parallel/test-v8-collect-gc-profile-using
+skip	heap snapshot / GC / v8	parallel/test-v8-coverage
+fail	inspector / debugger	parallel/test-v8-cpu-profile
+fail	heap snapshot / GC / v8	parallel/test-v8-flags
+fail	heap snapshot / GC / v8	parallel/test-v8-query-objects
+fail	heap snapshot / GC / v8	parallel/test-v8-serdes
+skip	heap snapshot / GC / v8	parallel/test-v8-stop-coverage
+skip	heap snapshot / GC / v8	parallel/test-v8-take-coverage
+skip	heap snapshot / GC / v8	parallel/test-v8-take-coverage-noop
+fail	heap snapshot / GC / v8	parallel/test-v8-version-tag
+fail	vm	parallel/test-vm-api-handles-getter-errors
+fail	vm	parallel/test-vm-basic
+fail	vm	parallel/test-vm-context
+fail	vm	parallel/test-vm-context-property-forwarding
+fail	vm	parallel/test-vm-create-context-accessors
+fail	vm	parallel/test-vm-getters
+fail	vm	parallel/test-vm-global-define-property
+fail	vm	parallel/test-vm-global-property-enumerator
+fail	vm	parallel/test-vm-global-property-interceptors
+fail	vm	parallel/test-vm-global-property-prototype
+fail	vm	parallel/test-vm-global-setter
+fail	vm	parallel/test-vm-measure-memory
+fail	vm	parallel/test-vm-measure-memory-lazy
+fail	vm	parallel/test-vm-measure-memory-multi-context
+fail	vm	parallel/test-vm-module-after-evaluate
+fail	vm	parallel/test-vm-module-basic
+fail	vm	parallel/test-vm-module-instantiate
+fail	vm	parallel/test-vm-module-linkmodulerequests
+fail	vm	parallel/test-vm-module-modulerequests
+fail	vm	parallel/test-vm-ownkeys
+fail	vm	parallel/test-vm-ownpropertynames
+fail	vm	parallel/test-vm-ownpropertysymbols
+fail	vm	parallel/test-vm-preserves-property
+fail	vm	parallel/test-vm-set-property-proxy
+fail	vm	parallel/test-vm-source-map-url
+fail	vm	parallel/test-vm-symbols
+fail	vm	parallel/test-vm-timeout-escape-promise-module
+fail	everything else	parallel/test-warn-multipleResolves
+skip	everything else	parallel/test-warn-sigprof
+fail	everything else	parallel/test-watch-mode-kill-signal-invalid
+fail	everything else	parallel/test-web-locks
+fail	everything else	parallel/test-web-locks-query
+skip	SQLite / web storage	parallel/test-webstorage
+fail	SQLite / web storage	parallel/test-webstorage-without-sqlite
+fail	everything else	parallel/test-whatwg-encoding-custom-fatal-streaming
+fail	everything else	parallel/test-whatwg-encoding-custom-textdecoder
+fail	everything else	parallel/test-whatwg-encoding-custom-textdecoder-fatal
+fail	everything else	parallel/test-whatwg-encoding-custom-textdecoder-utf16-surrogates
+fail	everything else	parallel/test-whatwg-url-canparse
+fail	everything else	parallel/test-whatwg-webstreams-transfer
+fail	workers	parallel/test-worker-abort-on-uncaught-exception
+fail	workers	parallel/test-worker-cli-options
+skip	workers	parallel/test-worker-debug
+fail	workers	parallel/test-worker-error-stack-getter-throws
+skip	heap snapshot / GC / v8	parallel/test-worker-heap-statistics
+fail	workers	parallel/test-worker-http2-generic-streams-terminate
+fail	workers	parallel/test-worker-http2-stream-terminate
+fail	workers	parallel/test-worker-message-mark-as-uncloneable
+fail	workers	parallel/test-worker-message-port-jstransferable-nested-untransferable
+fail	workers	parallel/test-worker-message-port-transfer-native
+skip	workers	parallel/test-worker-name
+fail	workers	parallel/test-worker-stack-overflow-stack-size
+fail	everything else	parallel/test-zlib-unused-weak
+fail	everything else	pseudo-tty/test-fatal-error
+fail	everything else	pseudo-tty/test-start-trace-sigint
+fail	everything else	pseudo-tty/test-trace-sigint
+fail	everything else	report/test-report-fatalerror-oomerror-compact
+fail	everything else	report/test-report-fatalerror-oomerror-directory
+fail	everything else	report/test-report-fatalerror-oomerror-filename
+fail	everything else	report/test-report-fatalerror-oomerror-not-set
+fail	everything else	report/test-report-fatalerror-oomerror-set
+skip	single executable	sea/test-single-executable-application
+skip	single executable	sea/test-single-executable-application-asset-keys
+skip	single executable	sea/test-single-executable-application-asset-keys-empty
+skip	single executable	sea/test-single-executable-application-assets
+skip	single executable	sea/test-single-executable-application-assets-raw
+skip	single executable	sea/test-single-executable-application-disable-experimental-sea-warning
+skip	single executable	sea/test-single-executable-application-empty
+skip	single executable	sea/test-single-executable-application-exec-argv
+skip	single executable	sea/test-single-executable-application-exec-argv-empty
+skip	single executable	sea/test-single-executable-application-exec-argv-extension-cli
+skip	single executable	sea/test-single-executable-application-exec-argv-extension-env
+skip	single executable	sea/test-single-executable-application-exec-argv-extension-none
+skip	single executable	sea/test-single-executable-application-inspect
+skip	single executable	sea/test-single-executable-application-inspect-in-sea-flags
+skip	single executable	sea/test-single-executable-application-snapshot
+skip	startup snapshot	sea/test-single-executable-application-snapshot-and-code-cache
+skip	startup snapshot	sea/test-single-executable-application-snapshot-worker
+skip	single executable	sea/test-single-executable-application-use-code-cache
+fail	single executable	sea/test-single-executable-blob-config
+fail	single executable	sea/test-single-executable-blob-config-errors
+fail	async hooks / context	sequential/test-async-wrap-getasyncid
+skip	everything else	sequential/test-cluster-inspect-brk
+skip	inspector / debugger	sequential/test-cpu-prof-default
+skip	inspector / debugger	sequential/test-cpu-prof-dir-absolute
+skip	inspector / debugger	sequential/test-cpu-prof-dir-and-name
+skip	inspector / debugger	sequential/test-cpu-prof-dir-relative
+skip	inspector / debugger	sequential/test-cpu-prof-dir-worker
+skip	inspector / debugger	sequential/test-cpu-prof-drained
+skip	inspector / debugger	sequential/test-cpu-prof-exit
+skip	inspector / debugger	sequential/test-cpu-prof-invalid-options
+skip	inspector / debugger	sequential/test-cpu-prof-kill
+skip	inspector / debugger	sequential/test-cpu-prof-name
+skip	inspector / debugger	sequential/test-cpu-prof-worker-argv
+fail	everything else	sequential/test-crypto-timing-safe-equal
+fail	everything else	sequential/test-crypto-timing-safe-equal-fast
+skip	inspector / debugger	sequential/test-debug-prompt
+skip	inspector / debugger	sequential/test-debugger-custom-port
+skip	inspector / debugger	sequential/test-debugger-debug-brk
+skip	inspector / debugger	sequential/test-debugger-invalid-args
+skip	inspector / debugger	sequential/test-debugger-launch
+skip	inspector / debugger	sequential/test-debugger-pid
+skip	inspector / debugger	sequential/test-diagnostic-dir-cpu-prof
+skip	inspector / debugger	sequential/test-diagnostic-dir-heap-prof
+fail	startup snapshot	sequential/test-get-heapsnapshot-options
+fail	heap snapshot / GC / v8	sequential/test-heapdump
+fail	heap snapshot / GC / v8	sequential/test-heapdump-flag
+fail	heap snapshot / GC / v8	sequential/test-heapdump-flag-custom-dir
+skip	inspector / debugger	sequential/test-inspector-network-resource
+skip	inspector / debugger	sequential/test-inspector-open-dispose
+skip	inspector / debugger	sequential/test-inspector-port-cluster
+fail	everything else	sequential/test-perf-hooks
+fail	everything else	sequential/test-performance-eventloopdelay
+skip	everything else	sequential/test-resolution-inspect-brk
+skip	everything else	sequential/test-runner-run-inspect
+fail	vm	sequential/test-vm-timeout-escape-promise-module-2
+skip	everything else	sequential/test-watch-mode-inspect
+fail	async hooks / context	sequential/test-without-async-context-frame
+fail	workers	sequential/test-worker-fshandles-error-on-termination
+fail	workers	sequential/test-worker-fshandles-open-close-on-termination
+fail	startup snapshot	sequential/test-worker-heapsnapshot-options
+fail	startup snapshot	sequential/test-write-heapsnapshot-options
+fail	everything else	sequential/test-zlib-crc32-fast-api
+skip	everything else	test-runner/test-output-arbitrary-output-colored
+skip	everything else	test-runner/test-output-coverage-failure
+skip	everything else	test-runner/test-output-coverage-short-filename
+skip	everything else	test-runner/test-output-coverage-width-100
+skip	everything else	test-runner/test-output-coverage-width-100-uncovered-lines
+skip	everything else	test-runner/test-output-coverage-width-150
+skip	everything else	test-runner/test-output-coverage-width-150-uncovered-lines
+skip	everything else	test-runner/test-output-coverage-width-40
+skip	everything else	test-runner/test-output-coverage-width-80
+skip	everything else	test-runner/test-output-coverage-width-80-uncovered-lines
+skip	everything else	test-runner/test-output-coverage-width-infinity
+skip	everything else	test-runner/test-output-coverage-width-infinity-uncovered-lines
+skip	everything else	test-runner/test-output-coverage-with-mock
+fail	everything else	test-runner/test-output-describe-it
+fail	everything else	test-runner/test-output-eval-spec
+fail	everything else	test-runner/test-output-eval-tap
+skip	everything else	test-runner/test-output-lcov-reporter
+skip	TypeScript stripping	test-runner/test-output-typescript-coverage

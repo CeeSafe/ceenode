@@ -1,0 +1,155 @@
+import napi;
+
+// An addon that uses each part of the napi package, for test.js to check from JavaScript.
+
+@header("js_native_api_types.h")
+extern "C" {
+    struct napi_env__;
+    struct napi_value__;
+}
+
+/// How many Counters there are: made, less dropped.
+static LIVE: AtomicU32 = AtomicU32.constant(0);
+
+struct Counter {
+    count: Cell<i32>;
+    listener: RefCell<Reference?>;
+    drop { LIVE.fetchSub(1); }
+}
+
+struct Other { number: u32; }
+
+fn add(call: Call) -> Result<Value, Failure> {
+    let counter = Native.of<Counter>(call.receiver())?;
+    counter.count.set(counter.count.get() + call.argument(0).asInt32()?);
+    return call.env().int32(counter.count.get());
+}
+
+/// Keeps a function past this call.
+fn listen(call: Call) -> Result<Value, Failure> {
+    let counter = Native.of<Counter>(call.receiver())?;
+    let _ = counter.listener.replace(Some(Reference.of(call.argument(0))?));
+    return call.env().undefined();
+}
+
+/// Calls the kept function, which may call this object again.
+fn notify(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let counter = Native.of<Counter>(call.receiver())?;
+    let kept = counter.listener.replace(null) ?? { return env.undefined(); };
+    let listener = kept.value(env)?;
+    return listener.call(call.receiver(), [env.int32(counter.count.get())?][..]);
+}
+
+impl Methods for Counter {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"add", call: add },
+        1 => Method { name: c"listen", call: listen },
+        2 => Method { name: c"notify", call: notify },
+        _ => null,
+    };
+}
+
+impl Class for Counter {
+    fn name() -> CStr<static> => c"Counter";
+    fn construct(call: Call) -> Result<void, Failure> {
+        let start = call.argument(0).asInt32()?;
+        LIVE.fetchAdd(1);
+        return Native.attach(call.receiver(), Counter {
+            count: Cell<i32>.create(start),
+            listener: RefCell<Reference?>.create(null),
+        });
+    }
+}
+
+fn live(call: Call) -> Result<Value, Failure> => call.env().uint32(LIVE.load());
+
+fn attachCounter(call: Call) -> Result<Value, Failure> {
+    LIVE.fetchAdd(1);
+    Native.attach(call.argument(0), Counter { count: Cell<i32>.create(0), listener: RefCell<Reference?>.create(null) })?;
+    return call.env().undefined();
+}
+
+fn attachOther(call: Call) -> Result<Value, Failure> {
+    Native.attach(call.argument(0), Other { number: 7 })?;
+    return call.env().undefined();
+}
+
+fn otherOf(call: Call) -> Result<Value, Failure> => call.env().uint32(Native.of<Other>(call.argument(0))?.number);
+
+fn echo(call: Call) -> Result<Value, Failure> => call.env().string(call.argument(0).asString()?.view());
+
+fn bufferTwice(call: Call) -> Result<Value, Failure> {
+    var bytes = call.argument(0).bytes()?;
+    let copy = call.argument(0).bytes()?;
+    bytes.extend(copy.view())?;
+    return call.env().buffer(bytes.view());
+}
+
+fn kindOf(call: Call) -> Result<Value, Failure> => call.env().string(match (call.argument(0).kind()?) {
+    Kind.Undefined => "undefined",
+    Kind.Null => "null",
+    Kind.Boolean => "boolean",
+    Kind.Number => "number",
+    Kind.String => "string",
+    Kind.Symbol => "symbol",
+    Kind.Object => "object",
+    Kind.Function => "function",
+    Kind.External => "external",
+    Kind.BigInt => "bigint",
+});
+
+fn fail(call: Call) -> Result<Value, Failure> => Err(call.env().throwError("ERR_TEST", "as asked"));
+
+fn callIt(call: Call) -> Result<Value, Failure> => call.argument(0).call(call.receiver(), [call.argument(1)][..]);
+
+fn countArguments(call: Call) -> Result<Value, Failure> => call.env().uint32(truncate<u32>(call.count() as u64));
+
+struct Sum {
+    to: u64;
+    total: u64;
+}
+
+impl Work for Sum {
+    fn run(borrow mut this) {
+        for (i in 0..this.to) { this.total += i + 1; }
+    }
+    fn finish<region s>(this, env: Env<s>) -> Result<Value<s>, Failure> {
+        if (this.to == 13) { return Err(env.throwError("ERR_UNLUCKY", "thirteen")); }
+        return env.number(round<f64>(this.total));
+    }
+}
+
+fn sum(call: Call) -> Result<Value, Failure> =>
+    start(call.env(), "sum", Sum { to: call.argument(0).asUint32()? as u64, total: 0 });
+
+struct Addon {}
+
+impl Methods for Addon {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"live", call: live },
+        1 => Method { name: c"attachCounter", call: attachCounter },
+        2 => Method { name: c"attachOther", call: attachOther },
+        3 => Method { name: c"otherOf", call: otherOf },
+        4 => Method { name: c"echo", call: echo },
+        5 => Method { name: c"bufferTwice", call: bufferTwice },
+        6 => Method { name: c"kindOf", call: kindOf },
+        7 => Method { name: c"fail", call: fail },
+        8 => Method { name: c"callIt", call: callIt },
+        9 => Method { name: c"countArguments", call: countArguments },
+        10 => Method { name: c"sum", call: sum },
+        _ => null,
+    };
+}
+
+fn addon(env: Env) -> Result<Value, Failure> {
+    let exports = env.object()?;
+    exports.methods<Addon>()?;
+    exports.set(c"Counter", defineClass<Counter>(env)?)?;
+    return Ok(exports);
+}
+
+/// Safety: `enter`'s; the runtime calls this with its env when it loads the addon.
+@export("napi_register_module_v1")
+unsafe fn register(env: *mut napi_env__, exports: *mut napi_value__) -> *mut napi_value__ =>
+    enter(env as *mut void, addon) as *mut napi_value__;

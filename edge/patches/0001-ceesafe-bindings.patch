@@ -1,0 +1,68 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 58d164cc..0f2b76be 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -325,6 +325,17 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
+ elseif(EDGE_NAPI_PROVIDER STREQUAL "quickjs")
+   target_link_libraries(edge_runtime PUBLIC napi_quickjs)
+ endif()
++if(EDGE_CEESAFE_BINDINGS)
++  # A static library made by `ceesafec build --emit lib`, calling back into N-API and libuv.
++  add_library(ceesafe_bindings STATIC IMPORTED GLOBAL)
++  set_target_properties(ceesafe_bindings PROPERTIES IMPORTED_LOCATION "${EDGE_CEESAFE_BINDINGS}")
++  if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
++    target_link_libraries(ceesafe_bindings INTERFACE napi_v8 uv_a)
++  else()
++    target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
++  endif()
++  target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
++endif()
+ if(EDGE_IS_WASIX_TARGET)
+   target_sources(edge_runtime PRIVATE
+     wasix/src/wasix_compat.cc
+diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
+index d6364884..5534ca16 100644
+--- a/src/bindings/CMakeLists.txt
++++ b/src/bindings/CMakeLists.txt
+@@ -65,3 +65,13 @@ set(EDGE_NATIVE_BINDING_SOURCES
+   "${EDGE_ROOT}/src/edge_spawn_sync.cc"
+   "${EDGE_ROOT}/src/edge_timers_host.cc"
+ )
++
++# The bindings that CeeSafe has: their C++ is left out of the build.
++if(EDGE_CEESAFE_BINDINGS)
++  list(REMOVE_ITEM EDGE_NATIVE_BINDING_SOURCES
++    "${EDGE_ROOT}/src/edge_os.cc"
++  )
++  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
++    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
++  )
++endif()
+diff --git a/src/edge_os.h b/src/edge_os.h
+index a8c60ecf..f4a9f8f4 100644
+--- a/src/edge_os.h
++++ b/src/edge_os.h
+@@ -3,7 +3,10 @@
+ 
+ #include "node_api.h"
+ 
++// C names: edge_os.cc defines these, or CeeSafe does (EDGE_CEESAFE_BINDINGS).
++extern "C" {
+ napi_value EdgeInstallOsBinding(napi_env env);
+ napi_value EdgeGetOsConstants(napi_env env);
++}
+ 
+ #endif  // EDGE_OS_H_
+diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
+index 2f0cb465..adc5acf3 100644
+--- a/src/internal_binding/binding_initializers.h
++++ b/src/internal_binding/binding_initializers.h
+@@ -8,7 +8,7 @@ namespace internal_binding {
+ napi_value InitAsyncContextFrame(napi_env env);
+ napi_value InitAsyncWrap(napi_env env);
+ napi_value InitBlob(napi_env env);
+-napi_value InitBlockList(napi_env env);
++extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe's
+ napi_value InitConfig(napi_env env);
+ napi_value InitConstants(napi_env env);
+ napi_value InitCredentials(napi_env env);

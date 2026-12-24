@@ -1,0 +1,25 @@
+/// Keeps a JavaScript object, function or symbol alive after the call that got it, until this is dropped.
+/// It stays on JavaScript's thread: it holds raw pointers, so it is not Send.
+public struct Reference {
+    env: *mut napi_env__;
+    raw: *mut napi_ref__;
+
+    /// Safety: `raw` is this reference's own, deleted once, on its env's thread, which is the only one that can hold it.
+    drop { let _ = unsafe { napi_delete_reference(this.env, this.raw) }; }
+
+    /// Safety: N-API makes a reference that this value alone owns.
+    public fn of(value: Value) -> Result<Reference, Failure> {
+        var raw = 0 as *mut napi_ref__;
+        check(unsafe { napi_create_reference(value.scope.env, value.raw, 1, borrow mut raw as *mut *mut napi_ref__) })?;
+        return Ok(Reference { env: value.scope.env, raw: raw });
+    }
+
+    /// The value, for as long as `env`.
+    /// Safety: the reference is live, and it is used only in the env it was made in.
+    public fn value<region s>(borrow this, env: Env<s>) -> Result<Value<s>, Failure> {
+        if (env.scope.env != this.env) { return Err(Failure.Refused(napi_invalid_arg)); }
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_get_reference_value(this.env, this.raw, borrow mut raw as *mut *mut napi_value__) };
+        return env.made(status, raw);
+    }
+}

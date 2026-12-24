@@ -1,0 +1,10 @@
+[package]
+name = "bindings"
+version = "0.1.0"
+kind = "library"
+sources = ["src"]
+ceesafec = ">=0.95.121"
+include-dirs = ["$UV_INCLUDE", "$NAPI_INCLUDE"]
+
+[dependencies]
+napi = { path = "../napi" }

@@ -1,0 +1,201 @@
+/// What a value is, as `typeof` says, with null apart.
+@derive(Equal)
+public enum Kind { Undefined, Null, Boolean, Number, String, Symbol, Object, Function, External, BigInt }
+
+/// A JavaScript value, for as long as the call that got it. It cannot be kept longer: see Reference.
+public struct Value<region s> {
+    scope: borrow(s) Scope;
+    raw: *mut napi_value__;
+
+    public fn env(this) -> Env<s> => Env { scope: this.scope };
+
+    /// Safety: the value and its env are live while the scope is; N-API writes a local. So in all of these.
+    public fn kind(this) -> Result<Kind, Failure> {
+        var type_: napi_valuetype = napi_undefined;
+        check(unsafe { napi_typeof(this.scope.env, this.raw, borrow mut type_ as *mut napi_valuetype) })?;
+        return Ok(match (type_) {
+            napi_undefined => Kind.Undefined,
+            napi_null => Kind.Null,
+            napi_boolean => Kind.Boolean,
+            napi_number => Kind.Number,
+            napi_string => Kind.String,
+            napi_symbol => Kind.Symbol,
+            napi_object => Kind.Object,
+            napi_function => Kind.Function,
+            napi_external => Kind.External,
+            _ => Kind.BigInt,
+        });
+    }
+
+    public fn isObject(this) -> bool => match (this.kind()) { Ok(kind) => kind == Kind.Object, Err(_) => false };
+
+    /// Safety: as kind.
+    public fn asBool(this) -> Result<bool, Failure> {
+        var out = false;
+        check(unsafe { napi_get_value_bool(this.scope.env, this.raw, borrow mut out as *mut bool) })?;
+        return Ok(out);
+    }
+
+    /// Safety: as kind.
+    public fn asNumber(this) -> Result<f64, Failure> {
+        var out: f64 = 0.0;
+        check(unsafe { napi_get_value_double(this.scope.env, this.raw, borrow mut out as *mut f64) })?;
+        return Ok(out);
+    }
+
+    /// The number modulo 2^32, as `n | 0`.
+    /// Safety: as kind.
+    public fn asInt32(this) -> Result<i32, Failure> {
+        var out: i32 = 0;
+        check(unsafe { napi_get_value_int32(this.scope.env, this.raw, borrow mut out as *mut i32) })?;
+        return Ok(out);
+    }
+
+    /// The number modulo 2^32, as `n >>> 0`.
+    /// Safety: as kind.
+    public fn asUint32(this) -> Result<u32, Failure> {
+        var out: u32 = 0;
+        check(unsafe { napi_get_value_uint32(this.scope.env, this.raw, borrow mut out as *mut u32) })?;
+        return Ok(out);
+    }
+
+    /// The text of a string; a lone surrogate becomes U+FFFD.
+    /// Safety: as kind; the buffer has room for the length N-API gave and the zero byte it adds, and the vector's length
+    /// is what it wrote.
+    public fn asString(this) -> Result<String, Failure> {
+        var length: usize = 0;
+        check(
+            unsafe { napi_get_value_string_utf8(
+                this.scope.env,
+                this.raw,
+                0 as *mut CChar,
+                0,
+                borrow mut length as *mut usize,
+            ) },
+        )?;
+        var bytes = Vector<u8>.withCapacity(length + 1)?;
+        var written: usize = 0;
+        check(unsafe { napi_get_value_string_utf8(
+            this.scope.env, this.raw, bytes.viewMut().ptr as *mut CChar, length + 1, borrow mut written as *mut usize,
+        ) })?;
+        unsafe { bytes.setLength(written); }
+        return match (String.fromUtf8(bytes)) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(Failure.Refused(napi_generic_failure)), // N-API promises UTF-8
+        };
+    }
+
+    /// Whether this is the string `text`.
+    public fn isText(this, text: StringView) -> Result<bool, Failure> {
+        if (this.kind()? != Kind.String) { return Ok(false); }
+        return Ok(this.asString()?.view() == text);
+    }
+
+    /// Safety: as kind; the name ends in a zero byte.
+    public fn has(this, name: CStr) -> Result<bool, Failure> {
+        var out = false;
+        check(unsafe { napi_has_named_property(this.scope.env, this.raw, name.ptr(), borrow mut out as *mut bool) })?;
+        return Ok(out);
+    }
+
+    /// Safety: as has.
+    public fn get(this, name: CStr) -> Result<Value<s>, Failure> {
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_get_named_property(
+            this.scope.env,
+            this.raw,
+            name.ptr(),
+            borrow mut raw as *mut *mut napi_value__,
+        ) };
+        return this.env().made(status, raw);
+    }
+
+    /// Safety: as has.
+    public fn set(this, name: CStr, value: Value) -> Result<void, Failure> =>
+        check(unsafe { napi_set_named_property(this.scope.env, this.raw, name.ptr(), value.raw) });
+
+    /// Safety: as kind.
+    public fn at(this, index: u32) -> Result<Value<s>, Failure> {
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_get_element(
+            this.scope.env,
+            this.raw,
+            index,
+            borrow mut raw as *mut *mut napi_value__,
+        ) };
+        return this.env().made(status, raw);
+    }
+
+    /// Safety: as kind.
+    public fn setAt(this, index: u32, value: Value) -> Result<void, Failure> =>
+        check(unsafe { napi_set_element(this.scope.env, this.raw, index, value.raw) });
+
+    /// An array's length.
+    /// Safety: as kind.
+    public fn length(this) -> Result<u32, Failure> {
+        var out: u32 = 0;
+        check(unsafe { napi_get_array_length(this.scope.env, this.raw, borrow mut out as *mut u32) })?;
+        return Ok(out);
+    }
+
+    /// `Object.freeze`.
+    /// Safety: as kind.
+    public fn freeze(this) -> Result<void, Failure> => check(unsafe { napi_object_freeze(this.scope.env, this.raw) });
+
+    /// Calls this function with `receiver` as its `this`, and at most MAX_ARGUMENTS arguments.
+    /// Safety: as kind; the first `arguments.length` places of the array are live handles, and a longer slice panics.
+    public fn call(this, receiver: Value, arguments: Slice<Value>) -> Result<Value<s>, Failure> {
+        var list = [0 as *mut napi_value__; 16];
+        for (i in 0..arguments.length) { list[i] = arguments[i].raw; }
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_call_function(
+            this.scope.env,
+            receiver.raw,
+            this.raw,
+            arguments.length,
+            borrow list[0] as **mut napi_value__,
+            borrow mut raw as *mut *mut napi_value__,
+        ) };
+        return this.env().made(status, raw);
+    }
+
+    /// Sets each of B's functions on this object.
+    /// Safety: as kind; `arrive<B>` is a function of the program, and its data is an index, not an address.
+    public fn methods<B: Methods>(this) -> Result<void, Failure> {
+        var index: usize = 0;
+        while (B.method(index) is Some(method)) {
+            var raw = 0 as *mut napi_value__;
+            check(unsafe { napi_create_function(
+                this.scope.env,
+                method.name.ptr(),
+                method.name.length(),
+                arrive<B>,
+                index as *mut void,
+                borrow mut raw as *mut *mut napi_value__,
+            ) })?;
+            this.set(method.name, Value { scope: this.scope, raw: raw })?;
+            index += 1;
+        }
+        return Ok();
+    }
+
+    /// A copy of a Buffer's or a Uint8Array's bytes.
+    /// Safety: as kind; N-API gives the live bytes of the view, and nothing runs before they are copied.
+    public fn bytes(this) -> Result<Vector<u8>, Failure> {
+        var out = Vector<u8>.create();
+        out.extend(unsafe { this.memory()? })?;
+        return Ok(out);
+    }
+
+    /// A Buffer's or a Uint8Array's own bytes.
+    /// Safety: the caller uses them only while no JavaScript can run (no get, set or call that may reach a getter), since
+    /// that may detach or free them, and holds no other view of the same memory.
+    public unsafe fn memory(this) -> Result<SliceMut<s, u8>, Failure> {
+        var data = 0 as *mut void;
+        var length: usize = 0;
+        check(napi_get_buffer_info(
+            this.scope.env, this.raw, borrow mut data as *mut *mut void, borrow mut length as *mut usize,
+        ))?;
+        return Ok(SliceMut.fromRaw(data as *mut u8, length));
+    }
+}

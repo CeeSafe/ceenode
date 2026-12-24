@@ -1,0 +1,237 @@
+import napi;
+
+// `internalBinding('block_list')`: the addresses and the rules behind net.SocketAddress and net.BlockList. It follows
+// Node's node_sockaddr.cc, not Edge.js's C++, which differs from it in the error for a bad address, in ranges whose ends
+// cannot be compared, and in the flow label of an IPv4 address. Not here: legacyDetail, which only Node's QUIC calls.
+
+/// How an IPv6 address begins that stands for an IPv4 one, ::ffff:a.b.c.d.
+const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+
+/// An IPv4 or IPv6 address. IPv4 has the first four bytes; the others are zero.
+struct Ip {
+    v6: bool;
+    bytes: [u8; 16];
+
+    /// The address that `text` spells; null when it is none.
+    /// Safety: libuv reads `text` up to its zero byte, and writes 4 or 16 bytes.
+    fn parse(text: Slice<u8>, v6: bool) -> Result<Ip?, AllocError> {
+        var spelled = Vector<u8>.withCapacity(text.length + 1)?;
+        spelled.extend(text)?;
+        spelled.push(0)?;
+        var bytes = [0u8; 16];
+        let error = unsafe { uv_inet_pton(
+            if (v6) AF_INET6 else AF_INET,
+            spelled.view().ptr as *CChar,
+            borrow mut bytes[0] as *mut u8 as *mut void,
+        ) };
+        return Ok(if (error == 0) Some(Ip { v6: v6, bytes: bytes }) else null);
+    }
+
+    /// Its text, in `buffer`.
+    /// Safety: libuv reads 4 or 16 bytes, and writes at most `buffer.length` with a zero byte.
+    fn text<region b>(this, buffer: borrow mut(b) [u8; 46]) -> StringView<b> {
+        let _ = unsafe { uv_inet_ntop(
+            if (this.v6) AF_INET6 else AF_INET,
+            borrow this.bytes[0] as *u8 as *void,
+            borrow mut buffer[0] as *mut u8 as *mut CChar,
+            buffer.length,
+        ) };
+        return StringView.fromUtf8(upToZero(buffer[..])) ?? "";
+    }
+
+    fn family(this) -> StringView<static> => if (this.v6) "IPv6" else "IPv4";
+
+    /// The same address as IPv6: an IPv4 one is ::ffff:a.b.c.d.
+    fn wide(this) -> [u8; 16] {
+        if (this.v6) { return this.bytes; }
+        var bytes = [0u8; 16];
+        bytes[0..12].copyFrom(MAPPED[..]);
+        bytes[12..16].copyFrom(this.bytes[0..4]);
+        return bytes;
+    }
+
+    /// Whether an IPv4 address can be compared with it.
+    fn narrow(this) -> bool => !this.v6 || this.bytes[0..12] == MAPPED[..];
+
+    /// Negative, zero or positive; null for an IPv4 address and an IPv6 one that is not ::ffff:a.b.c.d.
+    fn compare(this, other: Ip) -> i32? {
+        if (this.v6 == other.v6) { return order(this.bytes[..], other.bytes[..]); }
+        if (!(this.narrow() && other.narrow())) { return null; }
+        return order(this.wide()[..], other.wide()[..]);
+    }
+
+    /// Whether the first `prefix` bits are those of `network`, of whose family the prefix is.
+    fn within(this, network: Ip, prefix: usize) -> bool {
+        if (!network.v6 && !this.narrow()) { return false; }
+        let bits = if (network.v6) prefix else prefix + 96;
+        let (a, b) = (this.wide(), network.wide());
+        let whole = bits / 8;
+        if (a[0..whole] != b[0..whole]) { return false; }
+        let rest = bits % 8;
+        return rest == 0 || (a[whole] ^ b[whole]) >> (8 - rest) == 0;
+    }
+}
+
+/// Negative, zero or positive, by the first bytes that differ. The slices are as long as each other.
+fn order(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    for (i in 0..a.length) {
+        if (a[i] != b[i]) { return if (a[i] < b[i]) -1 else 1; }
+    }
+    return 0;
+}
+
+struct Address {
+    ip: Ip;
+    port: u16;
+    flow: u32;
+}
+
+enum Rule {
+    One(Ip),
+    Range(Ip, Ip),
+    Subnet(Ip, usize),
+}
+
+impl Rule {
+    fn blocks(this, ip: Ip) -> bool => match (this) {
+        Rule.One(one) => ip.compare(one) == Some(0),
+        Rule.Range(first, last) => (ip.compare(first) ?? -1) >= 0 && (ip.compare(last) ?? 1) <= 0,
+        Rule.Subnet(network, prefix) => ip.within(network, prefix),
+    };
+}
+
+/// The rules, oldest first. Calls can nest, so no borrow of them is held while JavaScript may run.
+struct List { rules: RefCell<Vector<Rule>>; }
+
+/// new SocketAddress(address, port, family, flowlabel).
+impl Class for Address {
+    fn name() -> CStr<static> => c"SocketAddress";
+    fn construct(call: Call) -> Result<void, Failure> {
+        let text = call.argument(0).asString()?;
+        let port = call.argument(1).asUint32()?;
+        let family = call.argument(2).asInt32()?;
+        let flow = call.argument(3).asUint32()?;
+        let known = family == AF_INET || family == AF_INET6;
+        let ip = (if (known) Ip.parse(text.view().bytes(), family == AF_INET6)? else null) ??
+            { return Err(call.env().throwError("ERR_INVALID_ADDRESS", "Invalid socket address")); };
+        return Native.attach(call.receiver(), Address {
+            ip: ip,
+            port: truncate<u16>(port),
+            flow: if (ip.v6) flow else 0,
+        });
+    }
+}
+
+impl Methods for Address {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"detail", call: detail },
+        1 => Method { name: c"flowlabel", call: flowlabel },
+        _ => null,
+    };
+}
+
+/// detail(object) sets the address's parts on the object, and returns it.
+fn detail(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let address = Native.of<Address>(call.receiver())?;
+    let object = call.argument(0);
+    var buffer = [0u8; 46]; // INET6_ADDRSTRLEN
+    object.set(c"address", env.string(address.ip.text(mut buffer))?)?;
+    object.set(c"port", env.uint32(address.port as u32)?)?;
+    object.set(c"family", env.int32(if (address.ip.v6) AF_INET6 else AF_INET)?)?;
+    object.set(c"flowlabel", env.uint32(address.flow)?)?;
+    return Ok(object);
+}
+
+fn flowlabel(call: Call) -> Result<Value, Failure> => call.env().uint32(Native.of<Address>(call.receiver())?.flow);
+
+impl Class for List {
+    fn name() -> CStr<static> => c"BlockList";
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), List { rules: RefCell<Vector<Rule>>.create(Vector<Rule>.create()) });
+}
+
+impl Methods for List {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"addAddress", call: addAddress },
+        1 => Method { name: c"addRange", call: addRange },
+        2 => Method { name: c"addSubnet", call: addSubnet },
+        3 => Method { name: c"check", call: checkAddress },
+        4 => Method { name: c"getRules", call: getRules },
+        _ => null,
+    };
+}
+
+fn ipOf(value: Value) -> Result<Ip, Failure> => Ok(Native.of<Address>(value)?.ip);
+
+fn add(call: Call, rule: Rule) -> Result<Value, Failure> {
+    Native.of<List>(call.receiver())?.rules.write().data().push(rule)?;
+    return call.env().boolean(true);
+}
+
+fn addAddress(call: Call) -> Result<Value, Failure> => add(call, Rule.One(ipOf(call.argument(0))?));
+
+/// False, and no rule, when the start comes after the end. Ends that cannot be compared make a rule, as in Node.
+fn addRange(call: Call) -> Result<Value, Failure> {
+    let first = ipOf(call.argument(0))?;
+    let last = ipOf(call.argument(1))?;
+    if ((first.compare(last) ?? 0) > 0) { return call.env().boolean(false); }
+    return add(call, Rule.Range(first, last));
+}
+
+/// lib/internal/blocklist.js has checked the prefix; one that is too long here is an error, where Node aborts.
+fn addSubnet(call: Call) -> Result<Value, Failure> {
+    let network = ipOf(call.argument(0))?;
+    let prefix = call.argument(1).asUint32()?;
+    if (prefix > (if (network.v6) 128u32 else 32)) {
+        return Err(call.env().throwError("ERR_OUT_OF_RANGE", "the prefix is longer than the address"));
+    }
+    return add(call, Rule.Subnet(network, prefix as usize));
+}
+
+fn checkAddress(call: Call) -> Result<Value, Failure> {
+    let ip = ipOf(call.argument(0))?;
+    let rules = Native.of<List>(call.receiver())?.rules.read();
+    for (rule in rules.data().view()) {
+        if (rule.blocks(ip)) { return call.env().boolean(true); }
+    }
+    return call.env().boolean(false);
+}
+
+/// Each rule as text, the newest first.
+fn getRules(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    // A copy: storing in the array can run a setter that JavaScript put on Array.prototype.
+    let rules = Native.of<List>(call.receiver())?.rules.read().data().clone()?;
+    let list = env.array(rules.length)?;
+    for (i in 0..rules.length) {
+        var first = [0u8; 46];
+        var second = [0u8; 46];
+        let text = match (rules[rules.length - 1 - i]) {
+            Rule.One(ip) => String.format("Address: {} {}", ip.family(), ip.text(mut first))?,
+            Rule.Range(from, to) => String.format(
+                "Range: {} {}-{}",
+                from.family(),
+                from.text(mut first),
+                to.text(mut second),
+            )?,
+            Rule.Subnet(ip, prefix) => String.format("Subnet: {} {}/{}", ip.family(), ip.text(mut first), prefix)?,
+        };
+        list.setAt(truncate<u32>(i), env.string(text.view())?)?;
+    }
+    return Ok(list);
+}
+
+fn blockList(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.set(c"SocketAddress", defineClass<Address>(env)?)?;
+    binding.set(c"BlockList", defineClass<List>(env)?)?;
+    binding.set(c"AF_INET", env.int32(AF_INET)?)?;
+    binding.set(c"AF_INET6", env.int32(AF_INET6)?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitBlockList")
+unsafe fn installBlockList(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, blockList) as *mut napi_value__;

@@ -1,0 +1,83 @@
+node 24.13.1: 4743 tests, 4669 pass (0 only on retry), 1 fail, 73 skip
+edge: 4743 tests, 4090 pass (0 only on retry), 332 fail, 321 skip
+
+Of 4669 tests official Node passes here: edge passes 4087 (87.5%), fails 330, skips 252, not run 0
+
+By suite
+                              tests   pass  fail  skip  pass %
+parallel                       3884   3443   254   187   88.6%
+sequential                      118     76    16    26   64.4%
+sea                              20      0     2    18    0.0%
+test-runner                      97     79     3    15   81.4%
+async-hooks                      88     71    17     0   80.7%
+module-hooks                    100     85    15     0   85.0%
+es-module                       215    201     9     5   93.5%
+report                           19     14     5     0   73.7%
+pseudo-tty                       39     36     3     0   92.3%
+message                          10      7     3     0   70.0%
+known_issues                     22     19     2     1   86.4%
+abort                             8      7     1     0   87.5%
+client-proxy                     49     49     0     0  100.0%
+
+By module (Edge.js's own category lists)
+                              tests   pass  fail  skip  pass %
+uncategorised                   183     75    98    10   41.0%
+node:util                       115     34     1    80   29.6%
+node:module                     382    336    25    21   88.0%
+node:v8                          51      9    25    17   17.6%
+node:inspector                   41      0     1    40    0.0%
+node:vm                         123     83    35     5   67.5%
+other                           192    156    32     4   81.2%
+node:trace_events                37      6    29     2   16.2%
+node:test                       171    144     9    18   84.2%
+node:async_hooks                136    113    23     0   83.1%
+node:perf_hooks                  39     21     7    11   53.8%
+node:worker_threads             147    130    11     6   88.4%
+node:process                    167    151    13     3   90.4%
+node:sqlite                      16      0     0    16    0.0%
+node:fs                         350    341     4     5   97.4%
+node:repl                        99     92     1     6   92.9%
+node:tls                        213    207     2     4   97.2%
+node:crypto                     157    153     4     0   97.5%
+node:child_process              150    147     3     0   98.0%
+node:assert                      26     23     3     0   88.5%
+node:http2                      268    266     2     0   99.3%
+node:diagnostics_channel         55     53     0     2   96.4%
+node:net                        176    175     1     0   99.4%
+node:buffer                      70     69     1     0   98.6%
+node:domain                      48     47     0     1   97.9%
+node:cluster                     85     84     0     1   98.8%
+node:http                       416    416     0     0  100.0%
+node:os                           7      7     0     0  100.0%
+node:stream                     243    243     0     0  100.0%
+node:https                       90     90     0     0  100.0%
+node:events                      40     40     0     0  100.0%
+node:path                        16     16     0     0  100.0%
+node:dgram                       80     80     0     0  100.0%
+node:console                     24     24     0     0  100.0%
+node:url                         45     45     0     0  100.0%
+node:timers                      71     71     0     0  100.0%
+node:dns                         28     28     0     0  100.0%
+node:readline                    23     23     0     0  100.0%
+node:zlib                        59     59     0     0  100.0%
+node:tty                         20     20     0     0  100.0%
+node:string_decoder               4      4     0     0  100.0%
+node:querystring                  4      4     0     0  100.0%
+node:sys                          1      1     0     0  100.0%
+node:punycode                     1      1     0     0  100.0%
+
+Gaps by feature (582 tests)
+  everything else               164   fail 115, skip 49
+  inspector / debugger          143   fail 2, skip 141
+  permission model               33   fail 32, skip 1
+  startup snapshot               31   fail 27, skip 4
+  async hooks / context          31   fail 31, skip 0
+  vm                             29   fail 29, skip 0
+  trace events                   28   fail 26, skip 2
+  module loading                 27   fail 25, skip 2
+  heap snapshot / GC / v8        25   fail 20, skip 5
+  SQLite / web storage           19   fail 1, skip 18
+  single executable              18   fail 2, skip 16
+  workers                        14   fail 12, skip 2
+  TypeScript stripping           12   fail 0, skip 12
+  ShadowRealm                     8   fail 8, skip 0
