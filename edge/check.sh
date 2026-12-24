@@ -14,13 +14,22 @@ same os "$C" os-dump.js
 same block_list "$N" block-list-dump.js
 same string_decoder "$N" string-decoder-dump.js
 same signal_wrap "$N" signal-wrap-dump.js
+same credentials "$N" credentials-dump.js
+# Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
+if [ "$(id -u)" = 0 ]; then
+  bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
+    && echo "same credentials in secure mode: $(wc -l < "$d/got") lines" || { echo "DIFFERS credentials in secure mode"; bad=1; }
+else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/block-list-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/string-decoder-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/os-leak.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/signal-wrap-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/credentials-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
-cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners).*)\.js$/parallel\/\1/p'
+# Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
+# test-module-loading-globalpaths fails on Node too, in this container.
+cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; } \
   | grep -v test-os-fast | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
 [ $bad = 0 ] && echo "ALL OK" || echo "FAILED"

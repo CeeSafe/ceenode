@@ -12,6 +12,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `block_list` (`net.BlockList`, `net.SocketAddress`) | `binding_block_list.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `string_decoder` | `edge_string_decoder.cc` | Node 24.13.1: the same output |
 | `signal_wrap` (`process.on('SIGINT')` and the other signals) | `edge_signal_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `credentials` (`process.getuid()`, `setuid()`, `getgroups()`, `os.tmpdir()`, HOME and NODE_PATH for modules) | `binding_credentials.cc` | Node 24.13.1: the same output, as root and not, and in secure mode, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
   Callbacks from the event loop enter through `Host`, in an `AsyncContext` that `async_hooks` sees, as Node's own do.
@@ -19,8 +20,9 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 - `packages/napi-test`: an addon that tests the first (`run.sh`, `SAN=1` for sanitizers), and what must not compile (`misuse.sh`).
 - `edge`: the patch to Edge.js (written by `make-patch.py`), `build.sh`, `check.sh` (minutes) and `suite.sh` (Node's whole suite).
 
-With these bindings Node's suite gives the same totals as the C++ build: 332 fail, 321 skip. The tests that differ from
-run to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
+With these bindings Node's suite gives the C++ build's totals (332 fail, 321 skip) less the tests these pass and it fails:
+`async-hooks/test-signalwrap`, so 331 or fewer. The tests that differ from run to run are races that the C++ build has
+as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`, `test-run-watch-run-duration` and
 `test-eventtarget-memoryleakwarning`.
 
@@ -30,6 +32,14 @@ Known gaps:
   it. N-API cannot reach Edge.js's list of active handles, so a ref'd `Signal` is missing from
   `process._getActiveHandles()`; `process.on` unrefs every one it makes, so this shows only through `--expose-internals`.
   Where Node stops the process on misuse (a second `start`, `start` on a closing handle) it throws or returns `UV_EINVAL`.
+- `credentials` follows Node where Edge.js's C++ does not: a string id is a name, so `process.setuid('0')` looks up a
+  user named "0" and fails, where the C++ build runs as root; `getgroups()` includes the effective group; errors are
+  Node's (`EPERM`, with `errno` and `syscall`); and a set-user-id or file-capabilities program does not read HOME,
+  NODE_PATH or TMPDIR (Node's secure mode), which the C++ build does. Node leaves the setters out of a worker's binding,
+  which N-API cannot tell (lib/ replaces the public ones there anyway), and a worker that replaces `process.env` is read
+  from the new object, where Node reads the old store. `check.sh` run with `--user root` also checks secure mode.
+- Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain
+  objects. Only `internalBinding` shows it.
 - An uncaught exception from a signal listener is printed without its source line, as Edge.js prints any that reaches
   `napi_fatal_exception`; the C++ build, through Edge.js's internal callback path, prints it. Both builds emit `exit`
   twice for it.

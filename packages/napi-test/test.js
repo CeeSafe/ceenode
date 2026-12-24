@@ -111,6 +111,36 @@ async function main() {
   assert.deepStrictEqual([caught.length, caught[1].code, caught[1].message], [2, 'ERR_ENTERED', 'from an entry']);
   assert.strictEqual(a.hasLoop(), true);
 
+  // String(value), a property by any key, read-only properties, errors with properties, arrays, the env's id.
+  assert.deepStrictEqual([5, -0, null, undefined, true, 10n, 'x\0y', '\u{1F600}', [1, [2]], { toString: () => 'own' }].map(a.text),
+    ['5', '0', 'null', 'undefined', 'true', '10', 'x\0y', '\u{1F600}', '1,2', 'own']);
+  assert.throws(() => a.text(Symbol('s')), TypeError);
+  assert.throws(() => a.text({ toString() { throw thrown; } }), (e) => e === thrown);
+  const key = Symbol('key');
+  // (On a primitive, Node's N-API converts it to an object and Edge.js's refuses: not asked here.)
+  assert.deepStrictEqual([a.lookup({ k: 1 }, 'k'), a.lookup({ [key]: 2 }, key), a.lookup([7, 8], 1), a.lookup({}, 'none')],
+    [1, 2, 8, undefined]);
+  assert.throws(() => a.lookup({ get k() { throw thrown; } }, 'k'), (e) => e === thrown);
+  assert.throws(() => a.lookup(undefined, 'k'), TypeError);
+  const fixed = a.readOnly();
+  assert.deepStrictEqual(Object.getOwnPropertyDescriptor(fixed, 'fixed'), { value: 7, writable: false, enumerable: true, configurable: true });
+  assert.throws(() => { 'use strict'; fixed.fixed = 8; }, TypeError);
+  delete fixed.fixed;
+  assert.strictEqual('fixed' in fixed, false);
+  assert.throws(() => a.raiseWith('with extra'), (e) => e instanceof Error && e.constructor === Error &&
+    e.message === 'with extra' && e.extra === 5 && !('code' in e));
+  // V8's IsArray, which a Proxy is not, unlike Array.isArray.
+  assert.deepStrictEqual([[], [1], new Array(3), {}, 'a', null, new Proxy([], {}), { length: 0 }].map(a.isArray),
+    [true, true, true, false, false, false, false, false]);
+  const id = a.envId();
+  assert.ok(id > 0 && a.envId() === id);
+  const otherId = await new Promise((resolve, reject) => {
+    const w = new (require('node:worker_threads').Worker)(`require('worker_threads').parentPort.postMessage(
+      require(${JSON.stringify(require('node:path').resolve(process.argv[2]))}).envId())`, { eval: true });
+    w.once('message', resolve); w.once('error', reject);
+  });
+  assert.ok(otherId > 0 && otherId !== id, 'a worker has an env of its own');
+
   // Cleanup hooks run at the env's teardown, unless taken back.
   const { Worker } = require('node:worker_threads');
   const cleanedBefore = a.cleaned();

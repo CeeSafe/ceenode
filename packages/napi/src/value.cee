@@ -93,6 +93,14 @@ public struct Value<region s> {
         };
     }
 
+    /// The text of `String(this)`, as V8's Utf8Value gives it; what a getter or toString throws is the failure.
+    /// Safety: as kind; N-API writes one handle.
+    public fn toText(this) -> Result<String, Failure> {
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_coerce_to_string(this.scope.env, this.raw, borrow mut raw as *mut *mut napi_value__) };
+        return this.env().made(status, raw)?.asString();
+    }
+
     /// Whether this is the string `text`.
     public fn isText(this, text: StringView) -> Result<bool, Failure> {
         if (this.kind()? != Kind.String) { return Ok(false); }
@@ -134,9 +142,37 @@ public struct Value<region s> {
         return this.env().made(status, raw);
     }
 
+    /// The property named by `key`, a value: `this[key]`.
+    /// Safety: as has; N-API writes one handle.
+    public fn property(this, key: Value) -> Result<Value<s>, Failure> {
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_get_property(this.scope.env, this.raw, key.raw, borrow mut raw as *mut *mut napi_value__) };
+        return this.env().made(status, raw);
+    }
+
+    /// Defines `name` as a property that cannot be written but can be enumerated and redefined, as Node's
+    /// READONLY_PROPERTY does.
+    /// Safety: as has; the descriptor is zero apart from the name, the value and the attributes, so N-API reads no
+    /// function from it, and it lives through the call.
+    public fn setReadOnly(this, name: CStr, value: Value) -> Result<void, Failure> {
+        var property: napi_property_descriptor;
+        property.utf8name = name.ptr();
+        property.value = value.raw;
+        property.attributes = napi_enumerable | napi_configurable;
+        return check(unsafe { napi_define_properties(this.scope.env, this.raw, 1, borrow property as *napi_property_descriptor) });
+    }
+
     /// Safety: as kind.
     public fn setAt(this, index: u32, value: Value) -> Result<void, Failure> =>
         check(unsafe { napi_set_element(this.scope.env, this.raw, index, value.raw) });
+
+    /// Whether this is an Array.
+    /// Safety: as kind.
+    public fn isArray(this) -> Result<bool, Failure> {
+        var out = false;
+        check(unsafe { napi_is_array(this.scope.env, this.raw, borrow mut out as *mut bool) })?;
+        return Ok(out);
+    }
 
     /// An array's length.
     /// Safety: as kind.

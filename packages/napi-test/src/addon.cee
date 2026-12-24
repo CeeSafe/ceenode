@@ -185,6 +185,32 @@ fn hook(call: Call) -> Result<Value, Failure> {
 
 fn cleanedSum(call: Call) -> Result<Value, Failure> => call.env().uint32(CLEANED.load());
 
+/// String(value), as Value.toText makes it.
+fn text(call: Call) -> Result<Value, Failure> => call.env().string(call.argument(0).toText()?.view());
+
+/// object[key].
+fn lookup(call: Call) -> Result<Value, Failure> => call.argument(0).property(call.argument(1));
+
+/// { fixed: 7 }, its property read-only.
+fn readOnly(call: Call) -> Result<Value, Failure> {
+    let object = call.env().object()?;
+    object.setReadOnly(c"fixed", call.env().int32(7)?)?;
+    return Ok(object);
+}
+
+/// Throws an Error with this message, no code, and a property `extra`.
+fn raiseWith(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let error = env.error(call.argument(0).asString()?.view())?;
+    error.set(c"extra", env.int32(5)?)?;
+    return Err(env.throw_(error));
+}
+
+fn isArray(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).isArray()?);
+
+/// The env's id, as a number.
+fn envId(call: Call) -> Result<Value, Failure> => call.env().number(round<f64>(call.env().id()));
+
 struct Addon {}
 
 impl Methods for Addon {
@@ -209,6 +235,12 @@ impl Methods for Addon {
         17 => Method { name: c"hasLoop", call: hasLoop },
         18 => Method { name: c"hook", call: hook },
         19 => Method { name: c"cleaned", call: cleanedSum },
+        20 => Method { name: c"text", call: text },
+        21 => Method { name: c"lookup", call: lookup },
+        22 => Method { name: c"readOnly", call: readOnly },
+        23 => Method { name: c"raiseWith", call: raiseWith },
+        24 => Method { name: c"isArray", call: isArray },
+        25 => Method { name: c"envId", call: envId },
         _ => null,
     };
 }
