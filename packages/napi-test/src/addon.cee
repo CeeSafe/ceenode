@@ -282,6 +282,23 @@ fn rawEnv(call: Call) -> Result<Value, Failure> {
     return env.boolean(!raw.isNull() && raw as usize as u64 == env.id());
 }
 
+fn truthy(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).truthy()?);
+
+fn isView(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).isArrayBufferView()?);
+
+/// A Buffer of the length given, filled with its indexes.
+/// Safety: the bytes are filled before any JavaScript runs.
+fn filledBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let made = unsafe { env.bufferOf(truncate<usize>(call.argument(0).asUint32()?))? };
+    var i: usize = 0;
+    while (i < made.bytes.length) {
+        made.bytes[i] = truncate<u8>(i);
+        i += 1;
+    }
+    return Ok(made.view);
+}
+
 fn removeX(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).remove(c"x")?);
 
 fn same(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).same(call.argument(1))?);
@@ -397,6 +414,9 @@ impl Methods for Addon {
         43 => Method { name: c"typeErrorWith", call: typeErrorWith },
         44 => Method { name: c"defineKey", call: defineKey },
         45 => Method { name: c"rawEnv", call: rawEnv },
+        46 => Method { name: c"truthy", call: truthy },
+        47 => Method { name: c"isView", call: isView },
+        48 => Method { name: c"filledBuffer", call: filledBuffer },
         _ => null,
     };
 }

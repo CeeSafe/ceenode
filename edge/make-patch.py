@@ -34,6 +34,8 @@ guard("src/edge_module_loader.cc", "EDGE_CEESAFE_UV", "static napi_value UvGetEr
       "static napi_value UvErrNameCallback(")
 guard("src/edge_module_loader.cc", "EDGE_CEESAFE_UV", "static napi_value CreateUvBinding(napi_env env) {")
 guard("src/edge_module_loader.cc", "EDGE_CEESAFE_UV", "napi_value EdgeInstallUvBinding(napi_env env) {")
+sub("src/edge_spawn_sync.h", "napi_value EdgeInstallSpawnSyncBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallSpawnSyncBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_url.h", "napi_value EdgeInstallUrlBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallUrlBinding(napi_env env);  // or CeeSafe\'s\n')
 # The module loader's pathToFileURL is not the binding's: it moves to a file of its own, which both builds compile, and
@@ -255,6 +257,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_signal_wrap.cc"
     "${EDGE_ROOT}/src/edge_encoding.cc"
     "${EDGE_ROOT}/src/edge_url.cc"
+    "${EDGE_ROOT}/src/edge_spawn_sync.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"

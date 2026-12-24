@@ -192,6 +192,18 @@ async function main() {
   assert.throws(() => a.defineKey(Object.freeze({}), 'k', 1, true, true, true));
   assert.throws(() => a.defineKey({}, 5, 1, true, true, true));
   assert.strictEqual(a.rawEnv(), true);
+  for (const v of [0, -0, NaN, '', null, undefined, false, 0n]) assert.strictEqual(a.truthy(v), false);
+  for (const v of [1, 'x', {}, [], () => {}, Symbol('s'), 1n, new Boolean(false)]) assert.strictEqual(a.truthy(v), true);
+  for (const v of [Buffer.alloc(1), new Uint8Array(1), new Float64Array(1), new DataView(new ArrayBuffer(2))]) {
+    assert.strictEqual(a.isView(v), true);
+  }
+  for (const v of [new ArrayBuffer(1), [], {}, 'x', null]) assert.strictEqual(a.isView(v), false);
+  for (const n of [0, 1, 300]) {
+    const b = a.filledBuffer(n);
+    assert(Buffer.isBuffer(b));
+    assert.strictEqual(b.length, n);
+    assert.deepStrictEqual([...b], Array.from({ length: n }, (_, i) => i & 255));
+  }
   assert.strictEqual(a.removeX(Object.freeze({ x: 1 })), false);
   assert.strictEqual(a.same(c, c), true);
   assert.strictEqual(a.same(NaN, NaN), false);

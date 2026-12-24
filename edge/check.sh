@@ -20,6 +20,7 @@ same fs_event_wrap "$N" fs-event-wrap-dump.js
 same encoding_binding "$N" encoding-dump.js
 same url "$N" url-dump.js
 same uv "$N" uv-dump.js
+same spawn_sync "$N" spawn-sync-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -35,6 +36,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/encoding-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/url-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/uv-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/spawn-sync-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -47,7 +49,8 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # Of the encoding tests, four fail on both builds in Edge.js's C++ icu binding (UTF-16 errors are not TypeErrors, and
 # an unsupported encoding is not refused), so they are left out. Of the URL tests, test-whatwg-url-canparse needs
 # --allow-natives-syntax, as test-perf-hooks-histogram-fast-calls does. Of the uv binding's, test-fs-error-messages fails
-# on both builds, for an error path from Edge.js's C++ fs.
+# on both builds, for an error path from Edge.js's C++ fs. Of the child_process tests, test-child-process-ipc-next-tick
+# fails on both builds, a race in Edge.js's C++ IPC.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -55,19 +58,21 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(url|whatwg-url|fs-whatwg-url|module-.*url|file-url|esm-.*url|node-url|inspector-url|fileurltopath|pathtofileurl).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/es-module | sed -nE 's/^(test-esm-(import-meta|loader-resolve|resolve|symlink|main|cjs-main|url).*)\.(js|mjs)$/es-module\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(perf|performance|histogram|eventloop|.*perf_hooks|.*timerify).*)\.js$/parallel\/\1/p'
-  ls test/parallel | sed -nE 's/^(test-(uv-|err-name-deprecation|errors-systemerror|util-getsystemerror|child-process-spawn-error|process-binding-util).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(uv-|err-name-deprecation|errors-systemerror|util-getsystemerror|process-binding-util).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(child-process|.*spawnsync|.*execsync|.*execfilesync|.*spawn-sync).*)\.(js|mjs)$/parallel\/\1/Ip'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-whatwg-encoding-custom-(fatal-streaming|textdecoder|textdecoder-fatal|textdecoder-utf16-surrogates)$' \
-  | grep -vE 'test-whatwg-url-canparse$' \
+  | grep -vE 'test-whatwg-url-canparse$|test-child-process-ipc-next-tick$' | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
-{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch).*)\.js$/sequential\/\1/p'
+{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process).*)\.js$/sequential\/\1/p'
   ls test/pummel | sed -nE 's/^(test-fs-watch.*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
 # The encoding and URL web-platform tests run each file in a vm context in a Worker. Edge.js's C++ frees memory it never
-# allocated as a Worker's contexts are torn down (DestroyContextifyScriptInstance), on both builds, and the process
-# can die of it. So these run on their own: a failure counts, and only a death by a signal is tried again, twice.
+# allocated as a Worker's contexts are torn down (DestroyContextifyScriptInstance, a double free), on both builds, and
+# test-url dies of it in about half its runs. So these run on their own: a failure counts, and only a death by a signal
+# is tried again, up to six times in all.
 for t in wpt/test-encoding wpt/test-url; do
-  for try in 1 2 3; do
+  for try in 1 2 3 4 5 6; do
     "$S" "test/$t.js" > /tmp/wpt.txt 2>&1; r=$?
     [ $r -lt 128 ] && break
     echo "$t: killed by signal $((r - 128)) in try $try"

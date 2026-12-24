@@ -121,19 +121,22 @@ fn uvText(code: i32, describe: bool) -> Result<Vector<u8>, Failure> {
 fn errorCode(call: Call) -> Result<i32, Failure> {
     let env = call.env();
     let value = call.argument(0);
-    let lowest: i32 = -2147483647 - 1;
     let code: i32 = match (value.kind()?) {
-        Kind.Number => {
-            let n = value.asNumber()?;
-            if (n != n || n < -2147483648.0 || n >= 2147483648.0) lowest else value.asInt32()?
-        }
-        Kind.Undefined => lowest,
+        Kind.Number => castInt32(value.asNumber()?),
+        Kind.Undefined => castInt32(0.0 / 0.0),
         _ => { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"err\" argument must be of type number")); }
     };
     if (code >= 0) {
         return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The value of \"err\" is out of range. It must be a negative integer"));
     }
     return Ok(code);
+}
+
+/// A number as `static_cast<int32_t>` makes it on x86-64, which is how Node's `As<v8::Int32>()->Value()` reads one that
+/// is not an int32: cut toward zero, and INT32_MIN for NaN or a number out of int32's range.
+fn castInt32(n: f64) -> i32 {
+    if (n != n || n <= -2147483649.0 || n >= 2147483648.0) { return -2147483647 - 1; }
+    return truncate<i32>(n);
 }
 
 /// Markers, in the env's slots, that errname has looked at --pending-deprecation: it is not set, or it was, and the

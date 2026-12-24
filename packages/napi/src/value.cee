@@ -48,6 +48,25 @@ public struct Value<region s> {
         return Ok(out);
     }
 
+    /// Whether the value is truthy, as `!!value` and V8's BooleanValue: no JavaScript runs.
+    /// Safety: as kind; N-API writes one handle.
+    public fn truthy(this) -> Result<bool, Failure> {
+        var raw = 0 as *mut napi_value__;
+        check(unsafe { napi_coerce_to_bool(this.scope.env, this.raw, borrow mut raw as *mut *mut napi_value__) })?;
+        return Value { scope: this.scope, raw: raw }.asBool();
+    }
+
+    /// Whether this is a typed array or a DataView, a Buffer among them: what Node's Buffer::HasInstance takes.
+    /// Safety: as kind.
+    public fn isArrayBufferView(this) -> Result<bool, Failure> {
+        var typed = false;
+        check(unsafe { napi_is_typedarray(this.scope.env, this.raw, borrow mut typed as *mut bool) })?;
+        if (typed) { return Ok(true); }
+        var view = false;
+        check(unsafe { napi_is_dataview(this.scope.env, this.raw, borrow mut view as *mut bool) })?;
+        return Ok(view);
+    }
+
     /// Safety: as kind.
     public fn asNumber(this) -> Result<f64, Failure> {
         var out: f64 = 0.0;

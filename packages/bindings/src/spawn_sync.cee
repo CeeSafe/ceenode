@@ -1,0 +1,804 @@
+import napi;
+
+// `internalBinding('spawn_sync')`: spawn(options), behind child_process.spawnSync(), execSync() and execFileSync(). It
+// follows Node's spawn_sync.cc, not Edge.js's C++: the options are read in Node's order, with Node's checks and its
+// error codes, the child runs on a loop of its own, made and closed in the call, and the result has Node's keys, in
+// its order. Output is read in chunks of 64 KiB, each filled before the next, as Node reads it, so maxBuffer stops a
+// child after the same reads.
+// No JavaScript runs while the child does, and nothing libuv holds outlives the call: the loop, its handles and the
+// strings and input they read are in boxes that are freed only after the loop is closed. Where Node stops the process
+// (an unknown stdio type, a pipe neither readable nor writable), this throws. The input of a pipe is copied before the
+// child starts, where Node reads it in place.
+// Not here: --trace-sync-io's warning, which Edge.js does not give for any call, and the permission model's check of
+// --allow-child-process, which Edge.js has no model for.
+
+/// A uv_buf_t as libuv lays it out on Linux and the other Unixes: the base, then the length.
+@repr(C)
+struct UvBuf {
+    base: *mut CChar;
+    len: usize;
+}
+
+/// A uv_stdio_container_t: the flags, then a union of the stream's address and an int, the fd, which is in its low
+/// bytes on the little-endian machines ceesafec builds for.
+@repr(C)
+struct StdioContainer {
+    flags: u32;
+    data: usize;
+}
+
+/// A uv_process_options_t, field for field.
+@repr(C)
+struct ProcessOptions {
+    exit_cb: extern "C" fn(*mut uv_process_s, i64, i32);
+    file: *CChar;
+    args: *mut *mut CChar;
+    env: *mut *mut CChar;
+    cwd: *CChar;
+    flags: u32;
+    stdio_count: i32;
+    stdio: *mut StdioContainer;
+    uid: u32;
+    gid: u32;
+}
+
+/// Node's SyncProcessOutputBuffer::kBufferSize.
+const CHUNK: usize = 65536;
+
+@derive(Equal)
+enum PipePhase {
+    Initialized,
+    Started,
+    Closing,
+    Closed,
+}
+
+/// One of the child's stdio pipes: libuv's handle and its two requests, what the child reads and what it wrote. Its
+/// address is libuv's from uv_pipe_init until the loop is closed; the Runner frees it after that.
+struct Pipe {
+    uv: uv_pipe_s;
+    writing: uv_write_s;
+    ending: uv_shutdown_s;
+    runner: *Runner;
+    /// The child reads it: its stdin, or any fd given input.
+    readable: bool;
+    /// The child writes it, and this reads what it writes.
+    writable: bool;
+    input: Vector<u8>;
+    chunks: RefCell<Vector<Vector<u8>>>;
+    phase: Cell<PipePhase>;
+    handle: Cell<*mut uv_pipe_s>;
+    writeRequest: Cell<*mut uv_write_s>;
+    endRequest: Cell<*mut uv_shutdown_s>;
+}
+
+/// The strings libuv reads in uv_spawn: each ends in a zero byte, and the lists end in a null pointer.
+struct StringList {
+    texts: Vector<Vector<u8>>;
+    pointers: Vector<*mut CChar>;
+}
+
+/// Everything uv_spawn reads, kept in place until it has returned.
+struct Command {
+    file: Vector<u8>;
+    args: StringList;
+    cwd: Vector<u8>;
+    hasCwd: bool;
+    env: StringList;
+    hasEnv: bool;
+    flags: u32;
+    uid: u32;
+    gid: u32;
+    stdio: Vector<StdioContainer>;
+}
+
+/// One spawn: the loop, the child's handle and the kill timer, and Node's SyncProcessRunner's state. Its address is
+/// libuv's from uv_loop_init until uv_loop_close; it is freed only after that.
+struct Runner {
+    loop_: uv_loop_s;
+    process: uv_process_s;
+    timer: uv_timer_s;
+    loopUv: Cell<*mut uv_loop_s>;
+    processUv: Cell<*mut uv_process_s>;
+    timerUv: Cell<*mut uv_timer_s>;
+    maxBuffer: Cell<f64>;
+    timeout: Cell<u64>;
+    killSignal: Cell<i32>;
+    /// A pipe for each of the child's fds that has one, null for the others.
+    pipes: RefCell<Vector<*mut Pipe>>;
+    loopOpen: Cell<bool>;
+    pipesOpen: Cell<bool>;
+    timerOpen: Cell<bool>;
+    spawned: Cell<bool>;
+    killed: Cell<bool>;
+    buffered: Cell<usize>;
+    exitStatus: Cell<i64>;
+    termSignal: Cell<i32>;
+    error: Cell<i32>;
+    pipeError: Cell<i32>;
+
+    /// Safety: the loop is closed, so libuv holds no pipe; each was boxed by addPipe and is freed once, here.
+    drop {
+        for (pipe in this.pipes.read().data().view()) {
+            if (!pipe.isNull()) { let freed: Box<Pipe> = unsafe { Box.fromRaw(pipe) }; }
+        }
+    }
+}
+
+impl Runner {
+    fn setError(borrow this, error: i32) { if (this.error.get() == 0) { this.error.set(error); } }
+    fn setPipeError(borrow this, error: i32) { if (this.pipeError.get() == 0) { this.pipeError.set(error); } }
+    fn finalError(borrow this) -> i32 => if (this.error.get() != 0) this.error.get() else this.pipeError.get();
+}
+
+/// Safety: a pipe's handle and both its requests have the Pipe as their data from addPipe and startPipe on, and the
+/// Pipe lives until the loop is closed, after every callback.
+fn pipeOf<region h>(data: *mut void) -> borrow(h) Pipe => unsafe { Ptr.toBorrow(data as *Pipe) };
+
+/// Safety: the Runner outlives its pipes' callbacks.
+fn runnerOfPipe<region h>(pipe: borrow(h) Pipe) -> borrow(h) Runner => unsafe { Ptr.toBorrow(pipe.runner) };
+
+/// Safety: the process and timer handles have the Runner as their data before the loop runs, and it outlives them.
+fn runnerOf<region h>(handle: *mut uv_handle_s) -> borrow(h) Runner =>
+    unsafe { Ptr.toBorrow(uv_handle_get_data(handle as *uv_handle_s) as *Runner) };
+
+/// Closes a handle whose close needs nothing done.
+@callback
+fn nothingClosed(handle: *mut uv_handle_s) {}
+
+/// Safety: libuv calls it once, with the pipe's handle, whose data is the Pipe (pipeOf).
+@callback
+fn pipeClosed(handle: *mut uv_handle_s) {
+    pipeOf(unsafe { uv_handle_get_data(handle as *uv_handle_s) }).phase.set(PipePhase.Closed);
+}
+
+/// Safety: the handle is the pipe's, open, so libuv may close it, once.
+fn closePipe(pipe: borrow Pipe) {
+    let phase = pipe.phase.get();
+    if (phase != PipePhase.Initialized && phase != PipePhase.Started) { return; }
+    pipe.phase.set(PipePhase.Closing);
+    unsafe { uv_close(pipe.handle.get() as *mut uv_handle_s, pipeClosed); }
+}
+
+/// Safety: each pipe in the list is live (pipeOf).
+fn closePipes(runner: borrow Runner) {
+    if (!runner.pipesOpen.get()) { return; }
+    for (pipe in runner.pipes.read().data().view()) {
+        if (!pipe.isNull()) { closePipe(pipeOf(pipe as *mut void)); }
+    }
+    runner.pipesOpen.set(false);
+}
+
+/// Safety: the timer was made by uv_timer_init on the runner's loop and is closed once.
+fn closeTimer(runner: borrow Runner) {
+    if (!runner.timerOpen.get()) { return; }
+    let timer = runner.timerUv.get() as *mut uv_handle_s;
+    unsafe {
+        uv_ref(timer);
+        uv_close(timer, nothingClosed);
+    }
+    runner.timerOpen.set(false);
+}
+
+/// Node's Kill: the kill signal, or SIGKILL if that cannot be sent, unless the child has exited; then the pipes and the
+/// timer close, so that a grandchild that holds a pipe does not keep the loop running. Once only.
+/// Safety: the process handle is the child's, spawned and not closed, while its exit status is unknown.
+fn kill(runner: borrow Runner) {
+    if (runner.killed.get()) { return; }
+    runner.killed.set(true);
+    if (runner.exitStatus.get() < 0) {
+        let sent = unsafe { uv_process_kill(runner.processUv.get(), runner.killSignal.get()) };
+        if (sent < 0 && sent != UV_ESRCH as i32) {
+            runner.setError(sent);
+            let _ = unsafe { uv_process_kill(runner.processUv.get(), SIGKILL) };
+        }
+    }
+    closePipes(runner);
+    closeTimer(runner);
+}
+
+/// The child exited: its status, or libuv's error.
+/// Safety: libuv calls this once, on the runner's loop, with the spawned handle, which is closed here.
+@callback
+fn exited(process: *mut uv_process_s, status: i64, signal: i32) {
+    let handle = process as *mut uv_handle_s;
+    let runner = runnerOf(handle);
+    unsafe { uv_close(handle, nothingClosed); }
+    if (status < 0) {
+        runner.setError(truncate<i32>(status));
+        return;
+    }
+    runner.exitStatus.set(status);
+    runner.termSignal.set(signal);
+}
+
+@callback
+fn timedOut(timer: *mut uv_timer_s) {
+    let runner = runnerOf(timer as *mut uv_handle_s);
+    runner.setError(UV_ETIMEDOUT as i32);
+    kill(runner);
+}
+
+/// Room for the next read: the rest of the last chunk, or a new chunk if it is full; none if one cannot be made, which
+/// libuv reads as UV_ENOBUFS.
+/// Safety: libuv asks for one buffer at a time for each stream and gives it back to outputRead before it asks again, so
+/// the last chunk does not grow in between; the room handed out is its spare capacity.
+@callback
+fn outputRoom(handle: *mut uv_handle_s, suggested: usize, buf: *mut uv_buf_t) {
+    let pipe = pipeOf(unsafe { uv_handle_get_data(handle as *uv_handle_s) });
+    var guard = pipe.chunks.write();
+    let chunks = guard.data();
+    var room = UvBuf { base: 0 as *mut CChar, len: 0 };
+    let count = chunks.length;
+    let full = count == 0 || chunks[count - 1].length == CHUNK;
+    var ready = true;
+    if (full) {
+        match (Vector<u8>.withCapacity(CHUNK)) {
+            Ok(chunk) => { if (chunks.push(chunk) is Err(_)) { ready = false; } }
+            Err(_) => { ready = false; }
+        }
+    }
+    if (ready) {
+        let last = borrow mut chunks[chunks.length - 1];
+        let used = last.length;
+        room = UvBuf { base: unsafe { last.viewMut().ptr.add(used) } as *mut CChar, len: CHUNK - used };
+    }
+    unsafe { (buf as *mut UvBuf).write(room); }
+}
+
+/// What the child wrote, into the last chunk, which outputRoom gave; at an error, reading stops.
+/// Safety: `nread` bytes, when there are any, were written into the spare capacity outputRoom handed out.
+@callback
+fn outputRead(stream: *mut uv_stream_s, nread: isize, buf: *uv_buf_t) {
+    let pipe = pipeOf(unsafe { uv_handle_get_data(stream as *uv_handle_s) });
+    let runner = runnerOfPipe(pipe);
+    if (nread == UV_EOF as i32 as isize) { return; }
+    if (nread < 0) {
+        runner.setPipeError(truncate<i32>(nread));
+        let _ = unsafe { uv_read_stop(stream) };
+        return;
+    }
+    let read = truncate<usize>(nread);
+    if (read > 0) {
+        var guard = pipe.chunks.write();
+        let chunks = guard.data();
+        let at = chunks.length - 1;
+        let last = borrow mut chunks[at];
+        let used = last.length;
+        unsafe { last.setLength(used + read); }
+    }
+    let buffered = runner.buffered.get() + read;
+    runner.buffered.set(buffered);
+    // Node's size_t > double: for a whole count, the same as above the limit's floor.
+    let limit = runner.maxBuffer.get();
+    if (limit > 0.0 && limit < 18446744073709551616.0 && truncate<u64>(buffered) > saturatingTruncate<u64>(limit)) {
+        runner.setError(UV_ENOBUFS as i32);
+        kill(runner);
+    }
+}
+
+/// Safety: libuv calls it once, with the pipe's write request, whose data is the Pipe (pipeOf).
+@callback
+fn inputWritten(request: *mut uv_write_s, status: i32) {
+    let pipe = pipeOf(unsafe { uv_req_get_data(request as *uv_req_s) });
+    if (status < 0) { runnerOfPipe(pipe).setPipeError(status); }
+}
+
+/// Safety: libuv calls it once, with the pipe's shutdown request, whose data is the Pipe (pipeOf).
+/// The child's end has closed: on AIX, macOS and the BSDs a shutdown then fails with ENOTCONN, which is no error here.
+@callback
+fn inputEnded(request: *mut uv_shutdown_s, status: i32) {
+    let pipe = pipeOf(unsafe { uv_req_get_data(request as *uv_req_s) });
+    if (status < 0 && status != UV_ENOTCONN as i32) { runnerOfPipe(pipe).setPipeError(status); }
+}
+
+/// Starts a pipe once the child runs: its input, then its end, if the child reads it; reading, if the child writes it.
+/// Safety: the pipe's handle is open on the runner's loop and its requests are its own, unused; the input lives in the
+/// Pipe, which outlives the write, and libuv copies the buffer's description.
+fn startPipe(pipe: borrow Pipe) -> i32 {
+    pipe.phase.set(PipePhase.Started);
+    let stream = pipe.handle.get() as *mut uv_stream_s;
+    if (pipe.readable) {
+        if (pipe.input.length > 0) {
+            let buf = UvBuf { base: pipe.input.view().ptr as *mut CChar, len: pipe.input.length };
+            let written = unsafe {
+                uv_write(pipe.writeRequest.get(), stream, borrow buf as *UvBuf as *uv_buf_t, 1, inputWritten)
+            };
+            if (written < 0) { return written; }
+        }
+        let ended = unsafe { uv_shutdown(pipe.endRequest.get(), stream, inputEnded) };
+        if (ended < 0) { return ended; }
+    }
+    if (pipe.writable) {
+        let reading = unsafe { uv_read_start(stream, outputRoom, outputRead) };
+        if (reading < 0) { return reading; }
+    }
+    return 0;
+}
+
+/// A pipe for the child's fd, made on the runner's loop.
+/// Safety: the box is libuv's from uv_pipe_init on, so it is kept in the runner's list, which frees it after the loop
+/// is closed; one whose init failed is freed here, as libuv has not got it.
+fn addPipe(runner: borrow Runner, raw: *mut Runner, fd: usize, readable: bool, writable: bool, input: Vector<u8>, command: borrow mut Command) -> Result<i32, Failure> {
+    let made = Box.intoRaw(Box.create(Pipe {
+        runner: raw as *Runner,
+        readable: readable,
+        writable: writable,
+        input: input,
+        chunks: RefCell<Vector<Vector<u8>>>.create(Vector<Vector<u8>>.create()),
+        phase: Cell.create(PipePhase.Initialized),
+        handle: Cell.create(0 as *mut uv_pipe_s),
+        writeRequest: Cell.create(0 as *mut uv_write_s),
+        endRequest: Cell.create(0 as *mut uv_shutdown_s),
+    })?);
+    let handle = unsafe { borrow mut Ptr.toBorrowMut(made).uv as *mut uv_pipe_s };
+    let writeRequest = unsafe { borrow mut Ptr.toBorrowMut(made).writing as *mut uv_write_s };
+    let endRequest = unsafe { borrow mut Ptr.toBorrowMut(made).ending as *mut uv_shutdown_s };
+    let pipe = unsafe { Ptr.toBorrow(made as *Pipe) };
+    pipe.handle.set(handle);
+    pipe.writeRequest.set(writeRequest);
+    pipe.endRequest.set(endRequest);
+    let initialized = unsafe { uv_pipe_init(runner.loopUv.get(), handle, 0) };
+    if (initialized < 0) {
+        let freed: Box<Pipe> = unsafe { Box.fromRaw(made) };
+        return Ok(initialized);
+    }
+    unsafe {
+        uv_handle_set_data(handle as *mut uv_handle_s, made as *mut void);
+        uv_req_set_data(writeRequest as *mut uv_req_s, made as *mut void);
+        uv_req_set_data(endRequest as *mut uv_req_s, made as *mut void);
+    }
+    {
+        var pipes = runner.pipes.write();
+        pipes.data()[fd] = made;
+    }
+    var flags = UV_CREATE_PIPE as u32;
+    if (readable) { flags = flags | UV_READABLE_PIPE as u32; }
+    if (writable) { flags = flags | UV_WRITABLE_PIPE as u32; }
+    command.stdio[fd] = StdioContainer { flags: flags, data: handle as usize };
+    return Ok(0);
+}
+
+/// Whether V8 calls it an object: a function too.
+fn objectLike(value: Value) -> Result<bool, Failure> {
+    let kind = value.kind()?;
+    return Ok(kind == Kind.Object || kind == Kind.Function);
+}
+
+fn nullish(value: Value) -> Result<bool, Failure> {
+    let kind = value.kind()?;
+    return Ok(kind == Kind.Null || kind == Kind.Undefined);
+}
+
+/// V8's IsInt32: a number that is an int32, and not -0.
+fn int32Valued(value: Value) -> Result<bool, Failure> {
+    if (value.kind()? != Kind.Number) { return Ok(false); }
+    let n = value.asNumber()?;
+    if (n != n || n < -2147483648.0 || n > 2147483647.0) { return Ok(false); }
+    if (n == 0.0 && 1.0 / n < 0.0) { return Ok(false); }
+    return Ok(truncate<i32>(n) as f64 == n);
+}
+
+/// Node's CopyJsString: `String(value)` as UTF-8, ending in a zero byte.
+fn jsCString(value: Value) -> Result<Vector<u8>, Failure> {
+    let text = value.toText()?;
+    var bytes = Vector<u8>.create();
+    bytes.extend(text.view().bytes())?;
+    bytes.push(0)?;
+    return Ok(bytes);
+}
+
+/// Node's CopyJsStringArray: each element as a string, then a null pointer; UV_EINVAL for a value that is not an array.
+/// Each element is read once, where Node reads it twice from a copy of the array.
+fn stringList(value: Value) -> Result<StringList?, Failure> {
+    if (!value.isArray()?) { return Ok(null); }
+    let count = value.length()?;
+    var list = StringList { texts: Vector<Vector<u8>>.create(), pointers: Vector<*mut CChar>.create() };
+    var i: u32 = 0;
+    while (i < count) {
+        list.texts.push(jsCString(value.at(i)?)?)?;
+        i += 1;
+    }
+    // The texts no longer move: only the list of them could, and it is complete. libuv does not write them.
+    for (text in list.texts.view()) { list.pointers.push(text.view().ptr as *mut CChar)?; }
+    list.pointers.push(0 as *mut CChar)?;
+    return Ok(Some(list));
+}
+
+/// Node's ParseStdioOption for the child's fd.
+/// Safety: a view's bytes are copied before any JavaScript can run.
+fn stdioOption(env: Env, runner: borrow Runner, raw: *mut Runner, fd: usize, option: Value, command: borrow mut Command) -> Result<i32, Failure> {
+    let kind = option.get(c"type")?;
+    if (kind.isText("ignore")?) {
+        command.stdio[fd] = StdioContainer { flags: UV_IGNORE as u32, data: 0 };
+        return Ok(0);
+    }
+    if (kind.isText("pipe")?) {
+        let readable = option.get(c"readable")?.truthy()?;
+        let writable = option.get(c"writable")?.truthy()?;
+        var input = Vector<u8>.create();
+        if (readable) {
+            let given = option.get(c"input")?;
+            if (given.isArrayBufferView()?) {
+                input.extend(unsafe { given.contents()? } ?? [])?;
+            } else if (!nullish(given)?) {
+                return Ok(UV_EINVAL as i32);
+            }
+        }
+        if (!readable && !writable) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "a stdio pipe must be readable, writable or both"));
+        }
+        return addPipe(runner, raw, fd, readable, writable, input, command);
+    }
+    if (kind.isText("inherit")? || kind.isText("fd")?) {
+        let inherited = option.get(c"fd")?.toInt32()?;
+        command.stdio[fd] = StdioContainer { flags: UV_INHERIT_FD as u32, data: truncate<usize>(truncate<u32>(inherited)) };
+        return Ok(0);
+    }
+    var message = String.create();
+    message.add().text("invalid child stdio type: ").done()?;
+    if (kind.toText() is Ok(name)) { message.add().text(name.view()).done()?; }
+    return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", message.view()));
+}
+
+/// Node's ParseStdioOptions: a container and maybe a pipe for each of the child's fds.
+fn stdioOptions(env: Env, runner: borrow Runner, raw: *mut Runner, value: Value, command: borrow mut Command) -> Result<i32, Failure> {
+    if (!value.isArray()?) { return Ok(UV_EINVAL as i32); }
+    let count = truncate<usize>(value.length()?);
+    runner.pipesOpen.set(true);
+    var fd: usize = 0;
+    while (fd < count) {
+        // Each fd's room is made as it is read, where Node makes room for all first: a stdio array that only claims to
+        // be long is refused at its first entry that is not an object, without its length in memory first.
+        {
+            var pipes = runner.pipes.write();
+            if (command.stdio.push(StdioContainer { flags: UV_IGNORE as u32, data: 0 }) is Err(_)) {
+                return Ok(UV_ENOMEM as i32);
+            }
+            if (pipes.data().push(0 as *mut Pipe) is Err(_)) { return Ok(UV_ENOMEM as i32); }
+        }
+        let option = value.at(truncate<u32>(fd))?;
+        if (!objectLike(option)?) { return Ok(UV_EINVAL as i32); }
+        let parsed = stdioOption(env, runner, raw, fd, option, command)?;
+        if (parsed < 0) { return Ok(parsed); }
+        fd += 1;
+    }
+    return Ok(0);
+}
+
+/// Node's ParseOptions, in its order: what a getter throws is the failure; an option libuv cannot take is its error.
+fn parseOptions(env: Env, runner: borrow Runner, raw: *mut Runner, options: Value, command: borrow mut Command) -> Result<i32, Failure> {
+    if (!objectLike(options)?) { return Ok(UV_EINVAL as i32); }
+    command.file = jsCString(options.get(c"file")?)?;
+    command.args = stringList(options.get(c"args")?)? ?? { return Ok(UV_EINVAL as i32); };
+    let cwd = options.get(c"cwd")?;
+    if (!nullish(cwd)?) {
+        command.cwd = jsCString(cwd)?;
+        command.hasCwd = true;
+    }
+    let pairs = options.get(c"envPairs")?;
+    if (!nullish(pairs)?) {
+        command.env = stringList(pairs)? ?? { return Ok(UV_EINVAL as i32); };
+        command.hasEnv = true;
+    }
+    let uid = options.get(c"uid")?;
+    if (!nullish(uid)?) {
+        if (!int32Valued(uid)?) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.uid must be a 32-bit signed integer"));
+        }
+        command.uid = truncate<u32>(uid.asInt32()?);
+        command.flags = command.flags | UV_PROCESS_SETUID as u32;
+    }
+    let gid = options.get(c"gid")?;
+    if (!nullish(gid)?) {
+        if (!int32Valued(gid)?) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.gid must be a 32-bit signed integer"));
+        }
+        command.gid = truncate<u32>(gid.asInt32()?);
+        command.flags = command.flags | UV_PROCESS_SETGID as u32;
+    }
+    if (options.get(c"detached")?.truthy()?) { command.flags = command.flags | UV_PROCESS_DETACHED as u32; }
+    if (options.get(c"windowsHide")?.truthy()?) { command.flags = command.flags | UV_PROCESS_WINDOWS_HIDE as u32; }
+    if (options.get(c"windowsVerbatimArguments")?.truthy()?) {
+        command.flags = command.flags | UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS as u32;
+    }
+    let timeout = options.get(c"timeout")?;
+    if (!nullish(timeout)?) {
+        if (timeout.kind()? != Kind.Number) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.timeout must be a number"));
+        }
+        // IntegerValue, then Node's cast to uint64_t: a negative timeout is a very long one.
+        runner.timeout.set(truncate<u64>(saturatingTruncate<i64>(timeout.asNumber()?)));
+    }
+    let maxBuffer = options.get(c"maxBuffer")?;
+    if (!nullish(maxBuffer)?) {
+        if (maxBuffer.kind()? != Kind.Number) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.maxBuffer must be a number"));
+        }
+        runner.maxBuffer.set(maxBuffer.asNumber()?);
+    }
+    let killSignal = options.get(c"killSignal")?;
+    if (!nullish(killSignal)?) {
+        if (killSignal.kind()? != Kind.Number) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.killSignal must be a number"));
+        }
+        runner.killSignal.set(castInt32(killSignal.asNumber()?));
+    }
+    return stdioOptions(env, runner, raw, options.get(c"stdio")?, command);
+}
+
+/// Node's TryInitializeAndRunLoop: the loop, the options, the kill timer, the child, its pipes, then the loop until all
+/// of them are done. libuv's errors are kept for the result; only a JavaScript exception is a failure.
+/// Safety: the runner's handles are its own C state; the process handle is zeroed before uv_spawn, as Node's is, so
+/// that its type says whether uv_spawn made it; the command lives until uv_spawn has returned.
+fn runChild(env: Env, runner: borrow Runner, raw: *mut Runner, options: Value) -> Result<void, Failure> {
+    let loop_ = runner.loopUv.get();
+    let initialized = unsafe { uv_loop_init(loop_) };
+    if (initialized < 0) {
+        runner.setError(initialized);
+        return Ok();
+    }
+    runner.loopOpen.set(true);
+    var command = Command {
+        file: Vector<u8>.create(),
+        args: StringList { texts: Vector<Vector<u8>>.create(), pointers: Vector<*mut CChar>.create() },
+        cwd: Vector<u8>.create(),
+        hasCwd: false,
+        env: StringList { texts: Vector<Vector<u8>>.create(), pointers: Vector<*mut CChar>.create() },
+        hasEnv: false,
+        flags: 0,
+        uid: 0,
+        gid: 0,
+        stdio: Vector<StdioContainer>.create(),
+    };
+    let parsed = parseOptions(env, runner, raw, options, borrow mut command)?;
+    if (parsed < 0) {
+        runner.setError(parsed);
+        return Ok();
+    }
+    if (runner.timeout.get() > 0) {
+        let timer = runner.timerUv.get();
+        let made = unsafe { uv_timer_init(loop_, timer) };
+        if (made < 0) {
+            runner.setError(made);
+            return Ok();
+        }
+        unsafe {
+            uv_unref(timer as *mut uv_handle_s);
+            uv_handle_set_data(timer as *mut uv_handle_s, raw as *mut void);
+        }
+        runner.timerOpen.set(true);
+        let started = unsafe { uv_timer_start(timer, timedOut, runner.timeout.get(), 0) };
+        if (started < 0) {
+            runner.setError(started);
+            return Ok();
+        }
+    }
+    let process = runner.processUv.get();
+    let size = unsafe { uv_handle_size(UV_PROCESS) };
+    let bytes = process as *mut u8;
+    var at: usize = 0;
+    while (at < size) {
+        unsafe { bytes.add(at).write(0); }
+        at += 1;
+    }
+    var spawnOptions = ProcessOptions {
+        exit_cb: exited,
+        file: command.file.view().ptr as *CChar,
+        args: command.args.pointers.viewMut().ptr,
+        env: 0 as *mut *mut CChar,
+        cwd: 0 as *CChar,
+        flags: command.flags,
+        stdio_count: truncate<i32>(command.stdio.length),
+        stdio: command.stdio.viewMut().ptr,
+        uid: command.uid,
+        gid: command.gid,
+    };
+    if (command.hasCwd) { spawnOptions.cwd = command.cwd.view().ptr as *CChar; }
+    if (command.hasEnv) { spawnOptions.env = command.env.pointers.viewMut().ptr; }
+    runner.spawned.set(true);
+    let spawned = unsafe { uv_spawn(loop_, process, borrow spawnOptions as *ProcessOptions as *uv_process_options_s) };
+    if (spawned < 0) {
+        runner.setError(spawned);
+        return Ok();
+    }
+    unsafe { uv_handle_set_data(process as *mut uv_handle_s, raw as *mut void); }
+    for (pipe in runner.pipes.read().data().view()) {
+        if (!pipe.isNull()) {
+            let started = startPipe(pipeOf(pipe as *mut void));
+            if (started < 0) {
+                runner.setPipeError(started);
+                return Ok();
+            }
+        }
+    }
+    let _ = unsafe { uv_run(loop_, UV_RUN_DEFAULT) };
+    return Ok();
+}
+
+/// Closes what is left of a handle that is not closing.
+/// Safety: libuv walks its own open handles; this closes each once.
+@callback
+fn closeLeft(handle: *mut uv_handle_s, data: *mut void) {
+    if (unsafe { uv_is_closing(handle as *uv_handle_s) } == 0) { unsafe { uv_close(handle, nothingClosed); } }
+}
+
+/// Node's CloseHandlesAndDeleteLoop: closes the pipes, the timer and the child's handle, runs the loop until they are
+/// closed, and closes it. Whether it closed: if not, libuv may still hold the runner, which must then not be freed.
+/// Safety: each handle is closed once, while open; the process handle's type is read only if uv_spawn was called on it,
+/// zeroed.
+fn closeLoop(runner: borrow Runner) -> bool {
+    if (!runner.loopOpen.get()) { return true; }
+    let loop_ = runner.loopUv.get();
+    closePipes(runner);
+    closeTimer(runner);
+    if (runner.spawned.get()) {
+        let process = runner.processUv.get() as *mut uv_handle_s;
+        if (unsafe { uv_handle_get_type(process as *uv_handle_s) } == UV_PROCESS
+            && unsafe { uv_is_closing(process as *uv_handle_s) } == 0) {
+            unsafe { uv_close(process, nothingClosed); }
+        }
+    }
+    let _ = unsafe { uv_run(loop_, UV_RUN_DEFAULT) };
+    if (unsafe { uv_loop_close(loop_) } == 0) { return true; }
+    unsafe { uv_walk(loop_, closeLeft, 0 as *mut void); }
+    let _ = unsafe { uv_run(loop_, UV_RUN_DEFAULT) };
+    return unsafe { uv_loop_close(loop_) } == 0;
+}
+
+/// Node's signo_string: the name of a signal, in its order, so that an alias gives the first name; "" for one it does
+/// not name. Linux's numbers for SIGSTKFLT and SIGPWR are named only on Linux.
+fn signalName(n: i32) -> StringView {
+    if (n == SIGHUP) { return "SIGHUP"; }
+    if (n == SIGINT) { return "SIGINT"; }
+    if (n == SIGQUIT) { return "SIGQUIT"; }
+    if (n == SIGILL) { return "SIGILL"; }
+    if (n == SIGTRAP) { return "SIGTRAP"; }
+    if (n == SIGABRT) { return "SIGABRT"; }
+    if (n == SIGIOT) { return "SIGIOT"; }
+    if (n == SIGBUS) { return "SIGBUS"; }
+    if (n == SIGFPE) { return "SIGFPE"; }
+    if (n == SIGKILL) { return "SIGKILL"; }
+    if (n == SIGUSR1) { return "SIGUSR1"; }
+    if (n == SIGSEGV) { return "SIGSEGV"; }
+    if (n == SIGUSR2) { return "SIGUSR2"; }
+    if (n == SIGPIPE) { return "SIGPIPE"; }
+    if (n == SIGALRM) { return "SIGALRM"; }
+    if (n == SIGTERM) { return "SIGTERM"; }
+    if (n == SIGCHLD) { return "SIGCHLD"; }
+    if (cfg("target.linux")) {
+        if (n == SIGSTKFLT) { return "SIGSTKFLT"; }
+    }
+    if (n == SIGCONT) { return "SIGCONT"; }
+    if (n == SIGSTOP) { return "SIGSTOP"; }
+    if (n == SIGTSTP) { return "SIGTSTP"; }
+    if (n == SIGTTIN) { return "SIGTTIN"; }
+    if (n == SIGTTOU) { return "SIGTTOU"; }
+    if (n == SIGURG) { return "SIGURG"; }
+    if (n == SIGXCPU) { return "SIGXCPU"; }
+    if (n == SIGXFSZ) { return "SIGXFSZ"; }
+    if (n == SIGVTALRM) { return "SIGVTALRM"; }
+    if (n == SIGPROF) { return "SIGPROF"; }
+    if (n == SIGWINCH) { return "SIGWINCH"; }
+    if (n == SIGIO) { return "SIGIO"; }
+    if (cfg("target.linux")) {
+        if (n == SIGPWR) { return "SIGPWR"; }
+    }
+    if (n == SIGSYS) { return "SIGSYS"; }
+    return "";
+}
+
+/// What the child wrote to a pipe, as one Buffer.
+/// Safety: the Buffer's bytes are filled before any JavaScript runs.
+fn outputOf<region s>(env: Env<s>, pipe: borrow Pipe) -> Result<Value<s>, Failure> {
+    let guard = pipe.chunks.read();
+    let chunks = guard.data();
+    var total: usize = 0;
+    for (chunk in chunks.view()) { total += chunk.length; }
+    let made = unsafe { env.bufferOf(total)? };
+    var at: usize = 0;
+    for (chunk in chunks.view()) {
+        made.bytes[at..at + chunk.length].copyFrom(chunk.view());
+        at += chunk.length;
+    }
+    return Ok(made.view);
+}
+
+/// Node's BuildResultObject: error, if there is one, then status, signal, output and pid.
+/// Safety: the process handle was zeroed before uv_spawn, or never touched, so its pid is 0 unless libuv set one.
+fn resultOf<region s>(env: Env<s>, runner: borrow Runner) -> Result<Value<s>, Failure> {
+    let result = env.object()?;
+    let error = runner.finalError();
+    if (error != 0) { result.set(c"error", env.int32(error)?)?; }
+    let exited = runner.exitStatus.get() >= 0;
+    let signalled = runner.termSignal.get() > 0;
+    if (exited && !signalled) {
+        result.set(c"status", env.number(truncate<i32>(runner.exitStatus.get()) as f64)?)?;
+    } else {
+        result.set(c"status", env.null_()?)?;
+    }
+    if (signalled) {
+        result.set(c"signal", env.string(signalName(runner.termSignal.get()))?)?;
+    } else {
+        result.set(c"signal", env.null_()?)?;
+    }
+    if (exited) {
+        let guard = runner.pipes.read();
+        let pipes = guard.data();
+        let output = env.array(pipes.length)?;
+        var fd: usize = 0;
+        while (fd < pipes.length) {
+            let pipe = pipes[fd];
+            let value = if (pipe.isNull() || !pipeOf(pipe as *mut void).writable) env.null_()? else outputOf(env, pipeOf(pipe as *mut void))?;
+            output.setAt(truncate<u32>(fd), value)?;
+            fd += 1;
+        }
+        result.set(c"output", output)?;
+    } else {
+        result.set(c"output", env.null_()?)?;
+    }
+    let pid = if (runner.spawned.get()) unsafe { uv_process_get_pid(runner.processUv.get() as *uv_process_s) } else 0;
+    result.set(c"pid", env.int32(pid)?)?;
+    return Ok(result);
+}
+
+/// spawn(options): runs the child to its end and gives its result, as Node's SyncProcessRunner::Run.
+/// Safety: the runner is boxed for its C state, which libuv holds from uv_loop_init until uv_loop_close; it is freed
+/// after that, or kept for good if the loop would not close.
+fn spawn(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = Box.intoRaw(Box.create(Runner {
+        loopUv: Cell.create(0 as *mut uv_loop_s),
+        processUv: Cell.create(0 as *mut uv_process_s),
+        timerUv: Cell.create(0 as *mut uv_timer_s),
+        maxBuffer: Cell.create(0.0),
+        timeout: Cell<u64>.create(0),
+        killSignal: Cell.create(SIGTERM),
+        pipes: RefCell<Vector<*mut Pipe>>.create(Vector<*mut Pipe>.create()),
+        loopOpen: Cell.create(false),
+        pipesOpen: Cell.create(false),
+        timerOpen: Cell.create(false),
+        spawned: Cell.create(false),
+        killed: Cell.create(false),
+        buffered: Cell<usize>.create(0),
+        exitStatus: Cell<i64>.create(-1),
+        termSignal: Cell.create(-1),
+        error: Cell.create(0),
+        pipeError: Cell.create(0),
+    })?);
+    let loop_ = unsafe { borrow mut Ptr.toBorrowMut(raw).loop_ as *mut uv_loop_s };
+    let process = unsafe { borrow mut Ptr.toBorrowMut(raw).process as *mut uv_process_s };
+    let timer = unsafe { borrow mut Ptr.toBorrowMut(raw).timer as *mut uv_timer_s };
+    let runner = unsafe { Ptr.toBorrow(raw as *Runner) };
+    runner.loopUv.set(loop_);
+    runner.processUv.set(process);
+    runner.timerUv.set(timer);
+    let ran = runChild(env, runner, raw, call.argument(0));
+    let closed = closeLoop(runner);
+    let answer = match (ran) {
+        Ok(_) => resultOf(env, runner),
+        Err(failure) => Err(failure),
+    };
+    if (closed) { let freed: Box<Runner> = unsafe { Box.fromRaw(raw) }; }
+    return answer;
+}
+
+struct SpawnSyncMethods {}
+
+impl Methods for SpawnSyncMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"spawn", call: spawn },
+        _ => null,
+    };
+}
+
+fn spawnSyncBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<SpawnSyncMethods>()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallSpawnSyncBinding")
+unsafe fn installSpawnSync(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, spawnSyncBinding) as *mut napi_value__;

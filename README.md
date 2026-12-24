@@ -17,6 +17,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `fs_event_wrap` (`fs.watch()`, `fs.promises.watch()`) | `binding_fs_event_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `encoding_binding` (`TextEncoder`, `TextDecoder` for UTF-8, `url.domainToASCII()` and `domainToUnicode()`) | `edge_encoding.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `url` (`URL`, its setters, `URL.canParse()`, `url.format()` of a URL, `url.pathToFileURL()`, `url.domainToASCII()`) | `edge_url.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `spawn_sync` (`child_process.spawnSync()`, `execSync()`, `execFileSync()`) | `edge_spawn_sync.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `uv` (`util.getSystemErrorName()`, `getSystemErrorMap()` and `getSystemErrorMessage()`, the message of every system error) | the uv binding in `edge_module_loader.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -26,9 +27,10 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 - `edge`: the patch to Edge.js (written by `make-patch.py`), `build.sh`, `check.sh` (minutes) and `suite.sh` (Node's whole suite).
 
 With these bindings Node's suite gives the C++ build's totals (332 fail, 321 skip) less the tests these pass and it fails:
-`async-hooks/test-signalwrap` and eight of perf_hooks' (`test-perf-hooks-timerify-histogram-async` and `-sync`,
+`async-hooks/test-signalwrap`, seven of perf_hooks' (`test-perf-hooks-timerify-histogram-async` and `-sync`,
 `test-perf-hooks-worker-timeorigin`, `test-performance-nodetiming` and `-uvmetricsinfo`, `sequential/test-perf-hooks`,
-`sequential/test-performance-eventloopdelay`), so 323, and a few more when a race is lost. The tests that differ from run
+`sequential/test-performance-eventloopdelay`) and uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`), so
+322, and one more or one less as races are lost or won. The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` (when the out-of-memory fixtures below fill the cap) and
@@ -85,6 +87,15 @@ Known gaps:
   an integer, with NaN, `undefined` and a number out of int32's range as -2147483648. Where Node stops the process (a
   code that is not negative, or an argument that is neither a number nor `undefined`) it throws.
   `test-fs-error-messages` fails on both builds, in an error path of Edge.js's C++ `fs`.
+- `spawn_sync` runs the child on a loop of its own, as Node does, and reads the options in Node's order, with its checks
+  and its errors (Edge.js's C++ returns EINVAL where Node throws a TypeError, takes strings and ArrayBuffers as input,
+  refuses a function as the options, runs a child for stdio that Node refuses, and gives three outputs for one fd). Output is read in Node's 64 KiB chunks. Where Node
+  stops the process (an empty stdio list, a stdio type it does not know, such as `overlapped`, a pipe neither readable
+  nor writable) it throws, or, for the empty list, runs the child. A pipe's input is copied before the child starts,
+  where Node reads it in place; each argument is read once, where Node reads it twice. A stdio list is read one entry at
+  a time, so one that only claims a huge length is refused at its first entry. `--trace-sync-io` gives no warning and
+  the permission model's `--allow-child-process` is not checked, as Edge.js has neither. How far past `maxBuffer` a
+  child gets before it is stopped depends on the kernel's timing, as on Node: it is stopped at the first read past it.
 - N-API's functions are plain functions, with a `prototype`, where Node's methods have none, and its classes lack
   `arguments` and `caller`.
 - Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain
