@@ -174,7 +174,7 @@ const spin = () => {
     out('closed', this === e, arguments.length, e.hasRef(), e.close(), e.ref(), e.unref());
     later();
   });
-  out('closing', e.hasRef(), e.start(), e.stop(), e.close());
+  out('closing', e.hasRef(), e.ref(), e.hasRef(), e.unref(), e.hasRef(), e.start(), e.stop(), e.close());
 };
 setTimeout(spin, 2);
 

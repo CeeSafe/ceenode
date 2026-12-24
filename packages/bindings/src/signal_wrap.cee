@@ -265,13 +265,13 @@ fn unref(call: Call) -> Result<Value, Failure> {
     return call.env().undefined();
 }
 
-/// hasRef(): whether the handle keeps the loop alive. A closing handle does not, whatever its ref says.
+/// hasRef(): libuv's ref, while the handle is not closed. A closing handle keeps its ref, as in Node.
 /// Safety: as start.
 fn hasRef(call: Call) -> Result<Value, Failure> {
     let signal = signalOf(call)?;
     if (gone(signal)) { return call.env().undefined(); }
-    let open = handleIn(signal).phase.get() == Phase.Open;
-    return call.env().boolean(open && unsafe { uv_has_ref(signal.uv as *uv_handle_s) } != 0);
+    let alive_ = alive(handleIn(signal));
+    return call.env().boolean(alive_ && unsafe { uv_has_ref(signal.uv as *uv_handle_s) } != 0);
 }
 
 fn signalWrap(env: Env) -> Result<Value, Failure> {

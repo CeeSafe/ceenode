@@ -776,8 +776,8 @@ fn unrefInterval(call: Call) -> Result<Value, Failure> {
 fn hasRefInterval(call: Call) -> Result<Value, Failure> {
     let interval = intervalOf(call)?;
     if (tickerGone(interval)) { return call.env().undefined(); }
-    let open = tickerIn(interval).phase.get() == Phase.Open;
-    return call.env().boolean(open && unsafe { uv_has_ref(interval.uv as *uv_handle_s) } != 0);
+    let alive_ = tickerAlive(tickerIn(interval));
+    return call.env().boolean(alive_ && unsafe { uv_has_ref(interval.uv as *uv_handle_s) } != 0);
 }
 
 /// What an event-loop histogram has as its own, in Node's order.

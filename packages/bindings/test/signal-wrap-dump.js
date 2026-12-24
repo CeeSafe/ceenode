@@ -138,6 +138,7 @@ async function binding() {
   const closedWith = [];
   t.close(function (...args) { closedWith.push(['first', this === t, args.length]); });
   out('closing', t.hasRef(), t.close(() => closedWith.push(['second'])), t.ref(), t.unref());
+  out('closing ref', t.ref(), t.hasRef(), t.unref(), t.hasRef(), t.ref(), t.hasRef());
   t.onsignal = () => out('not after close');
   process.kill(process.pid, 'SIGWINCH');
   await later();
