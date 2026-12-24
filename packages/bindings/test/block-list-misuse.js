@@ -5,7 +5,8 @@ const assert = require('node:assert');
 const { SocketAddress, BlockList, AF_INET, AF_INET6 } = require('internal/test/binding').internalBinding('block_list');
 const { setImmediate: turn } = require('node:timers/promises');
 const at = (text) => new SocketAddress(text, 0, text.includes(':') ? AF_INET6 : AF_INET, 0);
-const refused = (f) => assert.throws(f, { code: 'ERR_NAPI' });
+// As V8 refuses a method on the wrong object; Node aborts for some of these instead, on a CHECK.
+const refused = (f) => assert.throws(f, (e) => e instanceof TypeError && e.message === 'Illegal invocation');
 
 async function main() {
   const list = new BlockList();

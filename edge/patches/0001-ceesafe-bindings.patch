@@ -21,10 +21,10 @@ index 58d164cc..0f2b76be 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..388d7bae 100644
+index d6364884..84c02a1a 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -65,3 +65,14 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -65,3 +65,15 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_spawn_sync.cc"
    "${EDGE_ROOT}/src/edge_timers_host.cc"
  )
@@ -34,6 +34,7 @@ index d6364884..388d7bae 100644
 +  list(REMOVE_ITEM EDGE_NATIVE_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/edge_os.cc"
 +    "${EDGE_ROOT}/src/edge_string_decoder.cc"
++    "${EDGE_ROOT}/src/edge_signal_wrap.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -54,6 +55,18 @@ index a8c60ecf..f4a9f8f4 100644
 +}
  
  #endif  // EDGE_OS_H_
+diff --git a/src/edge_signal_wrap.h b/src/edge_signal_wrap.h
+index 666bc467..d2facf3e 100644
+--- a/src/edge_signal_wrap.h
++++ b/src/edge_signal_wrap.h
+@@ -3,6 +3,6 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallSignalWrapBinding(napi_env env);
++extern "C" napi_value EdgeInstallSignalWrapBinding(napi_env env);  // or CeeSafe's
+ 
+ #endif  // EDGE_SIGNAL_WRAP_H_
 diff --git a/src/edge_string_decoder.h b/src/edge_string_decoder.h
 index 599e8754..b5141182 100644
 --- a/src/edge_string_decoder.h

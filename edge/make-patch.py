@@ -11,6 +11,8 @@ sub("src/edge_os.h", "napi_value EdgeInstallOsBinding(napi_env env);\nnapi_value
     "napi_value EdgeInstallOsBinding(napi_env env);\nnapi_value EdgeGetOsConstants(napi_env env);\n}\n")
 sub("src/edge_string_decoder.h", "napi_value EdgeInstallStringDecoderBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallStringDecoderBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_signal_wrap.h", "napi_value EdgeInstallSignalWrapBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallSignalWrapBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(napi_env env);\n",
     'extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe\'s\n')
 p = root / "src/bindings/CMakeLists.txt"
@@ -21,6 +23,7 @@ if(EDGE_CEESAFE_BINDINGS)
   list(REMOVE_ITEM EDGE_NATIVE_BINDING_SOURCES
     "${EDGE_ROOT}/src/edge_os.cc"
     "${EDGE_ROOT}/src/edge_string_decoder.cc"
+    "${EDGE_ROOT}/src/edge_signal_wrap.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"

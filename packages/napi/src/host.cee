@@ -1,0 +1,78 @@
+// Native code that JavaScript did not call: what the event loop calls back, and the env's teardown.
+
+/// The env, as native state keeps it so that the event loop can call JavaScript later. It holds a raw pointer, so it is
+/// not Send: it stays on the env's thread. Using it is unsafe, since nothing here knows whether the env is still live.
+public struct Host {
+    env: *mut napi_env__;
+
+    /// The env's libuv loop, a `uv_loop_t`: libuv's types cannot be named across packages, so the caller casts it.
+    /// Safety: N-API writes one pointer to a local.
+    public fn eventLoop(this) -> Result<*mut void, Failure> {
+        var raw = 0 as *mut uv_loop_s;
+        check(unsafe { napi_get_uv_event_loop(this.env, borrow mut raw as *mut *mut uv_loop_s) })?;
+        return Ok(raw as *mut void);
+    }
+
+    /// Runs `entry` with JavaScript, from the event loop, in a handle scope of its own. An exception it leaves goes to
+    /// process 'uncaughtException', as one from a callback does in Node: with no handler, the process ends. While the
+    /// env terminates, the termination goes on.
+    /// Safety: the env is live and this is its thread. Every handle `entry` makes is the scope's, and the scope ends
+    /// before the return, as does the Scope that each Env and Value borrows.
+    public unsafe fn enter<E: Entry>(this, entry: borrow E) {
+        var handles = 0 as *mut napi_handle_scope__;
+        if (napi_open_handle_scope(this.env, borrow mut handles as *mut *mut napi_handle_scope__) != napi_ok) {
+            return;
+        }
+        let scope = Scope.of(this.env);
+        let env = Env { scope: borrow scope };
+        match (entry.run(env)) {
+            Ok(_) => {}
+            Err(failure) => {
+                env.settle(failure);
+                let _ = report(this.env);
+            }
+        }
+        let _ = napi_close_handle_scope(this.env, handles);
+    }
+
+    /// Has `hook(arg)` called when the env is torn down, while it is still live and before its loop is closed, unless
+    /// it is removed first. Hooks run last added first.
+    /// Safety: `arg` is valid until the hook runs or is removed, and the hook is called on this thread.
+    public unsafe fn addCleanup(this, hook: extern "C" fn(*mut void), arg: *mut void) -> Result<void, Failure> =>
+        check(napi_add_env_cleanup_hook(this.env, hook, arg));
+
+    /// Takes back a hook that addCleanup added with the same `arg`.
+    /// Safety: as addCleanup.
+    public unsafe fn removeCleanup(this, hook: extern "C" fn(*mut void), arg: *mut void) {
+        let _ = napi_remove_env_cleanup_hook(this.env, hook, arg);
+    }
+}
+
+/// What the event loop does with JavaScript, through Host.enter.
+public interface Entry {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure>;
+}
+
+/// An async resource, as async_hooks sees it: `init` when it is made, `before` and `after` around each callback made
+/// through it, `destroy` when it is dropped. It holds raw pointers, so it is not Send.
+public struct AsyncContext {
+    env: *mut napi_env__;
+    raw: *mut napi_async_context__;
+
+    /// Safety: the context is this value's own, destroyed once, on its env's thread, which is the only one that holds it.
+    drop { let _ = unsafe { napi_async_destroy(this.env, this.raw) }; }
+
+    /// A resource of the type `name` ("SIGNALWRAP"), whose object is `resource`, made by what runs now.
+    /// Safety: as Env.undefined; N-API makes a context that this value alone owns.
+    public fn of(resource: Value, name: StringView) -> Result<AsyncContext, Failure> {
+        let type_ = resource.env().string(name)?;
+        var raw = 0 as *mut napi_async_context__;
+        check(unsafe { napi_async_init(
+            resource.scope.env,
+            resource.raw,
+            type_.raw,
+            borrow mut raw as *mut *mut napi_async_context__,
+        ) })?;
+        return Ok(AsyncContext { env: resource.scope.env, raw: raw });
+    }
+}

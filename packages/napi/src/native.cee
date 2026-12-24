@@ -49,8 +49,9 @@ public struct Native {
         return Ok();
     }
 
-    /// The T that `object` owns; refused when it owns none, or another type's. Calls can nest, so it is lent shared: state
-    /// that changes is a Cell or a RefCell.
+    /// The T that `object` owns. For any other value, one that owns none or another type's, it throws V8's
+    /// `TypeError: Illegal invocation`, as a Node method's signature does for the wrong receiver. Calls can nest, so it
+    /// is lent shared: state that changes is a Cell or a RefCell.
     /// Safety: the tag says the wrap is a T of this program. The handle keeps the object, and so the T, for the scope,
     /// and nothing here removes a wrap that succeeded.
     public fn of<region s, T: Any>(object: Value<s>) -> Result<borrow(s) T, Failure> {
@@ -58,15 +59,16 @@ public struct Native {
         var tag: napi_type_tag;
         tagFor<T>(mut tag);
         var ours = false;
-        check(
-            unsafe { napi_check_object_type_tag(
-                env,
-                object.raw,
-                borrow tag as *napi_type_tag,
-                borrow mut ours as *mut bool,
-            ) },
-        )?;
-        if (!ours) { return Err(Failure.Refused(napi_invalid_arg)); }
+        let checked = unsafe { napi_check_object_type_tag(
+            env,
+            object.raw,
+            borrow tag as *napi_type_tag,
+            borrow mut ours as *mut bool,
+        ) };
+        if (checked == napi_object_expected || (checked == napi_ok && !ours)) {
+            return Err(object.env().illegalInvocation());
+        }
+        check(checked)?;
         var data = 0 as *mut void;
         check(unsafe { napi_unwrap(env, object.raw, borrow mut data as *mut *mut void) })?;
         return Ok(unsafe { Ptr.toBorrow(data as *T) });

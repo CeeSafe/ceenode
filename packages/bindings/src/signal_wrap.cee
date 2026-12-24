@@ -1,0 +1,286 @@
+import napi;
+
+// `internalBinding('signal_wrap')`: Signal, the handle behind process.on('SIGINT') and the other signal events. It
+// follows Node's signal_wrap.cc and handle_wrap.cc, not Edge.js's C++: a Signal is an async resource, so async_hooks sees
+// its init, before, after and destroy, and start() converts its argument as V8 does. Where Node stops the process on
+// misuse (start twice, or start or stop on a closing handle), this throws or returns UV_EINVAL.
+// Not here: getAsyncId; Node's count of handled signals, which only its inspector reads; the close callback as a
+// property under the handle_onclose symbol, which N-API cannot reach (it is kept natively); and Edge.js's list of active
+// handles, so process._getActiveHandles() leaves out a ref'd Signal. process.on unrefs every one it makes.
+
+@derive(Equal)
+enum Phase {
+    /// Being made: libuv has no handle yet, or never had.
+    Unmade,
+    Open,
+    Closing,
+    /// libuv is done; the close callback is running.
+    Closed,
+    /// The close callback is done: as Node deletes its wrap then, every method returns undefined.
+    Gone,
+}
+
+/// The libuv side of a Signal, its slot: a box of its own, whose address libuv keeps from uv_signal_init to the close callback.
+/// It is freed by whichever of the Signal's drop and the close callback is second.
+struct Slot {
+    uv: uv_signal_s;
+    host: Host;
+    phase: Cell<Phase>;
+    started: Cell<bool>;
+    /// The Signal was dropped before the handle closed: the close callback frees this.
+    orphan: Cell<bool>;
+    /// The env's teardown closed it: no more JavaScript.
+    teardown: Cell<bool>;
+    /// The object, held while the handle is open, so that it lives as long as libuv may call back to it.
+    wrapper: RefCell<Reference?>;
+    /// The function close() was given.
+    onclose: RefCell<Reference?>;
+    context: RefCell<AsyncContext?>;
+}
+
+/// What the JavaScript object owns.
+struct Signal {
+    handle: *mut Slot;
+    uv: *mut uv_signal_s;
+
+    /// The object is gone: after the close, since the handle holds it until then, or at the env's teardown.
+    /// Safety: the handle is live until it is freed here or by `closed`, whichever runs second; `orphan` says which.
+    drop {
+        let handle = unsafe { Ptr.toBorrow(this.handle as *Slot) };
+        match (handle.phase.get()) {
+            Phase.Open => {
+                handle.orphan.set(true);
+                close(handle, this.uv);
+            }
+            Phase.Closing | Phase.Closed => { handle.orphan.set(true); }
+            _ => { let freed: Box<Slot> = unsafe { Box.fromRaw(this.handle) }; }
+        }
+    }
+}
+
+/// The handle that libuv calls back with.
+/// Safety: its data is the Slot that owns it, set before it could call, and live until the close callback ends.
+fn handleOf<region h>(uv: *mut uv_handle_s) -> borrow(h) Slot =>
+    unsafe { Ptr.toBorrow(uv_handle_get_data(uv as *uv_handle_s) as *Slot) };
+
+/// Starts closing an open handle.
+/// Safety: `uv` is the handle's own, open, so libuv may close it; `closed` runs once, from the loop.
+fn close(handle: borrow Slot, uv: *mut uv_signal_s) {
+    handle.phase.set(Phase.Closing);
+    handle.started.set(false);
+    unsafe { uv_close(uv as *mut uv_handle_s, closed); }
+}
+
+/// libuv is done with the handle.
+/// Safety: libuv calls this once, on the loop's thread, with the handle that `close` closed; its Slot is freed last.
+@callback
+fn closed(uv: *mut uv_handle_s) {
+    let handle = handleOf(uv);
+    let raw = unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut Slot;
+    handle.phase.set(Phase.Closed);
+    if (!handle.teardown.get()) { unsafe { handle.host.removeCleanup(tornDown, raw as *mut void); } }
+    unsafe { handle.host.enter(borrow Closing { handle: handle }); }
+    handle.phase.set(Phase.Gone);
+    if (handle.orphan.get()) { let freed: Box<Slot> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// The close callback's JavaScript: close()'s function, then async_hooks' destroy, and the object let go.
+struct Closing<region h> { handle: borrow(h) Slot; }
+
+impl<region h> Entry for Closing<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let onclose = this.handle.onclose.take();
+        let wrapper = this.handle.wrapper.take();
+        let context = this.handle.context.take();
+        if (this.handle.orphan.get() || this.handle.teardown.get()) { return Ok(); }
+        let function = onclose ?? { return Ok(); };
+        let object = wrapper ?? { return Ok(); };
+        let async_ = context ?? { return Ok(); };
+        function.value(env)?.makeCallback(borrow async_, object.value(env)?, [])?;
+        return Ok();
+    }
+}
+
+/// The env is being torn down: the handle closes while it can, without JavaScript.
+/// Safety: `data` is the Slot that added this hook, which `closed` removes before the Slot can be freed.
+@callback
+fn tornDown(data: *mut void) {
+    let handle = unsafe { Ptr.toBorrow(data as *Slot) };
+    handle.teardown.set(true);
+    if (handle.phase.get() == Phase.Open) {
+        close(handle, unsafe { borrow mut Ptr.toBorrowMut(data as *mut Slot).uv as *mut uv_signal_s });
+    }
+}
+
+/// A signal came.
+/// Safety: libuv calls this on the loop's thread, with a started handle, which is open; the env is live while it is.
+@callback
+fn delivered(uv: *mut uv_signal_s, signum: i32) {
+    let handle = handleOf(uv as *mut uv_handle_s);
+    if (handle.phase.get() != Phase.Open) { return; }
+    unsafe { handle.host.enter(borrow Delivery { handle: handle, signum: signum }); }
+}
+
+/// `onsignal(signum)` on the object, when it is a function.
+struct Delivery<region h> { handle: borrow(h) Slot; signum: i32; }
+
+impl<region h> Entry for Delivery<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = (match (this.handle.wrapper.read().data()) {
+            Some(wrapper) => Some(wrapper.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let onsignal = object.get(c"onsignal")?;
+        if (onsignal.kind()? != Kind.Function) { return Ok(); }
+        let signum = env.int32(this.signum)?;
+        let context = this.handle.context.read();
+        match (context.data()) {
+            Some(async_) => { onsignal.makeCallback(async_, object, [signum][..])?; }
+            null => {}
+        }
+        return Ok();
+    }
+}
+
+impl Class for Signal {
+    fn name() -> CStr<static> => c"Signal";
+
+    /// Safety: until uv_signal_init, nothing but the Signal has the handle, which its drop frees while it is Unmade;
+    /// after it, the handle is only ever freed by `closed`, or by the drop once the close is done.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let host = env.host();
+        let loop_ = host.eventLoop()? as *mut uv_loop_s;
+        let raw = Box.intoRaw(Box.create(Slot {
+            host: host,
+            phase: Cell.create(Phase.Unmade),
+            started: Cell.create(false),
+            orphan: Cell.create(false),
+            teardown: Cell.create(false),
+            wrapper: RefCell<Reference?>.create(null),
+            onclose: RefCell<Reference?>.create(null),
+            context: RefCell<AsyncContext?>.create(null),
+        })?);
+        let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_signal_s };
+        Native.attach(call.receiver(), Signal { handle: raw, uv: uv })?;
+        let handle = unsafe { Ptr.toBorrow(raw as *Slot) };
+        let _ = handle.context.replace(Some(AsyncContext.of(call.receiver(), "SIGNALWRAP")?));
+        let wrapper = Reference.of(call.receiver())?;
+        let hooked = unsafe { host.addCleanup(tornDown, raw as *mut void) };
+        hooked?;
+        let error = unsafe { uv_signal_init(loop_, uv) };
+        if (error != 0) {
+            unsafe { host.removeCleanup(tornDown, raw as *mut void); }
+            return Err(env.throwError("ERR_UV", "the signal handle could not be made"));
+        }
+        unsafe { uv_handle_set_data(uv as *mut uv_handle_s, raw as *mut void); }
+        let _ = handle.wrapper.replace(Some(wrapper));
+        handle.phase.set(Phase.Open);
+        return Ok();
+    }
+}
+
+impl Methods for Signal {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"start", call: start },
+        1 => Method { name: c"stop", call: stop },
+        2 => Method { name: c"close", call: closeCall },
+        3 => Method { name: c"ref", call: ref_ },
+        4 => Method { name: c"unref", call: unref },
+        5 => Method { name: c"hasRef", call: hasRef },
+        _ => null,
+    };
+}
+
+/// The receiver's Signal; refused for any other object.
+fn signalOf<region s>(call: Call<s>) -> Result<borrow(s) Signal, Failure> => Native.of<Signal>(call.receiver());
+
+/// Whether the close callback is done with the Signal, after which its methods return undefined.
+fn gone(signal: borrow Signal) -> bool => handleIn(signal).phase.get() == Phase.Gone;
+
+/// The Signal's slot.
+/// Safety: the Signal keeps its slot until it is dropped, and is borrowed for as long.
+fn handleIn<region s>(signal: borrow(s) Signal) -> borrow(s) Slot => unsafe { Ptr.toBorrow(signal.handle as *Slot) };
+
+/// start(signum): 0, or a libuv error. Node stops the process for a second start: this throws.
+/// Safety: in every method, `signal.uv` is the slot's handle, which libuv has from uv_signal_init until the close callback;
+/// it is used only while the phase is Open, or not closed for ref and unref, which libuv allows on a closing handle.
+fn start(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let signal = signalOf(call)?;
+    if (gone(signal)) { return call.env().undefined(); }
+    let handle = handleIn(signal);
+    let signum = call.argument(0).toInt32()?;
+    if (handle.phase.get() != Phase.Open) { return env.int32(UV_EINVAL as i32); }
+    if (handle.started.get()) {
+        return Err(env.throwError("ERR_INVALID_STATE", "the signal handle is already started"));
+    }
+    let error = unsafe { uv_signal_start(signal.uv, delivered, signum) };
+    if (error == 0) { handle.started.set(true); }
+    return env.int32(error);
+}
+
+/// stop(): 0, or a libuv error.
+/// Safety: as start.
+fn stop(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let signal = signalOf(call)?;
+    if (gone(signal)) { return call.env().undefined(); }
+    let handle = handleIn(signal);
+    if (handle.phase.get() != Phase.Open) { return env.int32(UV_EINVAL as i32); }
+    handle.started.set(false);
+    return env.int32(unsafe { uv_signal_stop(signal.uv) });
+}
+
+/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts.
+fn closeCall(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let signal = signalOf(call)?;
+    if (gone(signal)) { return call.env().undefined(); }
+    let handle = handleIn(signal);
+    if (handle.phase.get() == Phase.Open) {
+        let callback = call.argument(0);
+        if (callback.kind()? == Kind.Function) { let _ = handle.onclose.replace(Some(Reference.of(callback)?)); }
+        close(handle, signal.uv);
+    }
+    return env.undefined();
+}
+
+/// While the handle is not closed, as in Node.
+fn alive(handle: borrow Slot) -> bool => handle.phase.get() == Phase.Open || handle.phase.get() == Phase.Closing;
+
+/// Safety: as start.
+fn ref_(call: Call) -> Result<Value, Failure> {
+    let signal = signalOf(call)?;
+    if (gone(signal)) { return call.env().undefined(); }
+    if (alive(handleIn(signal))) { unsafe { uv_ref(signal.uv as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as start.
+fn unref(call: Call) -> Result<Value, Failure> {
+    let signal = signalOf(call)?;
+    if (gone(signal)) { return call.env().undefined(); }
+    if (alive(handleIn(signal))) { unsafe { uv_unref(signal.uv as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// hasRef(): whether the handle keeps the loop alive. A closing handle does not, whatever its ref says.
+/// Safety: as start.
+fn hasRef(call: Call) -> Result<Value, Failure> {
+    let signal = signalOf(call)?;
+    if (gone(signal)) { return call.env().undefined(); }
+    let open = handleIn(signal).phase.get() == Phase.Open;
+    return call.env().boolean(open && unsafe { uv_has_ref(signal.uv as *uv_handle_s) } != 0);
+}
+
+fn signalWrap(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.set(c"Signal", defineClass<Signal>(env)?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallSignalWrapBinding")
+unsafe fn installSignalWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, signalWrap) as *mut napi_value__;

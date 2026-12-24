@@ -12,15 +12,17 @@ async function main() {
   assert.ok(c instanceof a.Counter);
   assert.throws(() => a.Counter(1), { name: 'TypeError', code: 'ERR_CONSTRUCT_CALL_REQUIRED' });
   assert.throws(() => new a.Counter('x'), { name: 'TypeError', code: 'ERR_NAPI', message: 'a number was expected' });
-  assert.throws(() => c.add.call({}, 1), { code: 'ERR_NAPI' });
-  assert.throws(() => c.add.call(undefined, 1), { code: 'ERR_NAPI' });
+  const illegal = (e) => e instanceof TypeError && e.message === 'Illegal invocation' && e.code === undefined;
+  assert.throws(() => c.add.call({}, 1), illegal);
+  assert.throws(() => c.add.call(undefined, 1), illegal);
+  assert.throws(() => c.add.call(5, 1), illegal);
 
   // One object, one state, one type.
   const o = {};
   a.attachOther(o);
   assert.strictEqual(a.otherOf(o), 7);
-  assert.throws(() => c.add.call(o, 1), { code: 'ERR_NAPI' });
-  assert.throws(() => a.otherOf(c), { code: 'ERR_NAPI' });
+  assert.throws(() => c.add.call(o, 1), illegal);
+  assert.throws(() => a.otherOf(c), illegal);
   const before = a.live();
   assert.throws(() => a.attachCounter(o), { code: 'ERR_NAPI' });
   assert.throws(() => a.attachCounter(c), { code: 'ERR_NAPI' });
@@ -70,6 +72,52 @@ async function main() {
   assert.throws(() => a.callIt(() => { throw thrown; }), (e) => e === thrown);
   assert.strictEqual(a.callIt((x) => x * 2, 21), 42);
   assert.throws(() => a.callIt(5), { name: 'TypeError', code: 'ERR_NAPI' });
+
+  // Numbers as V8 converts them.
+  assert.deepStrictEqual(['12', { valueOf: () => 7 }, 2 ** 32 + 3, NaN, undefined, null, true, [4]].map(a.toInt32),
+    [12, 7, 3, 0, 0, 0, 1, 4]);
+  assert.throws(() => a.toInt32(Symbol('s')), TypeError);
+  assert.throws(() => a.toInt32({ valueOf() { throw thrown; } }), (e) => e === thrown);
+
+  // Callbacks as from the event loop: async_hooks sees them, and what they throw is uncaught.
+  const ah = require('node:async_hooks');
+  const events = [];
+  const ids = new Set();
+  const hooks = ah.createHook({
+    init(id, type, trigger, resource) { if (type === 'TESTCALL') { ids.add(id); events.push(`init ${resource.tag}`); } },
+    before(id) { if (ids.has(id)) events.push('before'); },
+    after(id) { if (ids.has(id)) events.push('after'); },
+    destroy(id) { if (ids.has(id)) events.push('destroy'); },
+  }).enable();
+  const resource = { tag: 'r' };
+  assert.strictEqual(a.callBack(function(x) {
+    events.push(`call ${this === resource} ${x} ${ah.executionAsyncResource() === resource}`);
+    return x + 1;
+  }, resource, 41), 42);
+  await turn(); await turn();
+  assert.deepStrictEqual(events.splice(0), ['init r', 'before', 'call true 41 true', 'after', 'destroy']);
+  let caught = [];
+  const uncaught = (e) => { caught.push(e); events.push('uncaught'); };
+  process.on('uncaughtException', uncaught);
+  assert.strictEqual(a.callBack(() => { throw thrown; }, resource, 0), undefined);
+  // Edge.js closes the scope as failed, as Node's own callbacks do; Node's N-API cannot, and emits after again.
+  const edge = require('node:path').basename(process.execPath).startsWith('edge');
+  await turn(); await turn();
+  assert.deepStrictEqual(events.splice(0), ['init r', 'before', 'uncaught', 'after', ...(edge ? [] : ['after']), 'destroy']);
+  a.enterRaise();
+  process.removeListener('uncaughtException', uncaught);
+  hooks.disable();
+  assert.strictEqual(caught[0], thrown);
+  assert.deepStrictEqual([caught.length, caught[1].code, caught[1].message], [2, 'ERR_ENTERED', 'from an entry']);
+  assert.strictEqual(a.hasLoop(), true);
+
+  // Cleanup hooks run at the env's teardown, unless taken back.
+  const { Worker } = require('node:worker_threads');
+  const cleanedBefore = a.cleaned();
+  const w = new Worker(`const a = require(${JSON.stringify(require('node:path').resolve(process.argv[2]))});
+    a.hook(1, true); a.hook(100, false); a.hook(1000, true);`, { eval: true });
+  await new Promise((resolve) => w.once('exit', resolve));
+  assert.strictEqual(a.cleaned() - cleanedBefore, 1001);
 
   // Work on the pool.
   assert.strictEqual(await a.sum(1000), 500500);

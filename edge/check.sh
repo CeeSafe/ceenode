@@ -13,11 +13,15 @@ same() { # name, the binary that is right, script
 same os "$C" os-dump.js
 same block_list "$N" block-list-dump.js
 same string_decoder "$N" string-decoder-dump.js
+same signal_wrap "$N" signal-wrap-dump.js
 "$S" --no-warnings --expose-internals --expose-gc $T/block-list-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/string-decoder-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/os-leak.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/signal-wrap-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
-cd /work/node-src-24.13.1 && ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring).*)\.js$/parallel\/\1/p' \
+# async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
+cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners).*)\.js$/parallel\/\1/p'
+  echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; } \
   | grep -v test-os-fast | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
 [ $bad = 0 ] && echo "ALL OK" || echo "FAILED"
 exit $bad

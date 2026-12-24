@@ -140,6 +140,51 @@ impl Work for Sum {
 fn sum(call: Call) -> Result<Value, Failure> =>
     start(call.env(), "sum", Sum { to: call.argument(0).asUint32()? as u64, total: 0 });
 
+/// callBack(function, resource, argument): calls the function as the event loop would, in a TESTCALL context.
+fn callBack(call: Call) -> Result<Value, Failure> {
+    let resource = call.argument(1);
+    let context = AsyncContext.of(resource, "TESTCALL")?;
+    return call.argument(0).makeCallback(borrow context, resource, [call.argument(2)][..]);
+}
+
+fn toInt32(call: Call) -> Result<Value, Failure> => call.env().int32(call.argument(0).toInt32()?);
+
+/// An entry that throws, as a callback from the loop might.
+struct Raise {}
+
+impl Entry for Raise {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> =>
+        Err(env.throwError("ERR_ENTERED", "from an entry"));
+}
+
+/// Safety: the env is the call's, live and on its thread.
+fn enterRaise(call: Call) -> Result<Value, Failure> {
+    unsafe { call.env().host().enter(borrow Raise {}); }
+    return call.env().undefined();
+}
+
+fn hasLoop(call: Call) -> Result<Value, Failure> => call.env().boolean(!call.env().host().eventLoop()?.isNull());
+
+/// What the env's cleanup hooks added up: each adds the number it was given.
+static CLEANED: AtomicU32 = AtomicU32.constant(0);
+
+/// Safety: N-API calls it with what `hook` gave, a number and no address.
+@callback
+fn cleaned(data: *mut void) { CLEANED.fetchAdd(truncate<u32>(data as usize)); }
+
+/// hook(n, keep): a cleanup hook that adds n at the env's teardown; taken back at once unless `keep`.
+/// Safety: the argument is a number, valid for ever; each n is given once, so no two hooks are the same.
+fn hook(call: Call) -> Result<Value, Failure> {
+    let host = call.env().host();
+    let n = call.argument(0).asUint32()? as usize as *mut void;
+    let added = unsafe { host.addCleanup(cleaned, n) };
+    added?;
+    if (!call.argument(1).asBool()?) { unsafe { host.removeCleanup(cleaned, n); } }
+    return call.env().undefined();
+}
+
+fn cleanedSum(call: Call) -> Result<Value, Failure> => call.env().uint32(CLEANED.load());
+
 struct Addon {}
 
 impl Methods for Addon {
@@ -158,6 +203,12 @@ impl Methods for Addon {
         11 => Method { name: c"latin1", call: latin1 },
         12 => Method { name: c"utf16", call: utf16 },
         13 => Method { name: c"overwrite", call: overwrite },
+        14 => Method { name: c"callBack", call: callBack },
+        15 => Method { name: c"toInt32", call: toInt32 },
+        16 => Method { name: c"enterRaise", call: enterRaise },
+        17 => Method { name: c"hasLoop", call: hasLoop },
+        18 => Method { name: c"hook", call: hook },
+        19 => Method { name: c"cleaned", call: cleanedSum },
         _ => null,
     };
 }

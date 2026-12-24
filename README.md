@@ -11,8 +11,10 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `os`, and the `os` constants | `edge_os.cc` | the C++ build: the same output |
 | `block_list` (`net.BlockList`, `net.SocketAddress`) | `binding_block_list.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `string_decoder` | `edge_string_decoder.cc` | Node 24.13.1: the same output |
+| `signal_wrap` (`process.on('SIGINT')` and the other signals) | `edge_signal_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
+  Callbacks from the event loop enter through `Host`, in an `AsyncContext` that `async_hooks` sees, as Node's own do.
 - `packages/bindings`: the bindings, built as one static library that Edge.js links.
 - `packages/napi-test`: an addon that tests the first (`run.sh`, `SAN=1` for sanitizers), and what must not compile (`misuse.sh`).
 - `edge`: the patch to Edge.js (written by `make-patch.py`), `build.sh`, `check.sh` (minutes) and `suite.sh` (Node's whole suite).
@@ -22,7 +24,15 @@ run to run are races that the C++ build has as well: `test-http2-pipe`, `test-wo
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`, `test-run-watch-run-duration` and
 `test-eventtarget-memoryleakwarning`.
 
-Known gap, in the C++ `messaging` binding: a `BlockList` or `SocketAddress` posted to a worker does not arrive.
+Known gaps:
+- In the C++ `messaging` binding: a `BlockList` or `SocketAddress` posted to a worker does not arrive.
+- `signal_wrap` is a full async resource, as in Node, so `async-hooks/test-signalwrap` passes, where the C++ build fails
+  it. N-API cannot reach Edge.js's list of active handles, so a ref'd `Signal` is missing from
+  `process._getActiveHandles()`; `process.on` unrefs every one it makes, so this shows only through `--expose-internals`.
+  Where Node stops the process on misuse (a second `start`, `start` on a closing handle) it throws or returns `UV_EINVAL`.
+- An uncaught exception from a signal listener is printed without its source line, as Edge.js prints any that reaches
+  `napi_fatal_exception`; the C++ build, through Edge.js's internal callback path, prints it. Both builds emit `exit`
+  twice for it.
 
 To add a binding: write it in `packages/bindings/src` with an `@export`, take its C++ file out in `make-patch.py`,
 regenerate the patch, and add its checks to `check.sh`.
