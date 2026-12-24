@@ -6,6 +6,14 @@ def sub(name, old, new):
     p = root / name; s = p.read_text(encoding="utf8")
     assert s.count(old) == 1, (name, s.count(old))
     p.write_text(s.replace(old, new), encoding="utf8")
+def guard(name, macro, start, last=None):
+    """Puts `#ifndef macro` around the code from `start` to the end of the function that `last` (or `start`) begins."""
+    p = root / name; s = p.read_text(encoding="utf8")
+    assert s.count(start) == 1 and (last is None or s.count(last) == 1), (name, start)
+    a = s.index(start)
+    b = s.index("\n}\n", s.index(last) if last else a) + 3
+    p.write_text(s[:a] + "#ifndef %s  // CeeSafe's binding\n" % macro + s[a:b] + "#endif  // %s\n" % macro + s[b:],
+                 encoding="utf8")
 sub("src/edge_os.h", "napi_value EdgeInstallOsBinding(napi_env env);\nnapi_value EdgeGetOsConstants(napi_env env);\n",
     '// C names: edge_os.cc defines these, or CeeSafe does (EDGE_CEESAFE_BINDINGS).\nextern "C" {\n'
     "napi_value EdgeInstallOsBinding(napi_env env);\nnapi_value EdgeGetOsConstants(napi_env env);\n}\n")
@@ -13,6 +21,19 @@ sub("src/edge_string_decoder.h", "napi_value EdgeInstallStringDecoderBinding(nap
     'extern "C" napi_value EdgeInstallStringDecoderBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_encoding.h", "napi_value EdgeInstallEncodingBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallEncodingBinding(napi_env env);  // or CeeSafe\'s\n')
+# uv: its binding is in the module loader's file, so the CeeSafe build leaves it out there. The binding takes Node's
+# primordials (for its Map) and internalBinding (for the options) through two getters, which get C names.
+sub("src/edge_loader_bindings.h", "napi_value EdgeInstallUvBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallUvBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_module_loader.h", "napi_value EdgeGetPerContextExports(napi_env env);\n",
+    'extern "C" napi_value EdgeGetPerContextExports(napi_env env);  // C, for CeeSafe\n')
+sub("src/edge_module_loader.h", "napi_value EdgeGetInternalBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeGetInternalBinding(napi_env env);  // C, for CeeSafe\n')
+guard("src/edge_module_loader.cc", "EDGE_CEESAFE_UV", "static bool AddUvErrorMapEntry(")
+guard("src/edge_module_loader.cc", "EDGE_CEESAFE_UV", "static napi_value UvGetErrorMapCallback(",
+      "static napi_value UvErrNameCallback(")
+guard("src/edge_module_loader.cc", "EDGE_CEESAFE_UV", "static napi_value CreateUvBinding(napi_env env) {")
+guard("src/edge_module_loader.cc", "EDGE_CEESAFE_UV", "napi_value EdgeInstallUvBinding(napi_env env) {")
 sub("src/edge_url.h", "napi_value EdgeInstallUrlBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallUrlBinding(napi_env env);  // or CeeSafe\'s\n')
 # The module loader's pathToFileURL is not the binding's: it moves to a file of its own, which both builds compile, and
@@ -257,5 +278,7 @@ if(EDGE_CEESAFE_BINDINGS)
     target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
   endif()
   target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
+  # The bindings in the module loader's file that CeeSafe has.
+  target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
 endif()
 ''')

@@ -6,7 +6,12 @@ export NAPI_INCLUDE=$E/napi/include NODE_API_INCLUDE=$E/include UV_INCLUDE=$E/de
 cd $E
 # Only what the patch changed is touched, so that make rebuilds no more than it must.
 patch=/ceenode/edge/patches/0001-ceesafe-bindings.patch
-if ! diff -q <(git diff) $patch > /dev/null; then git checkout -q -- . && git apply $patch; fi
+# A file the patch makes is not tracked, so checking the tree out leaves it: it goes before the patch is applied again.
+if ! diff -q <(git add -N $(sed -n 's#^+++ b/##p' $patch) 2>/dev/null; git diff) $patch > /dev/null; then
+  git reset -q && git checkout -q -- .
+  for f in $(sed -n 's#^+++ b/##p' $patch); do git cat-file -e "HEAD:$f" 2>/dev/null || rm -f -- "$f"; done
+  git apply $patch
+fi
 rm -rf /work/packages && cp -r /ceenode/packages /work/packages
 cd /work/packages/bindings && mkdir -p out
 ceesafec build --emit lib --cc clang --cflag -O2 --cflag -g1 --cflag -fPIC --cflag -D_GNU_SOURCE -o out/libceesafe_bindings.a

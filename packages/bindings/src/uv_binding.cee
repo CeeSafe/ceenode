@@ -1,0 +1,278 @@
+import napi;
+
+// `internalBinding('uv')`: libuv's errors, for util.getSystemErrorName(), getSystemErrorMap() and
+// getSystemErrorMessage(), and for every system error lib/ makes. It follows Node's uv.cc: errname, a UV_ constant for
+// each error, read-only, then getErrorMap and getErrorMessage. The names and messages are libuv's own; the list is
+// libuv's UV_ERRNO_MAP, in its order. Where Node CHECKs that a code is negative and stops the process, this throws.
+
+/// UV_ERRNO_MAP's codes, in its order: libuv 1.51's, the one Edge.js and Node 24 both have.
+const ERRORS: [uv_errno_t; 85] = [
+    UV_E2BIG,
+    UV_EACCES,
+    UV_EADDRINUSE,
+    UV_EADDRNOTAVAIL,
+    UV_EAFNOSUPPORT,
+    UV_EAGAIN,
+    UV_EAI_ADDRFAMILY,
+    UV_EAI_AGAIN,
+    UV_EAI_BADFLAGS,
+    UV_EAI_BADHINTS,
+    UV_EAI_CANCELED,
+    UV_EAI_FAIL,
+    UV_EAI_FAMILY,
+    UV_EAI_MEMORY,
+    UV_EAI_NODATA,
+    UV_EAI_NONAME,
+    UV_EAI_OVERFLOW,
+    UV_EAI_PROTOCOL,
+    UV_EAI_SERVICE,
+    UV_EAI_SOCKTYPE,
+    UV_EALREADY,
+    UV_EBADF,
+    UV_EBUSY,
+    UV_ECANCELED,
+    UV_ECHARSET,
+    UV_ECONNABORTED,
+    UV_ECONNREFUSED,
+    UV_ECONNRESET,
+    UV_EDESTADDRREQ,
+    UV_EEXIST,
+    UV_EFAULT,
+    UV_EFBIG,
+    UV_EHOSTUNREACH,
+    UV_EINTR,
+    UV_EINVAL,
+    UV_EIO,
+    UV_EISCONN,
+    UV_EISDIR,
+    UV_ELOOP,
+    UV_EMFILE,
+    UV_EMSGSIZE,
+    UV_ENAMETOOLONG,
+    UV_ENETDOWN,
+    UV_ENETUNREACH,
+    UV_ENFILE,
+    UV_ENOBUFS,
+    UV_ENODEV,
+    UV_ENOENT,
+    UV_ENOMEM,
+    UV_ENONET,
+    UV_ENOPROTOOPT,
+    UV_ENOSPC,
+    UV_ENOSYS,
+    UV_ENOTCONN,
+    UV_ENOTDIR,
+    UV_ENOTEMPTY,
+    UV_ENOTSOCK,
+    UV_ENOTSUP,
+    UV_EOVERFLOW,
+    UV_EPERM,
+    UV_EPIPE,
+    UV_EPROTO,
+    UV_EPROTONOSUPPORT,
+    UV_EPROTOTYPE,
+    UV_ERANGE,
+    UV_EROFS,
+    UV_ESHUTDOWN,
+    UV_ESPIPE,
+    UV_ESRCH,
+    UV_ETIMEDOUT,
+    UV_ETXTBSY,
+    UV_EXDEV,
+    UV_UNKNOWN,
+    UV_EOF,
+    UV_ENXIO,
+    UV_EMLINK,
+    UV_EHOSTDOWN,
+    UV_EREMOTEIO,
+    UV_ENOTTY,
+    UV_EFTYPE,
+    UV_EILSEQ,
+    UV_ESOCKTNOSUPPORT,
+    UV_ENODATA,
+    UV_EUNATCH,
+    UV_ENOEXEC,
+];
+
+// uv_err_name_r and uv_strerror_r are uv.cee's.
+extern "C" {
+    /// Edge.js's per-context exports, whose `primordials` are lib/'s, and its internalBinding: C names in the patch.
+    fn EdgeGetPerContextExports(env: *mut void) -> *mut void;
+    fn EdgeGetInternalBinding(env: *mut void) -> *mut void;
+}
+
+/// What libuv names an error, or describes it, into Node's 50-byte buffer: "Unknown system error -N" for one it does
+/// not know.
+/// Safety: libuv writes at most `buflen` bytes, ending in a zero, into the buffer, which lives for the call.
+fn uvText(code: i32, describe: bool) -> Result<Vector<u8>, Failure> {
+    var buffer: [u8; 50] = [0; 50];
+    let raw = buffer[..].ptr as *mut CChar;
+    if (describe) { unsafe { uv_strerror_r(code, raw, 50); } } else { unsafe { uv_err_name_r(code, raw, 50); } }
+    var length: usize = 0;
+    while (length < 50 && buffer[length] != 0) { length += 1; }
+    var out = Vector<u8>.create();
+    out.extend(buffer[0..length])?;
+    return Ok(out);
+}
+
+/// The error code as Node's `args[0].As<v8::Int32>()->Value()` reads it on x86-64: a number cut to an integer, and one
+/// out of int32's range, or NaN, as INT32_MIN, which is how the processor converts it; undefined reads as NaN. Node
+/// reads anything else as whatever lies in its memory, and a code that is not negative stops it: here both throw.
+fn errorCode(call: Call) -> Result<i32, Failure> {
+    let env = call.env();
+    let value = call.argument(0);
+    let lowest: i32 = -2147483647 - 1;
+    let code: i32 = match (value.kind()?) {
+        Kind.Number => {
+            let n = value.asNumber()?;
+            if (n != n || n < -2147483648.0 || n >= 2147483648.0) lowest else value.asInt32()?
+        }
+        Kind.Undefined => lowest,
+        _ => { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"err\" argument must be of type number")); }
+    };
+    if (code >= 0) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The value of \"err\" is out of range. It must be a negative integer"));
+    }
+    return Ok(code);
+}
+
+/// Markers, in the env's slots, that errname has looked at --pending-deprecation: it is not set, or it was, and the
+/// warning, which Node gives once for each env, is given.
+fn errnameChecked(env: Env) -> bool =>
+    envArrayOf(env.id(), ERRNAME_NOT_PENDING) is Some(_) || envArrayOf(env.id(), ERRNAME_WARNED) is Some(_);
+
+/// Whether --pending-deprecation is on, as lib/internal/options.js reads it: from internalBinding('options').
+/// Safety: Edge.js gives its internalBinding function, live in the env, or null.
+fn pendingDeprecation(env: Env) -> Result<bool, Failure> {
+    let raw = unsafe { EdgeGetInternalBinding(env.raw()) };
+    if (raw.isNull()) { return Ok(false); }
+    let internalBinding = unsafe { env.adopt(raw) };
+    if (internalBinding.kind()? != Kind.Function) { return Ok(false); }
+    let options = internalBinding.call(env.undefined()?, [env.string("options")?][..])?;
+    let values = options.get(c"getCLIOptionsValues")?.call(options, [])?;
+    let pending = values.get(c"--pending-deprecation")?;
+    return Ok(pending.kind()? == Kind.Boolean && pending.asBool()?);
+}
+
+/// Node's ProcessEmitDeprecationWarning: process.emitWarning(message, 'DeprecationWarning', code), if it is a function.
+fn emitDeprecation(env: Env, message: StringView, code: StringView) -> Result<void, Failure> {
+    let process = env.global()?.get(c"process")?;
+    if (!process.isObject()) { return Ok(); }
+    let emit = process.get(c"emitWarning")?;
+    if (emit.kind()? != Kind.Function) { return Ok(); }
+    let _ = emit.call(process, [env.string(message)?, env.string("DeprecationWarning")?, env.string(code)?][..])?;
+    return Ok();
+}
+
+/// errname(err): libuv's name for the error, "Unknown system error -N" for one it does not know. With
+/// --pending-deprecation, the first call in each env warns that process.binding('uv').errname is deprecated (DEP0119).
+fn errname(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!errnameChecked(env)) {
+        if (pendingDeprecation(env)?) {
+            keepEnvArray(env.host(), env.id(), ERRNAME_WARNED, env.object()?)?;
+            emitDeprecation(
+                env,
+                "Directly calling process.binding('uv').errname(<val>) is being deprecated. Please make sure to use util.getSystemErrorName() instead.",
+                "DEP0119",
+            )?;
+        } else {
+            keepEnvArray(env.host(), env.id(), ERRNAME_NOT_PENDING, env.object()?)?;
+        }
+    }
+    let code = errorCode(call)?;
+    return env.decoded(uvText(code, false)?.view());
+}
+
+/// getErrorMessage(err): libuv's message for the error.
+fn getErrorMessage(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let code = errorCode(call)?;
+    return env.decoded(uvText(code, true)?.view());
+}
+
+/// getErrorMap(): a Map from each code to [name, message], in UV_ERRNO_MAP's order. It is made as V8's Map::New and
+/// Map::Set make one, which nothing in JavaScript can change: with lib/'s primordials, Map and MapPrototypeSet, as they
+/// were before any code ran; without them, with the global Map.
+/// Safety: Edge.js gives its per-context exports, live in the env, or null.
+fn getErrorMap(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = unsafe { EdgeGetPerContextExports(env.raw()) };
+    var mapClass = env.global()?.get(c"Map")?;
+    var setter = mapClass.get(c"prototype")?.get(c"set")?;
+    var uncurried = false;
+    if (!raw.isNull()) {
+        let exports = unsafe { env.adopt(raw) };
+        let primordials = exports.get(c"primordials")?;
+        if (primordials.isObject()) {
+            mapClass = primordials.get(c"Map")?;
+            setter = primordials.get(c"MapPrototypeSet")?;
+            uncurried = true;
+        }
+    }
+    let map = mapClass.construct([])?;
+    for (error in ERRORS[..]) {
+        let code = error as i32;
+        let entry = env.array(2)?;
+        entry.define(c"0", env.decoded(uvText(code, false)?.view())?, true, true, true)?;
+        entry.define(c"1", env.decoded(uvMessage(code)?.view())?, true, true, true)?;
+        let key = env.int32(code)?;
+        if (uncurried) {
+            let _ = setter.call(env.undefined()?, [map, key, entry][..])?;
+        } else {
+            let _ = setter.call(map, [key, entry][..])?;
+        }
+    }
+    return Ok(map);
+}
+
+/// The message as UV_ERRNO_MAP has it, whole: libuv's, which uv_strerror_r gives for every error the map has.
+/// Safety: as uvText, with room for any of libuv's messages.
+fn uvMessage(code: i32) -> Result<Vector<u8>, Failure> {
+    var buffer: [u8; 128] = [0; 128];
+    unsafe { uv_strerror_r(code, buffer[..].ptr as *mut CChar, 128); }
+    var length: usize = 0;
+    while (length < 128 && buffer[length] != 0) { length += 1; }
+    var out = Vector<u8>.create();
+    out.extend(buffer[0..length])?;
+    return Ok(out);
+}
+
+struct UvFirst {}
+
+impl Methods for UvFirst {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"errname", call: errname },
+        _ => null,
+    };
+}
+
+struct UvRest {}
+
+impl Methods for UvRest {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getErrorMap", call: getErrorMap },
+        1 => Method { name: c"getErrorMessage", call: getErrorMessage },
+        _ => null,
+    };
+}
+
+/// The binding: errname, then each error's UV_ constant, read-only and fixed, as Node defines them, then the methods.
+fn uvBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<UvFirst>()?;
+    for (error in ERRORS[..]) {
+        let code = error as i32;
+        var key = Vector<u8>.create();
+        key.extend("UV_".bytes())?;
+        key.extend(uvText(code, false)?.view())?;
+        binding.defineKey(env.decoded(key.view())?, env.int32(code)?, false, true, false)?;
+    }
+    binding.methods<UvRest>()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallUvBinding")
+unsafe fn installUv(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, uvBinding) as *mut napi_value__;

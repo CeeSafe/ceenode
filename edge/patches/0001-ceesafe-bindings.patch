@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58d164cc..0f2b76be 100644
+index 58d164cc..10cd416f 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -325,6 +325,17 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
+@@ -325,6 +325,19 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
  elseif(EDGE_NAPI_PROVIDER STREQUAL "quickjs")
    target_link_libraries(edge_runtime PUBLIC napi_quickjs)
  endif()
@@ -16,6 +16,8 @@ index 58d164cc..0f2b76be 100644
 +    target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
 +  endif()
 +  target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
++  # The bindings in the module loader's file that CeeSafe has.
++  target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
 +endif()
  if(EDGE_IS_WASIX_TARGET)
    target_sources(edge_runtime PRIVATE
@@ -107,6 +109,18 @@ index 1d8786a1..7d8045b7 100644
  #if defined(ENABLE_TRACING)
    if (trace_callback != nullptr) trace_callback(trace_data, "cli.env.attach-runtime.environment");
  #endif
+diff --git a/src/edge_loader_bindings.h b/src/edge_loader_bindings.h
+index bbf23764..3d4ed857 100644
+--- a/src/edge_loader_bindings.h
++++ b/src/edge_loader_bindings.h
+@@ -8,6 +8,6 @@ napi_value EdgeInstallContextifyBinding(napi_env env);
+ napi_value EdgeInstallModulesBinding(napi_env env);
+ napi_value EdgeInstallOptionsBinding(napi_env env);
+ napi_value EdgeInstallTraceEventsBinding(napi_env env);
+-napi_value EdgeInstallUvBinding(napi_env env);
++extern "C" napi_value EdgeInstallUvBinding(napi_env env);  // or CeeSafe's
+ 
+ #endif  // EDGE_LOADER_BINDINGS_H_
 diff --git a/src/edge_main.cc b/src/edge_main.cc
 index 578819de..9d0ca2ee 100644
 --- a/src/edge_main.cc
@@ -125,6 +139,88 @@ index 578819de..9d0ca2ee 100644
    argv = uv_setup_args(argc, argv);
    EdgeInitializeCliProcess();
    std::string error;
+diff --git a/src/edge_module_loader.cc b/src/edge_module_loader.cc
+index 7a08c8a6..5663ad80 100644
+--- a/src/edge_module_loader.cc
++++ b/src/edge_module_loader.cc
+@@ -1419,6 +1419,7 @@ static napi_value BuiltinsSetInternalLoadersCallback(napi_env env, napi_callback
+   return undefined;
+ }
+ 
++#ifndef EDGE_CEESAFE_UV  // CeeSafe's binding
+ static bool AddUvErrorMapEntry(napi_env env, napi_value map, int32_t code, const char* name, const char* message) {
+   napi_value code_key = nullptr;
+   napi_value name_val = nullptr;
+@@ -1443,6 +1444,7 @@ static bool AddUvErrorMapEntry(napi_env env, napi_value map, int32_t code, const
+   if (napi_call_function(env, map, set_fn, 2, argv, &ignored) != napi_ok) return false;
+   return true;
+ }
++#endif  // EDGE_CEESAFE_UV
+ 
+ static napi_value CreateMapObject(napi_env env) {
+   napi_value global = nullptr;
+@@ -2005,6 +2007,7 @@ static std::vector<std::string> ParseAllowedFlagsFromDocs() {
+   return out;
+ }
+ 
++#ifndef EDGE_CEESAFE_UV  // CeeSafe's binding
+ static napi_value UvGetErrorMapCallback(napi_env env, napi_callback_info /*info*/) {
+   napi_value err_map = CreateMapObject(env);
+   if (err_map == nullptr) return nullptr;
+@@ -2055,6 +2058,7 @@ static napi_value UvErrNameCallback(napi_env env, napi_callback_info info) {
+   }
+   return out;
+ }
++#endif  // EDGE_CEESAFE_UV
+ 
+ std::string GetEnvironmentOptionValue(napi_env env, const char* name) {
+   if (name == nullptr || name[0] == '\0') return {};
+@@ -4688,6 +4692,7 @@ static napi_value GetOrCreateTraceEventsBinding(napi_env env) {
+   return binding;
+ }
+ 
++#ifndef EDGE_CEESAFE_UV  // CeeSafe's binding
+ static napi_value CreateUvBinding(napi_env env) {
+   napi_value undefined = nullptr;
+   napi_get_undefined(env, &undefined);
+@@ -4736,6 +4741,7 @@ static napi_value CreateUvBinding(napi_env env) {
+ 
+   return out;
+ }
++#endif  // EDGE_CEESAFE_UV
+ 
+ static napi_value CreateContextifyBinding(napi_env env) {
+   napi_value undefined = nullptr;
+@@ -5690,9 +5696,11 @@ napi_value EdgeInstallTraceEventsBinding(napi_env env) {
+   return GetOrCreateTraceEventsBinding(env);
+ }
+ 
++#ifndef EDGE_CEESAFE_UV  // CeeSafe's binding
+ napi_value EdgeInstallUvBinding(napi_env env) {
+   return CreateUvBinding(env);
+ }
++#endif  // EDGE_CEESAFE_UV
+ 
+ void EdgeSetPrimordials(napi_env env, napi_value primordials) {
+   if (env == nullptr || primordials == nullptr) return;
+diff --git a/src/edge_module_loader.h b/src/edge_module_loader.h
+index d0ea788c..6385172f 100644
+--- a/src/edge_module_loader.h
++++ b/src/edge_module_loader.h
+@@ -15,11 +15,11 @@ void EdgeSetPrimordials(napi_env env, napi_value primordials);
+ void EdgeSetInternalBinding(napi_env env, napi_value internal_binding);
+ void EdgeSetPrivateSymbols(napi_env env, napi_value private_symbols);
+ void EdgeSetPerIsolateSymbols(napi_env env, napi_value per_isolate_symbols);
+-napi_value EdgeGetPerContextExports(napi_env env);
++extern "C" napi_value EdgeGetPerContextExports(napi_env env);  // C, for CeeSafe
+ napi_value EdgeGetPrivateSymbols(napi_env env);
+ napi_value EdgeGetPerIsolateSymbols(napi_env env);
+ napi_value EdgeGetRequireFunction(napi_env env);
+-napi_value EdgeGetInternalBinding(napi_env env);
++extern "C" napi_value EdgeGetInternalBinding(napi_env env);  // C, for CeeSafe
+ void EdgeFinalizeModuleLoaderEnv(napi_env env);
+ bool EdgeRequireBuiltin(napi_env env, const char* id, napi_value* out);
+ napi_value EdgeGetBuiltinInternalBinding(napi_env env);
 diff --git a/src/edge_os.h b/src/edge_os.h
 index a8c60ecf..f4a9f8f4 100644
 --- a/src/edge_os.h

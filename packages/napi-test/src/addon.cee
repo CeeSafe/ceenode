@@ -266,6 +266,22 @@ fn define(call: Call) -> Result<Value, Failure> {
     return env.undefined();
 }
 
+/// Defines the property keyed by argument 1, a string or a symbol, as 2, with these attributes.
+fn defineKey(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    call.argument(0).defineKey(call.argument(1), call.argument(2), call.argument(3).asBool()?,
+        call.argument(4).asBool()?, call.argument(5).asBool()?)?;
+    return env.undefined();
+}
+
+/// Whether the raw env is the one the env's id names, and not null.
+/// Safety: the pointer is only compared.
+fn rawEnv(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = unsafe { env.raw() };
+    return env.boolean(!raw.isNull() && raw as usize as u64 == env.id());
+}
+
 fn removeX(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).remove(c"x")?);
 
 fn same(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).same(call.argument(1))?);
@@ -379,6 +395,8 @@ impl Methods for Addon {
         41 => Method { name: c"setUint32", call: setUint32 },
         42 => Method { name: c"caught", call: caught },
         43 => Method { name: c"typeErrorWith", call: typeErrorWith },
+        44 => Method { name: c"defineKey", call: defineKey },
+        45 => Method { name: c"rawEnv", call: rawEnv },
         _ => null,
     };
 }

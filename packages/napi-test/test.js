@@ -180,6 +180,18 @@ async function main() {
     assert.strictEqual(a.removeX(o), c);
     assert.strictEqual('x' in o, !c);
   }
+  const symbol = Symbol('k');
+  for (const [key, w, e, c] of [['k', false, true, false], [symbol, true, false, true], ['', true, true, true],
+    ['\u00e9\u{1F600}', false, false, false]]) {
+    const o = {};
+    a.defineKey(o, key, 7, w, e, c);
+    const d = Object.getOwnPropertyDescriptor(o, key);
+    assert.deepStrictEqual([d.value, d.writable, d.enumerable, d.configurable], [7, w, e, c]);
+  }
+  // Node's N-API throws a TypeError here; Edge.js's fails the call, which is an Error.
+  assert.throws(() => a.defineKey(Object.freeze({}), 'k', 1, true, true, true));
+  assert.throws(() => a.defineKey({}, 5, 1, true, true, true));
+  assert.strictEqual(a.rawEnv(), true);
   assert.strictEqual(a.removeX(Object.freeze({ x: 1 })), false);
   assert.strictEqual(a.same(c, c), true);
   assert.strictEqual(a.same(NaN, NaN), false);

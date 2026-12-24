@@ -205,6 +205,20 @@ public struct Value<region s> {
         return check(unsafe { napi_define_properties(this.scope.env, this.raw, 1, borrow property as *napi_property_descriptor) });
     }
 
+    /// As define, with the key a value: a string or a symbol.
+    /// Safety: as define; the descriptor names the key by its handle, which lives through the call.
+    public fn defineKey(this, key: Value, value: Value, writable: bool, enumerable: bool, configurable: bool) -> Result<void, Failure> {
+        var attributes = napi_default;
+        if (writable) { attributes = attributes | napi_writable; }
+        if (enumerable) { attributes = attributes | napi_enumerable; }
+        if (configurable) { attributes = attributes | napi_configurable; }
+        var property: napi_property_descriptor;
+        property.name = key.raw;
+        property.value = value.raw;
+        property.attributes = attributes;
+        return check(unsafe { napi_define_properties(this.scope.env, this.raw, 1, borrow property as *napi_property_descriptor) });
+    }
+
     /// `delete this[name]`: whether it is gone.
     /// Safety: as has; N-API reads `name.length()` bytes and writes locals.
     public fn remove(this, name: CStr) -> Result<bool, Failure> {

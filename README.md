@@ -17,6 +17,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `fs_event_wrap` (`fs.watch()`, `fs.promises.watch()`) | `binding_fs_event_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `encoding_binding` (`TextEncoder`, `TextDecoder` for UTF-8, `url.domainToASCII()` and `domainToUnicode()`) | `edge_encoding.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `url` (`URL`, its setters, `URL.canParse()`, `url.format()` of a URL, `url.pathToFileURL()`, `url.domainToASCII()`) | `edge_url.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `uv` (`util.getSystemErrorName()`, `getSystemErrorMap()` and `getSystemErrorMessage()`, the message of every system error) | the uv binding in `edge_module_loader.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
   Callbacks from the event loop enter through `Host`, in an `AsyncContext` that `async_hooks` sees, as Node's own do.
@@ -77,6 +78,13 @@ Known gaps:
   components are no longer written, where Node writes into the memory it keeps. `canParse` has no V8 fast path, which N-API cannot make, and
   `test-whatwg-url-canparse` fails on both builds for want of `--allow-natives-syntax`. The module loader's
   `pathToFileURL`, which is C++ in Node too, stays C++: the patch moves it out of `edge_url.cc` into a file of its own.
+- `uv` takes libuv's names and messages from libuv, and its list from libuv's `UV_ERRNO_MAP`, as Node does. Its
+  constants are read-only and fixed, and `process.binding('uv').errname()` warns under `--pending-deprecation` once in
+  each env, as Node's do and the C++'s do not; it finds `process` on the global, where Node keeps its own. `getErrorMap` makes its Map with lib/'s primordials, so code that
+  replaces `Map` or `Map.prototype.set` does not change it. A code is read as Node reads it on x86-64: a number cut to
+  an integer, with NaN, `undefined` and a number out of int32's range as -2147483648. Where Node stops the process (a
+  code that is not negative, or an argument that is neither a number nor `undefined`) it throws.
+  `test-fs-error-messages` fails on both builds, in an error path of Edge.js's C++ `fs`.
 - N-API's functions are plain functions, with a `prototype`, where Node's methods have none, and its classes lack
   `arguments` and `caller`.
 - Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain
