@@ -17,6 +17,116 @@ sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(nap
     'extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitCredentials(napi_env env);\n",
     'extern "C" napi_value InitCredentials(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitPerformance(napi_env env);\n",
+    'extern "C" napi_value InitPerformance(napi_env env);  // or CeeSafe\'s\n')
+# perf_hooks: http2's two calls get C names, and the runtime marks Node's milestones through a third, which the C++
+# binding takes and ignores (it keeps its own times).
+sub("src/internal_binding/binding_performance.h", """#include "node_api.h"
+
+namespace internal_binding {
+
+bool PerformanceHasObserver(napi_env env, uint32_t type_index);
+void PerformanceEmitEntry(napi_env env,""", """#include <stdint.h>
+
+#include "node_api.h"
+
+// A milestone of perf_hooks, at `ns` on uv_hrtime's clock: with a null env the process's (1 TIME_ORIGIN, 3 NODE_START,
+// 4 V8_START), with one the env's (2 ENVIRONMENT, 5 LOOP_START, 6 LOOP_EXIT). C names: binding_performance.cc defines
+// these, or CeeSafe does (EDGE_CEESAFE_BINDINGS).
+extern "C" void EdgePerformanceMark(napi_env env, uint32_t milestone, uint64_t ns);
+
+namespace internal_binding {
+
+extern "C" bool PerformanceHasObserver(napi_env env, uint32_t type_index);
+extern "C" void PerformanceEmitEntry(napi_env env,""")
+p = root / "src/internal_binding/binding_performance.cc"
+p.write_text(p.read_text(encoding="utf8") + """
+// The runtime's milestones are for CeeSafe's binding; this one keeps its own times.
+extern "C" void EdgePerformanceMark(napi_env, uint32_t, uint64_t) {}
+""", encoding="utf8")
+sub("src/edge_process.h", """#if defined(ENABLE_TRACING)
+uint64_t EdgeGetProcessStartTimeNanoseconds();
+#endif
+""", "uint64_t EdgeGetProcessStartTimeNanoseconds();\n")
+sub("src/edge_process.cc", """#if defined(ENABLE_TRACING)
+uint64_t EdgeGetProcessStartTimeNanoseconds() {
+  return g_process_start_time_ns;
+}
+#endif
+""", """uint64_t EdgeGetProcessStartTimeNanoseconds() {
+  return g_process_start_time_ns;
+}
+""")
+sub("src/edge_main.cc", """#include "edge_cli.h"
+
+extern "C" char** uv_setup_args(int argc, char** argv);
+
+int main(int argc, char** argv) {
+""", """#include "edge_cli.h"
+#include "internal_binding/binding_performance.h"
+
+extern "C" char** uv_setup_args(int argc, char** argv);
+extern "C" uint64_t uv_hrtime(void);
+
+int main(int argc, char** argv) {
+  EdgePerformanceMark(nullptr, 3, uv_hrtime());  // nodeStart
+""")
+sub("src/edge_cli.cc", '#include "edge_process.h"\n', '#include "edge_process.h"\n#include "internal_binding/binding_performance.h"\n')
+sub("src/edge_cli.cc", """    if (error_out != nullptr) {
+      *error_out = "Failed to configure JavaScript runtime";
+    }
+    return 1;
+  }
+""", """    if (error_out != nullptr) {
+      *error_out = "Failed to configure JavaScript runtime";
+    }
+    return 1;
+  }
+  // perf_hooks' time origin, the process's first static, and v8Start.
+  EdgePerformanceMark(nullptr, 1, EdgeGetProcessStartTimeNanoseconds());
+  EdgePerformanceMark(nullptr, 4, uv_hrtime());
+""")
+sub("src/edge_environment_runtime.cc", '#include "unofficial_napi.h"\n',
+    '#include "unofficial_napi.h"\n#include "internal_binding/binding_performance.h"\n\n#include <uv.h>\n')
+sub("src/edge_environment_runtime.cc", "  if (!EdgeEnvironmentAttach(env, config)) return false;\n",
+    "  if (!EdgeEnvironmentAttach(env, config)) return false;\n  EdgePerformanceMark(env, 2, uv_hrtime());  // environment\n")
+sub("src/edge_runtime.cc", '#include "unofficial_napi.h"\n', '#include "unofficial_napi.h"\n#include "internal_binding/binding_performance.h"\n')
+sub("src/edge_runtime.cc", """int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+  uv_loop_t* loop = EdgeGetEnvLoop(env);
+  if (loop == nullptr) {
+    if (error_out != nullptr) {
+      *error_out = "Missing env libuv loop";
+    }
+    return 1;
+  }
+""", """// perf_hooks' loopStart and loopExit, around the loop as Node's SpinEventLoop marks them.
+// Exit() comes where the loop ends, before 'exit'; a return from inside it marks the exit as it goes.
+struct LoopMilestones {
+  explicit LoopMilestones(napi_env env) : env(env) { EdgePerformanceMark(env, 5, uv_hrtime()); }
+  ~LoopMilestones() { Exit(); }
+  void Exit() {
+    if (env != nullptr) EdgePerformanceMark(env, 6, uv_hrtime());
+    env = nullptr;
+  }
+  napi_env env;
+};
+
+int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+  uv_loop_t* loop = EdgeGetEnvLoop(env);
+  if (loop == nullptr) {
+    if (error_out != nullptr) {
+      *error_out = "Missing env libuv loop";
+    }
+    return 1;
+  }
+  LoopMilestones milestones(env);
+""")
+sub("src/edge_runtime.cc", """  if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
+    (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
+""", """  milestones.Exit();
+  if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
+    (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
+""")
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
 
@@ -30,6 +140,7 @@ if(EDGE_CEESAFE_BINDINGS)
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
   )
 endif()
 ''', encoding="utf8")

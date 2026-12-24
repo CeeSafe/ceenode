@@ -2,6 +2,18 @@
 @derive(Equal)
 public enum Kind { Undefined, Null, Boolean, Number, String, Symbol, Object, Function, External, BigInt }
 
+/// A BigInt's 64 bits, and whether they are all of it.
+public struct Int64Value {
+    public value: i64;
+    public lossless: bool;
+}
+
+/// A typed array's elements, for the moment N-API gave them.
+struct Elements {
+    data: *mut void;
+    length: usize;
+}
+
 /// A JavaScript value, for as long as the call that got it. It cannot be kept longer: see Reference.
 public struct Value<region s> {
     scope: borrow(s) Scope;
@@ -152,14 +164,95 @@ public struct Value<region s> {
 
     /// Defines `name` as a property that cannot be written but can be enumerated and redefined, as Node's
     /// READONLY_PROPERTY does.
+    public fn setReadOnly(this, name: CStr, value: Value) -> Result<void, Failure> =>
+        this.define(name, value, false, true, true);
+
+    /// Defines `name` as a data property with these attributes: V8's ReadOnly is `!writable`, DontEnum `!enumerable`
+    /// and DontDelete `!configurable`.
     /// Safety: as has; the descriptor is zero apart from the name, the value and the attributes, so N-API reads no
     /// function from it, and it lives through the call.
-    public fn setReadOnly(this, name: CStr, value: Value) -> Result<void, Failure> {
+    public fn define(this, name: CStr, value: Value, writable: bool, enumerable: bool, configurable: bool) -> Result<void, Failure> {
+        var attributes = napi_default;
+        if (writable) { attributes = attributes | napi_writable; }
+        if (enumerable) { attributes = attributes | napi_enumerable; }
+        if (configurable) { attributes = attributes | napi_configurable; }
         var property: napi_property_descriptor;
         property.utf8name = name.ptr();
         property.value = value.raw;
-        property.attributes = napi_enumerable | napi_configurable;
+        property.attributes = attributes;
         return check(unsafe { napi_define_properties(this.scope.env, this.raw, 1, borrow property as *napi_property_descriptor) });
+    }
+
+    /// `delete this[name]`: whether it is gone.
+    /// Safety: as has; N-API reads `name.length()` bytes and writes locals.
+    public fn remove(this, name: CStr) -> Result<bool, Failure> {
+        var key = 0 as *mut napi_value__;
+        check(unsafe { napi_create_string_utf8(this.scope.env, name.ptr(), name.length(), borrow mut key as *mut *mut napi_value__) })?;
+        var out = false;
+        check(unsafe { napi_delete_property(this.scope.env, this.raw, key, borrow mut out as *mut bool) })?;
+        return Ok(out);
+    }
+
+    /// Whether this and `other` are the same value, as `===`.
+    /// Safety: as kind.
+    public fn same(this, other: Value) -> Result<bool, Failure> {
+        var out = false;
+        check(unsafe { napi_strict_equals(this.scope.env, this.raw, other.raw, borrow mut out as *mut bool) })?;
+        return Ok(out);
+    }
+
+    /// A BigInt as V8's Int64Value gives it: the value modulo 2^64, and whether that is the BigInt itself.
+    /// Safety: as kind.
+    public fn asBigInt64(this) -> Result<Int64Value, Failure> {
+        var value: i64 = 0;
+        var lossless = false;
+        check(unsafe { napi_get_value_bigint_int64(
+            this.scope.env, this.raw, borrow mut value as *mut i64, borrow mut lossless as *mut bool,
+        ) })?;
+        return Ok(Int64Value { value: value, lossless: lossless });
+    }
+
+    /// Element `index` of a Float64Array, set; false when it has none, as when its buffer was detached.
+    /// Safety: `elements` gives the view's live elements, and they are written before any JavaScript can run.
+    public fn setFloat64(this, index: usize, value: f64) -> Result<bool, Failure> {
+        let view = this.elements(napi_float64_array)? ?? { return Ok(false); };
+        if (index >= view.length) { return Ok(false); }
+        let items = unsafe { SliceMut.fromRaw(view.data as *mut f64, view.length) };
+        items[index] = value;
+        return Ok(true);
+    }
+
+    /// Element `index` of a Uint32Array; null when it has none.
+    /// Safety: as setFloat64.
+    public fn getUint32(this, index: usize) -> Result<u32?, Failure> {
+        let view = this.elements(napi_uint32_array)? ?? { return Ok(null); };
+        if (index >= view.length) { return Ok(null); }
+        let items = unsafe { SliceMut.fromRaw(view.data as *mut u32, view.length) };
+        return Ok(Some(items[index]));
+    }
+
+    /// Where a typed array of `type_` keeps its elements; null for any other value, or none to keep.
+    /// Safety: as kind; N-API writes locals. The pointer is the first element, aligned for its type, of `length`.
+    fn elements(this, type_: napi_typedarray_type) -> Result<Elements?, Failure> {
+        var isView = false;
+        check(unsafe { napi_is_typedarray(this.scope.env, this.raw, borrow mut isView as *mut bool) })?;
+        if (!isView) { return Ok(null); }
+        var actual = napi_int8_array;
+        var length: usize = 0;
+        var data = 0 as *mut void;
+        var buffer = 0 as *mut napi_value__;
+        var offset: usize = 0;
+        check(unsafe { napi_get_typedarray_info(
+            this.scope.env,
+            this.raw,
+            borrow mut actual as *mut napi_typedarray_type,
+            borrow mut length as *mut usize,
+            borrow mut data as *mut *mut void,
+            borrow mut buffer as *mut *mut napi_value__,
+            borrow mut offset as *mut usize,
+        ) })?;
+        if (actual != type_ || length == 0 || data.isNull()) { return Ok(null); }
+        return Ok(Some(Elements { data: data, length: length }));
     }
 
     /// Safety: as kind.
@@ -185,6 +278,22 @@ public struct Value<region s> {
     /// `Object.freeze`.
     /// Safety: as kind.
     public fn freeze(this) -> Result<void, Failure> => check(unsafe { napi_object_freeze(this.scope.env, this.raw) });
+
+    /// `new this(...arguments)`, with at most MAX_ARGUMENTS arguments.
+    /// Safety: as call.
+    public fn construct(this, arguments: Slice<Value>) -> Result<Value<s>, Failure> {
+        var list = [0 as *mut napi_value__; 16];
+        for (i in 0..arguments.length) { list[i] = arguments[i].raw; }
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_new_instance(
+            this.scope.env,
+            this.raw,
+            arguments.length,
+            borrow list[0] as **mut napi_value__,
+            borrow mut raw as *mut *mut napi_value__,
+        ) };
+        return this.env().made(status, raw);
+    }
 
     /// Calls this function with `receiver` as its `this`, and at most MAX_ARGUMENTS arguments.
     /// Safety: as kind; the first `arguments.length` places of the array are live handles, and a longer slice panics.

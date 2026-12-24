@@ -54,7 +54,12 @@ public struct Native {
     /// is lent shared: state that changes is a Cell or a RefCell.
     /// Safety: the tag says the wrap is a T of this program. The handle keeps the object, and so the T, for the scope,
     /// and nothing here removes a wrap that succeeded.
-    public fn of<region s, T: Any>(object: Value<s>) -> Result<borrow(s) T, Failure> {
+    public fn of<region s, T: Any>(object: Value<s>) -> Result<borrow(s) T, Failure> =>
+        Ok(Native.find<T>(object)? ?? { return Err(object.env().illegalInvocation()); });
+
+    /// The T that `object` owns, or null for any other value.
+    /// Safety: as of.
+    public fn find<region s, T: Any>(object: Value<s>) -> Result<(borrow(s) T)?, Failure> {
         let env = object.scope.env;
         var tag: napi_type_tag;
         tagFor<T>(mut tag);
@@ -65,13 +70,11 @@ public struct Native {
             borrow tag as *napi_type_tag,
             borrow mut ours as *mut bool,
         ) };
-        if (checked == napi_object_expected || (checked == napi_ok && !ours)) {
-            return Err(object.env().illegalInvocation());
-        }
+        if (checked == napi_object_expected || (checked == napi_ok && !ours)) { return Ok(null); }
         check(checked)?;
         var data = 0 as *mut void;
         check(unsafe { napi_unwrap(env, object.raw, borrow mut data as *mut *mut void) })?;
-        return Ok(unsafe { Ptr.toBorrow(data as *T) });
+        return Ok(Some(unsafe { Ptr.toBorrow(data as *T) }));
     }
 }
 

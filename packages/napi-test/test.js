@@ -141,6 +141,60 @@ async function main() {
   });
   assert.ok(otherId > 0 && otherId !== id, 'a worker has an env of its own');
 
+  // BigInts.
+  assert.deepStrictEqual(a.bigints(5), [-5n, 18446744073709551615n]);
+  assert.deepStrictEqual(a.int64(-7n), [-7, true]);
+  assert.deepStrictEqual(a.int64(2n ** 64n + 3n), [3, false]);
+  assert.deepStrictEqual(a.int64(2n ** 63n), [-(2 ** 63), false]);
+  assert.throws(() => a.int64(5), { code: 'ERR_NAPI', message: 'a BigInt was expected' });
+
+  // Typed arrays over one buffer, and their elements.
+  const [f64, u32] = a.views();
+  assert.ok(f64 instanceof Float64Array && u32 instanceof Uint32Array && f64.buffer === u32.buffer);
+  assert.deepStrictEqual([f64.length, u32.length, u32.byteOffset, f64.buffer.byteLength], [2, 3, 16, 32]);
+  assert.deepStrictEqual([...f64, ...u32], [0, 0, 0, 0, 0]);
+  assert.strictEqual(a.setFloat64(f64, 1, -2.5), true);
+  assert.strictEqual(a.setFloat64(f64, 2, 1), false);
+  assert.strictEqual(f64[1], -2.5);
+  u32[2] = 4294967295;
+  assert.strictEqual(a.getUint32(u32, 2), 4294967295);
+  assert.strictEqual(a.getUint32(u32, 3), null);
+  assert.strictEqual(a.getUint32(f64, 0), null, 'another kind of view');
+  assert.strictEqual(a.setFloat64(u32, 0, 1), false);
+  for (const other of [{}, [1], new ArrayBuffer(8), new DataView(new ArrayBuffer(8)), 1, null]) {
+    assert.strictEqual(a.getUint32(other, 0), null);
+    assert.strictEqual(a.setFloat64(other, 0, 1), false);
+  }
+  structuredClone(f64.buffer, { transfer: [f64.buffer] });
+  assert.strictEqual(a.setFloat64(f64, 0, 1), false, 'detached');
+  assert.strictEqual(a.getUint32(u32, 0), null, 'detached');
+  assert.throws(() => a.badView(16, 3, 0), { name: 'RangeError', code: 'ERR_NAPI_INVALID_TYPEDARRAY_LENGTH' });
+  assert.throws(() => a.badView(16, 1, 4), { name: 'RangeError', code: 'ERR_NAPI_INVALID_TYPEDARRAY_ALIGNMENT' });
+
+  // Properties defined, removed, compared; classes constructed; state found without a throw.
+  for (const [w, e, c] of [[false, false, false], [true, false, true], [false, true, false], [true, true, true]]) {
+    const o = {};
+    a.define(o, w, e, c);
+    const d = Object.getOwnPropertyDescriptor(o, 'x');
+    assert.deepStrictEqual([d.value, d.writable, d.enumerable, d.configurable], [1, w, e, c]);
+    assert.strictEqual(a.removeX(o), c);
+    assert.strictEqual('x' in o, !c);
+  }
+  assert.strictEqual(a.removeX(Object.freeze({ x: 1 })), false);
+  assert.strictEqual(a.same(c, c), true);
+  assert.strictEqual(a.same(NaN, NaN), false);
+  assert.strictEqual(a.same('a', 'a'), true);
+  assert.strictEqual(a.same({}, {}), false);
+  const made = a.construct(a.Counter, 9);
+  assert.ok(made instanceof a.Counter);
+  assert.strictEqual(made.add(1), 10);
+  assert.throws(() => a.construct(a.Counter, 'x'), { code: 'ERR_NAPI' });
+  assert.throws(() => a.construct(() => {}, 1), TypeError);
+  assert.strictEqual(a.isCounter(made), true);
+  // null is left out: Node's N-API throws converting it to an object, where Edge.js's refuses it.
+  for (const other of [o, {}, 1, 'x', Object.create(made)]) assert.strictEqual(a.isCounter(other), false);
+  assert.throws(() => a.raiseRange(), { name: 'RangeError', code: 'ERR_TEST_RANGE', message: 'out of range' });
+
   // Cleanup hooks run at the env's teardown, unless taken back.
   const { Worker } = require('node:worker_threads');
   const cleanedBefore = a.cleaned();

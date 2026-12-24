@@ -13,6 +13,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `string_decoder` | `edge_string_decoder.cc` | Node 24.13.1: the same output |
 | `signal_wrap` (`process.on('SIGINT')` and the other signals) | `edge_signal_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `credentials` (`process.getuid()`, `setuid()`, `getgroups()`, `os.tmpdir()`, HOME and NODE_PATH for modules) | `binding_credentials.cc` | Node 24.13.1: the same output, as root and not, and in secure mode, where the C++ differs |
+| `performance` (`perf_hooks`: histograms, `monitorEventLoopDelay`, `performance.now()` and `timeOrigin`, `nodeTiming`, `eventLoopUtilization`) | `binding_performance.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
   Callbacks from the event loop enter through `Host`, in an `AsyncContext` that `async_hooks` sees, as Node's own do.
@@ -21,13 +22,15 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 - `edge`: the patch to Edge.js (written by `make-patch.py`), `build.sh`, `check.sh` (minutes) and `suite.sh` (Node's whole suite).
 
 With these bindings Node's suite gives the C++ build's totals (332 fail, 321 skip) less the tests these pass and it fails:
-`async-hooks/test-signalwrap`, so 331 or fewer. The tests that differ from run to run are races that the C++ build has
+`async-hooks/test-signalwrap` and eight of perf_hooks' (`test-perf-hooks-timerify-histogram-async` and `-sync`,
+`test-perf-hooks-worker-timeorigin`, `test-performance-nodetiming` and `-uvmetricsinfo`, `sequential/test-perf-hooks`,
+`sequential/test-performance-eventloopdelay`), so 323 or fewer. The tests that differ from run to run are races that the C++ build has
 as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`, `test-run-watch-run-duration` and
 `test-eventtarget-memoryleakwarning`.
 
 Known gaps:
-- In the C++ `messaging` binding: a `BlockList` or `SocketAddress` posted to a worker does not arrive.
+- In the C++ `messaging` binding: a `BlockList`, `SocketAddress` or histogram posted to a worker does not arrive.
 - `signal_wrap` is a full async resource, as in Node, so `async-hooks/test-signalwrap` passes, where the C++ build fails
   it. N-API cannot reach Edge.js's list of active handles, so a ref'd `Signal` is missing from
   `process._getActiveHandles()`; `process.on` unrefs every one it makes, so this shows only through `--expose-internals`.
@@ -38,6 +41,15 @@ Known gaps:
   NODE_PATH or TMPDIR (Node's secure mode), which the C++ build does. Node leaves the setters out of a worker's binding,
   which N-API cannot tell (lib/ replaces the public ones there anyway), and a worker that replaces `process.env` is read
   from the new object, where Node reads the old store. `check.sh` run with `--user root` also checks secure mode.
+- `performance` has Node's HDR histograms (a port of the HdrHistogram_c that Node ships, so every count, percentile
+  and mean is the same) and Node's milestones, where Edge.js's C++ records nothing and stamps every milestone with the
+  binding's creation. The milestones come from the runtime: the patch has Edge.js's `main()`, its V8 start, each env's
+  attach and its event loop call `EdgePerformanceMark`, which the C++ binding ignores. The time origin is the process's
+  start as Edge.js's first static sees it, so `nodeStart` is the time to `main()`. There are no `gc` entries, since
+  N-API has no GC callbacks, and the event-loop histogram has HandleWrap's methods but not AsyncWrap's (`getAsyncId`,
+  `asyncReset`, `getProviderType`). Edge.js's C++ http2 sends its entries with zero counts.
+- N-API's functions are plain functions, with a `prototype`, where Node's methods have none, and its classes lack
+  `arguments` and `caller`.
 - Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain
   objects. Only `internalBinding` shows it.
 - An uncaught exception from a signal listener is printed without its source line, as Edge.js prints any that reaches

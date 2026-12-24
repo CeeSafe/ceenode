@@ -1,0 +1,419 @@
+// HdrHistogram_c as Node 24 has it (deps/histogram/src/hdr_histogram.c), for the performance binding: the functions
+// Node calls, line for line, so that every count, percentile, mean and iteration step is the same. One thread, no
+// atomics, and no normalizing offset, which Node never sets. C's int64 arithmetic wraps here where it could overflow
+// (the C is undefined there, and wraps on the machines Node runs on), and a double converted to int64 out of range is
+// INT64_MIN, as x86's conversion gives it.
+
+const INT64_MAX: i64 = 9223372036854775807;
+
+/// What hdr_init refuses.
+enum HdrError {
+    /// EINVAL: the range or the figures.
+    Invalid,
+    /// ENOMEM.
+    @from OutOfMemory(AllocError),
+}
+
+/// C's `(int64_t) x` for a double, as x86 converts it: toward zero, and INT64_MIN for NaN or out of range.
+fn toInt64(x: f64) -> i64 => checkedTruncate<i64>(x) ?? -INT64_MAX - 1;
+
+/// `(double) x`.
+fn toDouble(x: i64) -> f64 => round<f64>(x);
+
+fn power(base: i64, exp: i64) -> i64 {
+    var result: i64 = 1;
+    var left = exp;
+    while (left != 0) {
+        result = result.wrappingMul(base);
+        left -= 1;
+    }
+    return result;
+}
+
+/// `log(x) / log(2)`, as the C computes it.
+fn log2Of(x: f64) -> f64 => x.ln() / (2.0).ln();
+
+/// `a << n` on an int64.
+fn shl64(a: i64, n: i32) -> i64 => a.wrappingShl(truncate<u32>(n));
+
+/// The histogram: hdr_histogram's fields, with the counts.
+struct Hdr {
+    lowest: i64;
+    highest: i64;
+    unitMagnitude: i32;
+    significantFigures: i32;
+    subBucketHalfCountMagnitude: i32;
+    subBucketHalfCount: i32;
+    subBucketMask: i64;
+    subBucketCount: i32;
+    bucketCount: i32;
+    countsLen: i32;
+    minValue: i64;
+    maxValue: i64;
+    totalCount: i64;
+    counts: Vector<i64>;
+}
+
+/// hdr_iter, with the percentile iterator's fields: the histogram is passed to each step.
+struct HdrIter {
+    countsIndex: i32;
+    totalCount: i64;
+    count: i64;
+    cumulativeCount: i64;
+    value: i64;
+    highestEquivalentValue: i64;
+    lowestEquivalentValue: i64;
+    medianEquivalentValue: i64;
+    valueIteratedFrom: i64;
+    valueIteratedTo: i64;
+    seenLastValue: bool;
+    ticksPerHalfDistance: i32;
+    percentileToIterateTo: f64;
+    percentile: f64;
+}
+
+impl Hdr {
+    /// hdr_init: hdr_calculate_bucket_config, then zeroed counts (calloc's, which the system has not touched yet).
+    fn create(lowest: i64, highest: i64, figures: i32) -> Result<Hdr, HdrError> {
+        if (lowest < 1 || figures < 1 || 5 < figures || lowest.wrappingMul(2) > highest) {
+            return Err(HdrError.Invalid);
+        }
+        let largest = 2 * power(10, figures as i64);
+        let magnitude = truncate<i32>(log2Of(toDouble(largest)).ceil());
+        let halfMagnitude = (if (magnitude > 1) magnitude else 1) - 1;
+        let unitMagnitude = truncate<i32>(log2Of(toDouble(lowest)));
+        let subBucketCount = truncate<i32>((2.0).pow(toDouble((halfMagnitude + 1) as i64)));
+        let subBucketHalfCount = subBucketCount / 2;
+        let subBucketMask = shl64((subBucketCount as i64) - 1, unitMagnitude);
+        if (unitMagnitude + halfMagnitude > 61) { return Err(HdrError.Invalid); }
+        let bucketCount = bucketsNeeded(highest, subBucketCount, unitMagnitude);
+        let countsLen = (bucketCount + 1) * (subBucketCount / 2);
+        var counts = Vector<i64>.create();
+        counts.resize(truncate<usize>(countsLen), 0)?;
+        return Ok(Hdr {
+            lowest: lowest,
+            highest: highest,
+            unitMagnitude: unitMagnitude,
+            significantFigures: figures,
+            subBucketHalfCountMagnitude: halfMagnitude,
+            subBucketHalfCount: subBucketHalfCount,
+            subBucketMask: subBucketMask,
+            subBucketCount: subBucketCount,
+            bucketCount: bucketCount,
+            countsLen: countsLen,
+            minValue: INT64_MAX,
+            maxValue: 0,
+            totalCount: 0,
+            counts: counts,
+        });
+    }
+
+    /// A copy, counts and all.
+    fn copy(borrow this) -> Result<Hdr, AllocError> {
+        var counts = Vector<i64>.create();
+        counts.extend(this.counts[..])?;
+        return Ok(Hdr {
+            lowest: this.lowest,
+            highest: this.highest,
+            unitMagnitude: this.unitMagnitude,
+            significantFigures: this.significantFigures,
+            subBucketHalfCountMagnitude: this.subBucketHalfCountMagnitude,
+            subBucketHalfCount: this.subBucketHalfCount,
+            subBucketMask: this.subBucketMask,
+            subBucketCount: this.subBucketCount,
+            bucketCount: this.bucketCount,
+            countsLen: this.countsLen,
+            minValue: this.minValue,
+            maxValue: this.maxValue,
+            totalCount: this.totalCount,
+            counts: counts,
+        });
+    }
+
+    fn countAt(borrow this, index: i32) -> i64 => this.counts[truncate<usize>(index)];
+
+    fn bucketIndex(borrow this, value: i64) -> i32 {
+        let bits = truncate<u64>(value) | truncate<u64>(this.subBucketMask);
+        let pow2ceiling = 64 - truncate<i32>(bits.leadingZeros());
+        return pow2ceiling - this.unitMagnitude - (this.subBucketHalfCountMagnitude + 1);
+    }
+
+    fn countsIndex(borrow this, bucketIndex: i32, subBucketIndex: i32) -> i32 {
+        let bucketBaseIndex = (bucketIndex + 1).wrappingShl(truncate<u32>(this.subBucketHalfCountMagnitude));
+        let offsetInBucket = subBucketIndex - this.subBucketHalfCount;
+        return bucketBaseIndex + offsetInBucket;
+    }
+
+    fn countsIndexFor(borrow this, value: i64) -> i32 {
+        let bucket = this.bucketIndex(value);
+        return this.countsIndex(bucket, subBucketIndex(value, bucket, this.unitMagnitude));
+    }
+
+    /// hdr_value_at_index.
+    fn valueAtIndex(borrow this, index: i32) -> i64 {
+        var bucket = index.wrappingShr(truncate<u32>(this.subBucketHalfCountMagnitude)) - 1;
+        let mask = truncate<u32>(this.subBucketHalfCount - 1);
+        var sub = truncate<i32>(truncate<u32>(index) & mask) + this.subBucketHalfCount;
+        if (bucket < 0) {
+            sub -= this.subBucketHalfCount;
+            bucket = 0;
+        }
+        return valueFromIndex(bucket, sub, this.unitMagnitude);
+    }
+
+    fn rangeGiven(borrow this, bucket: i32, sub: i32) -> i64 {
+        let adjusted = if (sub >= this.subBucketCount) bucket + 1 else bucket;
+        return shl64(1, this.unitMagnitude + adjusted);
+    }
+
+    /// hdr_size_of_equivalent_value_range.
+    fn sizeOfEquivalentRange(borrow this, value: i64) -> i64 {
+        let bucket = this.bucketIndex(value);
+        return this.rangeGiven(bucket, subBucketIndex(value, bucket, this.unitMagnitude));
+    }
+
+    fn lowestEquivalent(borrow this, value: i64) -> i64 {
+        let bucket = this.bucketIndex(value);
+        return valueFromIndex(bucket, subBucketIndex(value, bucket, this.unitMagnitude), this.unitMagnitude);
+    }
+
+    fn nextNonEquivalent(borrow this, value: i64) -> i64 =>
+        this.lowestEquivalent(value).wrappingAdd(this.sizeOfEquivalentRange(value));
+
+    fn highestEquivalent(borrow this, value: i64) -> i64 => this.nextNonEquivalent(value).wrappingSub(1);
+
+    fn medianEquivalent(borrow this, value: i64) -> i64 =>
+        this.lowestEquivalent(value).wrappingAdd(this.sizeOfEquivalentRange(value).wrappingShr(1));
+
+    fn nonZeroMin(borrow this) -> i64 {
+        if (this.minValue == INT64_MAX) { return INT64_MAX; }
+        return this.lowestEquivalent(this.minValue);
+    }
+
+    /// hdr_reset.
+    fn reset(borrow mut this) {
+        this.totalCount = 0;
+        this.minValue = INT64_MAX;
+        this.maxValue = 0;
+        for (i in 0..this.counts.length) { this.counts[i] = 0; }
+    }
+
+    /// hdr_record_values.
+    fn recordValues(borrow mut this, value: i64, count: i64) -> bool {
+        if (value < 0 || this.highest < value) { return false; }
+        let index = this.countsIndexFor(value);
+        if (index < 0 || this.countsLen <= index) { return false; }
+        let at = truncate<usize>(index);
+        this.counts[at] = this.counts[at].wrappingAdd(count);
+        this.totalCount = this.totalCount.wrappingAdd(count);
+        if (value < this.minValue && value != 0) { this.minValue = value; }
+        if (value > this.maxValue) { this.maxValue = value; }
+        return true;
+    }
+
+    fn recordValue(borrow mut this, value: i64) -> bool => this.recordValues(value, 1);
+
+    /// hdr_min.
+    fn min(borrow this) -> i64 {
+        if (0 < this.countAt(0)) { return 0; }
+        return this.nonZeroMin();
+    }
+
+    /// hdr_max.
+    fn max(borrow this) -> i64 {
+        if (this.maxValue == 0) { return 0; }
+        return this.highestEquivalent(this.maxValue);
+    }
+
+    fn valueFromIndexUpToCount(borrow this, countAtPercentile: i64) -> i64 {
+        var countToIndex: i64 = 0;
+        let wanted = if (0 < countAtPercentile) countAtPercentile else 1;
+        var index: i32 = 0;
+        while (index < this.countsLen) {
+            countToIndex = countToIndex.wrappingAdd(this.countAt(index));
+            if (countToIndex >= wanted) { return this.valueAtIndex(index); }
+            index += 1;
+        }
+        return 0;
+    }
+
+    /// hdr_value_at_percentile.
+    fn valueAtPercentile(borrow this, percentile: f64) -> i64 {
+        let requested = if (percentile < 100.0) percentile else 100.0;
+        let countAtPercentile = toInt64(((requested / 100.0) * toDouble(this.totalCount)) + 0.5);
+        let value = this.valueFromIndexUpToCount(countAtPercentile);
+        if (percentile == 0.0) { return this.lowestEquivalent(value); }
+        return this.highestEquivalent(value);
+    }
+
+    /// hdr_mean.
+    fn mean(borrow this) -> f64 {
+        var iter = HdrIter.create(this);
+        var total: i64 = 0;
+        var count: i64 = 0;
+        let totalCount = this.totalCount;
+        while (iter.nextAll(this) && count < totalCount) {
+            if (iter.count != 0) {
+                count = count.wrappingAdd(iter.count);
+                total = total.wrappingAdd(iter.count.wrappingMul(this.medianEquivalent(iter.value)));
+            }
+        }
+        return (toDouble(total) * 1.0) / toDouble(totalCount);
+    }
+
+    /// hdr_stddev.
+    fn stddev(borrow this) -> f64 {
+        let mean = this.mean();
+        var total = 0.0;
+        var iter = HdrIter.create(this);
+        while (iter.nextAll(this)) {
+            if (iter.count != 0) {
+                let deviation = (toDouble(this.medianEquivalent(iter.value)) * 1.0) - mean;
+                total += (deviation * deviation) * toDouble(iter.count);
+            }
+        }
+        return (total / toDouble(this.totalCount)).sqrt();
+    }
+
+    /// hdr_add: what `from` recorded, recorded here; the count that did not fit. `from` is not this histogram, which
+    /// the caller copies first: in the C, adding one to itself reads each count before it changes, which a copy gives.
+    fn add(borrow mut this, from: borrow Hdr) -> i64 {
+        var iter = HdrIter.create(from);
+        var dropped: i64 = 0;
+        while (iter.nextRecorded(from)) {
+            if (!this.recordValues(iter.value, iter.count)) { dropped = dropped.wrappingAdd(iter.count); }
+        }
+        return dropped;
+    }
+
+    /// Node's Histogram::Percentiles: hdr_iter_percentile_init with one tick per half distance, each step's
+    /// percentile and value.
+    fn percentiles(borrow this) -> Result<Vector<PercentileAt>, AllocError> {
+        var out = Vector<PercentileAt>.create();
+        var iter = HdrIter.create(this);
+        iter.ticksPerHalfDistance = 1;
+        while (iter.nextPercentile(this)) {
+            out.push(PercentileAt { percentile: iter.percentile, value: iter.value })?;
+        }
+        return Ok(out);
+    }
+}
+
+/// One step of the percentile iterator.
+struct PercentileAt {
+    percentile: f64;
+    value: i64;
+}
+
+fn subBucketIndex(value: i64, bucketIndex: i32, unitMagnitude: i32) -> i32 =>
+    truncate<i32>(value.wrappingShr(truncate<u32>(bucketIndex + unitMagnitude)));
+
+fn valueFromIndex(bucketIndex: i32, subBucketIndex: i32, unitMagnitude: i32) -> i64 =>
+    shl64(subBucketIndex as i64, bucketIndex + unitMagnitude);
+
+fn bucketsNeeded(value: i64, subBucketCount: i32, unitMagnitude: i32) -> i32 {
+    var smallestUntrackable = shl64(subBucketCount as i64, unitMagnitude);
+    var needed: i32 = 1;
+    while (smallestUntrackable <= value) {
+        if (smallestUntrackable > INT64_MAX / 2) { return needed + 1; }
+        smallestUntrackable = smallestUntrackable.wrappingShl(1);
+        needed += 1;
+    }
+    return needed;
+}
+
+impl HdrIter {
+    /// hdr_iter_init, with the percentile fields as hdr_iter_percentile_init leaves them.
+    fn create(h: borrow Hdr) -> HdrIter => HdrIter {
+        countsIndex: -1,
+        totalCount: h.totalCount,
+        count: 0,
+        cumulativeCount: 0,
+        value: 0,
+        highestEquivalentValue: 0,
+        lowestEquivalentValue: 0,
+        medianEquivalentValue: 0,
+        valueIteratedFrom: 0,
+        valueIteratedTo: 0,
+        seenLastValue: false,
+        ticksPerHalfDistance: 0,
+        percentileToIterateTo: 0.0,
+        percentile: 0.0,
+    };
+
+    fn hasBuckets(borrow this, h: borrow Hdr) -> bool => this.countsIndex < h.countsLen;
+
+    fn hasNext(borrow this) -> bool => this.cumulativeCount < this.totalCount;
+
+    fn moveNext(borrow mut this, h: borrow Hdr) -> bool {
+        this.countsIndex += 1;
+        if (!this.hasBuckets(h)) { return false; }
+        this.count = h.countAt(this.countsIndex);
+        this.cumulativeCount = this.cumulativeCount.wrappingAdd(this.count);
+        let value = h.valueAtIndex(this.countsIndex);
+        let bucket = h.bucketIndex(value);
+        let sub = subBucketIndex(value, bucket, h.unitMagnitude);
+        let lowest = valueFromIndex(bucket, sub, h.unitMagnitude);
+        let size = h.rangeGiven(bucket, sub);
+        this.lowestEquivalentValue = lowest;
+        this.value = value;
+        this.highestEquivalentValue = lowest.wrappingAdd(size).wrappingSub(1);
+        this.medianEquivalentValue = lowest.wrappingAdd(size.wrappingShr(1));
+        return true;
+    }
+
+    fn basicNext(borrow mut this, h: borrow Hdr) -> bool {
+        if (!this.hasNext() || this.countsIndex >= h.countsLen) { return false; }
+        let _ = this.moveNext(h);
+        return true;
+    }
+
+    fn iteratedTo(borrow mut this, value: i64) {
+        this.valueIteratedFrom = this.valueIteratedTo;
+        this.valueIteratedTo = value;
+    }
+
+    /// all_values_iter_next: every bucket, whether or not anything is left to count.
+    fn nextAll(borrow mut this, h: borrow Hdr) -> bool {
+        let result = this.moveNext(h);
+        if (result) { this.iteratedTo(this.value); }
+        return result;
+    }
+
+    /// recorded_iter_next.
+    fn nextRecorded(borrow mut this, h: borrow Hdr) -> bool {
+        while (this.basicNext(h)) {
+            if (this.count != 0) {
+                this.iteratedTo(this.value);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// percentile_iter_next. When the buckets run out inside the loop it still returns true, with the last step's
+    /// percentile and the last bucket's value, as the C does.
+    fn nextPercentile(borrow mut this, h: borrow Hdr) -> bool {
+        if (!this.hasNext()) {
+            if (this.seenLastValue) { return false; }
+            this.seenLastValue = true;
+            this.percentile = 100.0;
+            return true;
+        }
+        if (this.countsIndex == -1 && !this.basicNext(h)) { return false; }
+        while (true) {
+            let current = (100.0 * toDouble(this.cumulativeCount)) / toDouble(h.totalCount);
+            if (this.count != 0 && this.percentileToIterateTo <= current) {
+                this.iteratedTo(h.highestEquivalent(this.value));
+                this.percentile = this.percentileToIterateTo;
+                let temp = toInt64(log2Of(100.0 / (100.0 - this.percentileToIterateTo))).wrappingAdd(1);
+                let halfDistance = toInt64((2.0).pow(toDouble(temp)));
+                let ticks = (this.ticksPerHalfDistance as i64).wrappingMul(halfDistance);
+                this.percentileToIterateTo += 100.0 / toDouble(ticks);
+                return true;
+            }
+            if (!this.basicNext(h)) { break; }
+        }
+        return true;
+    }
+}

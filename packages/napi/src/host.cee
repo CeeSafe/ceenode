@@ -5,6 +5,10 @@
 public struct Host {
     env: *mut napi_env__;
 
+    /// The env the host passed to an export.
+    /// Safety: `env` is a live napi_env, used on its own thread.
+    public unsafe fn of(env: *mut void) -> Host => Host { env: env as *mut napi_env__ };
+
     /// The env's libuv loop, a `uv_loop_t`: libuv's types cannot be named across packages, so the caller casts it.
     /// Safety: N-API writes one pointer to a local.
     public fn eventLoop(this) -> Result<*mut void, Failure> {
@@ -34,6 +38,11 @@ public struct Host {
         }
         let _ = napi_close_handle_scope(this.env, handles);
     }
+
+    /// Whether JavaScript cannot run now: an exception is pending, or the env terminates. A native caller in the middle
+    /// of its own work asks this before enter, which would otherwise report the caller's exception as its own.
+    /// Safety: as enter.
+    public unsafe fn unwinding(this) -> bool => unwinding(this.env);
 
     /// Has `hook(arg)` called when the env is torn down, while it is still live and before its loop is closed, unless
     /// it is removed first. Hooks run last added first.

@@ -211,6 +211,73 @@ fn isArray(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argu
 /// The env's id, as a number.
 fn envId(call: Call) -> Result<Value, Failure> => call.env().number(round<f64>(call.env().id()));
 
+/// [the BigInt of -n, the BigInt of 2^64 - 1].
+fn bigints(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let out = env.array(2)?;
+    out.setAt(0, env.bigint(-(call.argument(0).asInt32()? as i64))?)?;
+    out.setAt(1, env.bigintUnsigned(18446744073709551615)?)?;
+    return Ok(out);
+}
+
+/// [a BigInt's low 64 bits as a number, whether they are all of it].
+fn int64(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let value = call.argument(0).asBigInt64()?;
+    let out = env.array(2)?;
+    out.setAt(0, env.number(round<f64>(value.value))?)?;
+    out.setAt(1, env.boolean(value.lossless)?)?;
+    return Ok(out);
+}
+
+/// [a Float64Array of 2 and a Uint32Array of 3 at byte 16, over one buffer of 32 bytes].
+fn views(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let buffer = env.arrayBuffer(32)?;
+    let out = env.array(2)?;
+    out.setAt(0, env.typedArray(Typed.Float64, buffer, 0, 2)?)?;
+    out.setAt(1, env.typedArray(Typed.Uint32, buffer, 16, 3)?)?;
+    return Ok(out);
+}
+
+/// views(n, length, offset) of the wrong shape: refused.
+fn badView(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let buffer = env.arrayBuffer(call.argument(0).asUint32()? as usize)?;
+    let offset = call.argument(2).asUint32()? as usize;
+    return env.typedArray(Typed.Float64, buffer, offset, call.argument(1).asUint32()? as usize);
+}
+
+fn setFloat64(call: Call) -> Result<Value, Failure> =>
+    call.env().boolean(call.argument(0).setFloat64(call.argument(1).asUint32()? as usize, call.argument(2).asNumber()?)?);
+
+fn getUint32(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    return match (call.argument(0).getUint32(call.argument(1).asUint32()? as usize)?) {
+        Some(n) => env.uint32(n),
+        null => env.null_(),
+    };
+}
+
+/// Defines `x` = 1 on the object with these attributes.
+fn define(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    call.argument(0).define(c"x", env.int32(1)?, call.argument(1).asBool()?, call.argument(2).asBool()?, call.argument(3).asBool()?)?;
+    return env.undefined();
+}
+
+fn removeX(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).remove(c"x")?);
+
+fn same(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).same(call.argument(1))?);
+
+fn construct(call: Call) -> Result<Value, Failure> => call.argument(0).construct([call.argument(1)][..]);
+
+/// Whether the value is a Counter, without a throw for one that is not.
+fn isCounter(call: Call) -> Result<Value, Failure> =>
+    call.env().boolean(Native.find<Counter>(call.argument(0))?.isSome());
+
+fn raiseRange(call: Call) -> Result<Value, Failure> => Err(call.env().throwRangeError("ERR_TEST_RANGE", "out of range"));
+
 struct Addon {}
 
 impl Methods for Addon {
@@ -241,6 +308,18 @@ impl Methods for Addon {
         23 => Method { name: c"raiseWith", call: raiseWith },
         24 => Method { name: c"isArray", call: isArray },
         25 => Method { name: c"envId", call: envId },
+        26 => Method { name: c"bigints", call: bigints },
+        27 => Method { name: c"int64", call: int64 },
+        28 => Method { name: c"views", call: views },
+        29 => Method { name: c"badView", call: badView },
+        30 => Method { name: c"setFloat64", call: setFloat64 },
+        31 => Method { name: c"getUint32", call: getUint32 },
+        32 => Method { name: c"define", call: define },
+        33 => Method { name: c"removeX", call: removeX },
+        34 => Method { name: c"same", call: same },
+        35 => Method { name: c"construct", call: construct },
+        36 => Method { name: c"isCounter", call: isCounter },
+        37 => Method { name: c"raiseRange", call: raiseRange },
         _ => null,
     };
 }

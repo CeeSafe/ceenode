@@ -15,6 +15,7 @@ same block_list "$N" block-list-dump.js
 same string_decoder "$N" string-decoder-dump.js
 same signal_wrap "$N" signal-wrap-dump.js
 same credentials "$N" credentials-dump.js
+same performance "$N" performance-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -25,12 +26,21 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/os-leak.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/signal-wrap-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/credentials-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/performance-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
 # test-module-loading-globalpaths fails on Node too, in this container.
+# Of perf_hooks' tests, four fail on both builds, for want of what is not in this binding: test-perf-hooks-histogram posts
+# a histogram (Edge.js's C++ messaging), test-perf-hooks-histogram-fast-calls needs --allow-natives-syntax,
+# test-performance-gc needs GC callbacks (N-API has none), and test-http2-perf_hooks gets zero counts from Edge.js's
+# C++ http2. The sequential ones time the loop, so they run one at a time.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
-  echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; } \
-  | grep -v test-os-fast | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
+  echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal
+  ls test/parallel | sed -nE 's/^(test-(perf|performance|histogram|eventloop|.*perf_hooks|.*timerify).*)\.js$/parallel\/\1/p'
+  } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
+  | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
+ls test/sequential | sed -nE 's/^(test-(perf|performance).*)\.js$/sequential\/\1/p' \
+  | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
 [ $bad = 0 ] && echo "ALL OK" || echo "FAILED"
 exit $bad

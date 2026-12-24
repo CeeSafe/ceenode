@@ -1,0 +1,1056 @@
+import napi;
+
+// `internalBinding('performance')`: perf_hooks' native side, after Node's node_perf.cc and histogram.cc rather than
+// Edge.js's stub, whose histograms record nothing and whose milestones are all the binding's own creation.
+// - Histograms are HdrHistogram_c's (hdr_histogram.cee), so counts, percentiles, means and their BigInt forms are
+//   Node's; createELDHistogram's records the event loop's delay on an unref'd timer, as Node's IntervalHistogram does.
+// - Milestones are Node's: the time origin is the process's start (Edge.js's, when its first static is made), and the
+//   host marks nodeStart in main(), v8Start when V8 is up, environment when each env is attached and the loop's start
+//   and exit around its event loop, through EdgePerformanceMark. Milestones and observer counts share one buffer.
+// - PerformanceHasObserver and PerformanceEmitEntry are the C names that Edge.js's http2 calls.
+// Not here: garbage collection entries, since N-API has no GC callbacks (installGarbageCollectionTracking does
+// nothing); a histogram posted to a worker, which Edge.js's C++ messaging binding cannot clone; and the event-loop
+// histogram's AsyncWrap methods (getAsyncId, asyncReset, getProviderType). Where Node stops the process on a wrong
+// argument (a CHECK), this throws.
+
+const TIME_ORIGIN_TIMESTAMP: usize = 0;
+const TIME_ORIGIN: usize = 1;
+const ENVIRONMENT: usize = 2;
+const NODE_START: usize = 3;
+const V8_START: usize = 4;
+const LOOP_START: usize = 5;
+const LOOP_EXIT: usize = 6;
+const BOOTSTRAP_COMPLETE: usize = 7;
+const MILESTONES: usize = 8;
+const ENTRY_TYPES: usize = 5;
+
+/// performance_state_internal: double milestones[8], then uint32_t observers[5], in a buffer Node sizes as the struct.
+const STATE_BYTES: usize = 88;
+const OBSERVERS_OFFSET: usize = 64;
+
+/// The histogram an event-loop delay monitor records into: Histogram::Options { 1000 }.
+const ELD_LOWEST: i64 = 1000;
+const DEFAULT_FIGURES: i32 = 3;
+
+/// Safety: libuv's clocks need nothing set up, and these write only to their locals.
+fn hrtime() -> u64 => unsafe { uv_hrtime() };
+
+/// uv_gettimeofday's microseconds, as Node's GetCurrentTimeInMicroseconds.
+/// Safety: as hrtime.
+fn wallMicros() -> u64 {
+    var now: uv_timespec64_t;
+    let _ = unsafe { uv_clock_gettime(UV_CLOCK_REALTIME, borrow mut now as *mut uv_timespec64_t) };
+    return truncate<u64>(now.tv_sec * 1000000 + (now.tv_nsec / 1000) as i64);
+}
+
+fn toF64(x: u64) -> f64 => round<f64>(x);
+
+// What the process marks once: zero is not yet.
+
+struct Process {
+    origin: u64;
+    originMicros: u64;
+    nodeStart: u64;
+    v8Start: u64;
+}
+
+static PROCESS: Mutex<Process> = Mutex<Process>.constant(Process { origin: 0, originMicros: 0, nodeStart: 0, v8Start: 0 });
+
+/// The origin once it is set, for now() to read without the lock.
+static ORIGIN: AtomicU64 = AtomicU64.constant(0);
+
+/// The origin at `ns`, and the wall clock then: now's, less the time since.
+fn setOrigin(process: borrow mut Process, ns: u64) {
+    let now = hrtime();
+    let elapsed = if (now > ns) now - ns else 0;
+    process.origin = ns;
+    process.originMicros = wallMicros() - elapsed / 1000;
+    ORIGIN.store(ns);
+}
+
+/// The process's marks; a host that gave no origin has it now.
+fn processMarks() -> Process {
+    var guard = PROCESS.lock();
+    let process = guard.data();
+    if (process.origin == 0) { setOrigin(process, hrtime()); }
+    return Process {
+        origin: process.origin,
+        originMicros: process.originMicros,
+        nodeStart: process.nodeStart,
+        v8Start: process.v8Start,
+    };
+}
+
+// Each env's state, found by the env's address: from a call, and from the host's marks and http2, which have only
+// the env. N-API's instance data is not used, since an addon given the same env may set it.
+
+/// What an env keeps. It stays on the env's thread; the registry holds only its address.
+struct PerfState {
+    host: Host;
+    /// The milestones, until the binding's buffer holds them, and as a copy after.
+    marks: Cell<[f64; 8]>;
+    milestones: RefCell<Reference?>;
+    observers: RefCell<Reference?>;
+    /// setupObservers' function.
+    callback: RefCell<Reference?>;
+    /// Map.prototype.set as bootstrap found it, which percentiles() calls as V8's Map::Set would.
+    mapSet: RefCell<Reference?>;
+    /// The functions each Histogram and each event-loop histogram has as its own, one set for all, as V8 gives an
+    /// instance template's.
+    histogramOwn: RefCell<Reference?>;
+    intervalOwn: RefCell<Reference?>;
+    intervalClass: RefCell<Reference?>;
+}
+
+impl PerfState {
+    /// PerformanceState's start: every milestone -1, then the origin, and what the process marked before the env.
+    fn fresh(host: Host) -> PerfState {
+        let process = processMarks();
+        var marks = [-1.0; 8];
+        marks[TIME_ORIGIN] = toF64(process.origin);
+        marks[TIME_ORIGIN_TIMESTAMP] = toF64(process.originMicros);
+        if (process.nodeStart != 0) { marks[NODE_START] = toF64(process.nodeStart); }
+        if (process.v8Start != 0) { marks[V8_START] = toF64(process.v8Start); }
+        return PerfState {
+            host: host,
+            marks: Cell.create(marks),
+            milestones: RefCell<Reference?>.create(null),
+            observers: RefCell<Reference?>.create(null),
+            callback: RefCell<Reference?>.create(null),
+            mapSet: RefCell<Reference?>.create(null),
+            histogramOwn: RefCell<Reference?>.create(null),
+            intervalOwn: RefCell<Reference?>.create(null),
+            intervalClass: RefCell<Reference?>.create(null),
+        };
+    }
+}
+
+struct Registered {
+    env: u64;
+    state: usize;
+}
+
+static STATES: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
+
+/// The env's state, if it has one.
+/// Safety: a registered address is a PerfState's box, which only `forget` frees, from the env's teardown, on the env's
+/// thread: the one thread that looks the env up. It is lent for no longer than the env is in a call.
+fn stateOf<region a>(env: u64) -> (borrow(a) PerfState)? {
+    var guard = STATES.lock();
+    let list = guard.data();
+    for (i in 0..list.length) {
+        if (list[i].env == env) { return Some(unsafe { Ptr.toBorrow(list[i].state as *PerfState) }); }
+    }
+    return null;
+}
+
+/// The env's state, made the first time.
+/// Safety: as stateOf; the cleanup hook is added before the box is registered, and the box is freed on every path
+/// where it is not.
+fn stateFor<region a>(host: Host, env: u64) -> Result<borrow(a) PerfState, Failure> {
+    if (stateOf(env) is Some(state)) { return Ok(state); }
+    let raw = Box.intoRaw(Box.create(PerfState.fresh(host))?);
+    let hooked = unsafe { host.addCleanup(forget, raw as *mut void) };
+    if (hooked is Err(e)) {
+        let freed: Box<PerfState> = unsafe { Box.fromRaw(raw) };
+        return Err(e);
+    }
+    var guard = STATES.lock();
+    let pushed = guard.data().push(Registered { env: env, state: raw as usize });
+    if (pushed is Err(e)) {
+        unsafe { host.removeCleanup(forget, raw as *mut void); }
+        let freed: Box<PerfState> = unsafe { Box.fromRaw(raw) };
+        return Err(Failure.OutOfMemory(e));
+    }
+    return Ok(unsafe { Ptr.toBorrow(raw as *PerfState) });
+}
+
+/// The env is being torn down: its state goes, references and all, while the env can still delete them.
+/// Safety: `data` is the PerfState box that stateFor registered and hooked; it is taken out of the registry first.
+@callback
+fn forget(data: *mut void) {
+    {
+        var guard = STATES.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].state == data as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let freed: Box<PerfState> = unsafe { Box.fromRaw(data as *mut PerfState) };
+}
+
+/// Sets milestone `index`, in the copy and in the binding's buffer.
+fn setMark(env: Env, state: borrow PerfState, index: usize, value: f64) -> Result<void, Failure> {
+    var marks = state.marks.get();
+    marks[index] = value;
+    state.marks.set(marks);
+    match (state.milestones.read().data()) {
+        Some(milestones) => { let _ = milestones.value(env)?.setFloat64(index, value)?; }
+        null => {}
+    }
+    return Ok();
+}
+
+/// The count of observers of entry type `index`: 0 before the binding has its buffer.
+fn observing(env: Env, state: borrow PerfState, index: usize) -> Result<u32, Failure> {
+    return match (state.observers.read().data()) {
+        Some(observers) => Ok(observers.value(env)?.getUint32(index)? ?? 0),
+        null => Ok(0),
+    };
+}
+
+/// A mark from the host, with JavaScript's buffer reached in a handle scope of its own. Nothing it does can throw.
+struct Marking<region m> {
+    state: borrow(m) PerfState;
+    index: usize;
+    value: f64;
+}
+
+impl<region m> Entry for Marking<m> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let _ = setMark(env, this.state, this.index, this.value);
+        return Ok();
+    }
+}
+
+/// The host's milestones: with no env, the process's (TIME_ORIGIN, NODE_START, V8_START); with one, the env's
+/// (ENVIRONMENT, LOOP_START, LOOP_EXIT). The loop's start counts once, as Node spins one loop.
+/// Safety: `env` is null, or a live napi_env on its own thread, which the host calls this from.
+@export("EdgePerformanceMark")
+unsafe fn performanceMark(env: *mut napi_env__, milestone: u32, ns: u64) {
+    let index = milestone as usize;
+    if (index >= MILESTONES) { return; }
+    if (env.isNull()) {
+        var guard = PROCESS.lock();
+        let process = guard.data();
+        if (index == TIME_ORIGIN && process.origin == 0) { setOrigin(process, ns); }
+        if (index == NODE_START) { process.nodeStart = ns; }
+        if (index == V8_START) { process.v8Start = ns; }
+        return;
+    }
+    let host = Host.of(env as *mut void);
+    let state = match (stateFor(host, env as usize as u64)) {
+        Ok(state) => state,
+        Err(_) => { return; }
+    };
+    if (index == LOOP_START && state.marks.get()[LOOP_START] != -1.0) { return; }
+    host.enter(borrow Marking { state: state, index: index, value: toF64(ns) });
+}
+
+/// Whether entry type `type_index` has an observer, for http2. Nothing it does can throw, so an exception the caller
+/// has pending stays the caller's.
+struct Asking<region m> {
+    state: borrow(m) PerfState;
+    index: usize;
+    answer: Cell<bool>;
+}
+
+impl<region m> Entry for Asking<m> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        this.answer.set(match (observing(env, this.state, this.index)) {
+            Ok(count) => count > 0,
+            Err(_) => false,
+        });
+        return Ok();
+    }
+}
+
+/// Safety: as performanceMark.
+@export("PerformanceHasObserver")
+unsafe fn hasObserver(env: *mut napi_env__, typeIndex: u32) -> bool {
+    let index = typeIndex as usize;
+    if (index >= ENTRY_TYPES) { return false; }
+    let state = stateOf(env as usize as u64) ?? { return false; };
+    let asking = Asking { state: state, index: index, answer: Cell.create(false) };
+    Host.of(env as *mut void).enter(borrow asking);
+    return asking.answer.get();
+}
+
+/// The bytes of a C string.
+/// Safety: `p` is null, or points to bytes that end in a zero byte and that nothing changes during the call.
+unsafe fn cBytes<region a>(p: *CChar) -> Slice<a, u8> {
+    if (p.isNull()) { return []; }
+    let bytes = p as *u8;
+    var length: usize = 0;
+    while (bytes.add(length).read() != 0) { length += 1; }
+    if (length == 0) { return []; }
+    return Slice.fromRaw(bytes, length);
+}
+
+/// An entry from http2: the observer function with (name, type, startTime, duration, details), and the global as
+/// `this`, as Node's PerformanceEntry::Notify makes it. An exception it throws goes to process 'uncaughtException', as
+/// one from Node's MakeSyncCallback at the top level does.
+/// With an exception already pending it emits nothing, as the call into JavaScript would fail.
+/// Safety: as performanceMark; the strings end in zero bytes, and `details` is null or a handle of the caller's open
+/// scope, which outlives this call.
+@export("PerformanceEmitEntry")
+unsafe fn emitEntry(env: *mut napi_env__, name: *CChar, entryType: *CChar, startTime: f64, duration: f64, details: *mut napi_value__) {
+    let state = stateOf(env as usize as u64) ?? { return; };
+    if (state.host.unwinding()) { return; }
+    let emitting = Emitting {
+        state: state,
+        name: cBytes(name),
+        entryType: cBytes(entryType),
+        startTime: startTime,
+        duration: duration,
+        details: details as *mut void,
+    };
+    Host.of(env as *mut void).enter(borrow emitting);
+}
+
+struct Emitting<region m> {
+    state: borrow(m) PerfState;
+    name: Slice<m, u8>;
+    entryType: Slice<m, u8>;
+    startTime: f64;
+    duration: f64;
+    details: *mut void;
+}
+
+impl<region m> Entry for Emitting<m> {
+    /// Safety: `details` is the caller's handle, as emitEntry says.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        if (observing(env, this.state, entryIndex(this.entryType) ?? ENTRY_TYPES)? == 0) { return Ok(); }
+        let callback = match (this.state.callback.read().data()) {
+            Some(callback) => callback.value(env)?,
+            null => { return Ok(); }
+        };
+        let details = if (this.details.isNull()) env.undefined()? else unsafe { env.adopt(this.details) };
+        let arguments = [
+            env.latin1(this.name)?,
+            env.latin1(this.entryType)?,
+            env.number(this.startTime)?,
+            env.number(this.duration)?,
+            details,
+        ];
+        let _ = callback.call(env.global()?, arguments[..])?;
+        return Ok();
+    }
+}
+
+// Histograms.
+
+/// Node's Histogram: the HDR histogram, with the counts of what it took and what it did not, and the last
+/// recordDelta's time.
+struct Recording {
+    hdr: Hdr;
+    count: u64;
+    exceeds: u64;
+    prev: u64;
+}
+
+impl Recording {
+    fn create(lowest: i64, highest: i64, figures: i32) -> Result<Recording, HdrError> =>
+        Ok(Recording { hdr: Hdr.create(lowest, highest, figures)?, count: 0, exceeds: 0, prev: 0 });
+
+    fn record(borrow mut this, value: i64) {
+        if (this.hdr.recordValue(value)) { this.count = this.count.wrappingAdd(1); }
+        else { this.exceeds = this.exceeds.wrappingAdd(1); }
+    }
+
+    /// The time since the last call, recorded: none the first time.
+    fn recordDelta(borrow mut this) -> u64 {
+        let time = hrtime();
+        var delta: u64 = 0;
+        if (this.prev > 0) {
+            delta = time.wrappingSub(this.prev);
+            this.record(truncate<i64>(delta));
+        }
+        this.prev = time;
+        return delta;
+    }
+
+    fn reset(borrow mut this) {
+        this.hdr.reset();
+        this.exceeds = 0;
+        this.count = 0;
+        this.prev = 0;
+    }
+
+    /// What `other` holds, added: the count that did not fit.
+    fn add(borrow mut this, other: borrow Recording) -> f64 {
+        this.count = this.count.wrappingAdd(other.count);
+        this.exceeds = this.exceeds.wrappingAdd(other.exceeds);
+        if (other.prev > this.prev) { this.prev = other.prev; }
+        return toDouble(this.hdr.add(other.hdr));
+    }
+
+    /// Histogram::Percentile, whose CHECKs throw here.
+    fn percentile(borrow this, env: Env, p: f64) -> Result<i64, Failure> {
+        if (!(p > 0.0) || !(p <= 100.0)) {
+            return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "the percentile must be above 0 and at most 100"));
+        }
+        return Ok(this.hdr.valueAtPercentile(p));
+    }
+
+    fn copy(borrow this) -> Result<Recording, AllocError> =>
+        Ok(Recording { hdr: this.hdr.copy()?, count: this.count, exceeds: this.exceeds, prev: this.prev });
+}
+
+/// What a Histogram object owns.
+struct Recorder {
+    recording: RefCell<Recording>;
+}
+
+/// An argument Node reads as a number or a BigInt, as int64: the number cast as C casts it, the BigInt modulo 2^64.
+fn int64Of(env: Env, value: Value, name: StringView) -> Result<Int64Value, Failure> {
+    let kind = value.kind()?;
+    if (kind == Kind.BigInt) { return value.asBigInt64(); }
+    if (kind == Kind.Number) { return Ok(Int64Value { value: toInt64(value.asNumber()?), lossless: true }); }
+    var message = String.create();
+    message.append("The \"")?;
+    message.append(name)?;
+    message.append("\" argument must be of type number or bigint")?;
+    return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", message.view()));
+}
+
+/// The Recording of a Histogram or of an event-loop histogram; any other receiver throws Illegal invocation.
+fn recordingOf<region s>(call: Call<s>) -> Result<borrow(s) RefCell<Recording>, Failure> {
+    let receiver = call.receiver();
+    if (Native.find<Recorder>(receiver)? is Some(recorder)) { return Ok(borrow recorder.recording); }
+    return Ok(borrow tickerIn(Native.of<Interval>(receiver)?).recording);
+}
+
+fn count(call: Call) -> Result<Value, Failure> => call.env().number(toF64(recordingOf(call)?.read().data().count));
+
+fn countBigInt(call: Call) -> Result<Value, Failure> =>
+    call.env().bigintUnsigned(recordingOf(call)?.read().data().count);
+
+fn exceeds(call: Call) -> Result<Value, Failure> => call.env().number(toF64(recordingOf(call)?.read().data().exceeds));
+
+fn exceedsBigInt(call: Call) -> Result<Value, Failure> =>
+    call.env().bigint(truncate<i64>(recordingOf(call)?.read().data().exceeds));
+
+fn min(call: Call) -> Result<Value, Failure> => call.env().number(toDouble(recordingOf(call)?.read().data().hdr.min()));
+
+fn minBigInt(call: Call) -> Result<Value, Failure> => call.env().bigint(recordingOf(call)?.read().data().hdr.min());
+
+fn max(call: Call) -> Result<Value, Failure> => call.env().number(toDouble(recordingOf(call)?.read().data().hdr.max()));
+
+fn maxBigInt(call: Call) -> Result<Value, Failure> => call.env().bigint(recordingOf(call)?.read().data().hdr.max());
+
+fn mean(call: Call) -> Result<Value, Failure> => call.env().number(recordingOf(call)?.read().data().hdr.mean());
+
+fn stddev(call: Call) -> Result<Value, Failure> => call.env().number(recordingOf(call)?.read().data().hdr.stddev());
+
+/// The percentile argument, which Node CHECKs is a number.
+fn percentileArgument(call: Call) -> Result<f64, Failure> {
+    let value = call.argument(0);
+    if (value.kind()? != Kind.Number) {
+        return Err(call.env().throwTypeError("ERR_INVALID_ARG_TYPE", "The \"percentile\" argument must be of type number"));
+    }
+    return value.asNumber();
+}
+
+fn percentile(call: Call) -> Result<Value, Failure> {
+    let recording = recordingOf(call)?;
+    let p = percentileArgument(call)?;
+    return call.env().number(toDouble(recording.read().data().percentile(call.env(), p)?));
+}
+
+fn percentileBigInt(call: Call) -> Result<Value, Failure> {
+    let recording = recordingOf(call)?;
+    let p = percentileArgument(call)?;
+    return call.env().bigint(recording.read().data().percentile(call.env(), p)?);
+}
+
+/// Fills a Map with each percentile step's value, through the Map.prototype.set bootstrap saw, which refuses any
+/// receiver that is not a Map, as Node's CHECK does.
+fn fill(call: Call, asBigInt: bool) -> Result<Value, Failure> {
+    let env = call.env();
+    let steps = recordingOf(call)?.read().data().hdr.percentiles()?;
+    let map = call.argument(0);
+    let state = stateFor(env.host(), env.id())?;
+    let set = match (state.mapSet.read().data()) {
+        Some(set) => set.value(env)?,
+        null => env.global()?.get(c"Map")?.get(c"prototype")?.get(c"set")?,
+    };
+    for (i in 0..steps.length) {
+        let key = env.number(steps[i].percentile)?;
+        let value = if (asBigInt) env.bigint(steps[i].value)? else env.number(toDouble(steps[i].value))?;
+        let _ = set.call(map, [key, value][..])?;
+    }
+    return env.undefined();
+}
+
+fn percentiles(call: Call) -> Result<Value, Failure> => fill(call, false);
+
+fn percentilesBigInt(call: Call) -> Result<Value, Failure> => fill(call, true);
+
+fn reset(call: Call) -> Result<Value, Failure> {
+    recordingOf(call)?.write().data().reset();
+    return call.env().undefined();
+}
+
+/// record(value): a number or a BigInt from 1 up; the HDR range decides whether it counts or exceeds.
+fn record(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let recorder = Native.of<Recorder>(call.receiver())?;
+    let value = int64Of(env, call.argument(0), "value")?;
+    if (!value.lossless || value.value < 1) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "value is out of range")); }
+    recorder.recording.write().data().record(value.value);
+    return env.undefined();
+}
+
+fn recordDelta(call: Call) -> Result<Value, Failure> {
+    let recorder = Native.of<Recorder>(call.receiver())?;
+    let _ = recorder.recording.write().data().recordDelta();
+    return call.env().undefined();
+}
+
+/// add(other): another Histogram's counts, added; the count that did not fit. Adding one to itself adds a copy.
+fn addHistogram(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let recorder = Native.of<Recorder>(call.receiver())?;
+    let other = Native.find<Recorder>(call.argument(0))? ?? {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"other\" argument must be a Histogram"));
+    };
+    if (call.argument(0).same(call.receiver())?) {
+        let copy = other.recording.read().data().copy()?;
+        return env.number(recorder.recording.write().data().add(borrow copy));
+    }
+    return env.number(recorder.recording.write().data().add(other.recording.read().data()));
+}
+
+/// What a Histogram has as its own, in Node's order.
+struct HistogramOwn {}
+
+impl Methods for HistogramOwn {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"record", call: record },
+        1 => Method { name: c"recordDelta", call: recordDelta },
+        2 => Method { name: c"count", call: count },
+        3 => Method { name: c"exceeds", call: exceeds },
+        4 => Method { name: c"min", call: min },
+        5 => Method { name: c"max", call: max },
+        6 => Method { name: c"mean", call: mean },
+        7 => Method { name: c"stddev", call: stddev },
+        8 => Method { name: c"percentile", call: percentile },
+        9 => Method { name: c"reset", call: reset },
+        _ => null,
+    };
+}
+
+/// What both histograms have on their prototypes.
+fn shared(index: usize) -> Method<static>? => match (index) {
+    0 => Method { name: c"countBigInt", call: countBigInt },
+    1 => Method { name: c"exceedsBigInt", call: exceedsBigInt },
+    2 => Method { name: c"minBigInt", call: minBigInt },
+    3 => Method { name: c"maxBigInt", call: maxBigInt },
+    4 => Method { name: c"percentileBigInt", call: percentileBigInt },
+    5 => Method { name: c"percentiles", call: percentiles },
+    6 => Method { name: c"percentilesBigInt", call: percentilesBigInt },
+    _ => null,
+};
+
+impl Methods for Recorder {
+    fn method(index: usize) -> Method<static>? {
+        if (index == 0) { return Some(Method { name: c"add", call: addHistogram }); }
+        return shared(index - 1);
+    }
+}
+
+/// Gives `object` the functions `holder` keeps, by B's names.
+fn giveOwn<B: Methods>(object: Value, holder: Value) -> Result<void, Failure> {
+    var index: usize = 0;
+    while (B.method(index) is Some(method)) {
+        object.set(method.name, holder.get(method.name)?)?;
+        index += 1;
+    }
+    return Ok();
+}
+
+/// The functions of B that every object of a class shares, made once per env.
+fn ownFunctions<region s, B: Methods>(env: Env<s>, cell: borrow RefCell<Reference?>) -> Result<Value<s>, Failure> {
+    match (cell.read().data()) {
+        Some(holder) => { return holder.value(env); }
+        null => {}
+    }
+    let holder = env.object()?;
+    holder.methods<B>()?;
+    let _ = cell.replace(Some(Reference.of(holder)?));
+    return Ok(holder);
+}
+
+impl Class for Recorder {
+    fn name() -> CStr<static> => c"Histogram";
+
+    /// new Histogram(lowest, highest, figures): numbers or BigInts, and a uint32, as Node CHECKs them.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let lowest = int64Of(env, call.argument(0), "lowest")?;
+        let highest = int64Of(env, call.argument(1), "highest")?;
+        let figures = exactUint32(call.argument(2))? ?? {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"figures\" argument must be a uint32"));
+        };
+        let recording = histogramOf(env, lowest.value, highest.value, truncate<i32>(figures))?;
+        Native.attach(call.receiver(), Recorder { recording: RefCell.create(recording) })?;
+        let state = stateFor(env.host(), env.id())?;
+        giveOwn<HistogramOwn>(call.receiver(), ownFunctions<HistogramOwn>(env, borrow state.histogramOwn)?)?;
+        return Ok();
+    }
+}
+
+/// hdr_init, whose refusal Node CHECKs.
+fn histogramOf(env: Env, lowest: i64, highest: i64, figures: i32) -> Result<Recording, Failure> {
+    return match (Recording.create(lowest, highest, figures)) {
+        Ok(recording) => Ok(recording),
+        Err(HdrError.Invalid) => Err(env.throwRangeError("ERR_OUT_OF_RANGE", "the histogram's range or figures are out of range")),
+        Err(HdrError.OutOfMemory(e)) => Err(Failure.OutOfMemory(e)),
+    };
+}
+
+// The event loop's delay: a timer that records the time between its ticks.
+
+/// The libuv side of an event-loop histogram, with the histogram it records into: a box of its own, whose address
+/// libuv keeps from uv_timer_init to the close callback. It is freed by whichever of the Interval's drop and the close
+/// callback is second.
+struct Ticker {
+    uv: uv_timer_s;
+    host: Host;
+    recording: RefCell<Recording>;
+    interval: u64;
+    enabled: Cell<bool>;
+    phase: Cell<Phase>;
+    orphan: Cell<bool>;
+    teardown: Cell<bool>;
+    /// The object, held from close() to the close callback, as Node's HandleWrap holds itself while it closes.
+    wrapper: RefCell<Reference?>;
+    onclose: RefCell<Reference?>;
+    context: RefCell<AsyncContext?>;
+}
+
+/// What an event-loop histogram object owns. Nothing else keeps the object: dropped while open, it closes the timer,
+/// as Node's weak IntervalHistogram does when it is collected.
+struct Interval {
+    handle: *mut Ticker;
+    uv: *mut uv_timer_s;
+
+    /// Safety: the ticker is live until it is freed here or by `tickerClosed`, whichever runs second; `orphan` says which.
+    drop {
+        let ticker = unsafe { Ptr.toBorrow(this.handle as *Ticker) };
+        match (ticker.phase.get()) {
+            Phase.Open => {
+                ticker.orphan.set(true);
+                closeTicker(ticker, this.uv);
+            }
+            Phase.Closing | Phase.Closed => { ticker.orphan.set(true); }
+            _ => { let freed: Box<Ticker> = unsafe { Box.fromRaw(this.handle) }; }
+        }
+    }
+}
+
+/// Safety: the Interval keeps its ticker until it is dropped, and is borrowed for as long.
+fn tickerIn<region s>(interval: borrow(s) Interval) -> borrow(s) Ticker => unsafe { Ptr.toBorrow(interval.handle as *Ticker) };
+
+/// Safety: its data is the Ticker that owns it, set before it could call, and live until the close callback ends.
+fn tickerOf<region h>(uv: *mut uv_handle_s) -> borrow(h) Ticker =>
+    unsafe { Ptr.toBorrow(uv_handle_get_data(uv as *uv_handle_s) as *Ticker) };
+
+/// Safety: `uv` is the ticker's own, open, so libuv may close it; `tickerClosed` runs once, from the loop.
+fn closeTicker(ticker: borrow Ticker, uv: *mut uv_timer_s) {
+    ticker.phase.set(Phase.Closing);
+    ticker.enabled.set(false);
+    unsafe { uv_close(uv as *mut uv_handle_s, tickerClosed); }
+}
+
+/// Safety: libuv calls this once, on the loop's thread, with the handle closeTicker closed; its Ticker is freed last.
+@callback
+fn tickerClosed(uv: *mut uv_handle_s) {
+    let ticker = tickerOf(uv);
+    let raw = unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut Ticker;
+    ticker.phase.set(Phase.Closed);
+    if (!ticker.teardown.get()) { unsafe { ticker.host.removeCleanup(tickerTornDown, raw as *mut void); } }
+    unsafe { ticker.host.enter(borrow TickerClosing { ticker: ticker }); }
+    ticker.phase.set(Phase.Gone);
+    if (ticker.orphan.get()) { let freed: Box<Ticker> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// The close callback's JavaScript: close()'s function with the object as `this`, then async_hooks' destroy.
+struct TickerClosing<region h> { ticker: borrow(h) Ticker; }
+
+impl<region h> Entry for TickerClosing<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let onclose = this.ticker.onclose.take();
+        let wrapper = this.ticker.wrapper.take();
+        let context = this.ticker.context.take();
+        if (this.ticker.teardown.get()) { return Ok(); }
+        let function = onclose ?? { return Ok(); };
+        let object = wrapper ?? { return Ok(); };
+        let async_ = context ?? { return Ok(); };
+        function.value(env)?.makeCallback(borrow async_, object.value(env)?, [])?;
+        return Ok();
+    }
+}
+
+/// Safety: `data` is the Ticker that added this hook, which `tickerClosed` removes before the Ticker can be freed.
+@callback
+fn tickerTornDown(data: *mut void) {
+    let ticker = unsafe { Ptr.toBorrow(data as *Ticker) };
+    ticker.teardown.set(true);
+    if (ticker.phase.get() == Phase.Open) {
+        closeTicker(ticker, unsafe { borrow mut Ptr.toBorrowMut(data as *mut Ticker).uv as *mut uv_timer_s });
+    }
+}
+
+/// A tick: the delay since the last, recorded. No JavaScript runs.
+/// Safety: libuv calls this on the loop's thread, with a started timer, which is open.
+@callback
+fn ticked(uv: *mut uv_timer_s) {
+    let ticker = tickerOf(uv as *mut uv_handle_s);
+    if (ticker.phase.get() != Phase.Open) { return; }
+    let _ = ticker.recording.write().data().recordDelta();
+}
+
+fn intervalOf<region s>(call: Call<s>) -> Result<borrow(s) Interval, Failure> => Native.of<Interval>(call.receiver());
+
+/// start(reset): starts the timer unless it runs or closes; `true` resets the histogram first.
+/// Safety: in every method, `interval.uv` is the ticker's timer, which libuv has from uv_timer_init until the close
+/// callback; it is started and stopped only while Open, and ref'd and unref'd while not closed, as libuv allows.
+fn startInterval(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let interval = intervalOf(call)?;
+    let ticker = tickerIn(interval);
+    if (ticker.enabled.get() || ticker.phase.get() != Phase.Open) { return env.undefined(); }
+    let argument = call.argument(0);
+    let reset = argument.kind()? == Kind.Boolean && argument.asBool()?;
+    ticker.enabled.set(true);
+    if (reset) { ticker.recording.write().data().reset(); }
+    unsafe {
+        let _ = uv_timer_start(interval.uv, ticked, ticker.interval, ticker.interval);
+        uv_unref(interval.uv as *mut uv_handle_s);
+    }
+    return env.undefined();
+}
+
+/// Safety: as start.
+fn stopInterval(call: Call) -> Result<Value, Failure> {
+    let interval = intervalOf(call)?;
+    let ticker = tickerIn(interval);
+    if (!ticker.enabled.get() || ticker.phase.get() != Phase.Open) { return call.env().undefined(); }
+    ticker.enabled.set(false);
+    let _ = unsafe { uv_timer_stop(interval.uv) };
+    return call.env().undefined();
+}
+
+/// After the close callback, as Node deletes its wrap then, the handle's methods return undefined.
+fn tickerGone(interval: borrow Interval) -> bool => tickerIn(interval).phase.get() == Phase.Gone;
+
+fn tickerAlive(ticker: borrow Ticker) -> bool => ticker.phase.get() == Phase.Open || ticker.phase.get() == Phase.Closing;
+
+/// close(callback): HandleWrap's. Only the first counts.
+fn closeInterval(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let interval = intervalOf(call)?;
+    if (tickerGone(interval)) { return env.undefined(); }
+    let ticker = tickerIn(interval);
+    if (ticker.phase.get() == Phase.Open) {
+        let callback = call.argument(0);
+        if (callback.kind()? == Kind.Function) { let _ = ticker.onclose.replace(Some(Reference.of(callback)?)); }
+        let _ = ticker.wrapper.replace(Some(Reference.of(call.receiver())?));
+        closeTicker(ticker, interval.uv);
+    }
+    return env.undefined();
+}
+
+/// Safety: as start.
+fn refInterval(call: Call) -> Result<Value, Failure> {
+    let interval = intervalOf(call)?;
+    if (tickerGone(interval)) { return call.env().undefined(); }
+    if (tickerAlive(tickerIn(interval))) { unsafe { uv_ref(interval.uv as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as start.
+fn unrefInterval(call: Call) -> Result<Value, Failure> {
+    let interval = intervalOf(call)?;
+    if (tickerGone(interval)) { return call.env().undefined(); }
+    if (tickerAlive(tickerIn(interval))) { unsafe { uv_unref(interval.uv as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as start.
+fn hasRefInterval(call: Call) -> Result<Value, Failure> {
+    let interval = intervalOf(call)?;
+    if (tickerGone(interval)) { return call.env().undefined(); }
+    let open = tickerIn(interval).phase.get() == Phase.Open;
+    return call.env().boolean(open && unsafe { uv_has_ref(interval.uv as *uv_handle_s) } != 0);
+}
+
+/// What an event-loop histogram has as its own, in Node's order.
+struct IntervalOwn {}
+
+impl Methods for IntervalOwn {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"count", call: count },
+        1 => Method { name: c"exceeds", call: exceeds },
+        2 => Method { name: c"min", call: min },
+        3 => Method { name: c"max", call: max },
+        4 => Method { name: c"mean", call: mean },
+        5 => Method { name: c"stddev", call: stddev },
+        6 => Method { name: c"percentile", call: percentile },
+        7 => Method { name: c"reset", call: reset },
+        8 => Method { name: c"start", call: startInterval },
+        9 => Method { name: c"stop", call: stopInterval },
+        _ => null,
+    };
+}
+
+impl Methods for Interval {
+    fn method(index: usize) -> Method<static>? => shared(index);
+}
+
+impl Class for Interval {
+    fn name() -> CStr<static> => c"Histogram";
+
+    /// From createELDHistogram(interval), or from `new` on its constructor: the interval in milliseconds, which Node
+    /// takes as int64, CHECKs is above 0, and keeps as int32.
+    /// Safety: until uv_timer_init, nothing but the Interval has the ticker, which its drop frees while it is Unmade;
+    /// after it, the ticker is only ever freed by `tickerClosed`, or by the drop once the close is done.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let given = call.argument(0);
+        if (given.kind()? != Kind.Number) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"interval\" argument must be of type number"));
+        }
+        let milliseconds = toInt64(given.asNumber()?);
+        if (milliseconds <= 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "the interval must be above 0")); }
+        let interval = truncate<i32>(milliseconds) as i64;
+        let recording = histogramOf(env, ELD_LOWEST, INT64_MAX, DEFAULT_FIGURES)?;
+        let host = env.host();
+        let loop_ = host.eventLoop()? as *mut uv_loop_s;
+        let raw = Box.intoRaw(Box.create(Ticker {
+            host: host,
+            recording: RefCell.create(recording),
+            interval: truncate<u64>(interval),
+            enabled: Cell.create(false),
+            phase: Cell.create(Phase.Unmade),
+            orphan: Cell.create(false),
+            teardown: Cell.create(false),
+            wrapper: RefCell<Reference?>.create(null),
+            onclose: RefCell<Reference?>.create(null),
+            context: RefCell<AsyncContext?>.create(null),
+        })?);
+        let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_timer_s };
+        Native.attach(call.receiver(), Interval { handle: raw, uv: uv })?;
+        let ticker = unsafe { Ptr.toBorrow(raw as *Ticker) };
+        let _ = ticker.context.replace(Some(AsyncContext.of(call.receiver(), "ELDHISTOGRAM")?));
+        let hooked = unsafe { host.addCleanup(tickerTornDown, raw as *mut void) };
+        hooked?;
+        let error = unsafe { uv_timer_init(loop_, uv) };
+        if (error != 0) {
+            unsafe { host.removeCleanup(tickerTornDown, raw as *mut void); }
+            return Err(env.throwError("ERR_UV", "the timer could not be made"));
+        }
+        unsafe { uv_handle_set_data(uv as *mut uv_handle_s, raw as *mut void); }
+        ticker.phase.set(Phase.Open);
+        let state = stateFor(host, env.id())?;
+        giveOwn<IntervalOwn>(call.receiver(), ownFunctions<IntervalOwn>(env, borrow state.intervalOwn)?)?;
+        return Ok();
+    }
+}
+
+/// HandleWrap's prototype for the event-loop histogram: close, hasRef, ref and unref.
+struct HandleWrap {}
+
+impl Methods for HandleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: closeInterval },
+        1 => Method { name: c"hasRef", call: hasRefInterval },
+        2 => Method { name: c"ref", call: refInterval },
+        3 => Method { name: c"unref", call: unrefInterval },
+        _ => null,
+    };
+}
+
+impl Class for HandleWrap {
+    fn name() -> CStr<static> => c"HandleWrap";
+
+    /// Node's has no constructor of its own: `new` makes a plain object.
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// A class with its prototype's `constructor` last, after the methods, where V8's templates put it.
+fn classOf<region s, C: Class>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let class_ = defineClass<C>(env)?;
+    let prototype = class_.get(c"prototype")?;
+    let _ = prototype.remove(c"constructor")?;
+    prototype.define(c"constructor", class_, true, false, true)?;
+    return Ok(class_);
+}
+
+// The binding's functions.
+
+/// setupObservers(callback): the function that gets each entry.
+fn setupObservers(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let callback = call.argument(0);
+    if (callback.kind()? != Kind.Function) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function"));
+    }
+    let state = stateFor(env.host(), env.id())?;
+    let _ = state.callback.replace(Some(Reference.of(callback)?));
+    return env.undefined();
+}
+
+/// GC entries need V8's GC callbacks, which N-API does not give: these do nothing.
+fn installGarbageCollectionTracking(call: Call) -> Result<Value, Failure> => call.env().undefined();
+
+fn removeGarbageCollectionTracking(call: Call) -> Result<Value, Failure> => call.env().undefined();
+
+/// ToPerformanceEntryTypeEnum: an entry type's index, or null for one Node does not have.
+fn entryIndex(name: Slice<u8>) -> usize? {
+    if (name == "gc".bytes()) { return Some(0); }
+    if (name == "http".bytes()) { return Some(1); }
+    if (name == "http2".bytes()) { return Some(2); }
+    if (name == "net".bytes()) { return Some(3); }
+    if (name == "dns".bytes()) { return Some(4); }
+    return null;
+}
+
+/// notify(type, entry): the observer function with `entry`, when the type is observed.
+fn notify(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let name = call.argument(0).toText()?;
+    let index = entryIndex(name.bytes()) ?? { return env.undefined(); };
+    let state = stateFor(env.host(), env.id())?;
+    if (observing(env, state, index)? == 0) { return env.undefined(); }
+    let callback = match (state.callback.read().data()) {
+        Some(callback) => callback.value(env)?,
+        null => { return env.undefined(); }
+    };
+    let _ = callback.call(env.undefined()?, [call.argument(1)][..])?;
+    return env.undefined();
+}
+
+/// The loop's time idle in its poll, in milliseconds.
+/// Safety: the loop is the env's, live while it is.
+fn loopIdleTime(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+    return env.number(toF64(unsafe { uv_metrics_idle_time(loop_) }) / 1000000.0);
+}
+
+/// [loop count, events, events waiting], each as V8's Integer::New takes it: an int32.
+/// Safety: as loopIdleTime; libuv fills a local.
+fn uvMetricsInfo(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+    var metrics: uv_metrics_s;
+    let _ = unsafe { uv_metrics_info(loop_, borrow mut metrics as *mut uv_metrics_s) };
+    let out = env.array(3)?;
+    out.setAt(0, env.int32(truncate<i32>(metrics.loop_count))?)?;
+    out.setAt(1, env.int32(truncate<i32>(metrics.events))?)?;
+    out.setAt(2, env.int32(truncate<i32>(metrics.events_waiting))?)?;
+    return Ok(out);
+}
+
+/// createELDHistogram(interval): an event-loop histogram, stopped.
+fn createELDHistogram(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = stateFor(env.host(), env.id())?;
+    let class_ = match (state.intervalClass.read().data()) {
+        Some(class_) => class_.value(env)?,
+        null => { return Err(env.throwError("ERR_INVALID_STATE", "the performance binding is not set up")); }
+    };
+    return class_.construct([call.argument(0)][..]);
+}
+
+fn markBootstrapComplete(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    setMark(env, stateFor(env.host(), env.id())?, BOOTSTRAP_COMPLETE, toF64(hrtime()))?;
+    return env.undefined();
+}
+
+/// Milliseconds since the time origin.
+fn now(call: Call) -> Result<Value, Failure> {
+    var origin = ORIGIN.load();
+    if (origin == 0) { origin = processMarks().origin; }
+    return call.env().number(toF64(hrtime() - origin) / 1000000.0);
+}
+
+struct Performance {}
+
+impl Methods for Performance {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setupObservers", call: setupObservers },
+        1 => Method { name: c"installGarbageCollectionTracking", call: installGarbageCollectionTracking },
+        2 => Method { name: c"removeGarbageCollectionTracking", call: removeGarbageCollectionTracking },
+        3 => Method { name: c"notify", call: notify },
+        4 => Method { name: c"loopIdleTime", call: loopIdleTime },
+        5 => Method { name: c"createELDHistogram", call: createELDHistogram },
+        6 => Method { name: c"markBootstrapComplete", call: markBootstrapComplete },
+        7 => Method { name: c"uvMetricsInfo", call: uvMetricsInfo },
+        8 => Method { name: c"now", call: now },
+        _ => null,
+    };
+}
+
+/// NODE_DEFINE_CONSTANT, or with `hidden` NODE_DEFINE_HIDDEN_CONSTANT: read-only and not deletable.
+fn constant(env: Env, constants: Value, name: CStr, value: i32, hidden: bool) -> Result<void, Failure> =>
+    constants.define(name, env.int32(value)?, false, !hidden, false);
+
+fn constantsOf<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let constants = env.object()?;
+    // V8's GCType and GCCallbackFlags.
+    constant(env, constants, c"NODE_PERFORMANCE_GC_MAJOR", 4, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_MINOR", 1, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_INCREMENTAL", 8, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_WEAKCB", 16, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_FLAGS_NO", 0, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED", 2, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_FLAGS_FORCED", 4, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING", 8, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE", 16, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY", 32, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE", 64, false)?;
+    constant(env, constants, c"NODE_PERFORMANCE_ENTRY_TYPE_GC", 0, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_ENTRY_TYPE_HTTP", 1, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_ENTRY_TYPE_HTTP2", 2, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_ENTRY_TYPE_NET", 3, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_ENTRY_TYPE_DNS", 4, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP", 0, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN", 1, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_MILESTONE_ENVIRONMENT", 2, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_MILESTONE_NODE_START", 3, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_MILESTONE_V8_START", 4, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_MILESTONE_LOOP_START", 5, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_MILESTONE_LOOP_EXIT", 6, true)?;
+    constant(env, constants, c"NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE", 7, true)?;
+    return Ok(constants);
+}
+
+fn performance(env: Env) -> Result<Value, Failure> {
+    let state = stateFor(env.host(), env.id())?;
+    let binding = env.object()?;
+    binding.set(c"Histogram", classOf<Recorder>(env)?)?;
+    binding.methods<Performance>()?;
+
+    // The event-loop histogram's class, with HandleWrap's prototype under its own, as Node's template inherits it.
+    let interval = classOf<Interval>(env)?;
+    let handleWrap = classOf<HandleWrap>(env)?;
+    let setPrototypeOf = env.global()?.get(c"Object")?.get(c"setPrototypeOf")?;
+    let _ = setPrototypeOf.call(env.undefined()?, [interval.get(c"prototype")?, handleWrap.get(c"prototype")?][..])?;
+    let _ = state.intervalClass.replace(Some(Reference.of(interval)?));
+    let _ = state.mapSet.replace(Some(Reference.of(env.global()?.get(c"Map")?.get(c"prototype")?.get(c"set")?)?));
+
+    let buffer = env.arrayBuffer(STATE_BYTES)?;
+    let observers = env.typedArray(Typed.Uint32, buffer, OBSERVERS_OFFSET, ENTRY_TYPES)?;
+    let milestones = env.typedArray(Typed.Float64, buffer, 0, MILESTONES)?;
+    let marks = state.marks.get();
+    for (i in 0..MILESTONES) { let _ = milestones.setFloat64(i, marks[i])?; }
+    binding.set(c"observerCounts", observers)?;
+    binding.set(c"milestones", milestones)?;
+    binding.define(c"constants", constantsOf(env)?, false, true, false)?;
+    let _ = state.observers.replace(Some(Reference.of(observers)?));
+    let _ = state.milestones.replace(Some(Reference.of(milestones)?));
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitPerformance")
+unsafe fn installPerformance(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, performance) as *mut napi_value__;
