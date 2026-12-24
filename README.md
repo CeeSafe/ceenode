@@ -14,6 +14,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `signal_wrap` (`process.on('SIGINT')` and the other signals) | `edge_signal_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `credentials` (`process.getuid()`, `setuid()`, `getgroups()`, `os.tmpdir()`, HOME and NODE_PATH for modules) | `binding_credentials.cc` | Node 24.13.1: the same output, as root and not, and in secure mode, where the C++ differs |
 | `performance` (`perf_hooks`: histograms, `monitorEventLoopDelay`, `performance.now()` and `timeOrigin`, `nodeTiming`, `eventLoopUtilization`) | `binding_performance.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `fs_event_wrap` (`fs.watch()`, `fs.promises.watch()`) | `binding_fs_event_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
   Callbacks from the event loop enter through `Host`, in an `AsyncContext` that `async_hooks` sees, as Node's own do.
@@ -48,6 +49,13 @@ Known gaps:
   start as Edge.js's first static sees it, so `nodeStart` is the time to `main()`. There are no `gc` entries, since
   N-API has no GC callbacks, and the event-loop histogram has HandleWrap's methods but not AsyncWrap's (`getAsyncId`,
   `asyncReset`, `getProviderType`). Edge.js's C++ http2 sends its entries with zero counts.
+- `fs_event_wrap` has Node's prototypes (`FSEvent.prototype` with `start` and `initialized`, under HandleWrap's) and
+  is an async resource from `new`, as in Node; AsyncWrap's methods are missing, so `sequential/test-async-wrap-getasyncid`
+  fails, as on the C++ build. Where Node stops the process (a second `start`, too few arguments, a path that is neither
+  a string nor a Buffer, `initialized` after the close callback) it throws or returns undefined, and a `start` on a
+  closing handle returns `UV_EINVAL`, where Node's reuses the handle and libuv aborts. A ref'd watcher is missing from
+  `process._getActiveHandles()`, as with `signal_wrap`, and the permission model's read check is not made.
+- `hasRef()` on a closing handle gives libuv's ref, as Node's does, in every handle here.
 - N-API's functions are plain functions, with a `prototype`, where Node's methods have none, and its classes lack
   `arguments` and `caller`.
 - Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain
@@ -61,9 +69,10 @@ regenerate the patch, and add its checks to `check.sh`.
 
     docker run --rm --init -v ceenode-work:/work -v "$PWD:/ceenode:ro" ceenode-tools bash /ceenode/edge/build.sh
     docker run --rm --init -v ceenode-work:/work -v "$PWD:/ceenode:ro" ceenode-tools bash /ceenode/edge/check.sh
-    docker run --rm --init --shm-size=1g -v ceenode-work:/work -v "$PWD:/ceenode:ro" -v "$PWD/baseline/results:/results" ceenode-tools bash /ceenode/edge/suite.sh
+    docker run --rm --init --memory=10g -e TEST_JOBS=6 --shm-size=1g -v ceenode-work:/work -v "$PWD:/ceenode:ro" -v "$PWD/baseline/results:/results" ceenode-tools bash /ceenode/edge/suite.sh
 
-These need the image, the sources and the C++ build, which are made as under "Running it again"; `suite.sh` compares with
+The cap and the six jobs keep the suite from running the machine out of memory; tests that differ from the C++ build
+are run again one at a time either way. These need the image, the sources and the C++ build, which are made as under "Running it again"; `suite.sh` compares with
 the logs that `baseline.sh` leaves.
 
 ## Baseline (2026-12-24, Linux x64 in Docker)

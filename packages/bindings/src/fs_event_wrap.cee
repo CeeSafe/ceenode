@@ -1,0 +1,397 @@
+import napi;
+
+// `internalBinding('fs_event_wrap')`: FSEvent, the handle behind fs.watch() and fs.promises.watch(). It follows Node's
+// fs_event_wrap.cc and handle_wrap.cc, not Edge.js's C++. FSEvent.prototype has start and the `initialized` getter;
+// under it is a HandleWrap prototype with close, hasRef, ref and unref, as in Node. An FSEvent is an async resource from
+// `new`, so async_hooks sees its init and its destroy, and onchange runs in it.
+// Where Node stops the process on misuse (start twice, or with fewer than four arguments, or a path that is neither a
+// string nor a Buffer), this throws, and a start on a closing handle returns UV_EINVAL, where Node's would reuse it.
+// Not here: AsyncWrap's methods (getAsyncId, asyncReset, getProviderType); the permission model's read check, which
+// Edge.js has no model for; the close callback as a property under the handle_onclose symbol, kept natively instead;
+// and Edge.js's list of active handles, which process._getActiveHandles() reads.
+
+/// ParseEncoding's BUFFER, beside string_decoder's numbers for the others.
+const BUFFER_ENCODING: u8 = 6;
+
+/// The libuv side of an FSEvent: a box of its own, whose address libuv keeps from uv_fs_event_init to the close
+/// callback. It is freed by whichever of the FSEvent's drop and the close callback is second.
+struct Watch {
+    uv: uv_fs_event_s;
+    host: Host;
+    /// Unmade until start() makes the handle.
+    phase: Cell<Phase>;
+    encoding: Cell<u8>;
+    /// The FSEvent was dropped before the handle closed: the close callback frees this.
+    orphan: Cell<bool>;
+    /// The env's teardown closed it: no more JavaScript.
+    teardown: Cell<bool>;
+    /// The object, held while the handle is open, so that it lives as long as libuv may call back to it.
+    wrapper: RefCell<Reference?>;
+    onclose: RefCell<Reference?>;
+    context: RefCell<AsyncContext?>;
+}
+
+/// What the JavaScript object owns.
+struct FSEvent {
+    handle: *mut Watch;
+    uv: *mut uv_fs_event_s;
+
+    /// The object is gone: never started, or after the close, since the handle holds it while open, or at the env's
+    /// teardown. One never started has no handle and no cleanup hook, so it is freed here.
+    /// Safety: the watch is live until it is freed here or by `watchClosed`, whichever runs second; `orphan` says which.
+    drop {
+        let watch = unsafe { Ptr.toBorrow(this.handle as *Watch) };
+        match (watch.phase.get()) {
+            Phase.Open => {
+                watch.orphan.set(true);
+                closeWatch(watch, this.uv);
+            }
+            Phase.Closing | Phase.Closed => { watch.orphan.set(true); }
+            _ => { let freed: Box<Watch> = unsafe { Box.fromRaw(this.handle) }; }
+        }
+    }
+}
+
+/// Safety: its data is the Watch that owns it, set before it could call, and live until the close callback ends.
+fn watchOf<region h>(uv: *mut uv_handle_s) -> borrow(h) Watch =>
+    unsafe { Ptr.toBorrow(uv_handle_get_data(uv as *uv_handle_s) as *Watch) };
+
+/// Safety: the FSEvent keeps its watch until it is dropped, and is borrowed for as long.
+fn watchIn<region s>(event: borrow(s) FSEvent) -> borrow(s) Watch => unsafe { Ptr.toBorrow(event.handle as *Watch) };
+
+/// Starts closing an open handle.
+/// Safety: `uv` is the watch's own, open, so libuv may close it; `watchClosed` runs once, from the loop.
+fn closeWatch(watch: borrow Watch, uv: *mut uv_fs_event_s) {
+    watch.phase.set(Phase.Closing);
+    unsafe { uv_close(uv as *mut uv_handle_s, watchClosed); }
+}
+
+/// libuv is done with the handle.
+/// Safety: libuv calls this once, on the loop's thread, with the handle `closeWatch` closed; its Watch is freed last.
+@callback
+fn watchClosed(uv: *mut uv_handle_s) {
+    let watch = watchOf(uv);
+    let raw = unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut Watch;
+    watch.phase.set(Phase.Closed);
+    if (!watch.teardown.get()) { unsafe { watch.host.removeCleanup(watchTornDown, raw as *mut void); } }
+    unsafe { watch.host.enter(borrow WatchClosing { watch: watch }); }
+    watch.phase.set(Phase.Gone);
+    if (watch.orphan.get()) { let freed: Box<Watch> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// The close callback's JavaScript: close()'s function with the object as `this`, then async_hooks' destroy.
+struct WatchClosing<region h> { watch: borrow(h) Watch; }
+
+impl<region h> Entry for WatchClosing<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let onclose = this.watch.onclose.take();
+        let wrapper = this.watch.wrapper.take();
+        let context = this.watch.context.take();
+        if (this.watch.orphan.get() || this.watch.teardown.get()) { return Ok(); }
+        let function = onclose ?? { return Ok(); };
+        let object = wrapper ?? { return Ok(); };
+        let async_ = context ?? { return Ok(); };
+        function.value(env)?.makeCallback(borrow async_, object.value(env)?, [])?;
+        return Ok();
+    }
+}
+
+/// The env is being torn down: the handle closes while it can, without JavaScript.
+/// Safety: `data` is the Watch that added this hook, which `watchClosed` removes before the Watch can be freed.
+@callback
+fn watchTornDown(data: *mut void) {
+    let watch = unsafe { Ptr.toBorrow(data as *Watch) };
+    watch.teardown.set(true);
+    if (watch.phase.get() == Phase.Open) {
+        closeWatch(watch, unsafe { borrow mut Ptr.toBorrowMut(data as *mut Watch).uv as *mut uv_fs_event_s });
+    }
+}
+
+/// Something changed under the watched path.
+/// Safety: libuv calls this on the loop's thread, with a started handle, which is open; `filename` is null or a C
+/// string that lives for the call.
+@callback
+fn changed(uv: *mut uv_fs_event_s, filename: *CChar, events: i32, status: i32) {
+    let watch = watchOf(uv as *mut uv_handle_s);
+    if (watch.phase.get() != Phase.Open) { return; }
+    let name: Slice<u8>? = if (filename.isNull()) null else Some(unsafe { cBytes(filename) });
+    unsafe { watch.host.enter(borrow Change { watch: watch, name: name, events: events, status: status }); }
+}
+
+/// `onchange(status, eventType, filename)` on the object, when it is a function. A rename hides a change that comes
+/// with it, as in Node, which can pass only one.
+struct Change<region h> { watch: borrow(h) Watch; name: Slice<h, u8>?; events: i32; status: i32; }
+
+impl<region h> Entry for Change<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = (match (this.watch.wrapper.read().data()) {
+            Some(wrapper) => Some(wrapper.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let onchange = object.get(c"onchange")?;
+        if (onchange.kind()? != Kind.Function) { return Ok(); }
+        let events = truncate<u32>(this.events);
+        let type_ = if (this.status != 0) "" else if (events & (UV_RENAME as u32) != 0) "rename"
+            else if (events & (UV_CHANGE as u32) != 0) "change" else "";
+        // A name is at most NAME_MAX bytes, so it is always short enough to be a string.
+        let filename = match (this.name) {
+            null => env.null_()?,
+            Some(bytes) => filenameOf(env, this.watch.encoding.get(), bytes)?,
+        };
+        let arguments = [env.int32(this.status)?, env.string(type_)?, filename];
+        let context = this.watch.context.read();
+        match (context.data()) {
+            Some(async_) => { onchange.makeCallback(async_, object, arguments[..])?; }
+            null => {}
+        }
+        return Ok();
+    }
+}
+
+/// The file's name in the encoding start() was given: a Buffer for "buffer".
+fn filenameOf<region s>(env: Env<s>, encoding: u8, bytes: Slice<u8>) -> Result<Value<s>, Failure> {
+    if (encoding == BUFFER_ENCODING) { return env.buffer(bytes); }
+    return text(env, encoding, bytes);
+}
+
+/// Node's ParseEncoding: the encoding a string names, any case, up to a zero byte; UTF-8 for anything else.
+fn encodingOf(value: Value) -> Result<u8, Failure> {
+    if (value.kind()? != Kind.String) { return Ok(UTF8); }
+    let text_ = value.asString()?;
+    var name = text_.view().bytes();
+    for (i in 0..name.length) {
+        if (name[i] == 0) { name = name[0..i]; break; }
+    }
+    if (named(name, "utf8") || named(name, "utf-8")) { return Ok(UTF8); }
+    if (named(name, "ucs2") || named(name, "ucs-2") || named(name, "utf16le") || named(name, "utf-16le")) {
+        return Ok(UTF16LE);
+    }
+    if (named(name, "latin1") || named(name, "binary")) { return Ok(LATIN1); }
+    if (named(name, "buffer")) { return Ok(BUFFER_ENCODING); }
+    if (named(name, "base64")) { return Ok(BASE64); }
+    if (named(name, "base64url")) { return Ok(BASE64URL); }
+    if (named(name, "ascii")) { return Ok(ASCII); }
+    if (named(name, "hex")) { return Ok(HEX); }
+    return Ok(UTF8);
+}
+
+/// Whether `bytes` are `name`, which is lower case, but for the case of ASCII letters.
+fn named(bytes: Slice<u8>, name: StringView) -> bool {
+    let want = name.bytes();
+    if (bytes.length != want.length) { return false; }
+    for (i in 0..bytes.length) {
+        let byte = bytes[i];
+        let lower = if (byte >= 'A' as u8 && byte <= 'Z' as u8) byte + 32 else byte;
+        if (lower != want[i]) { return false; }
+    }
+    return true;
+}
+
+impl Class for FSEvent {
+    fn name() -> CStr<static> => c"FSEvent";
+
+    /// An FSEvent with no handle yet: start() makes it. Its async resource begins now, as in Node.
+    /// Safety: the box is the FSEvent's alone until start() gives libuv its handle; while Unmade the drop frees it.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let raw = Box.intoRaw(Box.create(Watch {
+            host: env.host(),
+            phase: Cell.create(Phase.Unmade),
+            encoding: Cell.create(UTF8),
+            orphan: Cell.create(false),
+            teardown: Cell.create(false),
+            wrapper: RefCell<Reference?>.create(null),
+            onclose: RefCell<Reference?>.create(null),
+            context: RefCell<AsyncContext?>.create(null),
+        })?);
+        let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_event_s };
+        Native.attach(call.receiver(), FSEvent { handle: raw, uv: uv })?;
+        let watch = unsafe { Ptr.toBorrow(raw as *Watch) };
+        let _ = watch.context.replace(Some(AsyncContext.of(call.receiver(), "FSEVENTWRAP")?));
+        return Ok();
+    }
+}
+
+impl Methods for FSEvent {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"start", call: startWatch },
+        _ => null,
+    };
+}
+
+fn eventOf<region s>(call: Call<s>) -> Result<borrow(s) FSEvent, Failure> => Native.of<FSEvent>(call.receiver());
+
+/// After the close callback, as Node deletes its wrap then, the handle's methods return undefined.
+fn watchGone(event: borrow FSEvent) -> bool => watchIn(event).phase.get() == Phase.Gone;
+
+/// While the handle is made and not closed, as Node's IsAlive.
+fn watchAlive(watch: borrow Watch) -> bool => watch.phase.get() == Phase.Open || watch.phase.get() == Phase.Closing;
+
+/// The path that start() is given, with a zero byte after it: a string's UTF-8, or a Buffer's bytes, as Node's
+/// BufferValue takes them. A zero byte inside ends it for libuv, as in Node.
+fn pathOf(env: Env, value: Value) -> Result<Vector<u8>, Failure> {
+    var path = Vector<u8>.create();
+    match (value.kind()?) {
+        Kind.String => { path.extend(value.asString()?.view().bytes())?; }
+        Kind.Object => {
+            path = match (value.bytes()) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"path\" argument must be a string or a Buffer"));
+                }
+            };
+        }
+        _ => { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"path\" argument must be a string or a Buffer")); }
+    }
+    path.push(0)?;
+    return Ok(path);
+}
+
+/// start(path, persistent, recursive, encoding): 0, or a libuv error, after which the handle is closing, as in Node.
+/// `persistent` and `recursive` count only when they are `true`.
+/// Safety: `event.uv` is the watch's handle, which libuv has from uv_fs_event_init until the close callback; the data
+/// is set before uv_fs_event_start can call back, and the path lives for the call, as libuv copies it.
+fn startWatch(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let event = eventOf(call)?;
+    if (watchGone(event)) { return env.undefined(); }
+    let watch = watchIn(event);
+    if (watch.phase.get() == Phase.Open) {
+        return Err(env.throwError("ERR_INVALID_STATE", "the watcher is already started"));
+    }
+    if (call.count() < 4) {
+        return Err(env.throwTypeError("ERR_MISSING_ARGS", "start() takes the path, persistent, recursive and encoding"));
+    }
+    let path = pathOf(env, call.argument(0))?;
+    if (watch.phase.get() != Phase.Unmade) { return env.int32(UV_EINVAL as i32); }
+    let persistent = isTrue(call.argument(1))?;
+    let flags: u32 = if (isTrue(call.argument(2))?) UV_FS_EVENT_RECURSIVE as u32 else 0;
+    watch.encoding.set(encodingOf(call.argument(3))?);
+    let host = env.host();
+    let loop_ = host.eventLoop()? as *mut uv_loop_s;
+    let wrapper = Reference.of(call.receiver())?;
+    let hooked = unsafe { host.addCleanup(watchTornDown, event.handle as *mut void) };
+    hooked?;
+    let made = unsafe { uv_fs_event_init(loop_, event.uv) };
+    if (made != 0) {
+        unsafe { host.removeCleanup(watchTornDown, event.handle as *mut void); }
+        return env.int32(made);
+    }
+    unsafe { uv_handle_set_data(event.uv as *mut uv_handle_s, event.handle as *mut void); }
+    let _ = watch.wrapper.replace(Some(wrapper));
+    watch.phase.set(Phase.Open);
+    let error = unsafe { uv_fs_event_start(event.uv, changed, path.view().ptr as *CChar, flags) };
+    if (error != 0) {
+        closeWatch(watch, event.uv);
+        return env.int32(error);
+    }
+    if (!persistent) { unsafe { uv_unref(event.uv as *mut uv_handle_s); } }
+    return env.int32(0);
+}
+
+/// Whether the value is `true` itself, as V8's IsTrue.
+fn isTrue(value: Value) -> Result<bool, Failure> => Ok(value.kind()? == Kind.Boolean && value.asBool()?);
+
+/// The `initialized` getter: whether the handle is started and not closing.
+fn initialized(call: Call) -> Result<Value, Failure> {
+    let event = eventOf(call)?;
+    if (watchGone(event)) { return call.env().undefined(); }
+    return call.env().boolean(watchIn(event).phase.get() == Phase.Open);
+}
+
+/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts, and
+/// one before start() does nothing.
+fn closeEvent(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let event = eventOf(call)?;
+    if (watchGone(event)) { return env.undefined(); }
+    let watch = watchIn(event);
+    if (watch.phase.get() == Phase.Open) {
+        let callback = call.argument(0);
+        if (callback.kind()? == Kind.Function) { let _ = watch.onclose.replace(Some(Reference.of(callback)?)); }
+        closeWatch(watch, event.uv);
+    }
+    return env.undefined();
+}
+
+/// Safety: as startWatch; libuv allows ref and unref on a closing handle.
+fn refEvent(call: Call) -> Result<Value, Failure> {
+    let event = eventOf(call)?;
+    if (watchGone(event)) { return call.env().undefined(); }
+    if (watchAlive(watchIn(event))) { unsafe { uv_ref(event.uv as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as refEvent.
+fn unrefEvent(call: Call) -> Result<Value, Failure> {
+    let event = eventOf(call)?;
+    if (watchGone(event)) { return call.env().undefined(); }
+    if (watchAlive(watchIn(event))) { unsafe { uv_unref(event.uv as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// hasRef(): libuv's ref, while the handle is made and not closed.
+/// Safety: as refEvent.
+fn hasRefEvent(call: Call) -> Result<Value, Failure> {
+    let event = eventOf(call)?;
+    if (watchGone(event)) { return call.env().undefined(); }
+    let alive_ = watchAlive(watchIn(event));
+    return call.env().boolean(alive_ && unsafe { uv_has_ref(event.uv as *uv_handle_s) } != 0);
+}
+
+/// HandleWrap's prototype for FSEvent: close, hasRef, ref and unref.
+struct EventHandleWrap {}
+
+impl Methods for EventHandleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: closeEvent },
+        1 => Method { name: c"hasRef", call: hasRefEvent },
+        2 => Method { name: c"ref", call: refEvent },
+        3 => Method { name: c"unref", call: unrefEvent },
+        _ => null,
+    };
+}
+
+impl Class for EventHandleWrap {
+    fn name() -> CStr<static> => c"HandleWrap";
+
+    /// Node's has no constructor of its own: `new` makes a plain object.
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// The getter, alone, for its function.
+struct Initialized {}
+
+impl Methods for Initialized {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"", call: initialized },
+        _ => null,
+    };
+}
+
+fn fsEventWrap(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let class_ = classOf<FSEvent>(env)?;
+    let prototype = class_.get(c"prototype")?;
+    // The getter after start and before constructor, read-only, not enumerable and not configurable, as in Node.
+    let holder = env.object()?;
+    holder.methods<Initialized>()?;
+    let descriptor = env.object()?;
+    descriptor.set(c"get", holder.get(c"")?)?;
+    descriptor.set(c"enumerable", env.boolean(false)?)?;
+    descriptor.set(c"configurable", env.boolean(false)?)?;
+    let object = env.global()?.get(c"Object")?;
+    let constructor = prototype.get(c"constructor")?;
+    let _ = prototype.remove(c"constructor")?;
+    let _ = object.get(c"defineProperty")?.call(object, [prototype, env.string("initialized")?, descriptor][..])?;
+    prototype.define(c"constructor", constructor, true, false, true)?;
+    let handleWrap = classOf<EventHandleWrap>(env)?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [prototype, handleWrap.get(c"prototype")?][..])?;
+    binding.set(c"FSEvent", class_)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitFsEventWrap")
+unsafe fn installFsEventWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, fsEventWrap) as *mut napi_value__;

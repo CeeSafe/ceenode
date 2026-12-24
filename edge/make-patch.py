@@ -17,6 +17,8 @@ sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(nap
     'extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitCredentials(napi_env env);\n",
     'extern "C" napi_value InitCredentials(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitFsEventWrap(napi_env env);\n",
+    'extern "C" napi_value InitFsEventWrap(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitPerformance(napi_env env);\n",
     'extern "C" napi_value InitPerformance(napi_env env);  // or CeeSafe\'s\n')
 # perf_hooks: http2's two calls get C names, and the runtime marks Node's milestones through a third, which the C++
@@ -140,6 +142,7 @@ if(EDGE_CEESAFE_BINDINGS)
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
   )
 endif()
