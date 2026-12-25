@@ -1,0 +1,76 @@
+import napi;
+
+// internalBinding('symbols'): the symbols that lib/ and the runtime's C++ share, one per isolate, each under its
+// description, in the order of Node's PER_ISOLATE_SYMBOL_PROPERTIES (env_properties.h). Edge.js's runtime makes them as
+// it starts, under their C++ names, as Node's IsolateData does; this binding hands them out.
+
+extern "C" {
+    /// Edge.js's per-isolate symbols, a null-prototype object, or null before the runtime has made them; the function
+    /// that makes them, and the one that keeps them: C names in the patch.
+    fn EdgeGetPerIsolateSymbols(env: *mut void) -> *mut void;
+    fn EdgeCreatePerIsolateSymbolsObject(env: *mut void) -> *mut void;
+    fn EdgeSetPerIsolateSymbols(env: *mut void, symbols: *mut void);
+}
+
+/// A symbol: its name in the runtime's object, and its description, which is its key here.
+struct Shared<region n> {
+    name: CStr<n>;
+    description: CStr<n>;
+}
+
+/// The symbols in Node's order; null past the last.
+fn perIsolateSymbol(index: usize) -> Shared<static>? => match (index) {
+    0 => Shared { name: c"fs_use_promises_symbol", description: c"fs_use_promises_symbol" },
+    1 => Shared { name: c"async_id_symbol", description: c"async_id_symbol" },
+    2 => Shared { name: c"constructor_key_symbol", description: c"constructor_key_symbol" },
+    3 => Shared { name: c"handle_onclose_symbol", description: c"handle_onclose" },
+    4 => Shared { name: c"no_message_symbol", description: c"no_message_symbol" },
+    5 => Shared { name: c"messaging_deserialize_symbol", description: c"messaging_deserialize_symbol" },
+    6 => Shared { name: c"imported_cjs_symbol", description: c"imported_cjs_symbol" },
+    7 => Shared { name: c"messaging_transfer_symbol", description: c"messaging_transfer_symbol" },
+    8 => Shared { name: c"messaging_clone_symbol", description: c"messaging_clone_symbol" },
+    9 => Shared { name: c"messaging_transfer_list_symbol", description: c"messaging_transfer_list_symbol" },
+    10 => Shared { name: c"oninit_symbol", description: c"oninit" },
+    11 => Shared { name: c"owner_symbol", description: c"owner_symbol" },
+    12 => Shared { name: c"onpskexchange_symbol", description: c"onpskexchange" },
+    13 => Shared { name: c"resource_symbol", description: c"resource_symbol" },
+    14 => Shared { name: c"trigger_async_id_symbol", description: c"trigger_async_id_symbol" },
+    15 => Shared { name: c"source_text_module_default_hdo", description: c"source_text_module_default_hdo" },
+    16 => Shared { name: c"vm_context_no_contextify", description: c"vm_context_no_contextify" },
+    17 => Shared { name: c"vm_dynamic_import_default_internal", description: c"vm_dynamic_import_default_internal" },
+    18 => Shared { name: c"vm_dynamic_import_main_context_default", description: c"vm_dynamic_import_main_context_default" },
+    19 => Shared { name: c"vm_dynamic_import_missing_flag", description: c"vm_dynamic_import_missing_flag" },
+    20 => Shared { name: c"vm_dynamic_import_no_callback", description: c"vm_dynamic_import_no_callback" },
+    _ => null,
+};
+
+/// The runtime's symbols, made and kept now if it has none yet.
+/// Safety: Edge.js gives its object, live in the env, or null; the one made is kept by the runtime before it is used.
+fn perIsolate(env: Env) -> Result<Value, Failure> {
+    var raw = unsafe { EdgeGetPerIsolateSymbols(env.raw()) };
+    if (raw.isNull()) {
+        raw = unsafe { EdgeCreatePerIsolateSymbolsObject(env.raw()) };
+        if (raw.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "the runtime has no per-isolate symbols")); }
+        unsafe { EdgeSetPerIsolateSymbols(env.raw(), raw); }
+    }
+    return Ok(unsafe { env.adopt(raw) });
+}
+
+/// The binding, as Node's symbols::Initialize makes it: each symbol set under its description.
+fn symbols(env: Env) -> Result<Value, Failure> {
+    let source = perIsolate(env)?;
+    let binding = env.object()?;
+    var index: usize = 0;
+    while (perIsolateSymbol(index) is Some(entry)) {
+        let symbol = source.get(entry.name)?;
+        if (symbol.kind()? != Kind.Symbol) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "a per-isolate symbol is missing")); }
+        binding.set(entry.description, symbol)?;
+        index += 1;
+    }
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitSymbols")
+unsafe fn installSymbols(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, symbols) as *mut napi_value__;

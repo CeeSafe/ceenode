@@ -25,6 +25,12 @@ sub("src/edge_encoding.h", "napi_value EdgeInstallEncodingBinding(napi_env env);
 # primordials (for its Map) and internalBinding (for the options) through two getters, which get C names.
 sub("src/edge_loader_bindings.h", "napi_value EdgeInstallUvBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallUvBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_module_loader.h", "void EdgeSetPerIsolateSymbols(napi_env env, napi_value per_isolate_symbols);\n",
+    'extern "C" void EdgeSetPerIsolateSymbols(napi_env env, napi_value per_isolate_symbols);  // C, for CeeSafe\n')
+sub("src/edge_module_loader.h", "napi_value EdgeGetPerIsolateSymbols(napi_env env);\n",
+    'extern "C" napi_value EdgeGetPerIsolateSymbols(napi_env env);  // C, for CeeSafe\n')
+sub("src/edge_util.h", "napi_value EdgeCreatePerIsolateSymbolsObject(napi_env env);\n",
+    'extern "C" napi_value EdgeCreatePerIsolateSymbolsObject(napi_env env);  // C, for CeeSafe\n')
 sub("src/edge_module_loader.h", "napi_value EdgeGetPerContextExports(napi_env env);\n",
     'extern "C" napi_value EdgeGetPerContextExports(napi_env env);  // C, for CeeSafe\n')
 sub("src/edge_module_loader.h", "napi_value EdgeGetInternalBinding(napi_env env);\n",
@@ -132,6 +138,8 @@ sub("src/edge_signal_wrap.h", "napi_value EdgeInstallSignalWrapBinding(napi_env 
     'extern "C" napi_value EdgeInstallSignalWrapBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(napi_env env);\n",
     'extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitSymbols(napi_env env);\n",
+    'extern "C" napi_value InitSymbols(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitConfig(napi_env env);\n",
     'extern "C" napi_value InitConfig(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitConstants(napi_env env);\n",
@@ -270,6 +278,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
   )
 endif()
 ''', encoding="utf8")

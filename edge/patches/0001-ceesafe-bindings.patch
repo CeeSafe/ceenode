@@ -23,10 +23,10 @@ index 58d164cc..10cd416f 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..d96cd1a9 100644
+index d6364884..ae69c3ed 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,29 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,30 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -54,6 +54,7 @@ index d6364884..d96cd1a9 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
 +  )
 +endif()
 diff --git a/src/edge_cli.cc b/src/edge_cli.cc
@@ -207,17 +208,20 @@ index 7a08c8a6..5663ad80 100644
  void EdgeSetPrimordials(napi_env env, napi_value primordials) {
    if (env == nullptr || primordials == nullptr) return;
 diff --git a/src/edge_module_loader.h b/src/edge_module_loader.h
-index d0ea788c..6385172f 100644
+index d0ea788c..fd759de1 100644
 --- a/src/edge_module_loader.h
 +++ b/src/edge_module_loader.h
-@@ -15,11 +15,11 @@ void EdgeSetPrimordials(napi_env env, napi_value primordials);
+@@ -14,12 +14,12 @@ napi_status EdgeInstallModuleLoader(napi_env env, const char* entry_script_path)
+ void EdgeSetPrimordials(napi_env env, napi_value primordials);
  void EdgeSetInternalBinding(napi_env env, napi_value internal_binding);
  void EdgeSetPrivateSymbols(napi_env env, napi_value private_symbols);
- void EdgeSetPerIsolateSymbols(napi_env env, napi_value per_isolate_symbols);
+-void EdgeSetPerIsolateSymbols(napi_env env, napi_value per_isolate_symbols);
 -napi_value EdgeGetPerContextExports(napi_env env);
++extern "C" void EdgeSetPerIsolateSymbols(napi_env env, napi_value per_isolate_symbols);  // C, for CeeSafe
 +extern "C" napi_value EdgeGetPerContextExports(napi_env env);  // C, for CeeSafe
  napi_value EdgeGetPrivateSymbols(napi_env env);
- napi_value EdgeGetPerIsolateSymbols(napi_env env);
+-napi_value EdgeGetPerIsolateSymbols(napi_env env);
++extern "C" napi_value EdgeGetPerIsolateSymbols(napi_env env);  // C, for CeeSafe
  napi_value EdgeGetRequireFunction(napi_env env);
 -napi_value EdgeGetInternalBinding(napi_env env);
 +extern "C" napi_value EdgeGetInternalBinding(napi_env env);  // C, for CeeSafe
@@ -462,8 +466,21 @@ index 00000000..21cdd1ee
 +}
 +
 +}  // namespace edge_url
+diff --git a/src/edge_util.h b/src/edge_util.h
+index bf6ed0a6..e787815e 100644
+--- a/src/edge_util.h
++++ b/src/edge_util.h
+@@ -14,7 +14,7 @@ napi_value EdgeCreateSharedInt32Array(napi_env env,
+                                       size_t length,
+                                       int32_t** data_out);
+ napi_value EdgeCreatePrivateSymbolsObject(napi_env env);
+-napi_value EdgeCreatePerIsolateSymbolsObject(napi_env env);
++extern "C" napi_value EdgeCreatePerIsolateSymbolsObject(napi_env env);  // C, for CeeSafe
+ napi_status EdgeGetOwnNonIndexProperties(napi_env env,
+                                          napi_value value,
+                                          uint32_t filter_bits,
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..d35c4b8b 100644
+index 2f0cb465..34a79fc0 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
 @@ -8,14 +8,14 @@ namespace internal_binding {
@@ -486,7 +503,7 @@ index 2f0cb465..d35c4b8b 100644
  napi_value InitHeapUtils(napi_env env);
  napi_value InitHttp2(napi_env env);
  napi_value InitIcu(napi_env env);
-@@ -24,7 +24,7 @@ napi_value InitInternalOnlyV8(napi_env env);
+@@ -24,12 +24,12 @@ napi_value InitInternalOnlyV8(napi_env env);
  napi_value InitMessaging(napi_env env);
  napi_value InitMksnapshot(napi_env env);
  napi_value InitModuleWrap(napi_env env);
@@ -495,6 +512,12 @@ index 2f0cb465..d35c4b8b 100644
  napi_value InitPermission(napi_env env);
  napi_value InitSea(napi_env env);
  napi_value InitSerdes(napi_env env);
+ napi_value InitStreamPipe(napi_env env);
+-napi_value InitSymbols(napi_env env);
++extern "C" napi_value InitSymbols(napi_env env);  // or CeeSafe's
+ napi_value InitUndici(napi_env env);
+ napi_value InitUtil(napi_env env);
+ napi_value InitV8(napi_env env);
 diff --git a/src/internal_binding/binding_performance.cc b/src/internal_binding/binding_performance.cc
 index b365f0f9..7320017c 100644
 --- a/src/internal_binding/binding_performance.cc
