@@ -23,10 +23,10 @@ index 58d164cc..10cd416f 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..c298e5cc 100644
+index d6364884..2e1f1773 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,31 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,32 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -46,6 +46,7 @@ index d6364884..c298e5cc 100644
 +    "${EDGE_ROOT}/src/edge_encoding.cc"
 +    "${EDGE_ROOT}/src/edge_url.cc"
 +    "${EDGE_ROOT}/src/edge_spawn_sync.cc"
++    "${EDGE_ROOT}/src/edge_process_wrap.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -58,6 +59,38 @@ index d6364884..c298e5cc 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
 +  )
 +endif()
+diff --git a/src/edge_async_wrap.cc b/src/edge_async_wrap.cc
+index 215a9809..103f64b0 100644
+--- a/src/edge_async_wrap.cc
++++ b/src/edge_async_wrap.cc
+@@ -276,6 +276,15 @@ int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env) {
+   return static_cast<int64_t>(fields[kExecutionAsyncId]);
+ }
+ 
++int64_t EdgeAsyncWrapDefaultTriggerAsyncId(napi_env env) {
++  double* fields = GetAsyncIdFields(env);
++  if (fields == nullptr) return 0;
++  constexpr size_t kExecutionAsyncId = 0;
++  constexpr size_t kDefaultTriggerAsyncId = 3;
++  if (fields[kDefaultTriggerAsyncId] >= 0) return static_cast<int64_t>(fields[kDefaultTriggerAsyncId]);
++  return static_cast<int64_t>(fields[kExecutionAsyncId]);
++}
++
+ const char* EdgeAsyncWrapProviderName(int32_t provider_type) {
+   switch (provider_type) {
+     case kEdgeProviderHttpClientRequest:
+diff --git a/src/edge_async_wrap.h b/src/edge_async_wrap.h
+index b2a3eca8..cc020673 100644
+--- a/src/edge_async_wrap.h
++++ b/src/edge_async_wrap.h
+@@ -34,6 +34,7 @@ void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);
+ void EdgeAsyncWrapReset(napi_env env, int64_t* async_id);
+ int64_t EdgeAsyncWrapExecutionAsyncId(napi_env env);
+ int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env);
++int64_t EdgeAsyncWrapDefaultTriggerAsyncId(napi_env env);
+ const char* EdgeAsyncWrapProviderName(int32_t provider_type);
+ void EdgeAsyncWrapEmitInitString(napi_env env,
+                                 int64_t async_id,
 diff --git a/src/edge_cli.cc b/src/edge_cli.cc
 index 6bc4b604..8388d3c9 100644
 --- a/src/edge_cli.cc
@@ -273,19 +306,34 @@ index 073f4ba4..3008ae8d 100644
  
  napi_value EdgeGetProcessMethodsBinding(napi_env env);
  napi_value EdgeGetReportBinding(napi_env env);
+diff --git a/src/edge_process_wrap.h b/src/edge_process_wrap.h
+index d3d7e0e3..fe3791fd 100644
+--- a/src/edge_process_wrap.h
++++ b/src/edge_process_wrap.h
+@@ -3,7 +3,7 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallProcessWrapBinding(napi_env env);
+-void EdgeProcessWrapForceKillTrackedChildren();
++extern "C" napi_value EdgeInstallProcessWrapBinding(napi_env env);  // or CeeSafe's
++__attribute__((weak)) void EdgeProcessWrapForceKillTrackedChildren();  // absent with CeeSafe's
+ 
+ #endif  // EDGE_PROCESS_WRAP_H_
 diff --git a/src/edge_runtime.cc b/src/edge_runtime.cc
-index a1793128..6c7dc6d6 100644
+index a1793128..cc9e7217 100644
 --- a/src/edge_runtime.cc
 +++ b/src/edge_runtime.cc
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,8 @@
  #include <openssl/err.h>
  
  #include "unofficial_napi.h"
 +#include "internal_binding/binding_performance.h"
++#include "edge_async_wrap.h"
  #include "ncrypto.h"
  
  #if defined(_WIN32)
-@@ -1883,6 +1884,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
+@@ -1883,6 +1885,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
    return -1;
  }
  
@@ -304,7 +352,7 @@ index a1793128..6c7dc6d6 100644
  int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
    uv_loop_t* loop = EdgeGetEnvLoop(env);
    if (loop == nullptr) {
-@@ -1891,6 +1904,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -1891,6 +1905,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
      return 1;
    }
@@ -312,7 +360,7 @@ index a1793128..6c7dc6d6 100644
    int64_t loop_timeout_ms = 0;
    if (const char* timeout_env = std::getenv("EDGE_LOOP_TIMEOUT_MS")) {
      char* end = nullptr;
-@@ -2207,6 +2221,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2207,6 +2222,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
    }
  
@@ -320,6 +368,26 @@ index a1793128..6c7dc6d6 100644
    if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
      (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
      EmitProcessLifecycleEvent(env, "exit", GetProcessExitCodeOrZero(env), true);
+@@ -3328,6 +3344,11 @@ int RunScriptWithGlobals(napi_env env,
+   // Keep it open while the entry source runs so a nested napi_make_callback()
+   // cannot drain nextTick or microtasks in the middle of that source.
+   edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
++  // Node's StartExecution: the main script runs in async context {1, 0}.
++  napi_value main_resource = nullptr;
++  if (napi_create_object(env, &main_resource) == napi_ok && main_resource != nullptr) {
++    EdgeAsyncWrapPushContext(env, 1, 0, main_resource);
++  }
+   if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\0') {
+     if (EdgeExecuteBuiltin(env, selected_main_builtin_id, &result)) {
+       status = napi_ok;
+@@ -3353,6 +3374,7 @@ int RunScriptWithGlobals(napi_env env,
+     }
+     status = napi_run_script(env, script, &result);
+   }
++  if (EdgeAsyncWrapCurrentExecutionAsyncId(env) == 1) (void)EdgeAsyncWrapPopContext(env, 1);
+   entry_callback_scope.Close();
+   if (status == napi_ok) {
+     napi_value wait_target = result;
 diff --git a/src/edge_signal_wrap.h b/src/edge_signal_wrap.h
 index 666bc467..d2facf3e 100644
 --- a/src/edge_signal_wrap.h
@@ -344,6 +412,32 @@ index b6ab6df6..d3ed58f2 100644
 +extern "C" napi_value EdgeInstallSpawnSyncBinding(napi_env env);  // or CeeSafe's
  
  #endif  // EDGE_SPAWN_SYNC_H_
+diff --git a/src/edge_stream_base.cc b/src/edge_stream_base.cc
+index 3139f190..f0156f01 100644
+--- a/src/edge_stream_base.cc
++++ b/src/edge_stream_base.cc
+@@ -1357,7 +1357,7 @@ napi_value EdgeStreamBaseGetWriteQueueSize(EdgeStreamBase* base) {
+   return out;
+ }
+ 
+-uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value) {
++extern "C" uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value) {
+   if (env == nullptr || value == nullptr) return nullptr;
+   if (uv_stream_t* stream = EdgePipeWrapGetStream(env, value)) return stream;
+   if (uv_stream_t* stream = EdgeTcpWrapGetStream(env, value)) return stream;
+diff --git a/src/edge_stream_base.h b/src/edge_stream_base.h
+index cee7e28d..14effa77 100644
+--- a/src/edge_stream_base.h
++++ b/src/edge_stream_base.h
+@@ -116,7 +116,7 @@ napi_value EdgeStreamBaseGetProviderType(EdgeStreamBase* base);
+ napi_value EdgeStreamBaseAsyncReset(EdgeStreamBase* base);
+ napi_value EdgeStreamBaseHasRefValue(EdgeStreamBase* base);
+ napi_value EdgeStreamBaseGetWriteQueueSize(EdgeStreamBase* base);
+-uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value);
++extern "C" uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value);
+ EdgeStreamBase* EdgeStreamBaseFromValue(napi_env env, napi_value value);
+ 
+ napi_value EdgeStreamBaseMakeInt32(napi_env env, int32_t value);
 diff --git a/src/edge_string_decoder.h b/src/edge_string_decoder.h
 index 599e8754..b5141182 100644
 --- a/src/edge_string_decoder.h
@@ -610,3 +704,29 @@ index b8f497d4..d4d3de5b 100644
                            const char* name,
                            const char* entry_type,
                            double start_time,
+diff --git a/src/node_api.cc b/src/node_api.cc
+index f63eedac..f4022a79 100644
+--- a/src/node_api.cc
++++ b/src/node_api.cc
+@@ -243,7 +243,7 @@ napi_status CreateAsyncContext(napi_env env,
+   if (async_context == nullptr) return napi_generic_failure;
+   async_context->env = env;
+   async_context->async_id = EdgeAsyncWrapNextId(env);
+-  async_context->trigger_async_id = EdgeAsyncWrapCurrentExecutionAsyncId(env);
++  async_context->trigger_async_id = EdgeAsyncWrapDefaultTriggerAsyncId(env);
+   async_context->externally_managed_resource = externally_managed_resource;
+ 
+   status = CopyStringValue(env, resource_name, &async_context->resource_type);
+diff --git a/tests/runners/test_3_node_dropin_subset_phase02.cc b/tests/runners/test_3_node_dropin_subset_phase02.cc
+index 43cfa206..b84c98f6 100644
+--- a/tests/runners/test_3_node_dropin_subset_phase02.cc
++++ b/tests/runners/test_3_node_dropin_subset_phase02.cc
+@@ -562,7 +562,7 @@ int RunRawNodeTestScriptInSubprocess(const char* node_test_relative_path,
+     std::string child_error;
+     // Raw fixtures need event-loop turns for IPC and exit-time assertions.
+     const int child_exit = RunRawNodeTestScript(env, node_test_relative_path, &child_error, true);
+-    EdgeProcessWrapForceKillTrackedChildren();
++    if (&EdgeProcessWrapForceKillTrackedChildren != nullptr) EdgeProcessWrapForceKillTrackedChildren();
+     if (!child_error.empty()) {
+       (void)write(STDERR_FILENO, child_error.c_str(), child_error.size());
+       (void)write(STDERR_FILENO, "\n", 1);

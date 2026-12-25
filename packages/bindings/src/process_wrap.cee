@@ -1,0 +1,456 @@
+import napi;
+
+// `internalBinding('process_wrap')`: Process, the handle behind child_process.spawn(), exec(), execFile() and fork().
+// It follows Node's process_wrap.cc and handle_wrap.cc, not Edge.js's C++. Process.prototype has spawn and kill; under
+// it is a HandleWrap prototype with close, hasRef, ref and unref, as in Node. A Process is an async resource from `new`
+// (PROCESSWRAP), and onexit and the close callback run in it. spawn() reads its options in Node's order, and a stdio
+// entry's handle is one of Edge.js's streams (a Pipe, a TCP or a TTY), which Edge.js's C++ gives the libuv stream of.
+// Where Node stops the process on misuse (an option of the wrong type, a stdio entry that is not an object or whose
+// handle is not a stream), this throws; a second spawn throws, where Node's would make libuv's handle again while the
+// loop holds it; and kill() on a Process with no child returns UV_ESRCH.
+// Not here: AsyncWrap's methods (getAsyncId, asyncReset, getProviderType); the close callback as a property under the
+// handle_onclose symbol, kept natively instead; the permission model's child-process check, which Edge.js has no model
+// for; and Edge.js's list of active handles, which process._getActiveHandles() reads.
+
+extern "C" {
+    /// Edge.js's stream handles, a C name in the patch: the libuv stream of a Pipe, a TCP or a TTY, which it knows by
+    /// their type tags; null for any other value.
+    fn EdgeStreamBaseGetLibuvStream(env: *mut void, value: *mut void) -> *mut uv_stream_s;
+}
+
+/// The libuv side of a Process: a box of its own, whose address libuv keeps from uv_spawn to the close callback. It is
+/// freed by whichever of the Process's drop and the close callback is second.
+struct Child {
+    uv: uv_process_s;
+    host: Host;
+    /// Unmade until spawn(), which makes the handle, whether the child starts or not, as in Node.
+    phase: Cell<Phase>;
+    /// The child's pid, once one has started; 0 until then.
+    pid: Cell<i32>;
+    /// spawn() is reading the options, whose getters could call it again.
+    spawning: Cell<bool>;
+    /// The Process was dropped before the handle closed: the close callback frees this.
+    orphan: Cell<bool>;
+    /// The env's teardown closed it: no more JavaScript.
+    teardown: Cell<bool>;
+    /// The object, held while the handle is open, so that it lives as long as libuv may call back to it.
+    wrapper: RefCell<Reference?>;
+    onclose: RefCell<Reference?>;
+    context: RefCell<AsyncContext?>;
+}
+
+/// What the JavaScript object owns.
+struct ProcessHandle {
+    handle: *mut Child;
+    uv: *mut uv_process_s;
+
+    /// The object is gone: never spawned, or after the close, since the handle holds it while open, or at the env's
+    /// teardown. One never spawned has no handle and no cleanup hook, so it is freed here.
+    /// Safety: the child is live until it is freed here or by `childClosed`, whichever runs second; `orphan` says which.
+    drop {
+        let child = unsafe { Ptr.toBorrow(this.handle as *Child) };
+        match (child.phase.get()) {
+            Phase.Open => {
+                child.orphan.set(true);
+                closeChild(child, this.uv);
+            }
+            Phase.Closing | Phase.Closed => { child.orphan.set(true); }
+            _ => { let freed: Box<Child> = unsafe { Box.fromRaw(this.handle) }; }
+        }
+    }
+}
+
+/// Safety: its data is the Child that owns it, set before uv_spawn, and live until the close callback ends.
+fn childOf<region h>(uv: *mut uv_handle_s) -> borrow(h) Child =>
+    unsafe { Ptr.toBorrow(uv_handle_get_data(uv as *uv_handle_s) as *Child) };
+
+/// Safety: the Process keeps its child until it is dropped, and is borrowed for as long.
+fn childIn<region s>(process: borrow(s) ProcessHandle) -> borrow(s) Child => unsafe { Ptr.toBorrow(process.handle as *Child) };
+
+/// Starts closing an open handle.
+/// Safety: `uv` is the child's own, made by uv_spawn, so libuv may close it; `childClosed` runs once, from the loop.
+fn closeChild(child: borrow Child, uv: *mut uv_process_s) {
+    child.phase.set(Phase.Closing);
+    unsafe { uv_close(uv as *mut uv_handle_s, childClosed); }
+}
+
+/// libuv is done with the handle.
+/// Safety: libuv calls this once, on the loop's thread, with the handle `closeChild` closed; its Child is freed last.
+@callback
+fn childClosed(uv: *mut uv_handle_s) {
+    let child = childOf(uv);
+    let raw = unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut Child;
+    child.phase.set(Phase.Closed);
+    if (!child.teardown.get()) { unsafe { child.host.removeCleanup(childTornDown, raw as *mut void); } }
+    unsafe { child.host.enter(borrow ChildClosing { child: child }); }
+    child.phase.set(Phase.Gone);
+    if (child.orphan.get()) { let freed: Box<Child> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// The close callback's JavaScript: close()'s function with the object as `this`, then async_hooks' destroy.
+struct ChildClosing<region h> { child: borrow(h) Child; }
+
+impl<region h> Entry for ChildClosing<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let onclose = this.child.onclose.take();
+        let wrapper = this.child.wrapper.take();
+        let context = this.child.context.take();
+        if (this.child.orphan.get() || this.child.teardown.get()) { return Ok(); }
+        let function = onclose ?? { return Ok(); };
+        let object = wrapper ?? { return Ok(); };
+        let async_ = context ?? { return Ok(); };
+        function.value(env)?.makeCallback(borrow async_, object.value(env)?, [])?;
+        return Ok();
+    }
+}
+
+/// The env is being torn down: the handle closes while it can, without JavaScript. The child runs on.
+/// Safety: `data` is the Child that added this hook, which `childClosed` removes before the Child can be freed.
+@callback
+fn childTornDown(data: *mut void) {
+    let child = unsafe { Ptr.toBorrow(data as *Child) };
+    child.teardown.set(true);
+    if (child.phase.get() == Phase.Open) {
+        closeChild(child, unsafe { borrow mut Ptr.toBorrowMut(data as *mut Child).uv as *mut uv_process_s });
+    }
+}
+
+/// The child has ended.
+/// Safety: libuv calls this on the loop's thread with the spawned handle, open, whose data is its Child.
+@callback
+fn childExited(uv: *mut uv_process_s, status: i64, signal: i32) {
+    let child = childOf(uv as *mut uv_handle_s);
+    if (child.phase.get() != Phase.Open && child.phase.get() != Phase.Closing) { return; }
+    unsafe { child.host.enter(borrow ChildExit { child: child, status: status, signal: signal }); }
+}
+
+/// `onexit(exitStatus, signalName)` on the object, when it is a function: the status as a number, and the signal's
+/// name, or "" when no signal ended the child.
+struct ChildExit<region h> { child: borrow(h) Child; status: i64; signal: i32; }
+
+impl<region h> Entry for ChildExit<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = (match (this.child.wrapper.read().data()) {
+            Some(wrapper) => Some(wrapper.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let onexit = object.get(c"onexit")?;
+        if (onexit.kind()? != Kind.Function) { return Ok(); }
+        let arguments = [env.number(round<f64>(this.status))?, env.string(signalName(this.signal))?];
+        let context = this.child.context.read();
+        match (context.data()) {
+            Some(async_) => { onexit.makeCallback(async_, object, arguments[..])?; }
+            null => {}
+        }
+        return Ok();
+    }
+}
+
+fn processIn<region s>(call: Call<s>) -> Result<borrow(s) ProcessHandle, Failure> => Native.of<ProcessHandle>(call.receiver());
+
+/// After the close callback, as Node deletes its wrap then, the handle's methods return undefined.
+fn childGone(process: borrow ProcessHandle) -> bool => childIn(process).phase.get() == Phase.Gone;
+
+/// While the handle is made and not closed, as Node's IsAlive.
+fn childAlive(child: borrow Child) -> bool => child.phase.get() == Phase.Open || child.phase.get() == Phase.Closing;
+
+// spawn()'s options.
+
+/// options.file as UTF-8 with a zero byte after it, as Node's Utf8Value; refused when it is not a string, where Node's
+/// CHECK stops the process.
+fn fileOption(env: Env, value: Value) -> Result<Vector<u8>, Failure> {
+    if (value.kind()? != Kind.String) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.file must be a string"));
+    }
+    return jsCString(value);
+}
+
+/// uid or gid: an int32, or undefined or null for none.
+fn idOption(env: Env, value: Value, message: StringView) -> Result<u32?, Failure> {
+    if (nullish(value)?) { return Ok(null); }
+    if (!int32Valued(value)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", message)); }
+    return Ok(Some(truncate<u32>(value.asInt32()?)));
+}
+
+/// libuv would open a closed handle again, or one being closed.
+/// Safety: the address is a stream's that Edge.js gave for an object the call holds.
+fn streamClosing(stream: usize) -> bool => unsafe { uv_is_closing(stream as *uv_handle_s) } != 0;
+
+fn closedStream(env: Env) -> Failure => env.throwError("ERR_INVALID_STATE", "options.stdio's handle is closed");
+
+/// Whether a container holds a stream rather than an fd.
+fn streamed(container: borrow StdioContainer) -> bool =>
+    container.flags & ((UV_CREATE_PIPE as u32) | (UV_INHERIT_STREAM as u32)) != 0;
+
+/// Node's ParseStdioOptions: a container for each of the child's fds, in order.
+/// Safety: Edge.js reads the handle during the call; the stream it gives is the handle's, live while the object is,
+/// which the stdio array holds for the call; uv_spawn reads it before the call returns, and libuv keeps an open pipe it
+/// opened only as the Pipe does, which closes it before it is freed.
+fn stdioContainers(env: Env, value: Value, out: borrow mut Vector<StdioContainer>) -> Result<void, Failure> {
+    if (!value.isArray()?) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.stdio must be an array"));
+    }
+    let count = value.length()?;
+    var i: u32 = 0;
+    while (i < count) {
+        let entry = value.at(i)?;
+        if (!objectLike(entry)?) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.stdio's entries must be objects"));
+        }
+        let type_ = entry.get(c"type")?;
+        let named = type_.kind()? == Kind.String;
+        var flags: u32 = 0;
+        var streamed = false;
+        if (named && type_.isText("ignore")?) {
+            flags = UV_IGNORE as u32;
+        } else if (named && type_.isText("pipe")?) {
+            flags = (UV_CREATE_PIPE as u32) | (UV_READABLE_PIPE as u32) | (UV_WRITABLE_PIPE as u32);
+            streamed = true;
+        } else if (named && type_.isText("overlapped")?) {
+            flags = (UV_CREATE_PIPE as u32) | (UV_READABLE_PIPE as u32) | (UV_WRITABLE_PIPE as u32) | (UV_OVERLAPPED_PIPE as u32);
+            streamed = true;
+        } else if (named && type_.isText("wrap")?) {
+            flags = UV_INHERIT_STREAM as u32;
+            streamed = true;
+        }
+        if (streamed) {
+            let handle = entry.get(c"handle")?;
+            let stream = unsafe { EdgeStreamBaseGetLibuvStream(env.raw(), handle.handle()) };
+            if (stream.isNull()) {
+                return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.stdio's handle must be a Pipe, a TCP or a TTY"));
+            }
+            if (streamClosing(stream as usize)) { return Err(closedStream(env)); }
+            out.push(StdioContainer { flags: flags, data: stream as usize })?;
+        } else if (named && type_.isText("ignore")?) {
+            out.push(StdioContainer { flags: flags, data: 0 })?;
+        } else {
+            let fd = entry.get(c"fd")?;
+            if (fd.kind()? != Kind.Number) {
+                return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.stdio's fd must be a number"));
+            }
+            let n = truncate<u32>(castInt32(fd.asNumber()?)) as usize;
+            out.push(StdioContainer { flags: UV_INHERIT_FD as u32, data: n })?;
+        }
+        i += 1;
+    }
+    return Ok();
+}
+
+/// spawn(options): 0, or libuv's error. The handle is made either way, so close() is needed after it, as in Node; the
+/// pid is set on the object once the child has started.
+fn spawnChild(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let process = processIn(call)?;
+    if (childGone(process)) { return env.undefined(); }
+    let child = childIn(process);
+    if (child.phase.get() != Phase.Unmade || child.spawning.get()) {
+        return Err(env.throwError("ERR_INVALID_STATE", "the process is already spawned"));
+    }
+    child.spawning.set(true);
+    let result = spawnWith(call, process, child);
+    child.spawning.set(false);
+    return result;
+}
+
+/// spawn()'s work, once: the options, in Node's order, then uv_spawn.
+/// Safety: the box's handle is zeroed before uv_spawn, so that a pid is 0 until libuv sets one; the data is set before
+/// libuv can call back; the strings and containers live until uv_spawn returns, which copies what it keeps.
+fn spawnWith<region s>(call: Call<s>, process: borrow ProcessHandle, child: borrow Child) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    let options = call.argument(0);
+    if (!objectLike(options)?) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options must be an object"));
+    }
+    let file = fileOption(env, options.get(c"file")?)?;
+    var flags: u32 = 0;
+    var uid: u32 = 0;
+    var gid: u32 = 0;
+    if (idOption(env, options.get(c"uid")?, "options.uid must be a 32-bit signed integer")? is Some(id)) {
+        uid = id;
+        flags = flags | UV_PROCESS_SETUID as u32;
+    }
+    if (idOption(env, options.get(c"gid")?, "options.gid must be a 32-bit signed integer")? is Some(id)) {
+        gid = id;
+        flags = flags | UV_PROCESS_SETGID as u32;
+    }
+    let none = StringList { texts: Vector<Vector<u8>>.create(), pointers: Vector<*mut CChar>.create() };
+    let argsGiven = stringList(options.get(c"args")?)?;
+    let hasArgs = argsGiven != null;
+    var args = argsGiven ?? none;
+    let cwdValue = options.get(c"cwd")?;
+    var cwd = Vector<u8>.create();
+    if (cwdValue.kind()? == Kind.String) { cwd = jsCString(cwdValue)?; }
+    let pairsGiven = stringList(options.get(c"envPairs")?)?;
+    let hasPairs = pairsGiven != null;
+    var pairs = pairsGiven ?? StringList { texts: Vector<Vector<u8>>.create(), pointers: Vector<*mut CChar>.create() };
+    var stdio = Vector<StdioContainer>.create();
+    stdioContainers(env, options.get(c"stdio")?, borrow mut stdio)?;
+    if (isTrue(options.get(c"windowsHide")?)?) { flags = flags | UV_PROCESS_WINDOWS_HIDE as u32; }
+    if (isTrue(options.get(c"windowsVerbatimArguments")?)?) { flags = flags | UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS as u32; }
+    if (isTrue(options.get(c"detached")?)?) { flags = flags | UV_PROCESS_DETACHED as u32; }
+    // The getters after an entry's could have closed its stream.
+    for (container in stdio.view()) {
+        if (streamed(container) && streamClosing(container.data)) { return Err(closedStream(env)); }
+    }
+
+    let host = env.host();
+    let loop_ = host.eventLoop()? as *mut uv_loop_s;
+    let wrapper = Reference.of(call.receiver())?;
+    let hooked = unsafe { host.addCleanup(childTornDown, process.handle as *mut void) };
+    hooked?;
+    let bytes = process.uv as *mut u8;
+    let size = unsafe { uv_handle_size(UV_PROCESS) };
+    var at: usize = 0;
+    while (at < size) {
+        unsafe { bytes.add(at).write(0); }
+        at += 1;
+    }
+    unsafe { uv_handle_set_data(process.uv as *mut uv_handle_s, process.handle as *mut void); }
+    var spawnOptions = ProcessOptions {
+        exit_cb: childExited,
+        file: file.view().ptr as *CChar,
+        args: 0 as *mut *mut CChar,
+        env: 0 as *mut *mut CChar,
+        cwd: 0 as *CChar,
+        flags: flags,
+        stdio_count: truncate<i32>(stdio.length),
+        stdio: stdio.viewMut().ptr,
+        uid: uid,
+        gid: gid,
+    };
+    if (hasArgs) { spawnOptions.args = args.pointers.viewMut().ptr; }
+    if (hasPairs) { spawnOptions.env = pairs.pointers.viewMut().ptr; }
+    if (cwd.length > 1) { spawnOptions.cwd = cwd.view().ptr as *CChar; }
+    let error = unsafe { uv_spawn(loop_, process.uv, borrow spawnOptions as *ProcessOptions as *uv_process_options_s) };
+    let _ = child.wrapper.replace(Some(wrapper));
+    child.phase.set(Phase.Open);
+    if (error == 0) {
+        let pid = unsafe { uv_process_get_pid(process.uv as *uv_process_s) };
+        child.pid.set(pid);
+        call.receiver().set(c"pid", env.int32(pid)?)?;
+    }
+    return env.int32(error);
+}
+
+/// kill(signal): libuv's answer for sending `signal`, as Int32Value converts it, to the child.
+/// Safety: the handle is the child's, spawned, while its pid is set.
+fn killChild(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let process = processIn(call)?;
+    if (childGone(process)) { return env.undefined(); }
+    let signal = call.argument(0).toInt32()?;
+    if (childIn(process).pid.get() == 0) { return env.int32(UV_ESRCH as i32); }
+    return env.int32(unsafe { uv_process_kill(process.uv, signal) });
+}
+
+/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts, and
+/// one before spawn() does nothing.
+fn closeProcess(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let process = processIn(call)?;
+    if (childGone(process)) { return env.undefined(); }
+    let child = childIn(process);
+    if (child.phase.get() == Phase.Open) {
+        let callback = call.argument(0);
+        if (callback.kind()? == Kind.Function) { let _ = child.onclose.replace(Some(Reference.of(callback)?)); }
+        closeChild(child, process.uv);
+    }
+    return env.undefined();
+}
+
+/// Safety: as spawnChild; libuv allows ref and unref on a closing handle.
+fn refProcess(call: Call) -> Result<Value, Failure> {
+    let process = processIn(call)?;
+    if (childGone(process)) { return call.env().undefined(); }
+    if (childAlive(childIn(process))) { unsafe { uv_ref(process.uv as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as refProcess.
+fn unrefProcess(call: Call) -> Result<Value, Failure> {
+    let process = processIn(call)?;
+    if (childGone(process)) { return call.env().undefined(); }
+    if (childAlive(childIn(process))) { unsafe { uv_unref(process.uv as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// hasRef(): libuv's ref, while the handle is made and not closed.
+/// Safety: as refProcess.
+fn hasRefProcess(call: Call) -> Result<Value, Failure> {
+    let process = processIn(call)?;
+    if (childGone(process)) { return call.env().undefined(); }
+    let alive_ = childAlive(childIn(process));
+    return call.env().boolean(alive_ && unsafe { uv_has_ref(process.uv as *uv_handle_s) } != 0);
+}
+
+/// Process's class: spawn and kill on its prototype.
+struct ProcessClass {}
+
+impl Methods for ProcessClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"spawn", call: spawnChild },
+        1 => Method { name: c"kill", call: killChild },
+        _ => null,
+    };
+}
+
+impl Class for ProcessClass {
+    fn name() -> CStr<static> => c"Process";
+
+    /// A Process with no handle yet: spawn() makes it. Its async resource begins now, as in Node.
+    /// Safety: the box is the Process's alone until spawn() gives libuv its handle; while Unmade the drop frees it.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let raw = Box.intoRaw(Box.create(Child {
+            host: env.host(),
+            phase: Cell.create(Phase.Unmade),
+            pid: Cell<i32>.create(0),
+            spawning: Cell.create(false),
+            orphan: Cell.create(false),
+            teardown: Cell.create(false),
+            wrapper: RefCell<Reference?>.create(null),
+            onclose: RefCell<Reference?>.create(null),
+            context: RefCell<AsyncContext?>.create(null),
+        })?);
+        let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_process_s };
+        Native.attach(call.receiver(), ProcessHandle { handle: raw, uv: uv })?;
+        let child = unsafe { Ptr.toBorrow(raw as *Child) };
+        let _ = child.context.replace(Some(AsyncContext.of(call.receiver(), "PROCESSWRAP")?));
+        return Ok();
+    }
+}
+
+/// HandleWrap's prototype for Process: close, hasRef, ref and unref.
+struct ProcessHandleWrap {}
+
+impl Methods for ProcessHandleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: closeProcess },
+        1 => Method { name: c"hasRef", call: hasRefProcess },
+        2 => Method { name: c"ref", call: refProcess },
+        3 => Method { name: c"unref", call: unrefProcess },
+        _ => null,
+    };
+}
+
+impl Class for ProcessHandleWrap {
+    fn name() -> CStr<static> => c"HandleWrap";
+
+    /// Node's has no constructor of its own: `new` makes a plain object.
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+fn processWrap(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let class_ = classOf<ProcessClass>(env)?;
+    let handleWrap = classOf<ProcessHandleWrap>(env)?;
+    let object = env.global()?.get(c"Object")?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, handleWrap.get(c"prototype")?][..])?;
+    binding.set(c"Process", class_)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallProcessWrapBinding")
+unsafe fn installProcessWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, processWrap) as *mut napi_value__;

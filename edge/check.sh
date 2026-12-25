@@ -25,6 +25,7 @@ same constants "$N" constants-dump.js
 same config "$N" config-dump.js
 same symbols "$N" symbols-dump.js
 same fs_dir "$N" fs-dir-dump.js
+same process_wrap "$N" process-wrap-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -45,6 +46,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/config-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/symbols-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/fs-dir-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/process-wrap-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -66,7 +68,9 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # and trace events. The symbols binding's are those that name its symbols and those of MessagePort, structured clone,
 # sockets and async ids that use them; five of MessagePort's and structured clone's fail on both builds, in Edge.js's
 # C++ messaging. The fs_dir binding's are those of fs.opendir() and fs.Dir and of what reads directories through them
-# or beside them (fs.cp(), readdir, rm, glob); test-fs-readdir-ucs2 fails on both builds, in Edge.js's C++ fs.
+# or beside them (fs.cp(), readdir, rm, glob); test-fs-readdir-ucs2 fails on both builds, in Edge.js's C++ fs. The
+# process_wrap binding's are child_process's (above), cluster's, which forks its workers, and those of kill() and of
+# the handles a child holds.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -80,6 +84,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(navigator|process-features|inspector-has-inspector-false|intl|icu-|process-config|bootstrap-modules|repl-preview-without-inspector|coverage-with-inspector-disabled|tz-version|trace-events-api-worker-disabled).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(http-client-immediate-error|async-hooks-http-agent|worker-message-port|worker-message-channel|messagechannel|messageport|message-channel|worker-messaging|structuredClone|worker-onmessage|net-socket-destroy|net-server-close|net-connect-handle|stream-wrap|handle-wrap).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(http-agent-handle-reuse|graph|messageport|enable-disable|nexttick|net-get-connections|pipewrap|tcpwrap|timers).*)\.js$/async-hooks\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(cluster-|process-kill|process-getactiveresources).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-whatwg-encoding-custom-(fatal-streaming|textdecoder|textdecoder-fatal|textdecoder-utf16-surrogates)$' \

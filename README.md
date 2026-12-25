@@ -22,6 +22,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `fs_dir` (`fs.opendir()`, `fs.opendirSync()`, `fs.Dir`, and what reads directories through them, as `fs.cp()`) | `binding_fs_dir.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `symbols` (the symbols lib/ and the runtime's C++ share: a handle's owner, async ids, MessagePort's hooks, transfer) | `binding_symbols.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `config` (`navigator.language`, `process.features`, what lib/ knows of the build) | `binding_config.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `process_wrap` (`child_process.spawn()`, `exec()`, `execFile()`, `fork()`, and `cluster`'s workers) | `edge_process_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -34,7 +35,8 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `async-hooks/test-signalwrap`, seven of perf_hooks' (`test-perf-hooks-timerify-histogram-async` and `-sync`,
 `test-perf-hooks-worker-timeorigin`, `test-performance-nodetiming` and `-uvmetricsinfo`, `sequential/test-perf-hooks`,
 `sequential/test-performance-eventloopdelay`), uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`) and
-`test-binding-constants`, so 321, and a few more or fewer as races are lost or won (321 in the last run). The tests that differ from run
+`test-binding-constants`, and two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), so
+319, and a few more or fewer as races are lost or won (320 in the last run). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -111,6 +113,20 @@ Known gaps:
   close or while a request on the handle runs) it throws. Not here: AsyncWrap's methods under `DirHandle.prototype`, a
   promise for `kUsePromises` (lib/ never asks this binding for one), and the permission model's read check and trace
   events, which Edge.js does not have.
+- `process_wrap` makes a Process an async resource from `new` (`PROCESSWRAP`), with HandleWrap's prototype (close,
+  hasRef, ref, unref) under its own (spawn, kill), and runs `onexit` and the close callback in it, as Node does.
+  Edge.js's C++ had one prototype with AsyncWrap's methods on it and called `onexit` after it had dropped the handle's
+  ref. Its spawn() reads the options in Node's order, with Node's errors: Edge.js's C++ read fewer, returned EINVAL
+  where Node throws a TypeError, and took a numeric string as kill()'s signal as EINVAL, where Node converts it. Where
+  Node stops the process (an option of the wrong type, a stdio entry that is not an object or whose handle is not a
+  stream, a second spawn, among them one from an option's getter) it throws, and a closed stream is refused. kill()
+  before a spawn returns ESRCH. Two changes outside the binding go with it, as every CeeSafe handle's async context
+  needs them: the patch gives `napi_async_init` Node's trigger id (the default trigger while one is set, else the
+  execution id) where Edge.js's took the execution id alone, and runs the main script at execution id 1, as Node's
+  StartExecution does, where Edge.js's ran it at 0, so that `executionAsyncId()` there is 1. As for any N-API async resource, Edge.js puts
+  the async ids on the object as symbols, and its queue of destroy hooks runs a turn sooner than Node's. Not here:
+  AsyncWrap's methods, the list `process._getActiveHandles()` reads, and the permission model's child-process check,
+  which Edge.js does not have.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one

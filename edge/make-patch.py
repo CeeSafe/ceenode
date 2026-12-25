@@ -136,6 +136,68 @@ sub("src/bindings/CMakeLists.txt", '  "${EDGE_ROOT}/src/edge_url.cc"\n',
     '  "${EDGE_ROOT}/src/edge_url.cc"\n  "${EDGE_ROOT}/src/edge_url_path.cc"\n')
 sub("src/edge_signal_wrap.h", "napi_value EdgeInstallSignalWrapBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallSignalWrapBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_process_wrap.h", "napi_value EdgeInstallProcessWrapBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallProcessWrapBinding(napi_env env);  // or CeeSafe\'s\n')
+# napi_async_init's trigger, as Node's EmitAsyncInit takes it: the default trigger id while one is set, else the
+# execution id. For that the main script runs at execution id 1, as Node's StartExecution runs it, where Edge.js's ran it
+# at 0, as if from no context.
+sub("src/edge_runtime.cc", '#include "unofficial_napi.h"\n', '#include "unofficial_napi.h"\n#include "edge_async_wrap.h"\n')
+sub("src/edge_runtime.cc", """  edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
+  if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\\0') {
+""", """  edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
+  // Node's StartExecution: the main script runs in async context {1, 0}.
+  napi_value main_resource = nullptr;
+  if (napi_create_object(env, &main_resource) == napi_ok && main_resource != nullptr) {
+    EdgeAsyncWrapPushContext(env, 1, 0, main_resource);
+  }
+  if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\\0') {
+""")
+sub("src/edge_runtime.cc", """    status = napi_run_script(env, script, &result);
+  }
+  entry_callback_scope.Close();
+""", """    status = napi_run_script(env, script, &result);
+  }
+  if (EdgeAsyncWrapCurrentExecutionAsyncId(env) == 1) (void)EdgeAsyncWrapPopContext(env, 1);
+  entry_callback_scope.Close();
+""")
+sub("src/edge_async_wrap.h", "int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env);\n",
+    "int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env);\nint64_t EdgeAsyncWrapDefaultTriggerAsyncId(napi_env env);\n")
+sub("src/edge_async_wrap.cc", """int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env) {
+  double* fields = GetAsyncIdFields(env);
+  if (fields == nullptr) return 0;
+
+  constexpr size_t kExecutionAsyncId = 0;
+  return static_cast<int64_t>(fields[kExecutionAsyncId]);
+}
+""", """int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env) {
+  double* fields = GetAsyncIdFields(env);
+  if (fields == nullptr) return 0;
+
+  constexpr size_t kExecutionAsyncId = 0;
+  return static_cast<int64_t>(fields[kExecutionAsyncId]);
+}
+
+int64_t EdgeAsyncWrapDefaultTriggerAsyncId(napi_env env) {
+  double* fields = GetAsyncIdFields(env);
+  if (fields == nullptr) return 0;
+  constexpr size_t kExecutionAsyncId = 0;
+  constexpr size_t kDefaultTriggerAsyncId = 3;
+  if (fields[kDefaultTriggerAsyncId] >= 0) return static_cast<int64_t>(fields[kDefaultTriggerAsyncId]);
+  return static_cast<int64_t>(fields[kExecutionAsyncId]);
+}
+""")
+sub("src/node_api.cc", "  async_context->trigger_async_id = EdgeAsyncWrapCurrentExecutionAsyncId(env);\n",
+    "  async_context->trigger_async_id = EdgeAsyncWrapDefaultTriggerAsyncId(env);\n")
+# Edge.js's own test runner kills the children its C++ tracks; with CeeSafe's there is none to kill.
+sub("src/edge_process_wrap.h", "void EdgeProcessWrapForceKillTrackedChildren();\n",
+    "__attribute__((weak)) void EdgeProcessWrapForceKillTrackedChildren();  // absent with CeeSafe's\n")
+sub("tests/runners/test_3_node_dropin_subset_phase02.cc", "    EdgeProcessWrapForceKillTrackedChildren();\n",
+    "    if (&EdgeProcessWrapForceKillTrackedChildren != nullptr) EdgeProcessWrapForceKillTrackedChildren();\n")
+# process_wrap: a stdio entry's handle is one of Edge.js's streams, whose libuv stream CeeSafe gets by this C name.
+sub("src/edge_stream_base.h", "uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value);\n",
+    'extern "C" uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value);\n')
+sub("src/edge_stream_base.cc", "uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value) {\n",
+    'extern "C" uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value) {\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(napi_env env);\n",
     'extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitSymbols(napi_env env);\n",
@@ -337,6 +399,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_encoding.cc"
     "${EDGE_ROOT}/src/edge_url.cc"
     "${EDGE_ROOT}/src/edge_spawn_sync.cc"
+    "${EDGE_ROOT}/src/edge_process_wrap.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
