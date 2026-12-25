@@ -341,6 +341,28 @@ fn contentsOf(call: Call) -> Result<Value, Failure> {
     return Ok(out);
 }
 
+/// As contentsOf, with a SharedArrayBuffer's bytes too.
+/// Safety: as contentsOf.
+fn anyContentsOf(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let bytes = unsafe { call.argument(0).anyContents()? } ?? { return env.null_(); };
+    let out = env.array(bytes.length)?;
+    for (i in 0..bytes.length) { out.setAt(truncate<u32>(i), env.uint32(bytes[i] as u32)?)?; }
+    return Ok(out);
+}
+
+/// Two keys for values kept for the env.
+struct FirstKept {}
+struct SecondKept {}
+
+fn keepFirst(call: Call) -> Result<Value, Failure> {
+    keep<FirstKept>(call.argument(0))?;
+    return call.env().undefined();
+}
+
+fn keptFirst(call: Call) -> Result<Value, Failure> => Ok(kept<FirstKept>(call.env())? ?? call.env().null_()?);
+fn keptSecond(call: Call) -> Result<Value, Failure> => Ok(kept<SecondKept>(call.env())? ?? call.env().null_()?);
+
 fn isUint8(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).isUint8Array()?);
 
 fn setUint32(call: Call) -> Result<Value, Failure> =>
@@ -421,6 +443,10 @@ impl Methods for Addon {
         47 => Method { name: c"isView", call: isView },
         48 => Method { name: c"filledBuffer", call: filledBuffer },
         49 => Method { name: c"numberInt64", call: numberInt64 },
+        50 => Method { name: c"anyContentsOf", call: anyContentsOf },
+        51 => Method { name: c"keepFirst", call: keepFirst },
+        52 => Method { name: c"keptFirst", call: keptFirst },
+        53 => Method { name: c"keptSecond", call: keptSecond },
         _ => null,
     };
 }

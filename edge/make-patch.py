@@ -214,6 +214,8 @@ sub("src/internal_binding/binding_initializers.h", "napi_value InitFsDir(napi_en
     'extern "C" napi_value InitFsDir(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitZlib(napi_env env);\n",
     'extern "C" napi_value InitZlib(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitIcu(napi_env env);\n",
+    'extern "C" napi_value InitIcu(napi_env env);  // or CeeSafe\'s\n')
 # zlib: zstd's pledged size is an unsigned long long, which CeeSafe's u64 (uint64_t, an unsigned long here) cannot
 # declare without a conflict, so CeeSafe calls it through this.
 sub("src/edge_runtime.cc", '#include "edge_async_wrap.h"\n', '''#include "edge_async_wrap.h"
@@ -421,6 +423,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_dir.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
@@ -440,8 +443,8 @@ if(EDGE_CEESAFE_BINDINGS)
   else()
     target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
   endif()
-  # zlib's binding calls the libraries Edge.js builds.
-  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd)
+  # zlib's binding and icu's call the libraries Edge.js builds.
+  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd edge_icu_common)
   target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
   # The bindings in the module loader's file that CeeSafe has.
   target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)

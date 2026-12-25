@@ -1,0 +1,88 @@
+// Values a binding makes once for an env and finds again, as Node keeps per-isolate templates: a class whose
+// instances native code makes, for one. A value is kept under a type, the binding's own, so bindings cannot clash.
+
+/// The env's kept values, a box that N-API's instance data points to: the first `keep` makes it, and the env's
+/// teardown lets the values go and frees it, while the env can still delete references.
+struct Kept {
+    host: Host;
+    entries: RefCell<Vector<KeptEntry>>;
+}
+
+struct KeptEntry {
+    key: u64;
+    value: Reference;
+}
+
+/// Keeps `value` (an object, a function or a symbol, as a Reference does) for the env under K, in place of what was
+/// kept there before.
+/// Safety: the instance data is ours alone (nothing else in Edge.js's runtime sets it); the box lives until the
+/// teardown hook frees it and clears the instance data, after which no JavaScript of the env runs.
+public fn keep<K: Any>(value: Value) -> Result<void, Failure> {
+    let key = typeId<K>().bits();
+    let env = value.scope.env;
+    let kept = keptOf(env)?;
+    let reference = Reference.of(value)?;
+    var guard = kept.entries.write();
+    let entries = guard.data();
+    for (i in 0..entries.length) {
+        if (entries[i].key == key) {
+            entries[i].value = reference;
+            return Ok();
+        }
+    }
+    entries.push(KeptEntry { key: key, value: reference })?;
+    return Ok();
+}
+
+/// What `keep` kept for the env under K, or null.
+/// Safety: as keep.
+public fn kept<region s, K: Any>(env: Env<s>) -> Result<Value<s>?, Failure> {
+    let key = typeId<K>().bits();
+    var data = 0 as *mut void;
+    check(unsafe { napi_get_instance_data(env.scope.env, borrow mut data as *mut *mut void) })?;
+    if (data.isNull()) { return Ok(null); }
+    let kept = unsafe { Ptr.toBorrow(data as *Kept) };
+    let guard = kept.entries.read();
+    let entries = guard.data();
+    for (i in 0..entries.length) {
+        if (entries[i].key == key) { return Ok(Some(entries[i].value.value(env)?)); }
+    }
+    return Ok(null);
+}
+
+/// The env's box, made the first time.
+/// Safety: as keep; a box made here is given to N-API with a finalizer that leaves it, and to the teardown hook,
+/// which frees it.
+fn keptOf<region h>(env: *mut napi_env__) -> Result<borrow(h) Kept, Failure> {
+    var data = 0 as *mut void;
+    check(unsafe { napi_get_instance_data(env, borrow mut data as *mut *mut void) })?;
+    if (data.isNull()) {
+        let raw = Box.intoRaw(Box.create(Kept { host: unsafe { Host.of(env as *mut void) }, entries: RefCell.create(Vector<KeptEntry>.create()) })?);
+        if (unsafe { napi_add_env_cleanup_hook(env, keptTornDown, raw as *mut void) } != napi_ok) {
+            let freed: Box<Kept> = unsafe { Box.fromRaw(raw) };
+            return Err(Failure.Refused(napi_generic_failure));
+        }
+        let set = unsafe { napi_set_instance_data(env, raw as *mut void, keptFinalized, 0 as *mut void) };
+        if (set != napi_ok) {
+            unsafe { napi_remove_env_cleanup_hook(env, keptTornDown, raw as *mut void); }
+            let freed: Box<Kept> = unsafe { Box.fromRaw(raw) };
+            return Err(Failure.Refused(set));
+        }
+        data = raw as *mut void;
+    }
+    return Ok(unsafe { Ptr.toBorrow(data as *Kept) });
+}
+
+/// The env is being torn down: the kept values go, and the box with them.
+/// Safety: `data` is the box keptOf gave to N-API; the instance data is cleared first, so nothing finds it after.
+@callback
+fn keptTornDown(data: *mut void) {
+    let raw = data as *mut Kept;
+    let kept = unsafe { Ptr.toBorrow(raw as *Kept) };
+    let _ = unsafe { napi_set_instance_data(kept.host.env, 0 as *mut void, keptFinalized, 0 as *mut void) };
+    let freed: Box<Kept> = unsafe { Box.fromRaw(raw) };
+}
+
+/// N-API's finalizer for the instance data, which leaves the box to the teardown hook.
+@callback
+fn keptFinalized(env: *mut napi_env__, data: *mut void, hint: *mut void) {}

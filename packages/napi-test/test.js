@@ -244,6 +244,37 @@ async function main() {
   assert.deepStrictEqual(a.contentsOf(new ArrayBuffer(0)), []);
   assert.deepStrictEqual(a.contentsOf(new Uint8Array(new SharedArrayBuffer(2))), [0, 0]);
   for (const other of [{}, [1], 'ab', 5, null, new SharedArrayBuffer(2)]) assert.strictEqual(a.contentsOf(other), null);
+  const shared = new SharedArrayBuffer(3);
+  new Uint8Array(shared).set([7, 8, 9]);
+  assert.deepStrictEqual(a.anyContentsOf(shared), [7, 8, 9]);
+  assert.deepStrictEqual(a.anyContentsOf(new SharedArrayBuffer(0)), []);
+  assert.deepStrictEqual(a.anyContentsOf(new DataView(shared, 1)), [8, 9]);
+  assert.deepStrictEqual(a.anyContentsOf(ab), [1, 2, 3, 4, 5, 6, 7, 8]);
+  for (const other of [{}, [1], 'ab', 5, null]) assert.strictEqual(a.anyContentsOf(other), null);
+
+  // Values kept for the env, under a type each; a Worker's env has its own, which go with it.
+  assert.strictEqual(a.keptFirst(), null);
+  const first = { first: true };
+  a.keepFirst(first);
+  assert.strictEqual(a.keptFirst(), first);
+  assert.strictEqual(a.keptSecond(), null);
+  const again = () => {};
+  a.keepFirst(again);
+  assert.strictEqual(a.keptFirst(), again);
+  a.keepFirst(first);
+  {
+    const { Worker } = require('node:worker_threads');
+    const w = new Worker(`const a = require(${JSON.stringify(require('node:path').resolve(process.argv[2]))});
+      const { parentPort } = require('node:worker_threads');
+      const before = a.keptFirst();
+      for (let i = 0; i < 1000; i++) a.keepFirst({ i });
+      parentPort.postMessage([before, a.keptFirst().i]);`, { eval: true });
+    const [before, last] = await new Promise((resolve) => w.once('message', resolve));
+    assert.deepStrictEqual([before, last], [null, 999]);
+    await new Promise((resolve) => w.once('exit', resolve));
+  }
+  global.gc();
+  assert.strictEqual(a.keptFirst(), first);
   assert.strictEqual(a.isUint8(new Uint8Array(0)), true);
   assert.strictEqual(a.isUint8(Buffer.alloc(1)), true);
   for (const other of [new Int8Array(1), new Uint8ClampedArray(1), new ArrayBuffer(1), {}, null]) assert.strictEqual(a.isUint8(other), false);

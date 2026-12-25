@@ -24,6 +24,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `config` (`navigator.language`, `process.features`, what lib/ knows of the build) | `binding_config.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `process_wrap` (`child_process.spawn()`, `exec()`, `execFile()`, `fork()`, and `cluster`'s workers) | `edge_process_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `zlib` (`zlib`'s streams and sync and callback functions for deflate, gzip, Brotli and Zstandard, `zlib.crc32()`, `CompressionStream` and `DecompressionStream`) | `binding_zlib.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `icu` (`TextDecoder`, `buffer.transcode()`, the column widths of `util.inspect()`, `console.table()` and `readline`) | `binding_icu.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -36,8 +37,9 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `async-hooks/test-signalwrap`, seven of perf_hooks' (`test-perf-hooks-timerify-histogram-async` and `-sync`,
 `test-perf-hooks-worker-timeorigin`, `test-performance-nodetiming` and `-uvmetricsinfo`, `sequential/test-perf-hooks`,
 `sequential/test-performance-eventloopdelay`), uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`) and
-`test-binding-constants`, and two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), so
-319, and a few more or fewer as races are lost or won (317 in the last run). The tests that differ from run
+`test-binding-constants`, two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), and four
+of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
+`-textdecoder-utf16-surrogates`), so 315, and a few more or fewer as races are lost or won (314 in the last run). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -141,6 +143,15 @@ Known gaps:
   pledged size is set through a small C++ function in the patch, as its `unsigned long long` has no CeeSafe type. Not
   here: AsyncWrap's methods, V8's fast path for `crc32` (the function is still named `""`, as Node's is), and
   `--trace-sync-io`, which Edge.js does not have.
+- `icu` follows Node's node_i18n.cc over Edge.js's ICU. `getConverter` gives an instance of Node's `Converter` class,
+  kept for each env as Node keeps its template, whose ICU converter is closed when it is collected; a fatal converter
+  stops at what it cannot decode, others write U+FFFD, and the converter's own flags (a BOM seen, Unicode) are kept as
+  Node keeps them, even when the caller sets them. `decode` reads an ArrayBuffer, a SharedArrayBuffer or any view, and
+  throws Node's `TypeError`s. `transcode` converts UTF-8 and UTF-16 strictly, as Node's simdutf does (an empty result
+  is a failure there too), Latin-1 to UTF-16 directly, and everything else through ICU with Node's limits and
+  substitute characters. Where Node stops the process (arguments of the wrong kind, or missing) it throws. With these,
+  four of Node's TextDecoder tests that the C++ build fails pass. Not here: a `decode` whose input JavaScript
+  detaches or shrinks while the flags are read sees the input as it is after.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one

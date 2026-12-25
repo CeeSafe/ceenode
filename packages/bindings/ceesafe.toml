@@ -5,7 +5,7 @@ kind = "library"
 sources = ["src"]
 ceesafec = ">=0.95.121"
 include-dirs = ["$UV_INCLUDE", "$NAPI_INCLUDE", "$OPENSSL_CONFIG_INCLUDE", "$OPENSSL_INCLUDE", "$ZLIB_INCLUDE", "$ZCONF_INCLUDE",
-    "$BROTLI_INCLUDE", "$ZSTD_INCLUDE"]
+    "$BROTLI_INCLUDE", "$ZSTD_INCLUDE", "include", "$ICU_INCLUDE"]
 
 [dependencies]
 napi = { path = "../napi" }

@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58d164cc..ca528a80 100644
+index 58d164cc..cbf4b41c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -325,6 +325,21 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
@@ -15,8 +15,8 @@ index 58d164cc..ca528a80 100644
 +  else()
 +    target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
 +  endif()
-+  # zlib's binding calls the libraries Edge.js builds.
-+  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd)
++  # zlib's binding and icu's call the libraries Edge.js builds.
++  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd edge_icu_common)
 +  target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
 +  # The bindings in the module loader's file that CeeSafe has.
 +  target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
@@ -25,10 +25,10 @@ index 58d164cc..ca528a80 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..4992c8be 100644
+index d6364884..51f69209 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,33 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,34 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -57,6 +57,7 @@ index d6364884..4992c8be 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs_dir.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
@@ -638,10 +639,10 @@ index 8de9dae0..18ff386c 100644
    napi_value binding = EdgeInstallFsBinding(env);
    if (binding == nullptr || IsUndefined(env, binding)) return Undefined(env);
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..72a7753c 100644
+index 2f0cb465..1c2832f6 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
-@@ -8,14 +8,14 @@ namespace internal_binding {
+@@ -8,35 +8,35 @@ namespace internal_binding {
  napi_value InitAsyncContextFrame(napi_env env);
  napi_value InitAsyncWrap(napi_env env);
  napi_value InitBlob(napi_env env);
@@ -661,8 +662,10 @@ index 2f0cb465..72a7753c 100644
 +extern "C" napi_value InitFsEventWrap(napi_env env);  // or CeeSafe's
  napi_value InitHeapUtils(napi_env env);
  napi_value InitHttp2(napi_env env);
- napi_value InitIcu(napi_env env);
-@@ -24,19 +24,19 @@ napi_value InitInternalOnlyV8(napi_env env);
+-napi_value InitIcu(napi_env env);
++extern "C" napi_value InitIcu(napi_env env);  // or CeeSafe's
+ napi_value InitInspector(napi_env env);
+ napi_value InitInternalOnlyV8(napi_env env);
  napi_value InitMessaging(napi_env env);
  napi_value InitMksnapshot(napi_env env);
  napi_value InitModuleWrap(napi_env env);

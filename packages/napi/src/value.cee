@@ -314,6 +314,24 @@ public struct Value<region s> {
         return Ok(actual == napi_uint8_array);
     }
 
+    /// As contents, and a SharedArrayBuffer's bytes as well: what Node's ArrayBufferViewContents reads.
+    /// Safety: as contents. Edge.js's napi_get_arraybuffer_info gives a SharedArrayBuffer's data and length too.
+    public unsafe fn anyContents(this) -> Result<SliceMut<s, u8>?, Failure> {
+        match (this.contents()?) {
+            Some(bytes) => { return Ok(Some(bytes)); }
+            null => {}
+        }
+        var shared = false;
+        check(node_api_is_sharedarraybuffer(this.scope.env, this.raw, borrow mut shared as *mut bool))?;
+        if (!shared) { return Ok(null); }
+        var data = 0 as *mut void;
+        var length: usize = 0;
+        check(napi_get_arraybuffer_info(this.scope.env, this.raw, borrow mut data as *mut *mut void, borrow mut length as *mut usize))?;
+        if (length == 0) { return Ok(Some([])); }
+        if (data.isNull()) { return Err(Failure.Refused(napi_invalid_arg)); }
+        return Ok(Some(SliceMut.fromRaw(data as *mut u8, length)));
+    }
+
     /// The bytes of an ArrayBuffer, or of what a typed array or a DataView sees of one; null for any other value. A
     /// SharedArrayBuffer is not one, for N-API, but a view of one is.
     /// Safety: as memory. N-API gives a view's data from its first byte, and its length in elements, of the sizes here.
@@ -603,4 +621,10 @@ fn elementSize(type_: napi_typedarray_type) -> usize {
     if (type_ == napi_int32_array || type_ == napi_uint32_array || type_ == napi_float32_array) { return 4; }
     if (type_ == napi_int16_array || type_ == napi_uint16_array || type_ == napi_float16_array) { return 2; }
     return 1;
+}
+
+extern "C" {
+    /// Whether a value is a SharedArrayBuffer. Edge.js's N-API has it, which its headers declare only under
+    /// NAPI_EXPERIMENTAL.
+    fn node_api_is_sharedarraybuffer(env: *mut napi_env__, value: *mut napi_value__, result: *mut bool) -> napi_status;
 }

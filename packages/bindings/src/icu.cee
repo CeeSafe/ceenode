@@ -1,0 +1,648 @@
+import napi;
+
+// `internalBinding('icu')`: what TextDecoder decodes with (getConverter, decode, hasConverter), buffer.transcode's
+// one-shot conversions (transcode, icuErrName) and util.inspect's column widths (getStringWidth). It follows Node's
+// node_i18n.cc, not Edge.js's C++, over Edge.js's ICU. UTF-8 and UTF-16 are converted here, strictly, as Node's simdutf
+// does; everything else is ICU's. Where Node stops the process on misuse (an argument of the wrong kind, or missing)
+// this throws.
+// Not here: a decode that JavaScript detaches or shrinks the input of while its flags are read sees the input as it is
+// after, not before.
+
+@header("icu_unrenamed.h")
+extern "C" {
+    struct UConverter;
+    @ctype("UErrorCode")
+    enum UErrorCode: i32;
+    const U_ZERO_ERROR: UErrorCode = 0;
+    const U_ILLEGAL_ARGUMENT_ERROR: UErrorCode = 1;
+    const U_INVALID_CHAR_FOUND: UErrorCode = 10;
+
+    @ctype("UConverterType")
+    enum UConverterType: i32;
+    const UCNV_UTF8: UConverterType = 4;
+    const UCNV_UTF16_BigEndian: UConverterType = 5;
+    const UCNV_UTF16_LittleEndian: UConverterType = 6;
+
+    @ctype("UConverterCallbackReason")
+    enum UConverterCallbackReason: u32;
+    @ctype("UConverterToUnicodeArgs")
+    struct UConverterToUnicodeArgs;
+    @ctype("UConverterToUCallback")
+    struct UConverterToUCallback;
+
+    @ctype("UProperty")
+    enum UProperty: i32;
+    const UCHAR_EMOJI_PRESENTATION: UProperty = 58;
+    const UCHAR_EMOJI_MODIFIER: UProperty = 59;
+    const UCHAR_EAST_ASIAN_WIDTH: UProperty = 4100;
+
+    // East Asian widths, and the general categories that take no column, as masks.
+    @cvalue("U_EA_NEUTRAL")
+    const EA_NEUTRAL: i32 = 0;
+    @cvalue("U_EA_AMBIGUOUS")
+    const EA_AMBIGUOUS: i32 = 1;
+    @cvalue("U_EA_FULLWIDTH")
+    const EA_FULLWIDTH: i32 = 3;
+    @cvalue("U_EA_WIDE")
+    const EA_WIDE: i32 = 5;
+    @cvalue("U_GC_CC_MASK")
+    const GC_CC_MASK: u32 = 32768;
+    @cvalue("U_GC_CF_MASK")
+    const GC_CF_MASK: u32 = 65536;
+    @cvalue("U_GC_ME_MASK")
+    const GC_ME_MASK: u32 = 128;
+    @cvalue("U_GC_MN_MASK")
+    const GC_MN_MASK: u32 = 64;
+
+    fn u_errorName(code: UErrorCode) -> *CChar;
+    fn u_getIntPropertyValue(c: i32, which: UProperty) -> i32;
+    fn u_hasBinaryProperty(c: i32, which: UProperty) -> i8;
+    fn u_charType(c: i32) -> i8;
+
+    fn ucnv_open(converterName: *CChar, err: *mut UErrorCode) -> *mut UConverter;
+    fn ucnv_close(converter: *mut UConverter);
+    fn ucnv_setSubstChars(converter: *mut UConverter, subChars: *CChar, len: i8, err: *mut UErrorCode);
+    fn ucnv_reset(converter: *mut UConverter);
+    fn ucnv_getMaxCharSize(converter: *UConverter) -> i8;
+    fn ucnv_getMinCharSize(converter: *UConverter) -> i8;
+    fn ucnv_getType(converter: *UConverter) -> UConverterType;
+    fn UCNV_TO_U_CALLBACK_STOP(
+        context: *void,
+        toUArgs: *mut UConverterToUnicodeArgs,
+        codeUnits: *CChar,
+        length: i32,
+        reason: UConverterCallbackReason,
+        err: *mut UErrorCode,
+    );
+    fn ucnv_setToUCallBack(
+        converter: *mut UConverter,
+        newAction: extern "C" fn(*void, *mut UConverterToUnicodeArgs, *CChar, i32, UConverterCallbackReason, *mut UErrorCode),
+        newContext: *void,
+        oldAction: *mut UConverterToUCallback,
+        oldContext: *mut *void,
+        err: *mut UErrorCode,
+    );
+    fn ucnv_toUnicode(
+        converter: *mut UConverter,
+        target: *mut *mut u16,
+        targetLimit: *u16,
+        source: *mut *CChar,
+        sourceLimit: *CChar,
+        offsets: *mut i32,
+        flush: i8,
+        err: *mut UErrorCode,
+    );
+    fn ucnv_fromUChars(
+        cnv: *mut UConverter,
+        dest: *mut CChar,
+        destCapacity: i32,
+        src: *u16,
+        srcLength: i32,
+        pErrorCode: *mut UErrorCode,
+    ) -> i32;
+    fn ucnv_convertEx(
+        targetCnv: *mut UConverter,
+        sourceCnv: *mut UConverter,
+        target: *mut *mut CChar,
+        targetLimit: *CChar,
+        source: *mut *CChar,
+        sourceLimit: *CChar,
+        pivotStart: *mut u16,
+        pivotSource: *mut *mut u16,
+        pivotTarget: *mut *mut u16,
+        pivotLimit: *u16,
+        reset: i8,
+        flush: i8,
+        pErrorCode: *mut UErrorCode,
+    );
+    fn ucnv_toUCountPending(cnv: *UConverter, status: *mut UErrorCode) -> i32;
+}
+
+// Node's ConverterObject flags: the first three are decode's and getConverter's, the others the converter's own.
+const FLAG_FLUSH: u32 = 0x1;
+const FLAG_FATAL: u32 = 0x2;
+const FLAG_IGNORE_BOM: u32 = 0x4;
+const FLAG_UNICODE: u32 = 0x8;
+const FLAG_BOM_SEEN: u32 = 0x10;
+
+fn icuFailed(status: UErrorCode) -> bool => (status as i32) > 0;
+
+/// What ICU's converters' sizes are, as a count.
+fn charSize(size: i8) -> usize => saturatingTruncate<usize>(size);
+
+/// A Converter: getConverter's object, whose ICU converter decode uses. One that `new` made of the class (its
+/// prototype's constructor) has none, as Node's has nothing to unwrap: decode does nothing with it.
+struct Converter {
+    conv: Cell<*mut UConverter>;
+    flags: Cell<u32>;
+
+    /// Safety: the converter is this object's alone, opened by getConverter, closed once.
+    drop {
+        let conv = this.conv.get();
+        if (!conv.isNull()) { unsafe { ucnv_close(conv); } }
+    }
+}
+
+impl Class for Converter {
+    fn name() -> CStr<static> => c"Converter";
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), Converter { conv: Cell.create(0 as *mut UConverter), flags: Cell<u32>.create(0) });
+}
+
+impl Methods for Converter {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+/// A converter that one call opens and closes: Node's Converter.
+struct Opened {
+    conv: *mut UConverter;
+
+    /// Safety: opened by `open`, closed once.
+    drop { unsafe { ucnv_close(this.conv); } }
+}
+
+/// Opens one of the converters transcode names, with question marks for what it cannot write, as Node's Converter
+/// does; Node stops the process if that fails, and this throws.
+/// Safety: the name is a C string; ICU keeps no pointer to it, or to the substitute.
+fn open(env: Env, name: CStr) -> Result<Opened, Failure> {
+    var status = U_ZERO_ERROR;
+    let conv = unsafe { ucnv_open(name.ptr(), borrow mut status as *mut UErrorCode) };
+    if (icuFailed(status) || conv.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "ICU could not open a converter")); }
+    let opened = Opened { conv: conv };
+    substitute(env, conv)?;
+    return Ok(opened);
+}
+
+/// Sets question marks, as many as the converter's smallest character has bytes, as what it writes for what it
+/// cannot: Node's set_subst_chars.
+/// Safety: `conv` is open; ICU copies the bytes.
+fn substitute(env: Env, conv: *mut UConverter) -> Result<void, Failure> {
+    let marks = [0x3Fu8; 8];
+    let size = unsafe { ucnv_getMinCharSize(conv as *UConverter) };
+    if (size < 1 || size > 8) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "ICU gave a converter with no characters")); }
+    var status = U_ZERO_ERROR;
+    unsafe { ucnv_setSubstChars(conv, marks[..].ptr as *CChar, size, borrow mut status as *mut UErrorCode); }
+    if (icuFailed(status)) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "ICU refused the substitution characters")); }
+    return Ok();
+}
+
+// getStringWidth(str, ambiguousAsFullWidth, expandEmojiSequence).
+
+/// The columns a terminal gives the code point: Node's GetColumnWidth.
+/// Safety: ICU's property lookups take any code point.
+fn columnWidth(codepoint: u32, ambiguousAsFull: bool) -> u32 {
+    let c = truncate<i32>(codepoint);
+    let width = unsafe { u_getIntPropertyValue(c, UCHAR_EAST_ASIAN_WIDTH) };
+    if (width == EA_FULLWIDTH || width == EA_WIDE) { return 2; }
+    if (width == EA_AMBIGUOUS && ambiguousAsFull) { return 2; }
+    if ((width == EA_AMBIGUOUS || width == EA_NEUTRAL) && unsafe { u_hasBinaryProperty(c, UCHAR_EMOJI_PRESENTATION) } != 0) {
+        return 2;
+    }
+    let category = unsafe { u_charType(c) };
+    let zeroWidth = GC_CC_MASK | GC_CF_MASK | GC_ME_MASK | GC_MN_MASK;
+    let inMask = category >= 0 && category < 32 && ((1u32 << truncate<u32>(category)) & zeroWidth) != 0;
+    if (c != 0xAD && (inMask || unsafe { u_hasBinaryProperty(c, UCHAR_EMOJI_MODIFIER) } != 0)) { return 0; }
+    return 1;
+}
+
+/// Safety: as columnWidth.
+fn icuStringWidth(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let text = call.argument(0);
+    if (text.kind()? != Kind.String) { return Err(misuse(env, "The string must be a string")); }
+    let ambiguousAsFull = isTrue(call.argument(1))?;
+    let expand = call.argument(2).kind()? != Kind.Boolean || isTrue(call.argument(2))?;
+    let units = text.asUtf16()?;
+    let length = units.length;
+    var c: u32 = 0;
+    var n: usize = 0;
+    var width: u32 = 0;
+    while (n < length) {
+        let previous = c;
+        c = units[n] as u32; // U16_NEXT: a lead and a trail make one code point, a lone surrogate is one
+        n += 1;
+        if ((c & 0xFC00) == 0xD800 && n != length && ((units[n] as u32) & 0xFC00) == 0xDC00) {
+            c = 0x10000 + ((c - 0xD800) << 10) + ((units[n] as u32) - 0xDC00);
+            n += 1;
+        }
+        if (!expand && previous == 0x200D && (
+            unsafe { u_hasBinaryProperty(truncate<i32>(c), UCHAR_EMOJI_PRESENTATION) } != 0 ||
+            unsafe { u_hasBinaryProperty(truncate<i32>(c), UCHAR_EMOJI_MODIFIER) } != 0)) {
+            continue; // an emoji that a zero width joiner joins to the one before
+        }
+        width += columnWidth(c, ambiguousAsFull);
+    }
+    return env.uint32(width);
+}
+
+// icuErrName(code).
+
+/// Safety: u_errorName gives a static C string for any code.
+fn icuErrorName(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let code = call.argument(0);
+    if (!int32Valued(code)?) { return Err(misuse(env, "The error code must be an int32")); }
+    return env.latin1(unsafe { cBytes(u_errorName(code.asInt32()? as UErrorCode)) });
+}
+
+// transcode(source, fromEncoding, toEncoding).
+
+/// The encodings transcode knows, of Node's.
+enum Charset { Ascii, Latin1, Ucs2, Utf8 }
+
+impl Charset {
+    /// Node's EncodingName: the ICU converter.
+    fn converter(this) -> CStr<static> => match (this) {
+        Charset.Ascii => c"us-ascii",
+        Charset.Latin1 => c"iso8859-1",
+        Charset.Ucs2 => c"utf16le",
+        Charset.Utf8 => c"utf-8",
+    };
+}
+
+/// Whether a C string is `name`, in any case of ASCII letters: Node's StringEqualNoCase.
+fn sameNoCase(text: Slice<u8>, name: StringView) -> bool {
+    let want = name.bytes();
+    if (text.length != want.length) { return false; }
+    for (i in 0..text.length) {
+        var b = text[i];
+        if (b >= 0x41 && b <= 0x5A) { b += 0x20; }
+        if (b != want[i]) { return false; }
+    }
+    return true;
+}
+
+/// Node's ParseEncoding, with BUFFER for a value that is not a string or a name it does not know: null, for the
+/// encodings transcode does not do, which BUFFER is one of. The name ends where a C string would, at a zero.
+fn charsetOf(value: Value) -> Result<Charset?, Failure> {
+    if (value.kind()? != Kind.String) { return Ok(null); }
+    let spelled = value.utf8()?;
+    var end: usize = 0;
+    while (end < spelled.length && spelled[end] != 0) { end += 1; }
+    let name = spelled.view()[0..end];
+    if (sameNoCase(name, "utf8") || sameNoCase(name, "utf-8")) { return Ok(Some(Charset.Utf8)); }
+    if (sameNoCase(name, "ucs2") || sameNoCase(name, "ucs-2") || sameNoCase(name, "utf16le") ||
+        sameNoCase(name, "utf-16le")) { return Ok(Some(Charset.Ucs2)); }
+    if (sameNoCase(name, "latin1") || sameNoCase(name, "binary")) { return Ok(Some(Charset.Latin1)); }
+    if (sameNoCase(name, "ascii")) { return Ok(Some(Charset.Ascii)); }
+    return Ok(null);
+}
+
+/// A failed transcode's answer: ICU's code.
+fn status<region s>(env: Env<s>, code: UErrorCode) -> Result<Value<s>, Failure> => env.int32(code as i32);
+
+/// The source's UTF-16 code units, little-endian, a last odd byte left out.
+fn unitsOf(source: Slice<u8>) -> Result<Vector<u16>, Failure> {
+    let count = source.length / 2;
+    var units = Vector<u16>.withCapacity(count + 1)?;
+    for (i in 0..count) { units.push((source[2 * i] as u16) | ((source[2 * i + 1] as u16) << 8))?; }
+    return Ok(units);
+}
+
+/// Code units as the bytes of a Buffer, little-endian.
+fn bufferOfUnits<region s>(env: Env<s>, units: Slice<u16>) -> Result<Value<s>, Failure> {
+    var bytes = Vector<u8>.withCapacity(2 * units.length + 1)?;
+    for (unit in units) {
+        bytes.push(truncate<u8>(unit))?;
+        bytes.push(truncate<u8>(unit >> 8))?;
+    }
+    return env.buffer(bytes.view());
+}
+
+/// Latin-1 (or ASCII, read as Latin-1) to UTF-16, as simdutf's convert_latin1_to_utf16le, which an empty source fails.
+fn latin1ToUcs2<region s>(env: Env<s>, source: Slice<u8>) -> Result<Value<s>, Failure> {
+    if (source.length == 0) { return status(env, U_INVALID_CHAR_FOUND); }
+    var units = Vector<u16>.withCapacity(source.length)?;
+    for (b in source) { units.push(b as u16)?; }
+    return bufferOfUnits(env, units.view());
+}
+
+/// UTF-8 to UTF-16 as simdutf's convert_utf8_to_utf16le: null for anything not well formed (a byte that starts
+/// nothing, a sequence cut short, an overlong form, a surrogate, past U+10FFFF).
+fn utf16FromUtf8(bytes: Slice<u8>) -> Result<Vector<u16>?, Failure> {
+    var units = Vector<u16>.withCapacity(bytes.length + 1)?;
+    let n = bytes.length;
+    var i: usize = 0;
+    while (i < n) {
+        let first = bytes[i] as u32;
+        if (first < 0x80) {
+            units.push(truncate<u16>(first))?;
+            i += 1;
+            continue;
+        }
+        var more: usize = 0;
+        var c: u32 = 0;
+        var low: u32 = 0x80;
+        var high: u32 = 0xBF;
+        if (first >= 0xC2 && first <= 0xDF) {
+            more = 1;
+            c = first & 0x1F;
+        } else if (first >= 0xE0 && first <= 0xEF) {
+            more = 2;
+            c = first & 0x0F;
+            if (first == 0xE0) { low = 0xA0; }
+            if (first == 0xED) { high = 0x9F; }
+        } else if (first >= 0xF0 && first <= 0xF4) {
+            more = 3;
+            c = first & 0x07;
+            if (first == 0xF0) { low = 0x90; }
+            if (first == 0xF4) { high = 0x8F; }
+        } else {
+            return Ok(null);
+        }
+        if (n - i - 1 < more) { return Ok(null); }
+        for (k in 1..more + 1) {
+            let b = bytes[i + k] as u32;
+            let lowest = if (k == 1) low else 0x80;
+            let highest = if (k == 1) high else 0xBF;
+            if (b < lowest || b > highest) { return Ok(null); }
+            c = (c << 6) | (b & 0x3F);
+        }
+        i += more + 1;
+        if (c >= 0x10000) {
+            units.push(truncate<u16>(0xD800 + ((c - 0x10000) >> 10)))?;
+            units.push(truncate<u16>(0xDC00 + ((c - 0x10000) & 0x3FF)))?;
+        } else {
+            units.push(truncate<u16>(c))?;
+        }
+    }
+    return Ok(Some(units));
+}
+
+/// UTF-16 to UTF-8 as simdutf's convert_utf16le_to_utf8: null for a lone surrogate.
+fn utf8FromUtf16(units: Slice<u16>) -> Result<Vector<u8>?, Failure> {
+    var bytes = Vector<u8>.withCapacity(3 * units.length + 1)?;
+    let n = units.length;
+    var i: usize = 0;
+    while (i < n) {
+        var c = units[i] as u32;
+        i += 1;
+        if ((c & 0xF800) == 0xD800) {
+            if ((c & 0xFC00) != 0xD800 || i == n || ((units[i] as u32) & 0xFC00) != 0xDC00) { return Ok(null); }
+            c = 0x10000 + ((c - 0xD800) << 10) + ((units[i] as u32) - 0xDC00);
+            i += 1;
+        }
+        if (c < 0x80) {
+            bytes.push(truncate<u8>(c))?;
+        } else if (c < 0x800) {
+            bytes.push(truncate<u8>(0xC0 | (c >> 6)))?;
+            bytes.push(truncate<u8>(0x80 | (c & 0x3F)))?;
+        } else if (c < 0x10000) {
+            bytes.push(truncate<u8>(0xE0 | (c >> 12)))?;
+            bytes.push(truncate<u8>(0x80 | ((c >> 6) & 0x3F)))?;
+            bytes.push(truncate<u8>(0x80 | (c & 0x3F)))?;
+        } else {
+            bytes.push(truncate<u8>(0xF0 | (c >> 18)))?;
+            bytes.push(truncate<u8>(0x80 | ((c >> 12) & 0x3F)))?;
+            bytes.push(truncate<u8>(0x80 | ((c >> 6) & 0x3F)))?;
+            bytes.push(truncate<u8>(0x80 | (c & 0x3F)))?;
+        }
+    }
+    return Ok(Some(bytes));
+}
+
+/// UTF-8 to UTF-16: Node's TranscodeUcs2FromUtf8, which fails what is not UTF-8, and what is empty.
+fn utf8ToUcs2<region s>(env: Env<s>, source: Slice<u8>) -> Result<Value<s>, Failure> {
+    let units = utf16FromUtf8(source)? ?? { return status(env, U_INVALID_CHAR_FOUND); };
+    if (units.length == 0) { return status(env, U_INVALID_CHAR_FOUND); }
+    return bufferOfUnits(env, units.view());
+}
+
+/// UTF-16 to UTF-8: Node's TranscodeUtf8FromUcs2, which fails a lone surrogate, and what has no code unit.
+fn ucs2ToUtf8<region s>(env: Env<s>, source: Slice<u8>) -> Result<Value<s>, Failure> {
+    let units = unitsOf(source)?;
+    let bytes = utf8FromUtf16(units.view())? ?? { return status(env, U_INVALID_CHAR_FOUND); };
+    if (bytes.length == 0) { return status(env, U_INVALID_CHAR_FOUND); }
+    return env.buffer(bytes.view());
+}
+
+/// UTF-16 to Latin-1 or ASCII, one byte a code unit at most: Node's TranscodeFromUcs2.
+/// Safety: the output has room for as many bytes as ICU is told, and the input as many units.
+fn fromUcs2<region s>(env: Env<s>, to: Charset, source: Slice<u8>) -> Result<Value<s>, Failure> {
+    let converter = open(env, to.converter())?;
+    let units = unitsOf(source)?;
+    let count = units.length;
+    var out = Vector<u8>.withCapacity(count + 1)?;
+    var status_ = U_ZERO_ERROR;
+    let written = unsafe { ucnv_fromUChars(
+        converter.conv,
+        out.viewMut().ptr as *mut CChar,
+        truncate<i32>(count),
+        units.view().ptr,
+        truncate<i32>(count),
+        borrow mut status_ as *mut UErrorCode,
+    ) };
+    if (icuFailed(status_)) { return status(env, status_); }
+    let length = saturatingTruncate<usize>(written);
+    if (length > count) { return status(env, U_INVALID_CHAR_FOUND); }
+    unsafe { out.setLength(length); }
+    return env.buffer(out.view());
+}
+
+/// Any pair, through ICU's converters: Node's Transcode, whose output has room for the source's length times the
+/// largest character of the target, in 32 bits.
+/// Safety: ICU writes within the limit it is given and reads within the source.
+fn throughIcu<region s>(env: Env<s>, from: Charset, to: Charset, source: Slice<u8>) -> Result<Value<s>, Failure> {
+    let target = open(env, to.converter())?;
+    let origin = open(env, from.converter())?;
+    let largest = charSize(unsafe { ucnv_getMaxCharSize(target.conv as *UConverter) });
+    let limit = truncate<u32>(source.length * largest) as usize;
+    var out = Vector<u8>.withCapacity(limit + 1)?;
+    let start = out.viewMut().ptr;
+    var next = start as *mut CChar;
+    let end = unsafe { start.add(limit) } as *CChar;
+    var reading = source.ptr as *CChar;
+    let readEnd = unsafe { source.ptr.add(source.length) } as *CChar;
+    var status_ = U_ZERO_ERROR;
+    unsafe { ucnv_convertEx(
+        target.conv,
+        origin.conv,
+        borrow mut next as *mut *mut CChar,
+        end,
+        borrow mut reading as *mut *CChar,
+        readEnd,
+        0 as *mut u16,
+        0 as *mut *mut u16,
+        0 as *mut *mut u16,
+        0 as *u16,
+        1,
+        1,
+        borrow mut status_ as *mut UErrorCode,
+    ); }
+    if (icuFailed(status_)) { return status(env, status_); }
+    unsafe { out.setLength(next as usize - start as usize); }
+    return env.buffer(out.view());
+}
+
+/// Safety: the source's memory is read while no JavaScript runs: nothing here calls any.
+fn icuTranscode(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let from = charsetOf(call.argument(1))?;
+    let to = charsetOf(call.argument(2))?;
+    let source = unsafe { call.argument(0).anyContents()? } ??
+        { return Err(misuse(env, "The source must be an ArrayBuffer, a SharedArrayBuffer or an ArrayBufferView")); };
+    let f = from ?? { return status(env, U_ILLEGAL_ARGUMENT_ERROR); };
+    let t = to ?? { return status(env, U_ILLEGAL_ARGUMENT_ERROR); };
+    let bytes = source;
+    return match (f, t) {
+        (Charset.Ascii | Charset.Latin1, Charset.Ucs2) => latin1ToUcs2(env, bytes),
+        (Charset.Utf8, Charset.Ucs2) => utf8ToUcs2(env, bytes),
+        (Charset.Ucs2, Charset.Ucs2) => throughIcu(env, Charset.Ucs2, Charset.Ucs2, bytes),
+        (Charset.Ucs2, Charset.Utf8) => ucs2ToUtf8(env, bytes),
+        (Charset.Ucs2, other) => fromUcs2(env, other, bytes),
+        (one, other) => throughIcu(env, one, other, bytes),
+    };
+}
+
+// hasConverter(label), getConverter(label, flags), decode(converter, input, flags, fromEncoding).
+
+/// Whether ICU has a converter for the label, as a string.
+/// Safety: the label is a C string, which ICU only reads.
+fn icuHasConverter(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() < 1) { return Err(misuse(env, "The label is missing")); }
+    let label = jsCString(call.argument(0))?;
+    var status_ = U_ZERO_ERROR;
+    let conv = unsafe { ucnv_open(label.view().ptr as *CChar, borrow mut status_ as *mut UErrorCode) };
+    if (!conv.isNull()) { unsafe { ucnv_close(conv); } }
+    return env.boolean(!icuFailed(status_));
+}
+
+/// A Converter for the label, or undefined when ICU has none. With the fatal flag it stops at what it cannot decode;
+/// otherwise it writes U+FFFD there.
+/// Safety: the label is a C string, which ICU only reads; the converter goes to the object at once, which closes it;
+/// the callback's context is a static string, which UCNV_TO_U_CALLBACK_STOP does not read.
+fn icuGetConverter(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let class_ = kept<Converter>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The icu binding is not set up")); };
+    let object = class_.construct([])?;
+    if (call.count() < 2) { return Err(misuse(env, "The label and the flags are needed")); }
+    let label = jsCString(call.argument(0))?;
+    var flags = truncate<u32>(call.argument(1).toInt32()?);
+    var status_ = U_ZERO_ERROR;
+    let conv = unsafe { ucnv_open(label.view().ptr as *CChar, borrow mut status_ as *mut UErrorCode) };
+    if (icuFailed(status_) || conv.isNull()) { return env.undefined(); }
+    let converter = Native.of<Converter>(object)?;
+    converter.conv.set(conv);
+    if ((flags & FLAG_FATAL) == FLAG_FATAL) {
+        unsafe { ucnv_setToUCallBack(
+            conv,
+            UCNV_TO_U_CALLBACK_STOP,
+            c"".ptr() as *void,
+            0 as *mut UConverterToUCallback,
+            0 as *mut *void,
+            borrow mut status_ as *mut UErrorCode,
+        ); }
+    }
+    let type_ = unsafe { ucnv_getType(conv as *UConverter) };
+    if (type_ == UCNV_UTF8 || type_ == UCNV_UTF16_BigEndian || type_ == UCNV_UTF16_LittleEndian) { flags |= FLAG_UNICODE; }
+    converter.flags.set(flags);
+    substitute(env, conv)?;
+    return Ok(object);
+}
+
+/// The converter's decoding of the input into a string, which takes the first U+FEFF of a Unicode stream away unless
+/// told not to.
+/// Safety: ICU writes within `limit` units of the output and reads within the input.
+fn decodeWith<region s>(env: Env<s>, converter: borrow Converter, input: Slice<u8>, limit: usize, flush: bool, encoding: Value) ->
+    Result<Value<s>, Failure> {
+    let conv = converter.conv.get();
+    var out = Vector<u16>.withCapacity(limit + 1)?;
+    let start = out.viewMut().ptr;
+    var next = start;
+    let end = unsafe { start.add(limit) } as *u16;
+    var reading = input.ptr as *CChar;
+    let readEnd = unsafe { input.ptr.add(input.length) } as *CChar;
+    var status_ = U_ZERO_ERROR;
+    unsafe { ucnv_toUnicode(
+        conv,
+        borrow mut next as *mut *mut u16,
+        end,
+        borrow mut reading as *mut *CChar,
+        readEnd,
+        0 as *mut i32,
+        if (flush) 1 else 0,
+        borrow mut status_ as *mut UErrorCode,
+    ); }
+    if (icuFailed(status_)) {
+        var message = String.create();
+        message.append("The encoded data was not valid for encoding ")?;
+        message.append(encoding.toText()?.view())?;
+        return Err(env.throwTypeError("ERR_ENCODING_INVALID_ENCODED_DATA", message.view()));
+    }
+    let written = (next as usize - start as usize) / 2;
+    unsafe { out.setLength(written); }
+    var skip: usize = 0;
+    let flags = converter.flags.get();
+    if (limit > 0 && written > 0 && (flags & FLAG_UNICODE) != 0 && (flags & FLAG_IGNORE_BOM) == 0 &&
+        (flags & FLAG_BOM_SEEN) == 0) {
+        if (out[0] == 0xFEFF) { skip = 1; }
+        converter.flags.set(flags | FLAG_BOM_SEEN);
+    }
+    return env.utf16(out.view()[skip..written]);
+}
+
+/// Safety: the input's memory is read after the flags, the only conversion that can run JavaScript, and while no
+/// JavaScript runs; the converter's state is the object's, which the handle keeps for the call.
+fn icuDecode(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() < 4) { return Err(misuse(env, "The converter, the input, the flags and the encoding are needed")); }
+    let converter = Native.find<Converter>(call.argument(0))? ?? { return env.undefined(); };
+    let conv = converter.conv.get();
+    if (conv.isNull()) { return env.undefined(); }
+    let input = call.argument(1);
+    match (unsafe { input.anyContents()? }) {
+        Some(_) => {}
+        null => {
+            return Err(misuse(env,
+                "The \"input\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView."));
+        }
+    }
+    let flags = truncate<u32>(call.argument(2).toInt32()?);
+    let encoding = call.argument(3);
+    if (encoding.kind()? != Kind.String) { return Err(misuse(env, "The encoding must be a string")); }
+    let bytes = unsafe { input.anyContents()? } ?? { return env.undefined(); };
+    let flush = (flags & FLAG_FLUSH) == FLAG_FLUSH;
+    var count = bytes.length;
+    if (flush) {
+        var status_ = U_ZERO_ERROR;
+        let pending = saturatingTruncate<usize>(unsafe { ucnv_toUCountPending(conv as *UConverter, borrow mut status_ as *mut UErrorCode) });
+        if (pending > count) { count = pending; }
+    }
+    let limit = 2 * charSize(unsafe { ucnv_getMinCharSize(conv as *UConverter) }) * count;
+    let decoded = decodeWith(env, converter, bytes, limit, flush, encoding);
+    if (flush) {
+        converter.flags.set(converter.flags.get() & ~FLAG_BOM_SEEN);
+        unsafe { ucnv_reset(conv); }
+    }
+    return decoded;
+}
+
+// The binding.
+
+/// In the order of Node's binding object.
+struct IcuMethods {}
+impl Methods for IcuMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getStringWidth", call: icuStringWidth },
+        1 => Method { name: c"icuErrName", call: icuErrorName },
+        2 => Method { name: c"transcode", call: icuTranscode },
+        3 => Method { name: c"getConverter", call: icuGetConverter },
+        4 => Method { name: c"decode", call: icuDecode },
+        5 => Method { name: c"hasConverter", call: icuHasConverter },
+        _ => null,
+    };
+}
+
+/// The binding, and the Converter class for getConverter, kept for the env as Node keeps its template.
+fn icuBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<IcuMethods>()?;
+    keep<Converter>(classOf<Converter>(env)?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitIcu")
+unsafe fn installIcu(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, icuBinding) as *mut napi_value__;

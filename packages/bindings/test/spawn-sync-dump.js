@@ -207,7 +207,8 @@ for (const [size, limit] of [[100, 50], [65536, 65535], [65537, 65536], [300000,
 }
 out('maxBuffer under', pub(cp.spawnSync('head', ['-c', '1000', '/dev/zero'], { maxBuffer: 1000 })));
 out('maxBuffer stderr', (() => {
-  const r = sh('head -c 5000 /dev/zero >&2', { maxBuffer: 4000 });
+  // The child stays after its output, so that it is there to be signalled.
+  const r = sh('head -c 5000 /dev/zero >&2; exec sleep 30', { maxBuffer: 4000 });
   return [r.error && r.error.code, r.signal, r.stderr.length > 4000];
 })());
 const big = crypto.randomBytes(3 * 1024 * 1024 + 7);
