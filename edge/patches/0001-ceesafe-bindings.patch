@@ -25,10 +25,10 @@ index 58d164cc..cbf4b41c 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..51f69209 100644
+index d6364884..fc54b82b 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,34 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,35 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -49,6 +49,7 @@ index d6364884..51f69209 100644
 +    "${EDGE_ROOT}/src/edge_url.cc"
 +    "${EDGE_ROOT}/src/edge_spawn_sync.cc"
 +    "${EDGE_ROOT}/src/edge_process_wrap.cc"
++    "${EDGE_ROOT}/src/edge_http_parser.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -151,6 +152,18 @@ index 1d8786a1..7d8045b7 100644
  #if defined(ENABLE_TRACING)
    if (trace_callback != nullptr) trace_callback(trace_data, "cli.env.attach-runtime.environment");
  #endif
+diff --git a/src/edge_http_parser.h b/src/edge_http_parser.h
+index ea1feb9a..94206a9a 100644
+--- a/src/edge_http_parser.h
++++ b/src/edge_http_parser.h
+@@ -5,6 +5,6 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallHttpParserBinding(napi_env env);
++extern "C" napi_value EdgeInstallHttpParserBinding(napi_env env);  // or CeeSafe's
+ 
+ #endif  // EDGE_HTTP_PARSER_H_
 diff --git a/src/edge_loader_bindings.h b/src/edge_loader_bindings.h
 index bbf23764..3d4ed857 100644
 --- a/src/edge_loader_bindings.h
@@ -424,7 +437,7 @@ index b6ab6df6..d3ed58f2 100644
  
  #endif  // EDGE_SPAWN_SYNC_H_
 diff --git a/src/edge_stream_base.cc b/src/edge_stream_base.cc
-index 3139f190..f0156f01 100644
+index 3139f190..c447ca98 100644
 --- a/src/edge_stream_base.cc
 +++ b/src/edge_stream_base.cc
 @@ -1357,7 +1357,7 @@ napi_value EdgeStreamBaseGetWriteQueueSize(EdgeStreamBase* base) {
@@ -436,6 +449,117 @@ index 3139f190..f0156f01 100644
    if (env == nullptr || value == nullptr) return nullptr;
    if (uv_stream_t* stream = EdgePipeWrapGetStream(env, value)) return stream;
    if (uv_stream_t* stream = EdgeTcpWrapGetStream(env, value)) return stream;
+@@ -2023,3 +2023,110 @@ napi_value EdgeLibuvStreamShutdown(EdgeStreamBase* base, napi_value req_obj) {
+   }
+   return EdgeStreamBaseMakeInt32(base->env, rc);
+ }
++
++namespace {
++
++struct CeeSafeConsumer {
++  EdgeStreamListener listener{};
++  EdgeStreamBase* base = nullptr;
++  void* data = nullptr;
++  void (*on_read)(void* data, const char* bytes, size_t length) = nullptr;
++  int depth = 0;
++  bool released = false;
++};
++
++struct CeeSafeReadBuffer {
++  char* data = nullptr;
++  bool in_use = false;
++  ~CeeSafeReadBuffer() { free(data); }
++};
++
++thread_local CeeSafeReadBuffer g_ceesafe_read_buffer;
++constexpr size_t kCeeSafeReadBufferSize = 64 * 1024;
++
++bool CeeSafeConsumerAlloc(EdgeStreamListener* listener, size_t suggested_size, uv_buf_t* out) {
++  CeeSafeReadBuffer& shared = g_ceesafe_read_buffer;
++  if (!shared.in_use) {
++    if (shared.data == nullptr) shared.data = static_cast<char*>(malloc(kCeeSafeReadBufferSize));
++    if (shared.data != nullptr) {
++      shared.in_use = true;
++      *out = uv_buf_init(shared.data, static_cast<unsigned int>(kCeeSafeReadBufferSize));
++      return true;
++    }
++  }
++  char* data = static_cast<char*>(malloc(suggested_size));
++  if (data == nullptr) return false;
++  *out = uv_buf_init(data, static_cast<unsigned int>(suggested_size));
++  return true;
++}
++
++void CeeSafeReleaseReadBuffer(char* data) {
++  if (data == nullptr) return;
++  if (data == g_ceesafe_read_buffer.data) {
++    g_ceesafe_read_buffer.in_use = false;
++  } else {
++    free(data);
++  }
++}
++
++bool CeeSafeConsumerRead(EdgeStreamListener* listener, ssize_t nread, const uv_buf_t* buf) {
++  auto* consumer = static_cast<CeeSafeConsumer*>(listener->data);
++  char* data = buf != nullptr ? buf->base : nullptr;
++  if (nread < 0) {
++    CeeSafeReleaseReadBuffer(data);
++    return false;
++  }
++  if (nread > 0 && data != nullptr && !consumer->released && consumer->on_read != nullptr) {
++    consumer->depth++;
++    consumer->on_read(consumer->data, data, static_cast<size_t>(nread));
++    consumer->depth--;
++  }
++  CeeSafeReleaseReadBuffer(data);
++  if (consumer->depth == 0 && consumer->released) delete consumer;
++  return true;
++}
++
++void CeeSafeConsumerClose(EdgeStreamListener* listener) {
++  static_cast<CeeSafeConsumer*>(listener->data)->base = nullptr;
++}
++
++}  // namespace
++
++// C, for CeeSafe's http_parser: the stream `handle` gives its reads to `on_read(data, ...)`; null if it is not a stream.
++extern "C" void* EdgeStreamConsume(napi_env env,
++                                   napi_value handle,
++                                   void* data,
++                                   void (*on_read)(void* data, const char* bytes, size_t length)) {
++  EdgeStreamBase* base = EdgeStreamBaseFromValue(env, handle);
++  if (base == nullptr) return nullptr;
++  auto* consumer = new (std::nothrow) CeeSafeConsumer();
++  if (consumer == nullptr) return nullptr;
++  consumer->listener.env = env;
++  consumer->listener.on_alloc = CeeSafeConsumerAlloc;
++  consumer->listener.on_read = CeeSafeConsumerRead;
++  consumer->listener.on_close = CeeSafeConsumerClose;
++  consumer->listener.data = consumer;
++  consumer->base = base;
++  consumer->data = data;
++  consumer->on_read = on_read;
++  if (!EdgeStreamBasePushListener(base, &consumer->listener)) {
++    delete consumer;
++    return nullptr;
++  }
++  return consumer;
++}
++
++// Whether the stream still has the consumer: false once it has closed.
++extern "C" bool EdgeStreamConsumed(void* token) {
++  return token != nullptr && static_cast<CeeSafeConsumer*>(token)->base != nullptr;
++}
++
++// Takes the consumer off its stream, if that is still open, and frees it, at once or after the read it is in.
++extern "C" void EdgeStreamUnconsume(void* token) {
++  auto* consumer = static_cast<CeeSafeConsumer*>(token);
++  if (consumer == nullptr || consumer->released) return;
++  consumer->released = true;
++  if (consumer->base != nullptr) (void)EdgeStreamBaseRemoveListener(consumer->base, &consumer->listener);
++  consumer->base = nullptr;
++  if (consumer->depth == 0) delete consumer;
++}
 diff --git a/src/edge_stream_base.h b/src/edge_stream_base.h
 index cee7e28d..14effa77 100644
 --- a/src/edge_stream_base.h
@@ -726,7 +850,7 @@ index b8f497d4..d4d3de5b 100644
                            const char* entry_type,
                            double start_time,
 diff --git a/src/node_api.cc b/src/node_api.cc
-index f63eedac..f4022a79 100644
+index f63eedac..f0f99fc6 100644
 --- a/src/node_api.cc
 +++ b/src/node_api.cc
 @@ -243,7 +243,7 @@ napi_status CreateAsyncContext(napi_env env,
@@ -738,6 +862,63 @@ index f63eedac..f4022a79 100644
    async_context->externally_managed_resource = externally_managed_resource;
  
    status = CopyStringValue(env, resource_name, &async_context->resource_type);
+@@ -322,7 +322,8 @@ napi_status EnterAsyncContextScope(napi_env env, napi_async_context async_contex
+ 
+ void ExitAsyncContextScope(napi_env env,
+                            napi_async_context async_context,
+-                           bool failed) {
++                           bool failed,
++                           bool skip_task_queues = false) {
+   if (!CheckEnv(env) || async_context == nullptr) return;
+   EdgeCallbackTrace(env, "napi.async_scope.exit.begin", failed ? 1 : 0);
+ 
+@@ -344,7 +345,7 @@ void ExitAsyncContextScope(napi_env env,
+   } else if (auto* state = GetDetachedEnvState(env); state != nullptr) {
+     callback_scope_depth = state->callback_scope_depth;
+   }
+-  if (failed || callback_scope_depth != 0 || HasPendingException(env)) {
++  if (failed || skip_task_queues || callback_scope_depth != 0 || HasPendingException(env)) {
+     EdgeCallbackTrace(env,
+                       "napi.async_scope.exit.end",
+                       failed ? 1 : 0,
+@@ -899,7 +900,18 @@ napi_status NAPI_CDECL napi_open_callback_scope(napi_env env,
+   return napi_ok;
+ }
+ 
++static napi_status CloseCallbackScope(napi_env env, napi_callback_scope scope, bool skip_task_queues);
++
+ napi_status NAPI_CDECL napi_close_callback_scope(napi_env env, napi_callback_scope scope) {
++  return CloseCallbackScope(env, scope, false);
++}
++
++// C, for CeeSafe's http_parser: Node's InternalCallbackScope::kSkipTaskQueues.
++extern "C" napi_status EdgeCloseCallbackScopeSkipTaskQueues(napi_env env, napi_callback_scope scope) {
++  return CloseCallbackScope(env, scope, true);
++}
++
++static napi_status CloseCallbackScope(napi_env env, napi_callback_scope scope, bool skip_task_queues) {
+   if (!CheckEnv(env) || scope == nullptr) return napi_invalid_arg;
+   if (auto* environment = GetAttachedEnvironment(env); environment != nullptr) {
+     if (environment->open_callback_scopes() == 0) {
+@@ -912,7 +924,7 @@ napi_status NAPI_CDECL napi_close_callback_scope(napi_env env, napi_callback_sco
+     }
+   }
+   if (scope->entered) {
+-    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env));
++    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env), skip_task_queues);
+   }
+   if (auto* environment = GetAttachedEnvironment(env); environment != nullptr) {
+     environment->DecrementOpenCallbackScopes();
+@@ -1119,6 +1131,9 @@ napi_status NAPI_CDECL napi_remove_env_cleanup_hook(node_api_basic_env basic_env
+ napi_status NAPI_CDECL napi_fatal_exception(napi_env env, napi_value err) {
+   if (!CheckEnv(env) || err == nullptr) return napi_invalid_arg;
+   if (!EdgeTriggerUncaughtException(env, err, false, /*keep_worker_stopped=*/true)) {
++    if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr && environment->exiting()) {
++      return napi_ok;
++    }
+     napi_value thrown = nullptr;
+     if (napi_get_and_clear_last_exception(env, &thrown) == napi_ok && thrown != nullptr) {
+       EdgeExitForExceptionInFatalExceptionHandler(env, thrown);
 diff --git a/tests/runners/test_3_node_dropin_subset_phase02.cc b/tests/runners/test_3_node_dropin_subset_phase02.cc
 index 43cfa206..b84c98f6 100644
 --- a/tests/runners/test_3_node_dropin_subset_phase02.cc

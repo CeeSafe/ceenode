@@ -1,0 +1,1365 @@
+import napi;
+
+// `internalBinding('http_parser')`: HTTPParser, the HTTP/1 parser lib/_http_common.js and its users drive, over
+// llhttp, and ConnectionsList, the server's list of its connections for its timeouts. It follows Node's
+// node_http_parser.cc, not Edge.js's C++: the callbacks, their arguments and async contexts, the errors, the lists and
+// their order. Where Node stops the process on misuse (an argument of the wrong kind, a second consume()) this throws,
+// but for consume() of what is not a stream handle, which Node's own test expects to stop it, and which does.
+// A parser keeps its own copy of what execute() is given and of the header strings, so that JavaScript that changes or
+// detaches the input in a callback changes nothing here. A callback may execute the parser again, as Node allows: the
+// inputs stay until the outermost execute ends, and a piece llhttp gives that is not within one of them is a parse
+// error (HPE_USER, "HPE_INVALID_SPAN"). close() marks the parser closed, and the rest of an execute under way, if it
+// is called in a callback, calls nothing.
+// Not here: AsyncWrap's methods on the prototype (getAsyncId, asyncReset, getProviderType), which N-API cannot give.
+
+@header("llhttp.h")
+extern "C" {
+    struct llhttp__internal_s {
+        _index: i32;
+        _span_pos0: *mut void;
+        _span_cb0: *mut void;
+        error: i32;
+        reason: *CChar;
+        error_pos: *CChar;
+        data: *mut void;
+        _current: *mut void;
+        content_length: u64;
+        @cname("type")
+        type_: u8;
+        method: u8;
+        http_major: u8;
+        http_minor: u8;
+        header_state: u8;
+        lenient_flags: u16;
+        upgrade: u8;
+        finish: u8;
+        flags: u16;
+        status_code: u16;
+        initial_message_completed: u8;
+        settings: *mut void;
+    }
+    struct llhttp_settings_s {
+        on_message_begin: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_protocol: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_url: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_status: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_method: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_version: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_header_field: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_header_value: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_chunk_extension_name: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_chunk_extension_value: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_headers_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_body: extern "C" fn(*mut llhttp__internal_s, *CChar, usize) -> i32;
+        on_message_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_protocol_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_url_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_status_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_method_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_version_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_header_field_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_header_value_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_chunk_extension_name_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_chunk_extension_value_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_chunk_header: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_chunk_complete: extern "C" fn(*mut llhttp__internal_s) -> i32;
+        on_reset: extern "C" fn(*mut llhttp__internal_s) -> i32;
+    }
+    enum llhttp_errno: u32;
+    const HPE_OK: llhttp_errno = 0;
+    const HPE_PAUSED_UPGRADE: llhttp_errno = 22;
+    const HPE_USER: llhttp_errno = 24;
+    enum llhttp_type: u32;
+    const HTTP_REQUEST: llhttp_type = 1;
+    const HTTP_RESPONSE: llhttp_type = 2;
+
+    fn llhttp_init(parser: *mut llhttp__internal_s, type_: llhttp_type, settings: *llhttp_settings_s);
+    fn llhttp_execute(parser: *mut llhttp__internal_s, data: *CChar, len: usize) -> llhttp_errno;
+    fn llhttp_finish(parser: *mut llhttp__internal_s) -> llhttp_errno;
+    fn llhttp_should_keep_alive(parser: *llhttp__internal_s) -> i32;
+    fn llhttp_pause(parser: *mut llhttp__internal_s);
+    fn llhttp_resume(parser: *mut llhttp__internal_s);
+    fn llhttp_resume_after_upgrade(parser: *mut llhttp__internal_s);
+    fn llhttp_get_error_reason(parser: *llhttp__internal_s) -> *CChar;
+    fn llhttp_set_error_reason(parser: *mut llhttp__internal_s, reason: *CChar);
+    fn llhttp_get_error_pos(parser: *llhttp__internal_s) -> *CChar;
+    fn llhttp_errno_name(err: llhttp_errno) -> *CChar;
+    fn llhttp_set_lenient_headers(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_chunked_length(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_keep_alive(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_transfer_encoding(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_version(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_data_after_close(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_optional_lf_after_cr(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_optional_cr_before_lf(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_optional_crlf_after_chunk(parser: *mut llhttp__internal_s, enabled: i32);
+    fn llhttp_set_lenient_spaces_after_chunk_size(parser: *mut llhttp__internal_s, enabled: i32);
+}
+
+// Edge.js's, in the patch: a stream's reads given to C, and Node's kSkipTaskQueues for a callback scope.
+extern "C" {
+    fn EdgeStreamConsume(env: *mut void, handle: *mut void, data: *mut void, onRead: extern "C" fn(*mut void, *CChar, usize)) -> *mut void;
+    fn EdgeStreamConsumed(token: *mut void) -> bool;
+    fn EdgeStreamUnconsume(token: *mut void);
+    fn EdgeCloseCallbackScopeSkipTaskQueues(env: *mut void, scope: *mut void) -> i32;
+}
+
+/// HPE_USER, as a callback returns it.
+const USER_ERROR: i32 = 24;
+
+const ON_MESSAGE_BEGIN: u32 = 0;
+const ON_HEADERS: u32 = 1;
+const ON_HEADERS_COMPLETE: u32 = 2;
+const ON_BODY: u32 = 3;
+const ON_MESSAGE_COMPLETE: u32 = 4;
+const ON_EXECUTE: u32 = 5;
+const ON_TIMEOUT: u32 = 6;
+
+/// More header fields than this go to JavaScript in pieces, through kOnHeaders.
+const MAX_HEADER_FIELDS: usize = 32;
+const MAX_CHUNK_EXTENSIONS: u64 = 16384;
+const DEFAULT_MAX_HEADER_SIZE: u64 = 16384;
+
+const LENIENT_HEADERS: u32 = 1;
+const LENIENT_CHUNKED_LENGTH: u32 = 2;
+const LENIENT_KEEP_ALIVE: u32 = 4;
+const LENIENT_TRANSFER_ENCODING: u32 = 8;
+const LENIENT_VERSION: u32 = 16;
+const LENIENT_DATA_AFTER_CLOSE: u32 = 32;
+const LENIENT_OPTIONAL_LF_AFTER_CR: u32 = 64;
+const LENIENT_OPTIONAL_CRLF_AFTER_CHUNK: u32 = 128;
+const LENIENT_OPTIONAL_CR_BEFORE_LF: u32 = 256;
+const LENIENT_SPACES_AFTER_CHUNK_SIZE: u32 = 512;
+const LENIENT_ALL: u32 = 1023;
+
+/// llhttp's HTTP_METHOD_MAP, the methods an HTTP request may have, in its order.
+const HTTP_METHODS: [StringView<static>; 35] = [
+    "DELETE", "GET", "HEAD", "POST", "PUT", "CONNECT", "OPTIONS", "TRACE", "COPY", "LOCK", "MKCOL", "MOVE", "PROPFIND",
+    "PROPPATCH", "SEARCH", "UNLOCK", "BIND", "REBIND", "UNBIND", "ACL", "REPORT", "MKACTIVITY", "CHECKOUT", "MERGE",
+    "M-SEARCH", "NOTIFY", "SUBSCRIBE", "UNSUBSCRIBE", "PATCH", "PURGE", "MKCALENDAR", "LINK", "UNLINK", "SOURCE", "QUERY",
+];
+
+/// llhttp's HTTP_ALL_METHOD_MAP, RTSP's too, by number: what kOnHeadersComplete's method indexes.
+const HTTP_ALL_METHODS: [StringView<static>; 47] = [
+    "DELETE", "GET", "HEAD", "POST", "PUT", "CONNECT", "OPTIONS", "TRACE", "COPY", "LOCK", "MKCOL", "MOVE", "PROPFIND",
+    "PROPPATCH", "SEARCH", "UNLOCK", "BIND", "REBIND", "UNBIND", "ACL", "REPORT", "MKACTIVITY", "CHECKOUT", "MERGE",
+    "M-SEARCH", "NOTIFY", "SUBSCRIBE", "UNSUBSCRIBE", "PATCH", "PURGE", "MKCALENDAR", "LINK", "UNLINK", "SOURCE", "PRI",
+    "DESCRIBE", "ANNOUNCE", "SETUP", "PLAY", "PAUSE", "TEARDOWN", "GET_PARAMETER", "SET_PARAMETER", "REDIRECT", "RECORD",
+    "FLUSH", "QUERY",
+];
+
+// The parser.
+
+/// A parser's native side, boxed where llhttp's `data` and the stream's consumer point to it: Node's Parser. The
+/// strings are the header fields and values, the URL and the status message, which llhttp gives in pieces.
+struct HttpParser {
+    host: Host;
+    llhttp: llhttp__internal_s;
+    settings: llhttp_settings_s;
+    fields: RefCell<Vector<Vector<u8>>>;
+    values: RefCell<Vector<Vector<u8>>>;
+    url: RefCell<Vector<u8>>;
+    statusMessage: RefCell<Vector<u8>>;
+    numFields: Cell<usize>;
+    numValues: Cell<usize>;
+    haveFlushed: Cell<bool>;
+    gotException: Cell<bool>;
+    currentData: Cell<*CChar>;
+    currentLength: Cell<usize>;
+    headersCompleted: Cell<bool>;
+    headerNread: Cell<u64>;
+    chunkExtensionsNread: Cell<u64>;
+    maxHeaderSize: Cell<u64>;
+    lastMessageStart: Cell<u64>;
+    /// The ConnectionsList's object, from initialize.
+    list: RefCell<Reference?>;
+    /// The parser's object, which this does not keep alive: the object keeps this.
+    self_: Reference;
+    /// Its async resource, boxed: one a callback is in goes to `retired` when it is replaced, until the callback ends.
+    context: Cell<*mut AsyncContext>;
+    retired: RefCell<Vector<*mut AsyncContext>>;
+    calling: Cell<u32>;
+    /// The executes under way, nested when a callback executes the parser again, and their inputs: the copies of
+    /// execute's, and where each input lies, the stream's too, until the outermost ends.
+    depth: Cell<u32>;
+    inputs: RefCell<Vector<Vector<u8>>>;
+    spans: RefCell<Vector<InputSpan>>;
+    /// Whether the execute is the stream's, whose callbacks' exceptions go to 'uncaughtException' as they are thrown.
+    fromStream: Cell<bool>;
+    /// The exception a callback of an execute from JavaScript threw, which V8 would throw on the return to JavaScript
+    /// unless a later call into JavaScript returned first.
+    thrown: RefCell<Reference?>;
+    /// An N-API failure or the env's termination is pending: the execute stops and gives it to its caller.
+    failedHard: Cell<bool>;
+    outOfMemory: Cell<bool>;
+    closed: Cell<bool>;
+    /// The stream's consumer, from consume().
+    consumer: Cell<*mut void>;
+}
+
+/// Where an input of an execute lies.
+struct InputSpan {
+    start: usize;
+    end: usize;
+}
+
+/// Whether llhttp's piece lies within an input of the executes under way.
+fn withinInput(parser: borrow HttpParser, at: *CChar, length: usize) -> bool {
+    let start = at as usize;
+    let guard = parser.spans.read();
+    for (span in guard.data().view()) {
+        if (start >= span.start && start <= span.end && length <= span.end - start) { return true; }
+    }
+    return false;
+}
+
+/// A piece llhttp gave that is not within the input: a parse error, which ends the execute.
+/// Safety: the reason is a static string, which llhttp keeps a pointer to.
+fn outsideInput(raw: *mut HttpParser) -> i32 {
+    unsafe { llhttp_set_error_reason(llhttpOf(raw), c"HPE_INVALID_SPAN:Span outside the input".ptr()); }
+    return USER_ERROR;
+}
+
+/// The object's hold on its parser.
+struct ParserHandle {
+    parser: *mut HttpParser;
+
+    /// The object is gone, so no call of its methods runs: the stream lets the parser go, and its async contexts end.
+    /// Safety: the box is this handle's alone; nothing runs in it, since a call into it holds the object.
+    drop {
+        let parser = unsafe { Ptr.toBorrow(this.parser as *HttpParser) };
+        releaseConsumer(parser);
+        let current = parser.context.replace(0 as *mut AsyncContext);
+        if (!current.isNull()) { let ended: Box<AsyncContext> = unsafe { Box.fromRaw(current) }; }
+        endRetired(parser);
+        let freed: Box<HttpParser> = unsafe { Box.fromRaw(this.parser) };
+    }
+}
+
+/// Safety: the parser's own field, at an address that lasts while it does.
+fn llhttpOf(raw: *mut HttpParser) -> *mut llhttp__internal_s => unsafe { borrow mut Ptr.toBorrowMut(raw).llhttp as *mut llhttp__internal_s };
+
+/// Safety: as llhttpOf.
+fn settingsOf(raw: *mut HttpParser) -> *llhttp_settings_s => unsafe { borrow Ptr.toBorrow(raw as *HttpParser).settings as *llhttp_settings_s };
+
+/// Safety: the parser lives while its object does, and llhttp is not running when this reads it.
+fn llhttpView<region a>(raw: *mut HttpParser) -> borrow(a) llhttp__internal_s => unsafe { Ptr.toBorrow(llhttpOf(raw) as *llhttp__internal_s) };
+
+/// Safety: as llhttpOf.
+fn parserAt<region a>(raw: *mut HttpParser) -> borrow(a) HttpParser => unsafe { Ptr.toBorrow(raw as *HttpParser) };
+
+/// The receiver's parser, or null once it is closed, when Node's methods find none and do nothing.
+fn parserOf(call: Call) -> Result<(*mut HttpParser)?, Failure> {
+    let raw = Native.of<ParserHandle>(call.receiver())?.parser;
+    if (parserAt(raw).closed.get()) { return Ok(null); }
+    return Ok(Some(raw));
+}
+
+/// Safety: the token is the consumer EdgeStreamConsume made for this parser, released once: it is taken out first.
+fn releaseConsumer(parser: borrow HttpParser) {
+    let token = parser.consumer.replace(0 as *mut void);
+    if (!token.isNull()) { unsafe { EdgeStreamUnconsume(token); } }
+}
+
+/// The contexts that were replaced while a callback was in them: they end now, with async_hooks' destroy.
+/// Safety: each was boxed by `initialize` and is here once.
+fn endRetired(parser: borrow HttpParser) {
+    var guard = parser.retired.write();
+    let retired = guard.data();
+    while (retired.length > 0) {
+        let raw = retired.remove(retired.length - 1);
+        let ended: Box<AsyncContext> = unsafe { Box.fromRaw(raw) };
+    }
+}
+
+/// Node's EmitDestroy: the context ends, now or once the callback it is in has.
+/// Safety: as endRetired.
+fn retireContext(parser: borrow HttpParser) -> Result<void, Failure> {
+    let current = parser.context.replace(0 as *mut AsyncContext);
+    if (current.isNull()) { return Ok(); }
+    if (parser.calling.get() > 0) {
+        parser.retired.write().data().push(current)?;
+        return Ok();
+    }
+    let ended: Box<AsyncContext> = unsafe { Box.fromRaw(current) };
+    return Ok();
+}
+
+/// Node's settings, set in the box: the callbacks Node has none for return 0, which llhttp takes as it takes none.
+fn setCallbacks(settings: borrow mut llhttp_settings_s) {
+    settings.on_message_begin = onMessageBegin;
+    settings.on_protocol = noData;
+    settings.on_url = onUrl;
+    settings.on_status = onStatus;
+    settings.on_method = noData;
+    settings.on_version = noData;
+    settings.on_header_field = onHeaderField;
+    settings.on_header_value = onHeaderValue;
+    settings.on_chunk_extension_name = onChunkExtension;
+    settings.on_chunk_extension_value = onChunkExtension;
+    settings.on_headers_complete = onHeadersComplete;
+    settings.on_body = onBody;
+    settings.on_message_complete = onMessageComplete;
+    settings.on_protocol_complete = noEvent;
+    settings.on_url_complete = noEvent;
+    settings.on_status_complete = noEvent;
+    settings.on_method_complete = noEvent;
+    settings.on_version_complete = noEvent;
+    settings.on_header_field_complete = noEvent;
+    settings.on_header_value_complete = noEvent;
+    settings.on_chunk_extension_name_complete = noEvent;
+    settings.on_chunk_extension_value_complete = noEvent;
+    settings.on_chunk_header = onChunkHeader;
+    settings.on_chunk_complete = onChunkComplete;
+    settings.on_reset = noEvent;
+}
+
+/// Node's Init: llhttp's state for a new message of `type_`, with its leniencies.
+/// Safety: llhttp is not running; its `data` is the parser, which it passes back to each callback.
+fn initParser(raw: *mut HttpParser, type_: llhttp_type, maxHeaderSize: u64, lenient: u32) {
+    let ll = llhttpOf(raw);
+    unsafe {
+        llhttp_init(ll, type_, settingsOf(raw));
+        Ptr.toBorrowMut(ll).data = raw as *mut void;
+        if ((lenient & LENIENT_HEADERS) != 0) { llhttp_set_lenient_headers(ll, 1); }
+        if ((lenient & LENIENT_CHUNKED_LENGTH) != 0) { llhttp_set_lenient_chunked_length(ll, 1); }
+        if ((lenient & LENIENT_KEEP_ALIVE) != 0) { llhttp_set_lenient_keep_alive(ll, 1); }
+        if ((lenient & LENIENT_TRANSFER_ENCODING) != 0) { llhttp_set_lenient_transfer_encoding(ll, 1); }
+        if ((lenient & LENIENT_VERSION) != 0) { llhttp_set_lenient_version(ll, 1); }
+        if ((lenient & LENIENT_DATA_AFTER_CLOSE) != 0) { llhttp_set_lenient_data_after_close(ll, 1); }
+        if ((lenient & LENIENT_OPTIONAL_LF_AFTER_CR) != 0) { llhttp_set_lenient_optional_lf_after_cr(ll, 1); }
+        if ((lenient & LENIENT_OPTIONAL_CRLF_AFTER_CHUNK) != 0) { llhttp_set_lenient_optional_crlf_after_chunk(ll, 1); }
+        if ((lenient & LENIENT_OPTIONAL_CR_BEFORE_LF) != 0) { llhttp_set_lenient_optional_cr_before_lf(ll, 1); }
+        if ((lenient & LENIENT_SPACES_AFTER_CHUNK_SIZE) != 0) { llhttp_set_lenient_spaces_after_chunk_size(ll, 1); }
+    }
+    let parser = parserAt(raw);
+    parser.headerNread.set(0);
+    parser.url.write().data().clear();
+    parser.statusMessage.write().data().clear();
+    parser.numFields.set(0);
+    parser.numValues.set(0);
+    parser.haveFlushed.set(false);
+    parser.gotException.set(false);
+    parser.headersCompleted.set(false);
+    parser.maxHeaderSize.set(maxHeaderSize);
+}
+
+/// The bytes llhttp gives a callback.
+/// Safety: llhttp passes `length` bytes of the input at `at`, which is the parser's copy or the stream's buffer, alive
+/// for the execute.
+fn bytesAt<region a>(at: *CChar, length: usize) -> Slice<a, u8> {
+    if (length == 0) { return []; }
+    return unsafe { Slice.fromRaw(at as *u8, length) };
+}
+
+/// The parser from llhttp's `data`.
+/// Safety: initParser set it to the parser, which lives while llhttp runs for it.
+fn parserFrom(p: *mut llhttp__internal_s) -> *mut HttpParser => unsafe { Ptr.toBorrow(p as *llhttp__internal_s).data as *mut HttpParser };
+
+// llhttp's callbacks: those that call JavaScript do it through reenter.
+
+const EVENT_BEGIN: u32 = 0;
+const EVENT_FLUSH: u32 = 1;
+const EVENT_HEADERS_COMPLETE: u32 = 2;
+const EVENT_BODY: u32 = 3;
+const EVENT_COMPLETE: u32 = 4;
+
+/// One of llhttp's callbacks that calls JavaScript, run with a handle scope of its own.
+struct ParserEvent {
+    parser: *mut HttpParser;
+    kind: u32;
+    at: *CChar;
+    length: usize;
+    result: Cell<i32>;
+}
+
+impl Entry for ParserEvent {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let raw = this.parser;
+        let parser = parserAt(raw);
+        let self_ = parser.self_.alive(env)? ?? { return Ok(); };
+        let result = match (this.kind) {
+            EVENT_BEGIN => messageBegin(parser, raw, env, self_)?,
+            EVENT_FLUSH => {
+                flushHeaders(parser, env, self_)?;
+                0
+            }
+            EVENT_HEADERS_COMPLETE => headersComplete(parser, raw, env, self_)?,
+            EVENT_BODY => body(parser, raw, env, self_, bytesAt(this.at, this.length))?,
+            _ => messageComplete(parser, raw, env, self_)?,
+        };
+        this.result.set(result);
+        return Ok();
+    }
+}
+
+/// Runs the event, unless the parser was closed in a callback or JavaScript can no longer run, when it is -1: llhttp
+/// stops at a callback error.
+/// Safety: llhttp calls this beneath execute, which JavaScript or the stream's read entered.
+fn parserDispatch(raw: *mut HttpParser, kind: u32, at: *CChar, length: usize) -> i32 {
+    let parser = parserAt(raw);
+    if (parser.closed.get()) { return 0; }
+    if (parser.failedHard.get()) { return -1; }
+    let event = ParserEvent { parser: raw, kind: kind, at: at, length: length, result: Cell<i32>.create(0) };
+    match (unsafe { parser.host.reenter(borrow event) }) {
+        Ok(_) => { return event.result.get(); }
+        Err(_) => {
+            parser.failedHard.set(true);
+            return -1;
+        }
+    }
+}
+
+/// Calls a callback of the parser, in its async context, as Node's InternalCallbackScope (`queues` false) or
+/// MakeCallback (true) does. Null when it threw: from the stream, the exception went to 'uncaughtException'; from
+/// JavaScript, it is kept, to be thrown at the end of the execute unless a later call returns first.
+/// Safety: the parser's context is boxed and lives while `calling` counts this call, since retireContext keeps it.
+fn callBack<region s>(parser: borrow HttpParser, env: Env<s>, callback: Value<s>, receiver: Value<s>, arguments: Slice<Value>, queues: bool) ->
+    Result<Value<s>?, Failure> {
+    let context = parser.context.get();
+    parser.calling.set(parser.calling.get() + 1);
+    var result: Result<Value<s>?, Failure> = Ok(null);
+    if (context.isNull()) {
+        result = match (callback.call(receiver, arguments)) {
+            Ok(value) => Ok(Some(value)),
+            Err(failure) => Err(failure),
+        };
+    } else {
+        let thrown = if (parser.fromStream.get()) Thrown.Reported else Thrown.Pending;
+        let skip: (extern "C" fn(*mut void, *mut void) -> i32)? = if (queues) null else Some(EdgeCloseCallbackScopeSkipTaskQueues);
+        result = callback.callIn(unsafe { Ptr.toBorrow(context as *AsyncContext) }, receiver, arguments, skip, thrown);
+    }
+    parser.calling.set(parser.calling.get() - 1);
+    if (parser.calling.get() == 0) { endRetired(parser); }
+    match (result) {
+        Ok(Some(value)) => {
+            let _ = parser.thrown.replace(null);
+            return Ok(Some(value));
+        }
+        Ok(null) => { return Ok(null); }
+        Err(Failure.Pending) => {
+            keepThrown(parser, env)?;
+            return Ok(null);
+        }
+        Err(failure) => { return Err(failure); }
+    }
+}
+
+/// Takes the pending exception, which the execute throws at its end unless a later call returns first.
+fn keepThrown(parser: borrow HttpParser, env: Env) -> Result<void, Failure> {
+    let error = env.takePending()?;
+    let _ = parser.thrown.replace(Some(Reference.of(error)?));
+    return Ok();
+}
+
+/// Node's on_message_begin: the parser is active in its list from now, and its strings are for the new message.
+/// Safety: uv_hrtime reads a clock.
+fn messageBegin<region s>(parser: borrow HttpParser, raw: *mut HttpParser, env: Env<s>, self_: Value<s>) -> Result<i32, Failure> {
+    popFromList(parser, raw, env)?;
+    parser.numFields.set(0);
+    parser.numValues.set(0);
+    parser.headersCompleted.set(false);
+    parser.chunkExtensionsNread.set(0);
+    parser.lastMessageStart.set(unsafe { uv_hrtime() });
+    parser.url.write().data().clear();
+    parser.statusMessage.write().data().clear();
+    pushToList(parser, raw, env, self_, true)?;
+    let callback = self_.at(ON_MESSAGE_BEGIN)?;
+    if (callback.kind()? == Kind.Function) { let _ = callBack(parser, env, callback, self_, [], false)?; }
+    return Ok(0);
+}
+
+/// [field, value, ...] for the values so far, each value without the spaces and tabs at its end.
+fn createHeaders<region s>(parser: borrow HttpParser, env: Env<s>) -> Result<Value<s>, Failure> {
+    let count = parser.numValues.get();
+    let headers = env.array(count * 2)?;
+    for (i in 0..count) {
+        let field = fieldName(parser, env, i)?;
+        let value = trimmedValue(parser, env, i)?;
+        headers.setAt(truncate<u32>(i * 2), field)?;
+        headers.setAt(truncate<u32>(i * 2 + 1), value)?;
+    }
+    return Ok(headers);
+}
+
+fn fieldName<region s>(parser: borrow HttpParser, env: Env<s>, i: usize) -> Result<Value<s>, Failure> {
+    let guard = parser.fields.read();
+    let names = guard.data();
+    return env.latin1(names[i].view());
+}
+
+/// One of the parser's strings, as Node's ToString: Latin-1.
+fn latin1Of<region s>(env: Env<s>, string: borrow RefCell<Vector<u8>>) -> Result<Value<s>, Failure> {
+    let guard = string.read();
+    let bytes = guard.data();
+    return env.latin1(bytes.view());
+}
+
+/// A header value without the spaces and tabs at its end, as Node's ToTrimmedString.
+fn trimmedValue<region s>(parser: borrow HttpParser, env: Env<s>, i: usize) -> Result<Value<s>, Failure> {
+    let guard = parser.values.read();
+    let values = guard.data();
+    let bytes = values[i].view();
+    var end = bytes.length;
+    while (end > 0 && (bytes[end - 1] == 32 || bytes[end - 1] == 9)) { end -= 1; }
+    return env.latin1(bytes[0..end]);
+}
+
+/// Node's Flush: the headers so far and the URL go to kOnHeaders, if it is a function.
+fn flushHeaders<region s>(parser: borrow HttpParser, env: Env<s>, self_: Value<s>) -> Result<void, Failure> {
+    let callback = self_.at(ON_HEADERS)?;
+    if (callback.kind()? != Kind.Function) { return Ok(); }
+    let headers = createHeaders(parser, env)?;
+    let url = latin1Of(env, borrow parser.url)?;
+    if (callBack(parser, env, callback, self_, [headers, url][..], true)? is null) { parser.gotException.set(true); }
+    parser.url.write().data().clear();
+    parser.haveFlushed.set(true);
+    return Ok();
+}
+
+/// V8's IntegerValue of a number: NaN as 0, and saturated at int64's ends.
+fn integerOf(n: f64) -> i64 {
+    if (n != n) { return 0; }
+    if (n >= 9223372036854775807.0) { return 9223372036854775807; }
+    if (n <= -9223372036854775808.0) { return -9223372036854775807 - 1; }
+    return truncate<i64>(n);
+}
+
+/// Node's on_headers_complete: kOnHeadersComplete(versionMajor, versionMinor, headers, method, url, statusCode,
+/// statusMessage, upgrade, shouldKeepAlive), whose result, as an integer, is llhttp's: 1 skips the body, 2 upgrades.
+/// Safety: llhttp, which calls this, has the parser's struct, which it does not change during the callback.
+fn headersComplete<region s>(parser: borrow HttpParser, raw: *mut HttpParser, env: Env<s>, self_: Value<s>) -> Result<i32, Failure> {
+    parser.headersCompleted.set(true);
+    parser.headerNread.set(0);
+    let callback = self_.at(ON_HEADERS_COMPLETE)?;
+    if (callback.kind()? != Kind.Function) { return Ok(0); }
+    let undefined = env.undefined()?;
+    var argv = [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
+    let ll = llhttpView(raw);
+    let request = ll.type_ == 1;
+    if (parser.haveFlushed.get()) {
+        flushHeaders(parser, env, self_)?;
+    } else {
+        argv[2] = createHeaders(parser, env)?;
+        if (request) { argv[4] = latin1Of(env, borrow parser.url)?; }
+    }
+    parser.numFields.set(0);
+    parser.numValues.set(0);
+    if (request) { argv[3] = env.uint32(ll.method as u32)?; }
+    if (ll.type_ == 2) {
+        argv[5] = env.int32(ll.status_code as i32)?;
+        argv[6] = latin1Of(env, borrow parser.statusMessage)?;
+    }
+    argv[0] = env.int32(ll.http_major as i32)?;
+    argv[1] = env.int32(ll.http_minor as i32)?;
+    argv[8] = env.boolean(unsafe { llhttp_should_keep_alive(llhttpOf(raw) as *llhttp__internal_s) } != 0)?;
+    argv[7] = env.boolean(ll.upgrade != 0)?;
+    let response = callBack(parser, env, callback, self_, argv[..], false)? ?? {
+        parser.gotException.set(true);
+        return Ok(-1);
+    };
+    match (response.toNumber()) {
+        Ok(n) => { return Ok(truncate<i32>(integerOf(n))); }
+        Err(Failure.Pending) => {
+            keepThrown(parser, env)?;
+            parser.gotException.set(true);
+            return Ok(-1);
+        }
+        Err(failure) => { return Err(failure); }
+    }
+}
+
+/// Node's on_body: a copy of the piece to kOnBody, through MakeCallback.
+/// Safety: the reason is a static string, which llhttp keeps a pointer to.
+fn body<region s>(parser: borrow HttpParser, raw: *mut HttpParser, env: Env<s>, self_: Value<s>, bytes: Slice<u8>) -> Result<i32, Failure> {
+    let callback = self_.at(ON_BODY)?;
+    if (callback.kind()? != Kind.Function) { return Ok(0); }
+    let buffer = env.buffer(bytes)?;
+    if (callBack(parser, env, callback, self_, [buffer][..], true)? is null) {
+        parser.gotException.set(true);
+        unsafe { llhttp_set_error_reason(llhttpOf(raw), c"HPE_JS_EXCEPTION:JS Exception".ptr()); }
+        return Ok(USER_ERROR);
+    }
+    return Ok(0);
+}
+
+/// Node's on_message_complete: the parser is idle in its list, trailers go to kOnHeaders, then kOnMessageComplete.
+fn messageComplete<region s>(parser: borrow HttpParser, raw: *mut HttpParser, env: Env<s>, self_: Value<s>) -> Result<i32, Failure> {
+    popFromList(parser, raw, env)?;
+    parser.lastMessageStart.set(0);
+    pushToList(parser, raw, env, self_, false)?;
+    if (parser.numFields.get() > 0) { flushHeaders(parser, env, self_)?; }
+    let callback = self_.at(ON_MESSAGE_COMPLETE)?;
+    if (callback.kind()? != Kind.Function) { return Ok(0); }
+    if (callBack(parser, env, callback, self_, [], false)? is null) {
+        parser.gotException.set(true);
+        return Ok(-1);
+    }
+    return Ok(0);
+}
+
+/// Node's TrackHeader: the bytes of the head so far, which may not reach the most the parser takes.
+/// Safety: as body.
+fn trackHeader(raw: *mut HttpParser, length: usize) -> i32 {
+    let parser = parserAt(raw);
+    parser.headerNread.set(parser.headerNread.get() + (length as u64));
+    if (parser.headerNread.get() >= parser.maxHeaderSize.get()) {
+        unsafe { llhttp_set_error_reason(llhttpOf(raw), c"HPE_HEADER_OVERFLOW:Header overflow".ptr()); }
+        return USER_ERROR;
+    }
+    return 0;
+}
+
+/// Appends a piece to one of the parser's strings; -1, and the execute throws, if memory runs out.
+fn append(parser: borrow HttpParser, string: borrow mut Vector<u8>, at: *CChar, length: usize) -> i32 {
+    match (string.extend(bytesAt(at, length))) {
+        Ok(_) => { return 0; }
+        Err(_) => {
+            parser.outOfMemory.set(true);
+            return -1;
+        }
+    }
+}
+
+fn clearAt(strings: borrow RefCell<Vector<Vector<u8>>>, i: usize) {
+    var guard = strings.write();
+    let list = guard.data();
+    list[i].clear();
+}
+
+fn appendAt(parser: borrow HttpParser, strings: borrow RefCell<Vector<Vector<u8>>>, i: usize, at: *CChar, length: usize) -> i32 {
+    var guard = strings.write();
+    let list = guard.data();
+    return append(parser, mut list[i], at, length);
+}
+
+/// Safety: llhttp calls each of these with the parser it was given, beneath execute.
+@callback
+fn onMessageBegin(p: *mut llhttp__internal_s) -> i32 => parserDispatch(parserFrom(p), EVENT_BEGIN, 0 as *CChar, 0);
+
+@callback
+fn onUrl(p: *mut llhttp__internal_s, at: *CChar, length: usize) -> i32 {
+    let raw = parserFrom(p);
+    let rv = trackHeader(raw, length);
+    if (rv != 0) { return rv; }
+    let parser = parserAt(raw);
+    if (!withinInput(parser, at, length)) { return outsideInput(raw); }
+    var guard = parser.url.write();
+    return append(parser, mut guard.data(), at, length);
+}
+
+@callback
+fn onStatus(p: *mut llhttp__internal_s, at: *CChar, length: usize) -> i32 {
+    let raw = parserFrom(p);
+    let rv = trackHeader(raw, length);
+    if (rv != 0) { return rv; }
+    let parser = parserAt(raw);
+    if (!withinInput(parser, at, length)) { return outsideInput(raw); }
+    var guard = parser.statusMessage.write();
+    return append(parser, mut guard.data(), at, length);
+}
+
+@callback
+fn onHeaderField(p: *mut llhttp__internal_s, at: *CChar, length: usize) -> i32 {
+    let raw = parserFrom(p);
+    let rv = trackHeader(raw, length);
+    if (rv != 0) { return rv; }
+    let parser = parserAt(raw);
+    if (!withinInput(parser, at, length)) { return outsideInput(raw); }
+    if (parser.numFields.get() == parser.numValues.get()) {
+        parser.numFields.set(parser.numFields.get() + 1);
+        if (parser.numFields.get() == MAX_HEADER_FIELDS) {
+            if (parserDispatch(raw, EVENT_FLUSH, 0 as *CChar, 0) != 0) { return -1; }
+            parser.numFields.set(1);
+            parser.numValues.set(0);
+        }
+        clearAt(borrow parser.fields, parser.numFields.get() - 1);
+    }
+    if (parser.closed.get()) { return 0; }
+    return appendAt(parser, borrow parser.fields, parser.numFields.get() - 1, at, length);
+}
+
+@callback
+fn onHeaderValue(p: *mut llhttp__internal_s, at: *CChar, length: usize) -> i32 {
+    let raw = parserFrom(p);
+    let rv = trackHeader(raw, length);
+    if (rv != 0) { return rv; }
+    let parser = parserAt(raw);
+    if (!withinInput(parser, at, length)) { return outsideInput(raw); }
+    if (parser.numValues.get() != parser.numFields.get()) {
+        parser.numValues.set(parser.numValues.get() + 1);
+        clearAt(borrow parser.values, parser.numValues.get() - 1);
+    }
+    return appendAt(parser, borrow parser.values, parser.numValues.get() - 1, at, length);
+}
+
+/// Safety: as body.
+@callback
+fn onChunkExtension(p: *mut llhttp__internal_s, at: *CChar, length: usize) -> i32 {
+    let raw = parserFrom(p);
+    let parser = parserAt(raw);
+    parser.chunkExtensionsNread.set(parser.chunkExtensionsNread.get() + (length as u64));
+    if (parser.chunkExtensionsNread.get() > MAX_CHUNK_EXTENSIONS) {
+        unsafe { llhttp_set_error_reason(llhttpOf(raw), c"HPE_CHUNK_EXTENSIONS_OVERFLOW:Chunk extensions overflow".ptr()); }
+        return USER_ERROR;
+    }
+    return 0;
+}
+
+@callback
+fn onHeadersComplete(p: *mut llhttp__internal_s) -> i32 => parserDispatch(parserFrom(p), EVENT_HEADERS_COMPLETE, 0 as *CChar, 0);
+
+@callback
+fn onBody(p: *mut llhttp__internal_s, at: *CChar, length: usize) -> i32 {
+    if (length == 0) { return 0; }
+    let raw = parserFrom(p);
+    if (!withinInput(parserAt(raw), at, length)) { return outsideInput(raw); }
+    return parserDispatch(raw, EVENT_BODY, at, length);
+}
+
+@callback
+fn onMessageComplete(p: *mut llhttp__internal_s) -> i32 => parserDispatch(parserFrom(p), EVENT_COMPLETE, 0 as *CChar, 0);
+
+@callback
+fn onChunkHeader(p: *mut llhttp__internal_s) -> i32 {
+    let parser = parserAt(parserFrom(p));
+    parser.headerNread.set(0);
+    parser.chunkExtensionsNread.set(0);
+    return 0;
+}
+
+@callback
+fn onChunkComplete(p: *mut llhttp__internal_s) -> i32 {
+    parserAt(parserFrom(p)).headerNread.set(0);
+    return 0;
+}
+
+@callback
+fn noData(p: *mut llhttp__internal_s, at: *CChar, length: usize) -> i32 => 0;
+
+@callback
+fn noEvent(p: *mut llhttp__internal_s) -> i32 => 0;
+
+// execute.
+
+/// Node's Execute: llhttp over the bytes, or its finish for null. The number of bytes parsed; for a parse error an
+/// Error with bytesParsed, code and reason; null (undefined) after a callback threw, and for a finish that went well.
+/// A callback's exception that no later call took the place of is thrown.
+/// Safety: `data` is null or `length` bytes that live, unchanged, until the outermost execute ends.
+fn executeParser<region s>(raw: *mut HttpParser, env: Env<s>, data: *CChar, length: usize) -> Result<Value<s>?, Failure> {
+    let parser = parserAt(raw);
+    if (!data.isNull()) { parser.spans.write().data().push(InputSpan { start: data as usize, end: (data as usize) + length })?; }
+    parser.depth.set(parser.depth.get() + 1);
+    let result = runParser(raw, env, data, length);
+    parser.depth.set(parser.depth.get() - 1);
+    if (parser.depth.get() == 0) {
+        parser.spans.write().data().clear();
+        parser.inputs.write().data().clear();
+    }
+    return result;
+}
+
+/// Safety: as executeParser.
+fn runParser<region s>(raw: *mut HttpParser, env: Env<s>, data: *CChar, length: usize) -> Result<Value<s>?, Failure> {
+    let parser = parserAt(raw);
+    parser.currentData.set(data);
+    parser.currentLength.set(length);
+    parser.gotException.set(false);
+    parser.failedHard.set(false);
+    parser.outOfMemory.set(false);
+    let _ = parser.thrown.replace(null);
+    let ll = llhttpOf(raw);
+    var err = if (data.isNull()) unsafe { llhttp_finish(ll) } else unsafe { llhttp_execute(ll, data, length) };
+    var nread = length;
+    if (err != HPE_OK) {
+        let position = unsafe { llhttp_get_error_pos(ll as *llhttp__internal_s) };
+        nread = (position as usize).wrappingSub(data as usize);
+        if (err == HPE_PAUSED_UPGRADE) {
+            err = HPE_OK;
+            unsafe { llhttp_resume_after_upgrade(ll); }
+        }
+    }
+    parser.currentData.set(0 as *CChar);
+    parser.currentLength.set(0);
+    if (parser.failedHard.get()) { return Err(Failure.Pending); }
+    if (parser.outOfMemory.get()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "out of memory")); }
+    let thrown = parser.thrown.replace(null);
+    if (thrown is Some(error)) { return Err(env.throw_(error.value(env)?)); }
+    if (parser.gotException.get() || parser.closed.get()) { return Ok(null); }
+    let parsed = env.int32(truncate<i32>(nread))?;
+    if (llhttpView(raw).upgrade == 0 && err != HPE_OK) {
+        let error = env.error("Parse Error")?;
+        error.set(c"bytesParsed", parsed)?;
+        let reason = unsafe { cBytes(llhttp_get_error_reason(ll as *llhttp__internal_s)) };
+        if (err == HPE_USER) {
+            var colon: usize = 0;
+            while (colon < reason.length && reason[colon] != 58) { colon += 1; }
+            let after = if (colon < reason.length) colon + 1 else colon;
+            error.set(c"code", env.latin1(reason[0..colon])?)?;
+            error.set(c"reason", env.latin1(reason[after..reason.length])?)?;
+        } else {
+            error.set(c"code", env.latin1(unsafe { cBytes(llhttp_errno_name(err)) })?)?;
+            error.set(c"reason", env.latin1(reason)?)?;
+        }
+        return Ok(Some(error));
+    }
+    if (data.isNull()) { return Ok(null); }
+    return Ok(Some(parsed));
+}
+
+/// execute(buffer): a copy of the view's bytes, parsed. An empty one is a byte of the parser's own, of length 0, as
+/// llhttp takes a null input for none.
+/// Safety: no JavaScript runs between viewMemory and the copy, whose bytes stay where they are in `inputs`, which keeps
+/// them until the outermost execute ends.
+fn parserExecute(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = parserOf(call)? ?? { return env.undefined(); };
+    let parser = parserAt(raw);
+    let view = unsafe { call.argument(0).viewMemory()? } ??
+        { return Err(misuse(env, "The \"buffer\" argument must be an instance of ArrayBufferView")); };
+    var input = Vector<u8>.create();
+    input.extend(view)?;
+    let length = input.length;
+    if (length == 0) { input.push(0)?; }
+    let data = input.view().ptr as *CChar;
+    parser.inputs.write().data().push(input)?;
+    parser.fromStream.set(false);
+    let result = executeParser(raw, env, data, length)?;
+    return match (result) { Some(value) => Ok(value), null => env.undefined() };
+}
+
+/// finish(): the end of the input; an Error if the message could not end there.
+fn parserFinish(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = parserOf(call)? ?? { return env.undefined(); };
+    parserAt(raw).fromStream.set(false);
+    let result = executeParser(raw, env, 0 as *CChar, 0)?;
+    return match (result) { Some(value) => Ok(value), null => env.undefined() };
+}
+
+// The stream's reads.
+
+/// A read of the stream the parser consumes: Node's OnStreamRead.
+struct StreamRead {
+    parser: *mut HttpParser;
+    bytes: *CChar;
+    length: usize;
+}
+
+impl Entry for StreamRead {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let raw = this.parser;
+        let parser = parserAt(raw);
+        if (parser.closed.get() || parser.depth.get() > 0) { return Ok(); }
+        let self_ = parser.self_.alive(env)? ?? {
+            releaseConsumer(parser);
+            return Ok();
+        };
+        parser.fromStream.set(true);
+        let result = executeParser(raw, env, this.bytes, this.length);
+        parser.fromStream.set(false);
+        let parsed = result? ?? { return Ok(); };
+        let callback = self_.at(ON_EXECUTE)?;
+        if (callback.kind()? != Kind.Function) { return Ok(); }
+        parser.currentData.set(this.bytes);
+        parser.currentLength.set(this.length);
+        parser.fromStream.set(true);
+        let called = callBack(parser, env, callback, self_, [parsed][..], true);
+        parser.fromStream.set(false);
+        parser.currentData.set(0 as *CChar);
+        parser.currentLength.set(0);
+        let _ = called?;
+        let thrown = parser.thrown.replace(null);
+        if (thrown is Some(error)) { return Err(env.throw_(error.value(env)?)); }
+        return Ok();
+    }
+}
+
+/// The stream's read, from the consumer.
+/// Safety: `data` is the parser that consume() gave, which releases the consumer before it is freed; the bytes live for
+/// the call.
+@callback
+fn parserStreamRead(data: *mut void, bytes: *CChar, length: usize) {
+    let raw = data as *mut HttpParser;
+    let read = StreamRead { parser: raw, bytes: bytes, length: length };
+    unsafe { parserAt(raw).host.enter(borrow read); }
+}
+
+/// consume(handle): the stream's reads come here, not to its JavaScript, until unconsume().
+/// Safety: the consumer's data is the parser, which releases it before it is freed.
+fn parserConsume(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = parserOf(call)? ?? { return env.undefined(); };
+    let parser = parserAt(raw);
+    let handle = call.argument(0);
+    if (!objectLike(handle)?) {
+        fatalError("HTTPParser.consume", "Assertion `args[0]->IsObject()' failed.");
+        return Err(misuse(env, "The \"handle\" argument must be of type object"));
+    }
+    let existing = parser.consumer.get();
+    if (!existing.isNull()) {
+        if (unsafe { EdgeStreamConsumed(existing) }) {
+            return Err(env.throwError("ERR_INVALID_STATE", "the parser already consumes a stream"));
+        }
+        releaseConsumer(parser);
+    }
+    let token = unsafe { EdgeStreamConsume(env.raw(), handle.handle(), raw as *mut void, parserStreamRead) };
+    if (token.isNull()) {
+        fatalError("HTTPParser.consume", "Assertion `(stream) != nullptr' failed.");
+        return Err(misuse(env, "The \"handle\" argument must be a stream handle"));
+    }
+    parser.consumer.set(token);
+    return env.undefined();
+}
+
+fn parserUnconsume(call: Call) -> Result<Value, Failure> {
+    let raw = parserOf(call)? ?? { return call.env().undefined(); };
+    releaseConsumer(parserAt(raw));
+    return call.env().undefined();
+}
+
+/// getCurrentBuffer(): a copy of the input of the execute or the read under way, empty outside one.
+fn parserGetCurrentBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = parserOf(call)? ?? { return env.undefined(); };
+    let parser = parserAt(raw);
+    return env.buffer(bytesAt(parser.currentData.get(), parser.currentLength.get()));
+}
+
+// The other methods.
+
+/// A number as `static_cast<uint64_t>` makes it on x86-64: cut toward zero, a negative one modulo 2^64, and NaN or one
+/// out of range as 2^63, or as 0 past 2^64.
+fn castUint64(n: f64) -> u64 {
+    let top = 9223372036854775808.0;
+    if (n != n) { return 9223372036854775808; }
+    if (n < top) {
+        if (n <= -top) { return 9223372036854775808; }
+        return truncate<u64>(truncate<i64>(n));
+    }
+    let rest = n - top;
+    if (rest >= top) { return 0; }
+    return truncate<u64>(truncate<i64>(rest)) ^ 9223372036854775808;
+}
+
+/// A number as `static_cast<uint32_t>` makes it on x86-64, which is how V8's Uint32::Value() reads a Number that is
+/// not a uint32: cut toward zero, modulo 2^32, and 0 for NaN or one out of int64's range.
+fn castUint32(n: f64) -> u32 {
+    if (n != n || n >= 9223372036854775808.0 || n <= -9223372036854775808.0) { return 0; }
+    return truncate<u32>(truncate<i64>(n));
+}
+
+/// Where Node's default for maxHeaderSize is kept: --max-http-header-size, read once for each env.
+struct MaxHeaderSizeKept {}
+
+/// Safety: Edge.js gives its internalBinding function, live in the env, or null.
+fn defaultMaxHeaderSize(env: Env) -> Result<u64, Failure> {
+    if (kept<MaxHeaderSizeKept>(env)? is Some(holder)) { return Ok(castUint64(holder.get(c"size")?.asNumber()?)); }
+    var size = 16384.0;
+    let raw = unsafe { EdgeGetInternalBinding(env.raw()) };
+    if (!raw.isNull()) {
+        let internalBinding = unsafe { env.adopt(raw) };
+        if (internalBinding.kind()? == Kind.Function) {
+            let options = internalBinding.call(env.undefined()?, [env.string("options")?][..])?;
+            let values = options.get(c"getCLIOptionsValues")?.call(options, [])?;
+            let option = values.get(c"--max-http-header-size")?;
+            if (option.kind()? == Kind.Number) { size = option.asNumber()?; }
+        }
+    }
+    let holder = env.object()?;
+    holder.set(c"size", env.number(size)?)?;
+    keep<MaxHeaderSizeKept>(holder)?;
+    return Ok(castUint64(size));
+}
+
+/// initialize(type, resource[, maxHeaderSize[, lenient[, connectionsList]]]): a new async resource, of
+/// HTTPINCOMINGMESSAGE for a request parser and HTTPCLIENTREQUEST for a response one, and llhttp from the start. A
+/// list makes the parser active in it from now. An object that is not a list leaves everything as it was, as in Node.
+/// Safety: uv_hrtime reads a clock.
+fn parserInitialize(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let typeValue = call.argument(0);
+    if (!int32Valued(typeValue)?) { return Err(misuse(env, "The \"type\" argument must be an int32")); }
+    let resource = call.argument(1);
+    if (!objectLike(resource)?) { return Err(misuse(env, "The \"resource\" argument must be of type object")); }
+    var maxHeaderSize: u64 = 0;
+    if (call.count() > 2) {
+        let given = call.argument(2);
+        if (given.kind()? != Kind.Number) { return Err(misuse(env, "The \"maxHeaderSize\" argument must be of type number")); }
+        maxHeaderSize = castUint64(given.asNumber()?);
+    }
+    if (maxHeaderSize == 0) { maxHeaderSize = defaultMaxHeaderSize(env)?; }
+    var lenient: u32 = 0;
+    if (call.count() > 3) {
+        let given = call.argument(3);
+        if (!int32Valued(given)?) { return Err(misuse(env, "The \"lenientFlags\" argument must be an int32")); }
+        lenient = given.asUint32()?;
+    }
+    var list: Value? = null;
+    if (call.count() > 4 && !nullish(call.argument(4))?) {
+        let given = call.argument(4);
+        if (!objectLike(given)?) { return Err(misuse(env, "The \"connectionsList\" argument must be of type object")); }
+        if (Native.find<Connections>(given)? is null) { return env.undefined(); }
+        list = Some(given);
+    }
+    let type_ = typeValue.asInt32()?;
+    if (type_ != 1 && type_ != 2) {
+        return Err(env.throwRangeError("ERR_INVALID_ARG_VALUE", "The \"type\" argument must be REQUEST or RESPONSE"));
+    }
+    let raw = parserOf(call)? ?? { return env.undefined(); };
+    let parser = parserAt(raw);
+    retireContext(parser)?;
+    let context = AsyncContext.of(resource, if (type_ == 1) "HTTPINCOMINGMESSAGE" else "HTTPCLIENTREQUEST")?;
+    parser.context.set(Box.intoRaw(Box.create(context)?));
+    initParser(raw, if (type_ == 1) HTTP_REQUEST else HTTP_RESPONSE, maxHeaderSize, lenient);
+    if (list is Some(given)) {
+        let _ = parser.list.replace(Some(Reference.of(given)?));
+        parser.lastMessageStart.set(unsafe { uv_hrtime() });
+        pushToList(parser, raw, env, call.receiver(), true)?;
+    } else {
+        let _ = parser.list.replace(null);
+    }
+    return env.undefined();
+}
+
+/// close(): Node frees the parser; here it lets everything go and its methods do nothing from now.
+fn parserClose(call: Call) -> Result<Value, Failure> {
+    let raw = parserOf(call)? ?? { return call.env().undefined(); };
+    let parser = parserAt(raw);
+    parser.closed.set(true);
+    releaseConsumer(parser);
+    retireContext(parser)?;
+    let _ = parser.list.replace(null);
+    return call.env().undefined();
+}
+
+/// free(): async_hooks' destroy for the resource, as Node's EmitDestroy.
+fn parserFree(call: Call) -> Result<Value, Failure> {
+    let raw = parserOf(call)? ?? { return call.env().undefined(); };
+    retireContext(parserAt(raw))?;
+    return call.env().undefined();
+}
+
+/// remove(): out of its list.
+fn parserRemove(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = parserOf(call)? ?? { return env.undefined(); };
+    popFromList(parserAt(raw), raw, env)?;
+    return env.undefined();
+}
+
+/// Safety: llhttp is not running for the parser, or it is its own callback that pauses it.
+fn parserPause(call: Call) -> Result<Value, Failure> {
+    let raw = parserOf(call)? ?? { return call.env().undefined(); };
+    unsafe { llhttp_pause(llhttpOf(raw)); }
+    return call.env().undefined();
+}
+
+/// Safety: as parserPause.
+fn parserResume(call: Call) -> Result<Value, Failure> {
+    let raw = parserOf(call)? ?? { return call.env().undefined(); };
+    unsafe { llhttp_resume(llhttpOf(raw)); }
+    return call.env().undefined();
+}
+
+struct HttpParserClass {}
+
+impl Class for HttpParserClass {
+    fn name() -> CStr<static> => c"HTTPParser";
+    /// A request parser until initialize(), with Node's default most header bytes, and a strong hold of nothing.
+    /// Safety: the box is the handle's, which frees it, from attach on; llhttp's `data` is the box, and its struct and
+    /// settings are zero-filled in it until they are set here.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        var fields = Vector<Vector<u8>>.create();
+        var values = Vector<Vector<u8>>.create();
+        for (i in 0..MAX_HEADER_FIELDS) {
+            fields.push(Vector<u8>.create())?;
+            values.push(Vector<u8>.create())?;
+        }
+        let raw = Box.intoRaw(Box.create(HttpParser {
+            host: env.host(),
+            fields: RefCell.create(fields),
+            values: RefCell.create(values),
+            url: RefCell.create(Vector<u8>.create()),
+            statusMessage: RefCell.create(Vector<u8>.create()),
+            numFields: Cell<usize>.create(0),
+            numValues: Cell<usize>.create(0),
+            haveFlushed: Cell.create(false),
+            gotException: Cell.create(false),
+            currentData: Cell.create(0 as *CChar),
+            currentLength: Cell<usize>.create(0),
+            headersCompleted: Cell.create(false),
+            headerNread: Cell<u64>.create(0),
+            chunkExtensionsNread: Cell<u64>.create(0),
+            maxHeaderSize: Cell<u64>.create(DEFAULT_MAX_HEADER_SIZE),
+            lastMessageStart: Cell<u64>.create(0),
+            list: RefCell<Reference?>.create(null),
+            self_: Reference.weak(call.receiver())?,
+            context: Cell.create(0 as *mut AsyncContext),
+            retired: RefCell.create(Vector<*mut AsyncContext>.create()),
+            calling: Cell<u32>.create(0),
+            depth: Cell<u32>.create(0),
+            inputs: RefCell.create(Vector<Vector<u8>>.create()),
+            spans: RefCell.create(Vector<InputSpan>.create()),
+            fromStream: Cell.create(false),
+            thrown: RefCell<Reference?>.create(null),
+            failedHard: Cell.create(false),
+            outOfMemory: Cell.create(false),
+            closed: Cell.create(false),
+            consumer: Cell.create(0 as *mut void),
+        })?);
+        setCallbacks(mut unsafe { Ptr.toBorrowMut(raw) }.settings);
+        initParser(raw, HTTP_REQUEST, DEFAULT_MAX_HEADER_SIZE, 0);
+        return Native.attach(call.receiver(), ParserHandle { parser: raw });
+    }
+}
+
+impl Methods for HttpParserClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: parserClose },
+        1 => Method { name: c"free", call: parserFree },
+        2 => Method { name: c"remove", call: parserRemove },
+        3 => Method { name: c"execute", call: parserExecute },
+        4 => Method { name: c"finish", call: parserFinish },
+        5 => Method { name: c"initialize", call: parserInitialize },
+        6 => Method { name: c"pause", call: parserPause },
+        7 => Method { name: c"resume", call: parserResume },
+        8 => Method { name: c"consume", call: parserConsume },
+        9 => Method { name: c"unconsume", call: parserUnconsume },
+        10 => Method { name: c"getCurrentBuffer", call: parserGetCurrentBuffer },
+        _ => null,
+    };
+}
+
+// ConnectionsList.
+
+/// A parser in a list: when its message started (0 for an idle one) as it was put there, and the parser, which the
+/// list does not keep alive. `token` is the parser's address, which tells its entries from others'.
+struct ConnectionEntry {
+    start: u64;
+    token: u64;
+    parser: Reference;
+}
+
+/// A server's connections, all of them and the active ones, in Node's order: idle ones first, then by the start of
+/// their message. Calls can nest, so no borrow of them is held while JavaScript may run.
+struct Connections {
+    all: RefCell<Vector<ConnectionEntry>>;
+    active: RefCell<Vector<ConnectionEntry>>;
+}
+
+/// Node's ParserComparator: idle first, then the earlier message; idle ones and equal starts in the order of their
+/// tokens.
+fn ordersBefore(start: u64, token: u64, other: borrow ConnectionEntry) -> bool {
+    if (start == 0 && other.start == 0) { return token < other.token; }
+    if (start == 0) { return true; }
+    if (other.start == 0) { return false; }
+    if (start != other.start) { return start < other.start; }
+    return token < other.token;
+}
+
+/// Puts the parser in, where its start orders it, unless it is in already. An entry of a parser that is gone and had
+/// the same address goes.
+fn insertEntry(entries: borrow RefCell<Vector<ConnectionEntry>>, env: Env, start: u64, token: u64, self_: Value) -> Result<void, Failure> {
+    var guard = entries.write();
+    let list = guard.data();
+    var i: usize = 0;
+    while (i < list.length) {
+        if (list[i].token == token) {
+            if (list[i].parser.alive(env)? is Some(_)) { return Ok(); }
+            let _ = list.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    var low: usize = 0;
+    var high = list.length;
+    while (low < high) {
+        let middle = low + (high - low) / 2;
+        if (ordersBefore(start, token, borrow list[middle])) { high = middle; } else { low = middle + 1; }
+    }
+    list.insert(low, ConnectionEntry { start: start, token: token, parser: Reference.weak(self_)? })?;
+    return Ok();
+}
+
+fn removeEntries(entries: borrow RefCell<Vector<ConnectionEntry>>, token: u64) {
+    var guard = entries.write();
+    let list = guard.data();
+    var i: usize = 0;
+    while (i < list.length) {
+        if (list[i].token == token) { let _ = list.remove(i); } else { i += 1; }
+    }
+}
+
+/// The list initialize gave the parser, if any.
+fn connectionsOf<region s>(parser: borrow HttpParser, env: Env<s>) -> Result<(borrow(s) Connections)?, Failure> {
+    let guard = parser.list.read();
+    let reference = guard.data() ?? { return Ok(null); };
+    let object = reference.value(env)?;
+    return Ok(Native.find<Connections>(object)?);
+}
+
+/// Node's Push, and PushActive when `active`.
+fn pushToList(parser: borrow HttpParser, raw: *mut HttpParser, env: Env, self_: Value, active: bool) -> Result<void, Failure> {
+    let list = connectionsOf(parser, env)? ?? { return Ok(); };
+    let token = raw as usize as u64;
+    let start = parser.lastMessageStart.get();
+    insertEntry(borrow list.all, env, start, token, self_)?;
+    if (active) { insertEntry(borrow list.active, env, start, token, self_)?; }
+    return Ok();
+}
+
+/// Node's Pop and PopActive.
+fn popFromList(parser: borrow HttpParser, raw: *mut HttpParser, env: Env) -> Result<void, Failure> {
+    let list = connectionsOf(parser, env)? ?? { return Ok(); };
+    let token = raw as usize as u64;
+    removeEntries(borrow list.all, token);
+    removeEntries(borrow list.active, token);
+    return Ok();
+}
+
+/// The parsers of the entries, in order, those that are gone left out (and their entries dropped), idle ones only for
+/// `idleOnly`.
+fn parsersIn<region s>(entries: borrow RefCell<Vector<ConnectionEntry>>, env: Env<s>, idleOnly: bool) -> Result<Value<s>, Failure> {
+    var found = Vector<Value<s>>.create();
+    {
+        var guard = entries.write();
+        let list = guard.data();
+        var i: usize = 0;
+        while (i < list.length) {
+            let parser = list[i].parser.alive(env)? ?? {
+                let _ = list.remove(i);
+                continue;
+            };
+            i += 1;
+            if (idleOnly && parserAt(Native.of<ParserHandle>(parser)?.parser).lastMessageStart.get() != 0) { continue; }
+            found.push(parser)?;
+        }
+    }
+    return arrayOf(env, found.view());
+}
+
+fn arrayOf<region s, region v>(env: Env<s>, values: Slice<v, Value>) -> Result<Value<s>, Failure> {
+    let array = env.array(values.length)?;
+    for (i in 0..values.length) { array.setAt(truncate<u32>(i), values[i])?; }
+    return Ok(array);
+}
+
+fn connectionsAll(call: Call) -> Result<Value, Failure> =>
+    parsersIn(borrow Native.of<Connections>(call.receiver())?.all, call.env(), false);
+
+fn connectionsIdle(call: Call) -> Result<Value, Failure> =>
+    parsersIn(borrow Native.of<Connections>(call.receiver())?.all, call.env(), true);
+
+fn connectionsActive(call: Call) -> Result<Value, Failure> =>
+    parsersIn(borrow Native.of<Connections>(call.receiver())?.active, call.env(), false);
+
+/// expired(headersTimeout, requestTimeout), in milliseconds: the active parsers whose head (before its end) or whose
+/// message has taken longer, which stop being active. The timeouts are read as Node's Uint32::Value() reads them, and
+/// a headers timeout longer than the request's is the request's.
+/// Safety: uv_hrtime reads a clock.
+fn connectionsExpired(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let list = Native.of<Connections>(call.receiver())?;
+    let first = call.argument(0);
+    let second = call.argument(1);
+    if (first.kind()? != Kind.Number) { return Err(misuse(env, "The \"headersTimeout\" argument must be of type number")); }
+    if (second.kind()? != Kind.Number) { return Err(misuse(env, "The \"requestTimeout\" argument must be of type number")); }
+    var headersTimeout = (castUint32(first.asNumber()?) as u64) * 1000000;
+    var requestTimeout = (castUint32(second.asNumber()?) as u64) * 1000000;
+    if (headersTimeout == 0 && requestTimeout == 0) { return env.array(0); }
+    if (requestTimeout > 0 && headersTimeout > requestTimeout) {
+        let swapped = headersTimeout;
+        headersTimeout = requestTimeout;
+        requestTimeout = swapped;
+    }
+    let now = unsafe { uv_hrtime() };
+    let headersDeadline = if (headersTimeout > 0 && now > headersTimeout) now - headersTimeout else 0;
+    let requestDeadline = if (requestTimeout > 0 && now > requestTimeout) now - requestTimeout else 0;
+    if (headersDeadline == 0 && requestDeadline == 0) { return env.array(0); }
+    var expired = Vector<Value>.create();
+    {
+        var guard = list.active.write();
+        let active = guard.data();
+        var i: usize = 0;
+        while (i < active.length) {
+            let object = active[i].parser.alive(env)? ?? {
+                let _ = active.remove(i);
+                continue;
+            };
+            let parser = parserAt(Native.of<ParserHandle>(object)?.parser);
+            let start = parser.lastMessageStart.get();
+            if ((!parser.headersCompleted.get() && headersDeadline > 0 && start < headersDeadline) ||
+                (requestDeadline > 0 && start < requestDeadline)) {
+                expired.push(object)?;
+                let _ = active.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    return arrayOf(env, expired.view());
+}
+
+impl Class for Connections {
+    fn name() -> CStr<static> => c"ConnectionsList";
+    fn construct(call: Call) -> Result<void, Failure> => Native.attach(call.receiver(), Connections {
+        all: RefCell.create(Vector<ConnectionEntry>.create()),
+        active: RefCell.create(Vector<ConnectionEntry>.create()),
+    });
+}
+
+impl Methods for Connections {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"all", call: connectionsAll },
+        1 => Method { name: c"idle", call: connectionsIdle },
+        2 => Method { name: c"active", call: connectionsActive },
+        3 => Method { name: c"expired", call: connectionsExpired },
+        _ => null,
+    };
+}
+
+// The binding.
+
+fn namesOf<region s>(env: Env<s>, names: Slice<StringView>) -> Result<Value<s>, Failure> {
+    let array = env.array(names.length)?;
+    for (i in 0..names.length) { array.setAt(truncate<u32>(i), env.latin1(names[i].bytes())?)?; }
+    return Ok(array);
+}
+
+fn httpParserBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let parserClass = classOf<HttpParserClass>(env)?;
+    parserClass.set(c"REQUEST", env.int32(1)?)?;
+    parserClass.set(c"RESPONSE", env.int32(2)?)?;
+    parserClass.set(c"kOnMessageBegin", env.uint32(ON_MESSAGE_BEGIN)?)?;
+    parserClass.set(c"kOnHeaders", env.uint32(ON_HEADERS)?)?;
+    parserClass.set(c"kOnHeadersComplete", env.uint32(ON_HEADERS_COMPLETE)?)?;
+    parserClass.set(c"kOnBody", env.uint32(ON_BODY)?)?;
+    parserClass.set(c"kOnMessageComplete", env.uint32(ON_MESSAGE_COMPLETE)?)?;
+    parserClass.set(c"kOnExecute", env.uint32(ON_EXECUTE)?)?;
+    parserClass.set(c"kOnTimeout", env.uint32(ON_TIMEOUT)?)?;
+    parserClass.set(c"kLenientNone", env.uint32(0)?)?;
+    parserClass.set(c"kLenientHeaders", env.uint32(LENIENT_HEADERS)?)?;
+    parserClass.set(c"kLenientChunkedLength", env.uint32(LENIENT_CHUNKED_LENGTH)?)?;
+    parserClass.set(c"kLenientKeepAlive", env.uint32(LENIENT_KEEP_ALIVE)?)?;
+    parserClass.set(c"kLenientTransferEncoding", env.uint32(LENIENT_TRANSFER_ENCODING)?)?;
+    parserClass.set(c"kLenientVersion", env.uint32(LENIENT_VERSION)?)?;
+    parserClass.set(c"kLenientDataAfterClose", env.uint32(LENIENT_DATA_AFTER_CLOSE)?)?;
+    parserClass.set(c"kLenientOptionalLFAfterCR", env.uint32(LENIENT_OPTIONAL_LF_AFTER_CR)?)?;
+    parserClass.set(c"kLenientOptionalCRLFAfterChunk", env.uint32(LENIENT_OPTIONAL_CRLF_AFTER_CHUNK)?)?;
+    parserClass.set(c"kLenientOptionalCRBeforeLF", env.uint32(LENIENT_OPTIONAL_CR_BEFORE_LF)?)?;
+    parserClass.set(c"kLenientSpacesAfterChunkSize", env.uint32(LENIENT_SPACES_AFTER_CHUNK_SIZE)?)?;
+    parserClass.set(c"kLenientAll", env.uint32(LENIENT_ALL)?)?;
+    binding.set(c"HTTPParser", parserClass)?;
+    binding.set(c"ConnectionsList", classOf<Connections>(env)?)?;
+    binding.set(c"methods", namesOf(env, HTTP_METHODS[..])?)?;
+    binding.set(c"allMethods", namesOf(env, HTTP_ALL_METHODS[..])?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallHttpParserBinding")
+unsafe fn installHttpParser(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, httpParserBinding) as *mut napi_value__;

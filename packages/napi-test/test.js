@@ -109,6 +109,45 @@ async function main() {
   hooks.disable();
   assert.strictEqual(caught[0], thrown);
   assert.deepStrictEqual([caught.length, caught[1].code, caught[1].message], [2, 'ERR_ENTERED', 'from an entry']);
+
+  // Calls in a context, as Node's parser makes them: a throw stays pending for the caller, or goes to uncaughtException.
+  events.splice(0);
+  hooks.enable();
+  assert.strictEqual(a.callIn(function(x) { events.push(`call ${this === resource} ${x}`); return x * 2; }, resource, 4), 8);
+  assert.throws(() => a.callIn(() => { throw thrown; }, resource, 0), (e) => e === thrown);
+  process.on('uncaughtException', uncaught);
+  caught = [];
+  assert.strictEqual(a.callIn(() => { throw thrown; }, resource, 0, true), 'reported');
+  assert.strictEqual(a.callIn((x) => x, resource, 'after', true), 'after');
+  process.removeListener('uncaughtException', uncaught);
+  await turn(); await turn();
+  hooks.disable();
+  assert.deepStrictEqual(caught, [thrown]);
+  // Node's N-API runs after hooks where Edge.js's closes the scope as failed, as above.
+  assert.deepStrictEqual(events.splice(0).filter((e) => !e.startsWith('init') && e !== 'destroy'),
+    ['before', 'call true 4', 'after', 'before', ...(edge ? [] : ['after']), 'before', 'uncaught', 'after',
+      ...(edge ? [] : ['after']), 'before', 'after']);
+  // A pending exception taken; an entry's throw left pending for the call beneath it.
+  assert.strictEqual(a.takeThrown(() => { throw thrown; }), thrown);
+  assert.strictEqual(a.takeThrown(() => { throw undefined; }), undefined);
+  assert.strictEqual(a.takeThrown(() => {}), 'none');
+  assert.throws(() => a.reenterRaise(), { code: 'ERR_ENTERED', message: 'from an entry' });
+  // A weak reference gives its object until the engine collects it.
+  const holder = {};
+  let target = { t: 1 };
+  a.attachWeak(holder, target);
+  assert.strictEqual(a.weakTarget(holder), target);
+  target = null;
+  for (let i = 0; i < 10 && a.weakTarget(holder) !== null; i++) { globalThis.gc(); await turn(); }
+  assert.strictEqual(a.weakTarget(holder), null);
+  // ToNumber, as JavaScript's Number() but for BigInt.
+  assert.strictEqual(a.toNumber('12'), 12);
+  assert.strictEqual(a.toNumber({ valueOf() { return 3.5; } }), 3.5);
+  assert(Number.isNaN(a.toNumber(undefined)));
+  assert.strictEqual(a.toNumber(null), 0);
+  assert.throws(() => a.toNumber(Symbol('s')), TypeError);
+  assert.throws(() => a.toNumber(1n), TypeError);
+  assert.throws(() => a.toNumber({ valueOf() { throw thrown; } }), (e) => e === thrown);
   assert.strictEqual(a.hasLoop(), true);
 
   // String(value), a property by any key, read-only properties, errors with properties, arrays, the env's id.

@@ -25,6 +25,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `process_wrap` (`child_process.spawn()`, `exec()`, `execFile()`, `fork()`, and `cluster`'s workers) | `edge_process_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `zlib` (`zlib`'s streams and sync and callback functions for deflate, gzip, Brotli and Zstandard, `zlib.crc32()`, `CompressionStream` and `DecompressionStream`) | `binding_zlib.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `icu` (`TextDecoder`, `buffer.transcode()`, the column widths of `util.inspect()`, `console.table()` and `readline`) | `binding_icu.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `http_parser` (`http` and `https`: the HTTP/1 parser of requests and responses, and the server's list of connections for its timeouts) | `edge_http_parser.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -39,7 +40,9 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `sequential/test-performance-eventloopdelay`), uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`) and
 `test-binding-constants`, two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), and four
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
-`-textdecoder-utf16-surrogates`), so 315, and a few more or fewer as races are lost or won (314 in the last run). The tests that differ from run
+`-textdecoder-utf16-surrogates`), and two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
+`.response`), so 313, and a few more or fewer as races are lost or won (314 in the last run, with
+`abort/test-http-parser-consume`, which passes since). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -152,6 +155,21 @@ Known gaps:
   substitute characters. Where Node stops the process (arguments of the wrong kind, or missing) it throws. With these,
   four of Node's TextDecoder tests that the C++ build fails pass. Not here: a `decode` whose input JavaScript
   detaches or shrinks while the flags are read sees the input as it is after.
+- `http_parser` follows Node's node_http_parser.cc over llhttp, which Edge.js builds: the callbacks with Node's
+  arguments, each in the parser's async context and with Node's task queues (run after kOnHeaders, kOnBody and
+  kOnExecute, skipped after the others), what a callback throws thrown at the end of `execute` or, for a socket's
+  reads, reported as uncaught, Node's errors and `bytesParsed`, and `ConnectionsList` in Node's order, with its
+  timeouts. `consume()`
+  takes a socket's reads in C, through a small listener in the patch, as Node's parser does. A parser parses its own
+  copy of what `execute` gets, so JavaScript that detaches or changes the input in a callback changes nothing; a
+  callback may execute, pause, close or free the parser, and `close()` marks it closed, so the rest of an execute
+  under way calls nothing. Lists hold their parsers weakly. Where Node stops the process (arguments of the wrong
+  kind, a second `consume()`) it throws, but `consume()` of what is not a stream handle stops it here too, as
+  `abort/test-http-parser-consume` expects. The patch also has Node's `kSkipTaskQueues` for a callback scope, and a
+  change to Edge.js's `napi_fatal_exception`: an `uncaughtException` listener that calls `process.exit()` exited
+  with 7 there, as if it had thrown, and now exits as asked, as in Node; three of Node's http tests pass with it.
+  Two async-hooks tests of the parser that the C++ build fails pass. Not here: AsyncWrap's methods on the
+  prototype (`getAsyncId`, `asyncReset`, `getProviderType`), which N-API cannot give.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one

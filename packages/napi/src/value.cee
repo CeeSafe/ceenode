@@ -2,6 +2,16 @@
 @derive(Equal)
 public enum Kind { Undefined, Null, Boolean, Number, String, Symbol, Object, Function, External, BigInt }
 
+/// What Value.callIn does with an exception the function throws.
+@derive(Equal)
+public enum Thrown {
+    /// It stays pending, for the caller to take, or to leave to its own caller: callIn fails Pending.
+    Pending,
+    /// It goes to process 'uncaughtException' inside the context, as makeCallback's does; once a handler has taken it,
+    /// callIn gives null.
+    Reported,
+}
+
 /// A BigInt's 64 bits, and whether they are all of it.
 public struct Int64Value {
     public value: i64;
@@ -92,6 +102,15 @@ public struct Value<region s> {
         var raw = 0 as *mut napi_value__;
         check(unsafe { napi_coerce_to_number(this.scope.env, this.raw, borrow mut raw as *mut *mut napi_value__) })?;
         return Value { scope: this.scope, raw: raw }.asInt32();
+    }
+
+    /// Any value as Number(value) makes it, valueOf and all: what V8's NumberValue gives Node's C++. A Symbol or a
+    /// BigInt throws.
+    /// Safety: as kind.
+    public fn toNumber(this) -> Result<f64, Failure> {
+        var raw = 0 as *mut napi_value__;
+        check(unsafe { napi_coerce_to_number(this.scope.env, this.raw, borrow mut raw as *mut *mut napi_value__) })?;
+        return Value { scope: this.scope, raw: raw }.asNumber();
     }
 
     /// The number modulo 2^32, as `n >>> 0`.
@@ -533,6 +552,49 @@ public struct Value<region s> {
         return this.env().undefined();
     }
 
+    /// Calls this function as Node calls one in an InternalCallbackScope: in `context`, with async_hooks' before and, unless
+    /// it throws, after. The close then runs process.nextTick's queue and the microtasks when no other callback is
+    /// running, unless `skipQueues` closes the scope: Node's kSkipTaskQueues, which is the host's, not N-API's (it takes
+    /// the napi_env and the napi_callback_scope, and gives a napi_status, as napi_close_callback_scope). A throw
+    /// marks the scope failed, as Node's MarkAsFailed does: no after, no queues, and the exception as `thrown` says.
+    /// While the env terminates it fails Pending.
+    /// Safety: as makeCallback; `skipQueues`, when given, closes a scope that napi_open_callback_scope opened.
+    public fn callIn(
+        this,
+        context: borrow AsyncContext,
+        receiver: Value,
+        arguments: Slice<Value>,
+        skipQueues: (extern "C" fn(*mut void, *mut void) -> i32)?,
+        thrown: Thrown,
+    ) -> Result<Value<s>?, Failure> {
+        let env = this.scope.env;
+        if (context.env != env) { return Err(Failure.Refused(napi_invalid_arg)); }
+        var scope = 0 as *mut napi_callback_scope__;
+        check(unsafe { napi_open_callback_scope(
+            env,
+            receiver.raw,
+            context.raw,
+            borrow mut scope as *mut *mut napi_callback_scope__,
+        ) })?;
+        let result = this.call(receiver, arguments);
+        if (!(result is Err(Failure.Pending)) || thrown == Thrown.Pending) {
+            unsafe { closeScope(env, scope, skipQueues); }
+            return Ok(Some(result?));
+        }
+        let error = unsafe { report(env) };
+        if (error.isNull() || unsafe { unwinding(env) }) {
+            unsafe { closeScope(env, scope, skipQueues); }
+            return Err(Failure.Pending);
+        }
+        var ignored = 0 as *mut napi_value__;
+        unsafe {
+            let _ = napi_throw(env, error);
+            closeScope(env, scope, skipQueues);
+            let _ = napi_get_and_clear_last_exception(env, borrow mut ignored as *mut *mut napi_value__);
+        }
+        return Ok(null);
+    }
+
     /// Sets each of B's functions on this object.
     /// Safety: as kind; `arrive<B>` is a function of the program, and its data is an index, not an address.
     public fn methods<B: Methods>(this) -> Result<void, Failure> {
@@ -627,4 +689,14 @@ extern "C" {
     /// Whether a value is a SharedArrayBuffer. Edge.js's N-API has it, which its headers declare only under
     /// NAPI_EXPERIMENTAL.
     fn node_api_is_sharedarraybuffer(env: *mut napi_env__, value: *mut napi_value__, result: *mut bool) -> napi_status;
+}
+
+/// Closes a callback scope, with `skipQueues` when given.
+/// Safety: `scope` is open in `env`, and this is its one close.
+unsafe fn closeScope(env: *mut napi_env__, scope: *mut napi_callback_scope__, skipQueues: (extern "C" fn(*mut void, *mut void) -> i32)?) {
+    if (skipQueues is Some(close)) {
+        let _ = close(env as *mut void, scope as *mut void);
+    } else {
+        let _ = napi_close_callback_scope(env, scope);
+    }
 }

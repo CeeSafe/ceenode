@@ -14,6 +14,24 @@ public struct Reference {
         return Ok(Reference { env: value.scope.env, raw: raw });
     }
 
+    /// A reference that does not keep `value`, an object, alive: `alive` gives it while the engine has not collected it.
+    /// Safety: as of.
+    public fn weak(value: Value) -> Result<Reference, Failure> {
+        var raw = 0 as *mut napi_ref__;
+        check(unsafe { napi_create_reference(value.scope.env, value.raw, 0, borrow mut raw as *mut *mut napi_ref__) })?;
+        return Ok(Reference { env: value.scope.env, raw: raw });
+    }
+
+    /// The value, for as long as `env`, or null once the engine has collected it.
+    /// Safety: as value; N-API writes null for a value that is gone.
+    public fn alive<region s>(borrow this, env: Env<s>) -> Result<Value<s>?, Failure> {
+        if (env.scope.env != this.env) { return Err(Failure.Refused(napi_invalid_arg)); }
+        var raw = 0 as *mut napi_value__;
+        check(unsafe { napi_get_reference_value(this.env, this.raw, borrow mut raw as *mut *mut napi_value__) })?;
+        if (raw.isNull()) { return Ok(null); }
+        return Ok(Some(Value { scope: env.scope, raw: raw }));
+    }
+
     /// The value, for as long as `env`.
     /// Safety: the reference is live, and it is used only in the env it was made in.
     public fn value<region s>(borrow this, env: Env<s>) -> Result<Value<s>, Failure> {

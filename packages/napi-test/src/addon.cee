@@ -389,6 +389,55 @@ fn typeErrorWith(call: Call) -> Result<Value, Failure> {
     return Err(env.throw_(error));
 }
 
+/// callIn(function, resource, argument, reported): the function called in a TESTCALL context, as Node's parser calls
+/// its callbacks. What it throws stays pending, or, when `reported`, goes to uncaughtException, and this gives
+/// "reported".
+fn callIn(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let resource = call.argument(1);
+    let context = AsyncContext.of(resource, "TESTCALL")?;
+    let thrown = if (call.argument(3).truthy()?) Thrown.Reported else Thrown.Pending;
+    let result = call.argument(0).callIn(borrow context, resource, [call.argument(2)][..], null, thrown)?;
+    return Ok(result ?? env.string("reported")?);
+}
+
+/// takeThrown(function): what the function threw, taken, or "none".
+fn takeThrown(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    return match (call.argument(0).call(env.undefined()?, [])) {
+        Ok(_) => env.string("none"),
+        Err(Failure.Pending) => env.takePending(),
+        Err(failure) => Err(failure),
+    };
+}
+
+/// An object's weak reference, held by the object it is attached to.
+struct Weak {
+    target: Reference;
+}
+
+fn attachWeak(call: Call) -> Result<Value, Failure> {
+    Native.attach(call.argument(0), Weak { target: Reference.weak(call.argument(1))? })?;
+    return call.env().undefined();
+}
+
+/// The weak reference's object, or null once it is collected.
+fn weakTarget(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    return Ok(Native.of<Weak>(call.argument(0))?.target.alive(env)? ?? env.null_()?);
+}
+
+/// Safety: the env is the call's, live and on its thread, beneath this call from JavaScript.
+fn reenterRaise(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    return match (unsafe { env.host().reenter(borrow Raise {}) }) {
+        Ok(_) => env.string("returned"),
+        Err(failure) => Err(failure),
+    };
+}
+
+fn toNumber(call: Call) -> Result<Value, Failure> => call.env().number(call.argument(0).toNumber()?);
+
 struct Addon {}
 
 impl Methods for Addon {
@@ -447,6 +496,12 @@ impl Methods for Addon {
         51 => Method { name: c"keepFirst", call: keepFirst },
         52 => Method { name: c"keptFirst", call: keptFirst },
         53 => Method { name: c"keptSecond", call: keptSecond },
+        54 => Method { name: c"callIn", call: callIn },
+        55 => Method { name: c"takeThrown", call: takeThrown },
+        56 => Method { name: c"attachWeak", call: attachWeak },
+        57 => Method { name: c"weakTarget", call: weakTarget },
+        58 => Method { name: c"reenterRaise", call: reenterRaise },
+        59 => Method { name: c"toNumber", call: toNumber },
         _ => null,
     };
 }

@@ -39,6 +39,27 @@ public struct Host {
         let _ = napi_close_handle_scope(this.env, handles);
     }
 
+    /// Runs `entry` with JavaScript in a handle scope of its own, from native code that is itself running beneath a call
+    /// from JavaScript or beneath enter: a C library's callback, say. Unlike enter, a failure is not reported: it is
+    /// left pending, for that call, and this fails Pending.
+    /// Safety: as enter, and the caller is beneath such a call, on the env's thread.
+    public unsafe fn reenter<E: Entry>(this, entry: borrow E) -> Result<void, Failure> {
+        var handles = 0 as *mut napi_handle_scope__;
+        check(napi_open_handle_scope(this.env, borrow mut handles as *mut *mut napi_handle_scope__))?;
+        let scope = Scope.of(this.env);
+        let env = Env { scope: borrow scope };
+        let failed = match (entry.run(env)) {
+            Ok(_) => false,
+            Err(failure) => {
+                env.settle(failure);
+                true
+            }
+        };
+        let _ = napi_close_handle_scope(this.env, handles);
+        if (failed) { return Err(Failure.Pending); }
+        return Ok();
+    }
+
     /// Whether JavaScript cannot run now: an exception is pending, or the env terminates. A native caller in the middle
     /// of its own work asks this before enter, which would otherwise report the caller's exception as its own.
     /// Safety: as enter.

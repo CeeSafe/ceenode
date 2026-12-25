@@ -402,6 +402,159 @@ sub("src/edge_runtime.cc", """  if (!IsProcessExiting(env) && !IsEnvironmentExit
   if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
     (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
 """)
+sub("src/edge_http_parser.h", "napi_value EdgeInstallHttpParserBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallHttpParserBinding(napi_env env);  // or CeeSafe\'s\n')
+# http_parser: Node's parser runs its callbacks in an InternalCallbackScope that skips the task queues
+# (kSkipTaskQueues), which N-API cannot ask for: this closes a callback scope as napi_close_callback_scope does,
+# without the queues.
+sub("src/node_api.cc", """void ExitAsyncContextScope(napi_env env,
+                           napi_async_context async_context,
+                           bool failed) {""", """void ExitAsyncContextScope(napi_env env,
+                           napi_async_context async_context,
+                           bool failed,
+                           bool skip_task_queues = false) {""")
+sub("src/node_api.cc", """  if (failed || callback_scope_depth != 0 || HasPendingException(env)) {
+    EdgeCallbackTrace(env,""", """  if (failed || skip_task_queues || callback_scope_depth != 0 || HasPendingException(env)) {
+    EdgeCallbackTrace(env,""")
+sub("src/node_api.cc", """napi_status NAPI_CDECL napi_close_callback_scope(napi_env env, napi_callback_scope scope) {
+  if (!CheckEnv(env) || scope == nullptr) return napi_invalid_arg;""", """static napi_status CloseCallbackScope(napi_env env, napi_callback_scope scope, bool skip_task_queues);
+
+napi_status NAPI_CDECL napi_close_callback_scope(napi_env env, napi_callback_scope scope) {
+  return CloseCallbackScope(env, scope, false);
+}
+
+// C, for CeeSafe's http_parser: Node's InternalCallbackScope::kSkipTaskQueues.
+extern "C" napi_status EdgeCloseCallbackScopeSkipTaskQueues(napi_env env, napi_callback_scope scope) {
+  return CloseCallbackScope(env, scope, true);
+}
+
+static napi_status CloseCallbackScope(napi_env env, napi_callback_scope scope, bool skip_task_queues) {
+  if (!CheckEnv(env) || scope == nullptr) return napi_invalid_arg;""")
+sub("src/node_api.cc", "    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env));\n",
+    "    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env), skip_task_queues);\n")
+# napi_fatal_exception: an 'uncaughtException' listener that calls process.exit() ends in the termination that exit
+# starts, which is not an exception of the handler's: as Node's TriggerUncaughtException, this returns and the
+# termination goes on, where Edge.js's exited with 7, as if the handler had thrown.
+sub("src/node_api.cc", """  if (!EdgeTriggerUncaughtException(env, err, false, /*keep_worker_stopped=*/true)) {
+    napi_value thrown = nullptr;""", """  if (!EdgeTriggerUncaughtException(env, err, false, /*keep_worker_stopped=*/true)) {
+    if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr && environment->exiting()) {
+      return napi_ok;
+    }
+    napi_value thrown = nullptr;""")
+# http_parser: consume() makes the parser a listener of the stream, as Node's StreamBase::PushStreamListener does. Its
+# reads go to C, into a read buffer of 64 KiB that the thread's parsers share, as Node's env's do, or into one of their
+# own while that is in use; a read error goes on to the listener before it, as Node's PassReadErrorToPreviousListener.
+# A closed stream lets its listeners go, and the consumer knows it is no longer consumed. A consumer released during a
+# read is freed after it.
+p = root / "src/edge_stream_base.cc"
+p.write_text(p.read_text(encoding="utf8") + """
+namespace {
+
+struct CeeSafeConsumer {
+  EdgeStreamListener listener{};
+  EdgeStreamBase* base = nullptr;
+  void* data = nullptr;
+  void (*on_read)(void* data, const char* bytes, size_t length) = nullptr;
+  int depth = 0;
+  bool released = false;
+};
+
+struct CeeSafeReadBuffer {
+  char* data = nullptr;
+  bool in_use = false;
+  ~CeeSafeReadBuffer() { free(data); }
+};
+
+thread_local CeeSafeReadBuffer g_ceesafe_read_buffer;
+constexpr size_t kCeeSafeReadBufferSize = 64 * 1024;
+
+bool CeeSafeConsumerAlloc(EdgeStreamListener* listener, size_t suggested_size, uv_buf_t* out) {
+  CeeSafeReadBuffer& shared = g_ceesafe_read_buffer;
+  if (!shared.in_use) {
+    if (shared.data == nullptr) shared.data = static_cast<char*>(malloc(kCeeSafeReadBufferSize));
+    if (shared.data != nullptr) {
+      shared.in_use = true;
+      *out = uv_buf_init(shared.data, static_cast<unsigned int>(kCeeSafeReadBufferSize));
+      return true;
+    }
+  }
+  char* data = static_cast<char*>(malloc(suggested_size));
+  if (data == nullptr) return false;
+  *out = uv_buf_init(data, static_cast<unsigned int>(suggested_size));
+  return true;
+}
+
+void CeeSafeReleaseReadBuffer(char* data) {
+  if (data == nullptr) return;
+  if (data == g_ceesafe_read_buffer.data) {
+    g_ceesafe_read_buffer.in_use = false;
+  } else {
+    free(data);
+  }
+}
+
+bool CeeSafeConsumerRead(EdgeStreamListener* listener, ssize_t nread, const uv_buf_t* buf) {
+  auto* consumer = static_cast<CeeSafeConsumer*>(listener->data);
+  char* data = buf != nullptr ? buf->base : nullptr;
+  if (nread < 0) {
+    CeeSafeReleaseReadBuffer(data);
+    return false;
+  }
+  if (nread > 0 && data != nullptr && !consumer->released && consumer->on_read != nullptr) {
+    consumer->depth++;
+    consumer->on_read(consumer->data, data, static_cast<size_t>(nread));
+    consumer->depth--;
+  }
+  CeeSafeReleaseReadBuffer(data);
+  if (consumer->depth == 0 && consumer->released) delete consumer;
+  return true;
+}
+
+void CeeSafeConsumerClose(EdgeStreamListener* listener) {
+  static_cast<CeeSafeConsumer*>(listener->data)->base = nullptr;
+}
+
+}  // namespace
+
+// C, for CeeSafe's http_parser: the stream `handle` gives its reads to `on_read(data, ...)`; null if it is not a stream.
+extern "C" void* EdgeStreamConsume(napi_env env,
+                                   napi_value handle,
+                                   void* data,
+                                   void (*on_read)(void* data, const char* bytes, size_t length)) {
+  EdgeStreamBase* base = EdgeStreamBaseFromValue(env, handle);
+  if (base == nullptr) return nullptr;
+  auto* consumer = new (std::nothrow) CeeSafeConsumer();
+  if (consumer == nullptr) return nullptr;
+  consumer->listener.env = env;
+  consumer->listener.on_alloc = CeeSafeConsumerAlloc;
+  consumer->listener.on_read = CeeSafeConsumerRead;
+  consumer->listener.on_close = CeeSafeConsumerClose;
+  consumer->listener.data = consumer;
+  consumer->base = base;
+  consumer->data = data;
+  consumer->on_read = on_read;
+  if (!EdgeStreamBasePushListener(base, &consumer->listener)) {
+    delete consumer;
+    return nullptr;
+  }
+  return consumer;
+}
+
+// Whether the stream still has the consumer: false once it has closed.
+extern "C" bool EdgeStreamConsumed(void* token) {
+  return token != nullptr && static_cast<CeeSafeConsumer*>(token)->base != nullptr;
+}
+
+// Takes the consumer off its stream, if that is still open, and frees it, at once or after the read it is in.
+extern "C" void EdgeStreamUnconsume(void* token) {
+  auto* consumer = static_cast<CeeSafeConsumer*>(token);
+  if (consumer == nullptr || consumer->released) return;
+  consumer->released = true;
+  if (consumer->base != nullptr) (void)EdgeStreamBaseRemoveListener(consumer->base, &consumer->listener);
+  consumer->base = nullptr;
+  if (consumer->depth == 0) delete consumer;
+}
+""", encoding="utf8")
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
 
@@ -415,6 +568,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_url.cc"
     "${EDGE_ROOT}/src/edge_spawn_sync.cc"
     "${EDGE_ROOT}/src/edge_process_wrap.cc"
+    "${EDGE_ROOT}/src/edge_http_parser.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"

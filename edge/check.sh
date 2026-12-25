@@ -28,6 +28,7 @@ same fs_dir "$N" fs-dir-dump.js
 same process_wrap "$N" process-wrap-dump.js
 same zlib "$N" zlib-dump.js
 same icu "$N" icu-dump.js
+same http_parser "$N" http-parser-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -51,6 +52,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/process-wrap-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/zlib-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/icu-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/http-parser-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -81,6 +83,10 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # Intl (with the config binding's, above), and those of what measures text in columns: console.table, readline, the
 # REPL, util.format and util.inspect's; test-repl-underscore fails on both builds, for the message of an error from
 # Edge.js's C++ fs, and test-util-inspect on both too, for a type check of Edge.js's C++ types binding.
+# The http_parser binding's are http's and https's (not http2's, which has a parser of its own), with the async hooks
+# of the parser; four fail on both builds, waiting to see an object collected: test-http-agent-domain-reused-gc and
+# the two test-http(s)-server-connections-checking-leak see it only on a later turn of the loop than Node's, after
+# they end, and test-http-client-leaky-with-double-response never does.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -98,6 +104,8 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(compression-decompression-stream|global-webstreams|whatwg-webstreams-compression|repl-tab).*)\.(js|mjs)$/parallel\/\1/p'
   echo async-hooks/test-zlib.zlib-binding.deflate
   ls test/parallel | sed -nE 's/^(test-(icu-|buffer-transcode|console-table|readline|repl-|util-format|util-inspect).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-https?-.*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/async-hooks | sed -nE 's/^(test-(httpparser|graph\.http|http-).*)\.js$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
@@ -105,9 +113,10 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
   | grep -vE 'test-messageport-hasref$|test-structuredClone-(domexception|global)$|test-worker-message-port-(jstransferable-nested-untransferable|transfer-native)$' \
   | grep -vE 'test-fs-readdir-ucs2$' \
+  | grep -vE 'test-http-agent-domain-reused-gc$|test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
-{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process|fs-opendir|zlib).*)\.js$/sequential\/\1/p' \
+{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process|fs-opendir|zlib|https?-).*)\.js$/sequential\/\1/p' \
     | grep -vE 'test-zlib-crc32-fast-api$'
   ls test/pummel | sed -nE 's/^(test-fs-watch.*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
