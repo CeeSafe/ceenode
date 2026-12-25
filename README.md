@@ -93,7 +93,7 @@ Known gaps:
   refuses a function as the options, runs a child for stdio that Node refuses, and gives three outputs for one fd). Output is read in Node's 64 KiB chunks. Where Node
   stops the process (an empty stdio list, a stdio type it does not know, such as `overlapped`, a pipe neither readable
   nor writable) it throws, or, for the empty list, runs the child. A pipe's input is copied before the child starts,
-  where Node reads it in place; each argument is read once, where Node reads it twice. A stdio list is read one entry at
+  where Node reads it in place. A stdio list is read one entry at
   a time, so one that only claims a huge length is refused at its first entry. `--trace-sync-io` gives no warning and
   the permission model's `--allow-child-process` is not checked, as Edge.js has neither. How far past `maxBuffer` a
   child gets before it is stopped depends on the kernel's timing, as on Node: it is stopped at the first read past it.

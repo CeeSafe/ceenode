@@ -389,7 +389,6 @@ fn jsCString(value: Value) -> Result<Vector<u8>, Failure> {
 }
 
 /// Node's CopyJsStringArray: each element as a string, then a null pointer; UV_EINVAL for a value that is not an array.
-/// Each element is read once, where Node reads it twice from a copy of the array.
 fn stringList(value: Value) -> Result<StringList?, Failure> {
     if (!value.isArray()?) { return Ok(null); }
     let count = value.length()?;
