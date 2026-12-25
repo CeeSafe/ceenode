@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58d164cc..10cd416f 100644
+index 58d164cc..ca528a80 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -325,6 +325,19 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
+@@ -325,6 +325,21 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
  elseif(EDGE_NAPI_PROVIDER STREQUAL "quickjs")
    target_link_libraries(edge_runtime PUBLIC napi_quickjs)
  endif()
@@ -15,6 +15,8 @@ index 58d164cc..10cd416f 100644
 +  else()
 +    target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
 +  endif()
++  # zlib's binding calls the libraries Edge.js builds.
++  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd)
 +  target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
 +  # The bindings in the module loader's file that CeeSafe has.
 +  target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
@@ -23,10 +25,10 @@ index 58d164cc..10cd416f 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..2e1f1773 100644
+index d6364884..4992c8be 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,32 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,33 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -57,6 +59,7 @@ index d6364884..2e1f1773 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
 +  )
 +endif()
 diff --git a/src/edge_async_wrap.cc b/src/edge_async_wrap.cc
@@ -321,19 +324,26 @@ index d3d7e0e3..fe3791fd 100644
  
  #endif  // EDGE_PROCESS_WRAP_H_
 diff --git a/src/edge_runtime.cc b/src/edge_runtime.cc
-index a1793128..cc9e7217 100644
+index a1793128..872cb94e 100644
 --- a/src/edge_runtime.cc
 +++ b/src/edge_runtime.cc
-@@ -29,6 +29,8 @@
+@@ -29,6 +29,15 @@
  #include <openssl/err.h>
  
  #include "unofficial_napi.h"
 +#include "internal_binding/binding_performance.h"
 +#include "edge_async_wrap.h"
++
++struct ZSTD_CCtx_s;
++extern "C" size_t ZSTD_CCtx_setPledgedSrcSize(ZSTD_CCtx_s* cctx, unsigned long long size);
++// C, for CeeSafe's zlib.
++extern "C" size_t EdgeZstdSetPledgedSrcSize(ZSTD_CCtx_s* cctx, uint64_t size) {
++  return ZSTD_CCtx_setPledgedSrcSize(cctx, size);
++}
  #include "ncrypto.h"
  
  #if defined(_WIN32)
-@@ -1883,6 +1885,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
+@@ -1883,6 +1892,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
    return -1;
  }
  
@@ -352,7 +362,7 @@ index a1793128..cc9e7217 100644
  int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
    uv_loop_t* loop = EdgeGetEnvLoop(env);
    if (loop == nullptr) {
-@@ -1891,6 +1905,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -1891,6 +1912,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
      return 1;
    }
@@ -360,7 +370,7 @@ index a1793128..cc9e7217 100644
    int64_t loop_timeout_ms = 0;
    if (const char* timeout_env = std::getenv("EDGE_LOOP_TIMEOUT_MS")) {
      char* end = nullptr;
-@@ -2207,6 +2222,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2207,6 +2229,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
    }
  
@@ -368,7 +378,7 @@ index a1793128..cc9e7217 100644
    if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
      (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
      EmitProcessLifecycleEvent(env, "exit", GetProcessExitCodeOrZero(env), true);
-@@ -3328,6 +3344,11 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3328,6 +3351,11 @@ int RunScriptWithGlobals(napi_env env,
    // Keep it open while the entry source runs so a nested napi_make_callback()
    // cannot drain nextTick or microtasks in the middle of that source.
    edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
@@ -380,7 +390,7 @@ index a1793128..cc9e7217 100644
    if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\0') {
      if (EdgeExecuteBuiltin(env, selected_main_builtin_id, &result)) {
        status = napi_ok;
-@@ -3353,6 +3374,7 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3353,6 +3381,7 @@ int RunScriptWithGlobals(napi_env env,
      }
      status = napi_run_script(env, script, &result);
    }
@@ -628,7 +638,7 @@ index 8de9dae0..18ff386c 100644
    napi_value binding = EdgeInstallFsBinding(env);
    if (binding == nullptr || IsUndefined(env, binding)) return Undefined(env);
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..a6b6c469 100644
+index 2f0cb465..72a7753c 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
 @@ -8,14 +8,14 @@ namespace internal_binding {
@@ -652,7 +662,7 @@ index 2f0cb465..a6b6c469 100644
  napi_value InitHeapUtils(napi_env env);
  napi_value InitHttp2(napi_env env);
  napi_value InitIcu(napi_env env);
-@@ -24,12 +24,12 @@ napi_value InitInternalOnlyV8(napi_env env);
+@@ -24,19 +24,19 @@ napi_value InitInternalOnlyV8(napi_env env);
  napi_value InitMessaging(napi_env env);
  napi_value InitMksnapshot(napi_env env);
  napi_value InitModuleWrap(napi_env env);
@@ -667,6 +677,14 @@ index 2f0cb465..a6b6c469 100644
  napi_value InitUndici(napi_env env);
  napi_value InitUtil(napi_env env);
  napi_value InitV8(napi_env env);
+ napi_value InitWasmWebApi(napi_env env);
+ napi_value InitWatchdog(napi_env env);
+ napi_value InitWorker(napi_env env);
+-napi_value InitZlib(napi_env env);
++extern "C" napi_value InitZlib(napi_env env);  // or CeeSafe's
+ 
+ }  // namespace internal_binding
+ 
 diff --git a/src/internal_binding/binding_performance.cc b/src/internal_binding/binding_performance.cc
 index b365f0f9..7320017c 100644
 --- a/src/internal_binding/binding_performance.cc

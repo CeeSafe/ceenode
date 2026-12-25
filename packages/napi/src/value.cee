@@ -367,6 +367,20 @@ public struct Value<region s> {
         return Ok(Some(SliceMut.fromRaw(data as *mut u8, length)));
     }
 
+    /// A Uint32Array's length in elements; null for any other value, as V8's IsUint32Array.
+    /// Safety: as kind.
+    public fn uint32ArrayLength(this) -> Result<usize?, Failure> {
+        var isView = false;
+        check(unsafe { napi_is_typedarray(this.scope.env, this.raw, borrow mut isView as *mut bool) })?;
+        if (!isView) { return Ok(null); }
+        var actual = napi_int8_array;
+        var length: usize = 0;
+        check(unsafe { napi_get_typedarray_info(this.scope.env, this.raw, borrow mut actual as *mut napi_typedarray_type,
+            borrow mut length as *mut usize, 0 as *mut *mut void, 0 as *mut *mut napi_value__, 0 as *mut usize) })?;
+        if (actual != napi_uint32_array) { return Ok(null); }
+        return Ok(Some(length));
+    }
+
     /// Element `index` of a Uint32Array; null when it has none.
     /// Safety: as setFloat64.
     public fn getUint32(this, index: usize) -> Result<u32?, Failure> {
@@ -538,6 +552,37 @@ public struct Value<region s> {
         return Ok(out);
     }
 
+    /// The bytes of a typed array of any kind or of a DataView, from its offset for its length in bytes; null for any
+    /// other value. What Node's Buffer::Data and Buffer::Length give for one.
+    /// Safety: as memory.
+    public unsafe fn viewMemory(this) -> Result<SliceMut<s, u8>?, Failure> {
+        var data = 0 as *mut void;
+        var length: usize = 0;
+        var buffer = 0 as *mut napi_value__;
+        var offset: usize = 0;
+        var typed = false;
+        check(napi_is_typedarray(this.scope.env, this.raw, borrow mut typed as *mut bool))?;
+        if (typed) {
+            var type_ = napi_int8_array;
+            check(napi_get_typedarray_info(
+                this.scope.env, this.raw, borrow mut type_ as *mut napi_typedarray_type, borrow mut length as *mut usize,
+                borrow mut data as *mut *mut void, borrow mut buffer as *mut *mut napi_value__, borrow mut offset as *mut usize,
+            ))?;
+            length = length * elementSize(type_);
+        } else {
+            var view = false;
+            check(napi_is_dataview(this.scope.env, this.raw, borrow mut view as *mut bool))?;
+            if (!view) { return Ok(null); }
+            check(napi_get_dataview_info(
+                this.scope.env, this.raw, borrow mut length as *mut usize, borrow mut data as *mut *mut void,
+                borrow mut buffer as *mut *mut napi_value__, borrow mut offset as *mut usize,
+            ))?;
+        }
+        if (length == 0) { return Ok(Some([])); } // whose address may be null
+        if (data.isNull()) { return Err(Failure.Refused(napi_invalid_arg)); }
+        return Ok(Some(SliceMut.fromRaw(data as *mut u8, length)));
+    }
+
     /// A Buffer's or a Uint8Array's own bytes.
     /// Safety: the caller uses them only while no JavaScript can run (no get, set or call that may reach a getter), since
     /// that may detach or free them, and holds no other view of the same memory.
@@ -550,4 +595,12 @@ public struct Value<region s> {
         if (length == 0) { return Ok([]); } // whose address may be null
         return Ok(SliceMut.fromRaw(data as *mut u8, length));
     }
+}
+
+/// The bytes in one element of a typed array of `type_`.
+fn elementSize(type_: napi_typedarray_type) -> usize {
+    if (type_ == napi_float64_array || type_ == napi_bigint64_array || type_ == napi_biguint64_array) { return 8; }
+    if (type_ == napi_int32_array || type_ == napi_uint32_array || type_ == napi_float32_array) { return 4; }
+    if (type_ == napi_int16_array || type_ == napi_uint16_array || type_ == napi_float16_array) { return 2; }
+    return 1;
 }

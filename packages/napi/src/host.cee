@@ -55,6 +55,14 @@ public struct Host {
     public unsafe fn removeCleanup(this, hook: extern "C" fn(*mut void), arg: *mut void) {
         let _ = napi_remove_env_cleanup_hook(this.env, hook, arg);
     }
+
+    /// Tells the engine that native memory kept alive by JavaScript objects grew, or shrank for a negative change, so
+    /// that it collects them as often as their size calls for.
+    /// Safety: on the env's thread, while it is live; a finalizer may call it.
+    public unsafe fn adjustMemory(this, change: i64) {
+        var total: i64 = 0;
+        let _ = napi_adjust_external_memory(this.env, change, borrow mut total as *mut i64);
+    }
 }
 
 /// What the event loop does with JavaScript, through Host.enter.

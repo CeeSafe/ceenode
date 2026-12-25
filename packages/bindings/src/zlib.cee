@@ -1,0 +1,1524 @@
+import napi;
+
+// `internalBinding('zlib')`: Zlib, BrotliEncoder, BrotliDecoder, ZstdCompress and ZstdDecompress, the handles behind the
+// zlib module's streams and its sync and callback functions, and crc32. It follows Node's node_zlib.cc, not Edge.js's
+// C++, over the same zlib, Brotli and Zstandard. Each handle is an async resource from `new` (ZLIB), whose writes run
+// on libuv's thread pool and call back in it, and whose libraries' memory is reported to the engine, as in Node.
+// A write on the thread pool works on copies of its input and of its output, which is copied into the output buffer
+// when it is done, so that JavaScript may detach or shrink that buffer meanwhile. Where Node stops the
+// process on misuse (an argument of the wrong kind, a range outside its buffer, a flush it does not know, a handle used
+// before init, after close or while a write runs, a parameter Node CHECKs) this throws.
+// Not here: AsyncWrap's methods (getAsyncId, asyncReset, getProviderType), V8's fast path for crc32, and
+// --trace-sync-io, which Edge.js does not have.
+
+@header("zlib.h")
+extern "C" {
+    struct internal_state;
+
+    struct z_stream_s {
+        next_in: *mut u8;
+        avail_in: u32;
+        total_in: CULong;
+        next_out: *mut u8;
+        avail_out: u32;
+        total_out: CULong;
+        msg: *mut CChar;
+        state: *mut internal_state;
+        zalloc: extern "C" fn(*mut void, u32, u32) -> *mut void;
+        zfree: extern "C" fn(*mut void, *mut void);
+        opaque: *mut void;
+        data_type: i32;
+        adler: CULong;
+        reserved: CULong;
+    }
+
+    fn zlibVersion() -> *CChar;
+    // zlib's codes, as i32s.
+    @cvalue("Z_OK")
+    const ZLIB_OK: i32 = 0;
+    @cvalue("Z_STREAM_END")
+    const ZLIB_STREAM_END: i32 = 1;
+    @cvalue("Z_NEED_DICT")
+    const ZLIB_NEED_DICT: i32 = 2;
+    @cvalue("Z_ERRNO")
+    const ZLIB_ERRNO: i32 = -1;
+    @cvalue("Z_STREAM_ERROR")
+    const ZLIB_STREAM_ERROR: i32 = -2;
+    @cvalue("Z_DATA_ERROR")
+    const ZLIB_DATA_ERROR: i32 = -3;
+    @cvalue("Z_MEM_ERROR")
+    const ZLIB_MEM_ERROR: i32 = -4;
+    @cvalue("Z_BUF_ERROR")
+    const ZLIB_BUF_ERROR: i32 = -5;
+    @cvalue("Z_VERSION_ERROR")
+    const ZLIB_VERSION_ERROR: i32 = -6;
+    @cvalue("Z_NO_FLUSH")
+    const ZLIB_NO_FLUSH: i32 = 0;
+    @cvalue("Z_FINISH")
+    const ZLIB_FINISH: i32 = 4;
+    @cvalue("Z_DEFLATED")
+    const ZLIB_METHOD: i32 = 8;
+    @cvalue("(int)sizeof(z_stream)")
+    const ZLIB_STREAM_SIZE: i32 = 112;
+
+    fn deflate(strm: *mut z_stream_s, flush: i32) -> i32;
+    fn deflateEnd(strm: *mut z_stream_s) -> i32;
+    fn inflate(strm: *mut z_stream_s, flush: i32) -> i32;
+    fn inflateEnd(strm: *mut z_stream_s) -> i32;
+    fn deflateSetDictionary(strm: *mut z_stream_s, dictionary: *u8, dictLength: u32) -> i32;
+    fn deflateReset(strm: *mut z_stream_s) -> i32;
+    fn deflateParams(strm: *mut z_stream_s, level: i32, strategy: i32) -> i32;
+    fn inflateSetDictionary(strm: *mut z_stream_s, dictionary: *u8, dictLength: u32) -> i32;
+    fn inflateReset(strm: *mut z_stream_s) -> i32;
+    fn crc32(crc: CULong, buf: *u8, len: u32) -> CULong;
+    fn deflateInit2_(strm: *mut z_stream_s, level: i32, method: i32, windowBits: i32, memLevel: i32, strategy: i32,
+        version: *CChar, stream_size: i32) -> i32;
+    fn inflateInit2_(strm: *mut z_stream_s, windowBits: i32, version: *CChar, stream_size: i32) -> i32;
+}
+
+@header("brotli/encode.h", "brotli/decode.h")
+extern "C" {
+    struct BrotliEncoderStateStruct;
+    struct BrotliDecoderStateStruct;
+    enum BrotliEncoderOperation: u32;
+    enum BrotliEncoderParameter: u32;
+    @ctype("BrotliDecoderResult")
+    enum BrotliDecoderResult: u32;
+    @ctype("BrotliDecoderErrorCode")
+    enum BrotliDecoderErrorCode: i32;
+    enum BrotliDecoderParameter: u32;
+
+    fn BrotliEncoderSetParameter(state: *mut BrotliEncoderStateStruct, param: BrotliEncoderParameter, value: u32) -> i32;
+    fn BrotliEncoderCreateInstance(alloc_func: extern "C" fn(*mut void, usize) -> *mut void,
+        free_func: extern "C" fn(*mut void, *mut void), opaque: *mut void) -> *mut BrotliEncoderStateStruct;
+    fn BrotliEncoderDestroyInstance(state: *mut BrotliEncoderStateStruct);
+    fn BrotliEncoderCompressStream(state: *mut BrotliEncoderStateStruct, op: BrotliEncoderOperation,
+        available_in: *mut usize, next_in: *mut *u8, available_out: *mut usize, next_out: *mut *mut u8,
+        total_out: *mut usize) -> i32;
+    fn BrotliDecoderSetParameter(state: *mut BrotliDecoderStateStruct, param: BrotliDecoderParameter, value: u32) -> i32;
+    fn BrotliDecoderCreateInstance(alloc_func: extern "C" fn(*mut void, usize) -> *mut void,
+        free_func: extern "C" fn(*mut void, *mut void), opaque: *mut void) -> *mut BrotliDecoderStateStruct;
+    fn BrotliDecoderDestroyInstance(state: *mut BrotliDecoderStateStruct);
+    fn BrotliDecoderDecompressStream(state: *mut BrotliDecoderStateStruct, available_in: *mut usize, next_in: *mut *u8,
+        available_out: *mut usize, next_out: *mut *mut u8, total_out: *mut usize) -> BrotliDecoderResult;
+    fn BrotliDecoderGetErrorCode(state: *BrotliDecoderStateStruct) -> BrotliDecoderErrorCode;
+    fn BrotliDecoderErrorString(c: BrotliDecoderErrorCode) -> *CChar;
+}
+
+@header("zstd.h", "zstd_errors.h")
+extern "C" {
+    struct ZSTD_CCtx_s;
+    struct ZSTD_DCtx_s;
+    @ctype("ZSTD_ErrorCode")
+    enum ZSTD_ErrorCode: u32;
+    @ctype("ZSTD_cParameter")
+    enum ZSTD_cParameter: u32;
+    @ctype("ZSTD_dParameter")
+    enum ZSTD_dParameter: u32;
+    @ctype("ZSTD_EndDirective")
+    enum ZSTD_EndDirective: u32;
+
+    struct ZSTD_inBuffer_s {
+        src: *void;
+        size: usize;
+        pos: usize;
+    }
+    struct ZSTD_outBuffer_s {
+        dst: *mut void;
+        size: usize;
+        pos: usize;
+    }
+
+    @cvalue("ZSTD_CONTENTSIZE_UNKNOWN")
+    const CONTENTSIZE_UNKNOWN: u64 = 18446744073709551615;
+
+    fn ZSTD_isError(result: usize) -> u32;
+    fn ZSTD_getErrorCode(functionResult: usize) -> ZSTD_ErrorCode;
+    fn ZSTD_getErrorString(code: ZSTD_ErrorCode) -> *CChar;
+    fn ZSTD_createCCtx() -> *mut ZSTD_CCtx_s;
+    fn ZSTD_freeCCtx(cctx: *mut ZSTD_CCtx_s) -> usize;
+    fn ZSTD_createDCtx() -> *mut ZSTD_DCtx_s;
+    fn ZSTD_freeDCtx(dctx: *mut ZSTD_DCtx_s) -> usize;
+    fn ZSTD_CCtx_setParameter(cctx: *mut ZSTD_CCtx_s, param: ZSTD_cParameter, value: i32) -> usize;
+    fn ZSTD_DCtx_setParameter(dctx: *mut ZSTD_DCtx_s, param: ZSTD_dParameter, value: i32) -> usize;
+    fn ZSTD_compressStream2(cctx: *mut ZSTD_CCtx_s, output: *mut ZSTD_outBuffer_s, input: *mut ZSTD_inBuffer_s,
+        endOp: ZSTD_EndDirective) -> usize;
+    fn ZSTD_decompressStream(zds: *mut ZSTD_DCtx_s, output: *mut ZSTD_outBuffer_s, input: *mut ZSTD_inBuffer_s) -> usize;
+    fn ZSTD_CCtx_loadDictionary(cctx: *mut ZSTD_CCtx_s, dict: *void, dictSize: usize) -> usize;
+    fn ZSTD_DCtx_loadDictionary(dctx: *mut ZSTD_DCtx_s, dict: *void, dictSize: usize) -> usize;
+}
+
+extern "C" {
+    /// zstd's ZSTD_CCtx_setPledgedSrcSize, through Edge.js's C++ in the patch: its unsigned long long has no CeeSafe type.
+    fn EdgeZstdSetPledgedSrcSize(cctx: *mut ZSTD_CCtx_s, pledgedSrcSize: u64) -> usize;
+}
+
+@header("stdlib.h")
+extern "C" {
+    fn malloc(size: usize) -> *mut void;
+    fn free(pointer: *mut void);
+}
+
+// Node's modes, its node_zlib_mode.
+const MODE_NONE: i32 = 0;
+const MODE_DEFLATE: i32 = 1;
+const MODE_INFLATE: i32 = 2;
+const MODE_GZIP: i32 = 3;
+const MODE_GUNZIP: i32 = 4;
+const MODE_DEFLATERAW: i32 = 5;
+const MODE_INFLATERAW: i32 = 6;
+const MODE_UNZIP: i32 = 7;
+const MODE_BROTLI_DECODE: i32 = 8;
+const MODE_BROTLI_ENCODE: i32 = 9;
+
+// Node's limits for zlib's options, which its Init CHECKs.
+const MIN_WINDOWBITS: u32 = 8;
+const MAX_WINDOWBITS: u32 = 15;
+const MIN_MEMLEVEL: u32 = 1;
+const MAX_MEMLEVEL: u32 = 9;
+const MIN_LEVEL: i32 = -1;
+const MAX_LEVEL: i32 = 9;
+
+const GZIP_HEADER_ID1: u8 = 0x1f;
+const GZIP_HEADER_ID2: u8 = 0x8b;
+
+/// Room before each block the libraries get, for its size, as Node's reserveSizeAndAlign: max_align_t's alignment.
+const RESERVED: usize = 16;
+
+/// Which of the five classes a handle is.
+@derive(Equal)
+enum Family { Zlib, BrotliEncoder, BrotliDecoder, ZstdCompress, ZstdDecompress }
+
+/// A library's error, as Node's CompressionError: the message, the code, and the errno it gives onerror.
+struct Problem {
+    message: Vector<u8>;
+    code: Vector<u8>;
+    errno: i32;
+}
+
+fn problem(message: Slice<u8>, code: Slice<u8>, errno: i32) -> Result<Problem?, Failure> {
+    var m = Vector<u8>.create();
+    m.extend(message)?;
+    var c = Vector<u8>.create();
+    c.extend(code)?;
+    return Ok(Some(Problem { message: m, code: c, errno: errno }));
+}
+
+/// A handle's native side: the libraries' state and libuv's work request, a box of its own, whose address the
+/// libraries (for their allocator) and libuv keep. JavaScript's thread and one of the pool's take turns with it: the
+/// pool's only while a write runs there, when every method but close refuses, and close only marks it.
+struct Stream {
+    work: uv_work_s;
+    strm: z_stream_s;
+    zin: ZSTD_inBuffer_s;
+    zout: ZSTD_outBuffer_s;
+    host: Host;
+    family: Family;
+    mode: Cell<i32>;
+    // zlib's.
+    level: Cell<i32>;
+    windowBits: Cell<i32>;
+    memLevel: Cell<i32>;
+    strategy: Cell<i32>;
+    err: Cell<i32>;
+    flush: Cell<i32>;
+    zlibStarted: Cell<bool>;
+    gzipIdBytesRead: Cell<u8>;
+    dictionary: RefCell<Vector<u8>>;
+    // Brotli's.
+    encoder: Cell<*mut BrotliEncoderStateStruct>;
+    decoder: Cell<*mut BrotliDecoderStateStruct>;
+    availIn: Cell<usize>;
+    availOut: Cell<usize>;
+    nextIn: Cell<*u8>;
+    nextOut: Cell<*mut u8>;
+    lastResult: Cell<u32>;
+    brotliError: Cell<i32>;
+    brotliErrorName: RefCell<Vector<u8>>;
+    // Zstandard's.
+    cctx: Cell<*mut ZSTD_CCtx_s>;
+    dctx: Cell<*mut ZSTD_DCtx_s>;
+    pledged: Cell<u64>;
+    zstdError: Cell<u32>;
+    // The stream's, as Node's CompressionStream.
+    initDone: Cell<bool>;
+    writing: Cell<bool>;
+    pendingClose: Cell<bool>;
+    closed: Cell<bool>;
+    /// The write on the pool: copies of its input and of its output, and where the output goes.
+    input: RefCell<Vector<u8>>;
+    output: RefCell<Vector<u8>>;
+    target: RefCell<Reference?>;
+    targetOffset: Cell<usize>;
+    /// The libraries' memory, and how much of it the engine was told of.
+    allocated: Cell<i64>;
+    reported: Cell<i64>;
+    writeResult: RefCell<Reference?>;
+    callback: RefCell<Reference?>;
+    /// The object, held while a write runs on the pool, as Node's Ref.
+    wrapper: RefCell<Reference?>;
+    context: RefCell<AsyncContext?>;
+    /// The object was dropped while a write ran: its end frees this.
+    orphan: Cell<bool>;
+    /// 1 from when a write is queued until the pool is done with it, which the env's teardown waits for.
+    onPool: AtomicU32;
+    /// The env is being torn down: no more JavaScript.
+    teardown: Cell<bool>;
+}
+
+/// What the JavaScript object owns.
+struct ZlibHandle {
+    stream: *mut Stream;
+
+    /// The object is gone. A write on the pool keeps it, but the env's teardown does not wait: then its end frees the
+    /// stream.
+    /// Safety: the stream is live until it is freed here or by `afterWork`, whichever is second; `orphan` says which.
+    drop {
+        let stream = unsafe { Ptr.toBorrow(this.stream as *Stream) };
+        if (stream.writing.get()) {
+            stream.orphan.set(true);
+            return;
+        }
+        releaseStream(this.stream);
+    }
+}
+
+/// Frees the libraries' state and the box, telling the engine its memory is gone.
+/// Safety: no write runs on the pool, and nothing else holds the box; its cleanup hook is taken back first.
+fn releaseStream(raw: *mut Stream) {
+    let stream = unsafe { Ptr.toBorrow(raw as *Stream) };
+    if (!stream.teardown.get()) { unsafe { stream.host.removeCleanup(streamTornDown, raw as *mut void); } }
+    closeContext(stream, raw);
+    freeContexts(stream);
+    if (!stream.teardown.get()) {
+        let change = 0 - stream.reported.get();
+        if (change != 0) { unsafe { stream.host.adjustMemory(change); } }
+    }
+    let freed: Box<Stream> = unsafe { Box.fromRaw(raw) };
+}
+
+/// The env is being torn down: no more JavaScript, and the stream's objects go while the env can still let them go. A
+/// write on the pool is cancelled if it has not started, and waited for if it has, as Node's cleanup waits for its
+/// requests: Edge.js may close the loop soon after, which the pool's thread would still post its end to.
+/// Safety: `data` is the stream that added this hook, which `releaseStream` takes back before freeing it.
+@callback
+fn streamTornDown(data: *mut void) {
+    let stream = unsafe { Ptr.toBorrow(data as *Stream) };
+    stream.teardown.set(true);
+    let _ = stream.writeResult.replace(null);
+    let _ = stream.callback.replace(null);
+    let _ = stream.wrapper.replace(null);
+    let _ = stream.target.replace(null);
+    let _ = stream.context.replace(null);
+    if (!stream.writing.get()) { return; }
+    let work = unsafe { borrow mut Ptr.toBorrowMut(data as *mut Stream).work as *mut uv_work_s };
+    if (unsafe { uv_cancel(work as *mut uv_req_s) } == 0) { stream.onPool.store(0); }
+    while (stream.onPool.load() != 0) { unsafe { uv_sleep(1); } }
+}
+
+// The libraries' allocator, which counts what they hold, as Node's AllocForZlib, AllocForBrotli and FreeForZlib. Each
+// block has its size in front of it. A stream's count is touched on one thread at a time, as the stream is.
+
+/// Safety: `opaque` is the stream that gave this allocator to the library; the block is RESERVED bytes larger, aligned
+/// as malloc's, and its size is written in front.
+@callback
+fn brotliAlloc(opaque: *mut void, size: usize) -> *mut void => allocate(opaque, size);
+
+/// Safety: as brotliAlloc; zlib's item count and size are 32-bit, so their product fits.
+@callback
+fn zlibAlloc(opaque: *mut void, items: u32, size: u32) -> *mut void => allocate(opaque, (items as usize) * (size as usize));
+
+/// Safety: as brotliAlloc.
+fn allocate(opaque: *mut void, size: usize) -> *mut void {
+    if (size > 4611686018427387904) { return 0 as *mut void; }
+    let total = size + RESERVED;
+    let memory = unsafe { malloc(total) } as *mut u8;
+    if (memory.isNull()) { return 0 as *mut void; }
+    unsafe { (memory as *mut usize).write(total); }
+    let stream = unsafe { Ptr.toBorrow(opaque as *Stream) };
+    stream.allocated.set(stream.allocated.get() + truncate<i64>(total));
+    return unsafe { memory.add(RESERVED) } as *mut void;
+}
+
+/// Safety: `pointer` is null or a block brotliAlloc gave for this stream.
+@callback
+fn zlibFree(opaque: *mut void, pointer: *mut void) {
+    if (pointer.isNull()) { return; }
+    let memory = unsafe { (pointer as *mut u8).sub(RESERVED) };
+    let total = unsafe { (memory as *usize).read() };
+    let stream = unsafe { Ptr.toBorrow(opaque as *Stream) };
+    stream.allocated.set(stream.allocated.get() - truncate<i64>(total));
+    unsafe { free(memory as *mut void); }
+}
+
+/// Tells the engine how the libraries' memory changed since it was last told, as Node's AllocScope.
+/// Safety: on JavaScript's thread, while the env is live.
+fn reportMemory(stream: borrow Stream) {
+    if (stream.teardown.get()) { return; }
+    let change = stream.allocated.get() - stream.reported.get();
+    if (change == 0) { return; }
+    stream.reported.set(stream.allocated.get());
+    unsafe { stream.host.adjustMemory(change); }
+}
+
+/// Safety: the handle's stream lives while the object does, and is only borrowed.
+fn streamOf<region s>(call: Call<s>) -> Result<borrow(s) Stream, Failure> {
+    let handle = Native.of<ZlibHandle>(call.receiver())?;
+    return Ok(unsafe { Ptr.toBorrow(handle.stream as *Stream) });
+}
+
+fn rawOf<region s>(call: Call<s>) -> Result<*mut Stream, Failure> => Ok(Native.of<ZlibHandle>(call.receiver())?.stream);
+
+/// Safety: the stream's own fields, at an address that lasts while it does.
+fn zstreamOf(raw: *mut Stream) -> *mut z_stream_s => unsafe { borrow mut Ptr.toBorrowMut(raw).strm as *mut z_stream_s };
+/// Safety: as zstreamOf.
+fn zinOf(raw: *mut Stream) -> *mut ZSTD_inBuffer_s => unsafe { borrow mut Ptr.toBorrowMut(raw).zin as *mut ZSTD_inBuffer_s };
+/// Safety: as zstreamOf.
+fn zoutOf(raw: *mut Stream) -> *mut ZSTD_outBuffer_s => unsafe { borrow mut Ptr.toBorrowMut(raw).zout as *mut ZSTD_outBuffer_s };
+
+fn isDeflate(mode: i32) -> bool => mode == MODE_DEFLATE || mode == MODE_GZIP || mode == MODE_DEFLATERAW;
+fn isInflate(mode: i32) -> bool =>
+    mode == MODE_INFLATE || mode == MODE_GUNZIP || mode == MODE_INFLATERAW || mode == MODE_UNZIP;
+
+// zlib's context, as Node's ZlibContext.
+
+/// Node's InitZlib: deflateInit2 or inflateInit2 the first time, then the dictionary. Whether this was that time.
+/// Safety: the z_stream is the stream's, zeroed by `new`, with its allocator set there.
+fn startZlib(stream: borrow Stream, raw: *mut Stream) -> bool {
+    if (stream.zlibStarted.get()) { return false; }
+    let strm = zstreamOf(raw);
+    let mode = stream.mode.get();
+    if (isDeflate(mode)) {
+        stream.err.set(unsafe { deflateInit2_(strm, stream.level.get(), ZLIB_METHOD, stream.windowBits.get(),
+            stream.memLevel.get(), stream.strategy.get(), zlibVersion(), ZLIB_STREAM_SIZE) });
+    } else if (isInflate(mode)) {
+        stream.err.set(unsafe { inflateInit2_(strm, stream.windowBits.get(), zlibVersion(), ZLIB_STREAM_SIZE) });
+    } else {
+        stream.err.set(ZLIB_STREAM_ERROR);
+    }
+    if (stream.err.get() != ZLIB_OK) {
+        stream.dictionary.write().data().truncate(0);
+        stream.mode.set(MODE_NONE);
+        return true;
+    }
+    let _ = setDictionary(stream, raw);
+    stream.zlibStarted.set(true);
+    return true;
+}
+
+/// Node's SetDictionary: deflate's and raw inflate's are set now, the others' when inflate asks for one.
+/// Safety: as startZlib, after it.
+fn setDictionary(stream: borrow Stream, raw: *mut Stream) -> Result<Problem?, Failure> {
+    let guard = stream.dictionary.read();
+    let dictionary = guard.data();
+    if (dictionary.length == 0) { return Ok(null); }
+    stream.err.set(ZLIB_OK);
+    let mode = stream.mode.get();
+    let length = truncate<u32>(dictionary.length);
+    if (mode == MODE_DEFLATE || mode == MODE_DEFLATERAW) {
+        stream.err.set(unsafe { deflateSetDictionary(zstreamOf(raw), dictionary.view().ptr, length) });
+    } else if (mode == MODE_INFLATERAW) {
+        stream.err.set(unsafe { inflateSetDictionary(zstreamOf(raw), dictionary.view().ptr, length) });
+    }
+    if (stream.err.get() != ZLIB_OK) { return zlibProblem(stream, raw, "Failed to set dictionary"); }
+    return Ok(null);
+}
+
+/// Node's ZlibStrerror.
+fn zlibCode(err: i32) -> StringView {
+    let e = err as i64;
+    if (e == Z_OK) { return "Z_OK"; }
+    if (e == Z_STREAM_END) { return "Z_STREAM_END"; }
+    if (e == Z_NEED_DICT) { return "Z_NEED_DICT"; }
+    if (e == Z_ERRNO) { return "Z_ERRNO"; }
+    if (e == Z_STREAM_ERROR) { return "Z_STREAM_ERROR"; }
+    if (e == Z_DATA_ERROR) { return "Z_DATA_ERROR"; }
+    if (e == Z_MEM_ERROR) { return "Z_MEM_ERROR"; }
+    if (e == Z_BUF_ERROR) { return "Z_BUF_ERROR"; }
+    if (e == Z_VERSION_ERROR) { return "Z_VERSION_ERROR"; }
+    return "Z_UNKNOWN_ERROR";
+}
+
+/// Node's ErrorForMessage: zlib's own message, when it has one, else `message`.
+/// Safety: zlib's msg is null or one of its static strings.
+fn zlibProblem(stream: borrow Stream, raw: *mut Stream, message: StringView) -> Result<Problem?, Failure> {
+    let msg = unsafe { Ptr.toBorrow(zstreamOf(raw) as *z_stream_s).msg };
+    let text: Slice<u8> = if (msg.isNull()) message.bytes() else unsafe { cBytes(msg as *CChar) };
+    return problem(text, zlibCode(stream.err.get()).bytes(), stream.err.get());
+}
+
+/// Node's ResetStream for zlib.
+/// Safety: as startZlib.
+fn resetZlib(stream: borrow Stream, raw: *mut Stream) -> Result<Problem?, Failure> {
+    let first = startZlib(stream, raw);
+    if (first && stream.err.get() != ZLIB_OK) {
+        return zlibProblem(stream, raw, "Failed to init stream before reset");
+    }
+    stream.err.set(ZLIB_OK);
+    let mode = stream.mode.get();
+    if (mode == MODE_DEFLATE || mode == MODE_DEFLATERAW || mode == MODE_GZIP) {
+        stream.err.set(unsafe { deflateReset(zstreamOf(raw)) });
+    } else if (mode == MODE_INFLATE || mode == MODE_INFLATERAW || mode == MODE_GUNZIP) {
+        stream.err.set(unsafe { inflateReset(zstreamOf(raw)) });
+    }
+    if (stream.err.get() != ZLIB_OK) { return zlibProblem(stream, raw, "Failed to reset stream"); }
+    return setDictionary(stream, raw);
+}
+
+/// Node's ZlibContext::DoThreadPoolWork: deflate or inflate what the buffers hold. For unzip, the first two bytes say
+/// whether it is gzip; an inflate that needs the dictionary is given it; and gzip members that follow one another are
+/// read one after the other.
+/// Safety: the z_stream's buffers are set to memory that lives and is not used by anything else for the call.
+fn zlibWork(stream: borrow Stream, raw: *mut Stream) {
+    let first = startZlib(stream, raw);
+    if (first && stream.err.get() != ZLIB_OK) { return; }
+    let strm = zstreamOf(raw);
+    let mode = stream.mode.get();
+    if (isDeflate(mode)) {
+        stream.err.set(unsafe { deflate(strm, stream.flush.get()) });
+        return;
+    }
+    if (mode == MODE_UNZIP) {
+        let z = unsafe { Ptr.toBorrow(strm as *z_stream_s) };
+        var next: *u8 = if (z.avail_in > 0) (z.next_in as *u8) else (0 as *u8);
+        var left = z.avail_in;
+        if (stream.gzipIdBytesRead.get() == 0 && !next.isNull()) {
+            if (unsafe { next.read() } == GZIP_HEADER_ID1) {
+                stream.gzipIdBytesRead.set(1);
+                next = unsafe { next.add(1) };
+                left -= 1;
+                if (left == 0) { next = 0 as *u8; }
+            } else {
+                stream.mode.set(MODE_INFLATE);
+                next = 0 as *u8;
+            }
+        }
+        if (stream.gzipIdBytesRead.get() == 1 && !next.isNull()) {
+            if (unsafe { next.read() } == GZIP_HEADER_ID2) {
+                stream.gzipIdBytesRead.set(2);
+                stream.mode.set(MODE_GUNZIP);
+            } else {
+                stream.mode.set(MODE_INFLATE);
+            }
+        }
+    }
+    if (!isInflate(stream.mode.get())) { return; }
+    stream.err.set(unsafe { inflate(strm, stream.flush.get()) });
+    let hasDictionary = stream.dictionary.read().data().length > 0;
+    if (stream.mode.get() != MODE_INFLATERAW && stream.err.get() == ZLIB_NEED_DICT && hasDictionary) {
+        let guard = stream.dictionary.read();
+        let dictionary = guard.data();
+        stream.err.set(unsafe { inflateSetDictionary(strm, dictionary.view().ptr, truncate<u32>(dictionary.length)) });
+        if (stream.err.get() == ZLIB_OK) {
+            stream.err.set(unsafe { inflate(strm, stream.flush.get()) });
+        } else if (stream.err.get() == ZLIB_DATA_ERROR) {
+            stream.err.set(ZLIB_NEED_DICT);
+        }
+    }
+    while (true) {
+        let z = unsafe { Ptr.toBorrow(strm as *z_stream_s) };
+        if (!(z.avail_in > 0 && stream.mode.get() == MODE_GUNZIP && stream.err.get() == ZLIB_STREAM_END)) { break; }
+        if (unsafe { (z.next_in as *u8).read() } == 0) { break; }
+        let _ = resetZlib(stream, raw);
+        stream.err.set(unsafe { inflate(strm, stream.flush.get()) });
+    }
+}
+
+/// Node's ZlibContext::GetErrorInfo.
+/// Safety: as zlibProblem.
+fn zlibError(stream: borrow Stream, raw: *mut Stream) -> Result<Problem?, Failure> {
+    let err = stream.err.get() as i64;
+    if (err == Z_OK || err == Z_BUF_ERROR) {
+        let z = unsafe { Ptr.toBorrow(zstreamOf(raw) as *z_stream_s) };
+        if (z.avail_out != 0 && (stream.flush.get() as i64) == Z_FINISH) {
+            return zlibProblem(stream, raw, "unexpected end of file");
+        }
+        return Ok(null);
+    }
+    if (err == Z_STREAM_END) { return Ok(null); }
+    if (err == Z_NEED_DICT) {
+        let missing = stream.dictionary.read().data().length == 0;
+        return zlibProblem(stream, raw, if (missing) "Missing dictionary" else "Bad dictionary");
+    }
+    return zlibProblem(stream, raw, "Zlib error");
+}
+
+/// Node's ZlibContext::Close.
+/// Safety: as startZlib.
+fn closeZlib(stream: borrow Stream, raw: *mut Stream) {
+    if (stream.zlibStarted.get()) {
+        let mode = stream.mode.get();
+        if (isDeflate(mode)) {
+            let _ = unsafe { deflateEnd(zstreamOf(raw)) };
+        } else if (isInflate(mode)) {
+            let _ = unsafe { inflateEnd(zstreamOf(raw)) };
+        }
+    }
+    stream.mode.set(MODE_NONE);
+    stream.dictionary.write().data().truncate(0);
+}
+
+// Brotli's and Zstandard's contexts.
+
+/// Brotli's state made again, as Node's Init and ResetStream; the old one goes.
+/// Safety: no write runs; the allocator's opaque is the stream, which outlives the state.
+fn startBrotli(stream: borrow Stream, raw: *mut Stream) -> Result<Problem?, Failure> {
+    freeBrotli(stream);
+    if (stream.family == Family.BrotliEncoder) {
+        stream.encoder.set(unsafe { BrotliEncoderCreateInstance(brotliAlloc, zlibFree, raw as *mut void) });
+        if (stream.encoder.get().isNull()) {
+            return problem("Could not initialize Brotli instance".bytes(), "ERR_ZLIB_INITIALIZATION_FAILED".bytes(), -1);
+        }
+    } else {
+        stream.decoder.set(unsafe { BrotliDecoderCreateInstance(brotliAlloc, zlibFree, raw as *mut void) });
+        if (stream.decoder.get().isNull()) {
+            return problem("Could not initialize Brotli instance".bytes(), "ERR_ZLIB_INITIALIZATION_FAILED".bytes(), -1);
+        }
+    }
+    return Ok(null);
+}
+
+/// Whether the library's state is there to write with: Brotli's and Zstandard's are null when making them failed.
+fn contextReady(stream: borrow Stream) -> bool => match (stream.family) {
+    Family.Zlib => true,
+    Family.BrotliEncoder => !stream.encoder.get().isNull(),
+    Family.BrotliDecoder => !stream.decoder.get().isNull(),
+    Family.ZstdCompress => !stream.cctx.get().isNull(),
+    Family.ZstdDecompress => !stream.dctx.get().isNull(),
+};
+
+/// Safety: the states are the stream's own, or null.
+fn freeBrotli(stream: borrow Stream) {
+    if (!stream.encoder.get().isNull()) { unsafe { BrotliEncoderDestroyInstance(stream.encoder.get()); } }
+    if (!stream.decoder.get().isNull()) { unsafe { BrotliDecoderDestroyInstance(stream.decoder.get()); } }
+    stream.encoder.set(0 as *mut BrotliEncoderStateStruct);
+    stream.decoder.set(0 as *mut BrotliDecoderStateStruct);
+}
+
+/// Safety: the contexts are the stream's own, or null.
+fn freeZstd(stream: borrow Stream) {
+    if (!stream.cctx.get().isNull()) { let _ = unsafe { ZSTD_freeCCtx(stream.cctx.get()) }; }
+    if (!stream.dctx.get().isNull()) { let _ = unsafe { ZSTD_freeDCtx(stream.dctx.get()) }; }
+    stream.cctx.set(0 as *mut ZSTD_CCtx_s);
+    stream.dctx.set(0 as *mut ZSTD_DCtx_s);
+}
+
+/// Node's ZstdCompressContext::Init and ZstdDecompressContext::Init: a new context, the dictionary, and for
+/// compression the pledged size.
+/// Safety: no write runs; the dictionary is read during the call.
+fn startZstd(stream: borrow Stream, pledged: u64, dictionary: Slice<u8>) -> Result<Problem?, Failure> {
+    freeZstd(stream);
+    let failed = "Could not initialize zstd instance".bytes();
+    if (stream.family == Family.ZstdCompress) {
+        stream.pledged.set(pledged);
+        stream.cctx.set(unsafe { ZSTD_createCCtx() });
+        if (stream.cctx.get().isNull()) { return problem(failed, "ERR_ZLIB_INITIALIZATION_FAILED".bytes(), -1); }
+        if (dictionary.length > 0) {
+            let loaded = unsafe { ZSTD_CCtx_loadDictionary(stream.cctx.get(), dictionary.ptr as *void, dictionary.length) };
+            if (unsafe { ZSTD_isError(loaded) } != 0) {
+                return problem("Failed to load zstd dictionary".bytes(), "ERR_ZLIB_DICTIONARY_LOAD_FAILED".bytes(), -1);
+            }
+        }
+        let set = unsafe { EdgeZstdSetPledgedSrcSize(stream.cctx.get(), pledged) };
+        if (unsafe { ZSTD_isError(set) } != 0) {
+            return problem("Could not set pledged src size".bytes(), "ERR_ZLIB_INITIALIZATION_FAILED".bytes(), -1);
+        }
+    } else {
+        stream.dctx.set(unsafe { ZSTD_createDCtx() });
+        if (stream.dctx.get().isNull()) { return problem(failed, "ERR_ZLIB_INITIALIZATION_FAILED".bytes(), -1); }
+        if (dictionary.length > 0) {
+            let loaded = unsafe { ZSTD_DCtx_loadDictionary(stream.dctx.get(), dictionary.ptr as *void, dictionary.length) };
+            if (unsafe { ZSTD_isError(loaded) } != 0) {
+                return problem("Failed to load zstd dictionary".bytes(), "ERR_ZLIB_DICTIONARY_LOAD_FAILED".bytes(), -1);
+            }
+        }
+    }
+    return Ok(null);
+}
+
+/// Node's ZstdStrerror.
+fn zstdCode(code: u32) -> StringView {
+    let c = code as i64;
+    if (c == ZSTD_error_no_error) { return "ZSTD_error_no_error"; }
+    if (c == ZSTD_error_GENERIC) { return "ZSTD_error_GENERIC"; }
+    if (c == ZSTD_error_prefix_unknown) { return "ZSTD_error_prefix_unknown"; }
+    if (c == ZSTD_error_version_unsupported) { return "ZSTD_error_version_unsupported"; }
+    if (c == ZSTD_error_frameParameter_unsupported) { return "ZSTD_error_frameParameter_unsupported"; }
+    if (c == ZSTD_error_frameParameter_windowTooLarge) { return "ZSTD_error_frameParameter_windowTooLarge"; }
+    if (c == ZSTD_error_corruption_detected) { return "ZSTD_error_corruption_detected"; }
+    if (c == ZSTD_error_checksum_wrong) { return "ZSTD_error_checksum_wrong"; }
+    if (c == ZSTD_error_literals_headerWrong) { return "ZSTD_error_literals_headerWrong"; }
+    if (c == ZSTD_error_dictionary_corrupted) { return "ZSTD_error_dictionary_corrupted"; }
+    if (c == ZSTD_error_dictionary_wrong) { return "ZSTD_error_dictionary_wrong"; }
+    if (c == ZSTD_error_dictionaryCreation_failed) { return "ZSTD_error_dictionaryCreation_failed"; }
+    if (c == ZSTD_error_parameter_unsupported) { return "ZSTD_error_parameter_unsupported"; }
+    if (c == ZSTD_error_parameter_combination_unsupported) { return "ZSTD_error_parameter_combination_unsupported"; }
+    if (c == ZSTD_error_parameter_outOfBound) { return "ZSTD_error_parameter_outOfBound"; }
+    if (c == ZSTD_error_tableLog_tooLarge) { return "ZSTD_error_tableLog_tooLarge"; }
+    if (c == ZSTD_error_maxSymbolValue_tooLarge) { return "ZSTD_error_maxSymbolValue_tooLarge"; }
+    if (c == ZSTD_error_maxSymbolValue_tooSmall) { return "ZSTD_error_maxSymbolValue_tooSmall"; }
+    if (c == ZSTD_error_stabilityCondition_notRespected) { return "ZSTD_error_stabilityCondition_notRespected"; }
+    if (c == ZSTD_error_stage_wrong) { return "ZSTD_error_stage_wrong"; }
+    if (c == ZSTD_error_init_missing) { return "ZSTD_error_init_missing"; }
+    if (c == ZSTD_error_memory_allocation) { return "ZSTD_error_memory_allocation"; }
+    if (c == ZSTD_error_workSpace_tooSmall) { return "ZSTD_error_workSpace_tooSmall"; }
+    if (c == ZSTD_error_dstSize_tooSmall) { return "ZSTD_error_dstSize_tooSmall"; }
+    if (c == ZSTD_error_srcSize_wrong) { return "ZSTD_error_srcSize_wrong"; }
+    if (c == ZSTD_error_dstBuffer_null) { return "ZSTD_error_dstBuffer_null"; }
+    if (c == ZSTD_error_noForwardProgress_destFull) { return "ZSTD_error_noForwardProgress_destFull"; }
+    if (c == ZSTD_error_noForwardProgress_inputEmpty) { return "ZSTD_error_noForwardProgress_inputEmpty"; }
+    return "ZSTD_error_GENERIC";
+}
+
+// The work of a write, on whichever thread runs it.
+
+/// The buffers a write works in: its input (none for a flush) and its output.
+/// Safety: both live, and nothing else uses them, until the work is done.
+fn setBuffers(stream: borrow Stream, raw: *mut Stream, input: *u8, inLength: u32, output: *mut u8, outLength: u32) {
+    if (stream.family == Family.Zlib) {
+        let z = unsafe { Ptr.toBorrowMut(zstreamOf(raw)) };
+        z.avail_in = inLength;
+        z.next_in = input as *mut u8;
+        z.avail_out = outLength;
+        z.next_out = output;
+    } else if (stream.family == Family.BrotliEncoder || stream.family == Family.BrotliDecoder) {
+        stream.nextIn.set(input);
+        stream.nextOut.set(output);
+        stream.availIn.set(inLength as usize);
+        stream.availOut.set(outLength as usize);
+    } else {
+        let zin = unsafe { Ptr.toBorrowMut(zinOf(raw)) };
+        zin.src = input as *void;
+        zin.size = inLength as usize;
+        zin.pos = 0;
+        let zout = unsafe { Ptr.toBorrowMut(zoutOf(raw)) };
+        zout.dst = output as *mut void;
+        zout.size = outLength as usize;
+        zout.pos = 0;
+    }
+}
+
+/// What is left of the input and of the output: Node's GetAfterWriteOffsets.
+/// Safety: as setBuffers.
+fn leftOf(stream: borrow Stream, raw: *mut Stream) -> Left {
+    if (stream.family == Family.Zlib) {
+        let z = unsafe { Ptr.toBorrow(zstreamOf(raw) as *z_stream_s) };
+        return Left { input: z.avail_in, output: z.avail_out };
+    }
+    if (stream.family == Family.BrotliEncoder || stream.family == Family.BrotliDecoder) {
+        return Left { input: truncate<u32>(stream.availIn.get()), output: truncate<u32>(stream.availOut.get()) };
+    }
+    let zin = unsafe { Ptr.toBorrow(zinOf(raw) as *ZSTD_inBuffer_s) };
+    let zout = unsafe { Ptr.toBorrow(zoutOf(raw) as *ZSTD_outBuffer_s) };
+    return Left { input: truncate<u32>(zin.size - zin.pos), output: truncate<u32>(zout.size - zout.pos) };
+}
+
+/// What a write left of its input and of its output, in bytes.
+struct Left { input: u32; output: u32; }
+
+/// Node's DoThreadPoolWork for each library.
+/// Safety: as setBuffers; the libraries' state is the stream's, made by init, and used by nothing else meanwhile.
+fn doWork(stream: borrow Stream, raw: *mut Stream) {
+    match (stream.family) {
+        Family.Zlib => { zlibWork(stream, raw); }
+        Family.BrotliEncoder => {
+            var availIn = stream.availIn.get();
+            var availOut = stream.availOut.get();
+            var nextIn = stream.nextIn.get();
+            var nextOut = stream.nextOut.get();
+            stream.lastResult.set(truncate<u32>(unsafe { BrotliEncoderCompressStream(stream.encoder.get(),
+                truncate<u32>(stream.flush.get()) as BrotliEncoderOperation, borrow mut availIn as *mut usize,
+                borrow mut nextIn as *mut *u8, borrow mut availOut as *mut usize, borrow mut nextOut as *mut *mut u8,
+                0 as *mut usize) }));
+            stream.availIn.set(availIn);
+            stream.availOut.set(availOut);
+            stream.nextIn.set(nextIn);
+            stream.nextOut.set(nextOut);
+        }
+        Family.BrotliDecoder => {
+            var availIn = stream.availIn.get();
+            var availOut = stream.availOut.get();
+            var nextIn = stream.nextIn.get();
+            var nextOut = stream.nextOut.get();
+            let result = unsafe { BrotliDecoderDecompressStream(stream.decoder.get(), borrow mut availIn as *mut usize,
+                borrow mut nextIn as *mut *u8, borrow mut availOut as *mut usize, borrow mut nextOut as *mut *mut u8,
+                0 as *mut usize) } as u32;
+            stream.lastResult.set(result);
+            stream.availIn.set(availIn);
+            stream.availOut.set(availOut);
+            stream.nextIn.set(nextIn);
+            stream.nextOut.set(nextOut);
+            if ((result as i64) == BROTLI_DECODER_RESULT_ERROR) {
+                let code = unsafe { BrotliDecoderGetErrorCode(stream.decoder.get() as *BrotliDecoderStateStruct) };
+                stream.brotliError.set(code as i32);
+                var name = stream.brotliErrorName.write();
+                let bytes = name.data();
+                bytes.truncate(0);
+                // Node's "ERR_" + BrotliDecoderErrorString: a short static string; a failure to grow leaves it short.
+                let _ = bytes.extend("ERR_".bytes());
+                let _ = bytes.extend(unsafe { cBytes(BrotliDecoderErrorString(code)) });
+            }
+        }
+        Family.ZstdCompress => {
+            let remaining = unsafe { ZSTD_compressStream2(stream.cctx.get(), zoutOf(raw), zinOf(raw),
+                truncate<u32>(stream.flush.get()) as ZSTD_EndDirective) };
+            if (unsafe { ZSTD_isError(remaining) } != 0) {
+                stream.zstdError.set(unsafe { ZSTD_getErrorCode(remaining) } as u32);
+            }
+        }
+        Family.ZstdDecompress => {
+            let result = unsafe { ZSTD_decompressStream(stream.dctx.get(), zoutOf(raw), zinOf(raw)) };
+            if (unsafe { ZSTD_isError(result) } != 0) {
+                stream.zstdError.set(unsafe { ZSTD_getErrorCode(result) } as u32);
+            }
+        }
+    }
+}
+
+/// Node's GetErrorInfo for each library: the error the last operation left, if any.
+/// Safety: as zlibProblem.
+fn errorOf(stream: borrow Stream, raw: *mut Stream) -> Result<Problem?, Failure> {
+    match (stream.family) {
+        Family.Zlib => { return zlibError(stream, raw); }
+        Family.BrotliEncoder => {
+            if (stream.lastResult.get() == 0) {
+                return problem("Compression failed".bytes(), "ERR_BROTLI_COMPRESSION_FAILED".bytes(), -1);
+            }
+            return Ok(null);
+        }
+        Family.BrotliDecoder => {
+            if ((stream.brotliError.get() as i64) != BROTLI_DECODER_NO_ERROR) {
+                let name = stream.brotliErrorName.read();
+                return problem("Decompression failed".bytes(), name.data().view(), stream.brotliError.get());
+            }
+            if ((stream.flush.get() as i64) == BROTLI_OPERATION_FINISH
+                && (stream.lastResult.get() as i64) == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
+                return problem("unexpected end of file".bytes(), "Z_BUF_ERROR".bytes(), ZLIB_BUF_ERROR);
+            }
+            return Ok(null);
+        }
+        _ => {
+            let code = stream.zstdError.get();
+            if ((code as i64) == ZSTD_error_no_error) { return Ok(null); }
+            let message = unsafe { cBytes(ZSTD_getErrorString(code as ZSTD_ErrorCode)) };
+            return problem(message, zstdCode(code).bytes(), truncate<i32>(code));
+        }
+    }
+}
+
+/// Node's Close for the stream: a write on the pool closes it when it is done; else the library's state goes.
+/// Safety: as closeContext.
+fn closeStream(stream: borrow Stream, raw: *mut Stream) {
+    if (stream.writing.get()) {
+        stream.pendingClose.set(true);
+        return;
+    }
+    stream.pendingClose.set(false);
+    stream.closed.set(true);
+    closeContext(stream, raw);
+    reportMemory(stream);
+}
+
+/// Each library's Close: zlib's ends its stream and Brotli's frees its state; Zstandard's keeps its context, as
+/// Node's, until the handle goes.
+/// Safety: no write runs on the pool.
+fn closeContext(stream: borrow Stream, raw: *mut Stream) {
+    match (stream.family) {
+        Family.Zlib => { closeZlib(stream, raw); }
+        Family.BrotliEncoder | Family.BrotliDecoder => {
+            freeBrotli(stream);
+            stream.mode.set(MODE_NONE);
+        }
+        _ => {}
+    }
+}
+
+/// Safety: as closeContext; the handle is going.
+fn freeContexts(stream: borrow Stream) {
+    freeBrotli(stream);
+    freeZstd(stream);
+}
+
+// Errors and callbacks into JavaScript.
+
+/// Node's EmitError: `onerror(message, errno, code)` on the object, when it is a function, in the handle's context;
+/// then the write is over, and a close asked for during it is done.
+/// Safety: as closeStream.
+fn emitError(env: Env, stream: borrow Stream, raw: *mut Stream, object: Value, found: borrow Problem) -> Result<void, Failure> {
+    let onerror = object.get(c"onerror")?;
+    if (onerror.kind()? == Kind.Function) {
+        let arguments = [env.latin1(found.message.view())?, env.int32(found.errno)?, env.latin1(found.code.view())?];
+        let context = stream.context.read();
+        match (context.data()) {
+            Some(async_) => { onerror.makeCallback(async_, object, arguments[..])?; }
+            null => {}
+        }
+    }
+    stream.writing.set(false);
+    if (stream.pendingClose.get()) { closeStream(stream, raw); }
+    return Ok();
+}
+
+/// Node's UpdateWriteResult: what is left of the output, then of the input, in the Uint32Array init was given.
+fn writeResultOf(env: Env, stream: borrow Stream, left: Left) -> Result<void, Failure> {
+    let guard = stream.writeResult.read();
+    match (guard.data()) {
+        Some(kept) => {
+            let array = kept.value(env)?;
+            let _ = array.setUint32(0, left.output)?;
+            let _ = array.setUint32(1, left.input)?;
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+// The pool's side of a write.
+
+/// Safety: libuv calls this on a thread of its pool with the request `queueWrite` queued, whose data is its stream;
+/// until afterWork runs, JavaScript's thread leaves the stream's state and buffers alone.
+@callback
+fn workRun(req: *mut uv_work_s) {
+    let raw = unsafe { uv_req_get_data(req as *uv_req_s) } as *mut Stream;
+    let stream = unsafe { Ptr.toBorrow(raw as *Stream) };
+    doWork(stream, raw);
+    stream.onPool.store(0);
+}
+
+/// The write is done, or was cancelled: the output goes into the buffer it was for, then the error or the callback,
+/// as Node's AfterThreadPoolWork.
+/// Safety: libuv calls this once on the loop's thread, after workRun or its cancel; the stream is live, as an orphan's
+/// is freed only here.
+@callback
+fn afterWork(req: *mut uv_work_s, status: i32) {
+    let raw = unsafe { uv_req_get_data(req as *uv_req_s) } as *mut Stream;
+    let stream = unsafe { Ptr.toBorrow(raw as *Stream) };
+    stream.writing.set(false);
+    if (stream.orphan.get()) {
+        let _ = stream.target.replace(null);
+        let _ = stream.wrapper.replace(null);
+        releaseStream(raw);
+        return;
+    }
+    if (status == (UV_ECANCELED as i32) || stream.teardown.get()) {
+        let _ = stream.target.replace(null);
+        let _ = stream.wrapper.replace(null);
+        closeStream(stream, raw);
+        return;
+    }
+    // Taken now: the callback may start the next write, which keeps its own.
+    let done = WriteDone { stream: stream, raw: raw, wrapper: stream.wrapper.take(), target: stream.target.take() };
+    reportMemory(stream);
+    unsafe { stream.host.enter(borrow done); }
+}
+
+/// The JavaScript of a write's end, with the object and the output buffer the write kept.
+struct WriteDone<region h> { stream: borrow(h) Stream; raw: *mut Stream; wrapper: Reference?; target: Reference?; }
+
+impl<region h> Entry for WriteDone<h> {
+    /// Safety: the output copy and the target are the stream's; nothing runs between reading the target's memory and
+    /// writing into it.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let stream = this.stream;
+        let object = (match (borrow this.wrapper) {
+            Some(kept) => Some(kept.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let left = leftOf(stream, this.raw);
+        let produced = stream.output.read().data().length - (left.output as usize);
+        let target = (match (borrow this.target) {
+            Some(kept) => Some(kept.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let offset = stream.targetOffset.get();
+        let memory = unsafe { target.viewMemory()? } ?? [];
+        if (offset > memory.length || produced > memory.length - offset) {
+            var gone = Problem { message: Vector<u8>.create(), code: Vector<u8>.create(), errno: -1 };
+            gone.message.extend("The output buffer was detached or shrunk during the write".bytes())?;
+            gone.code.extend("ERR_INVALID_STATE".bytes())?;
+            return emitError(env, stream, this.raw, object, borrow gone);
+        }
+        {
+            let output = stream.output.read();
+            memory[offset..offset + produced].copyFrom(output.data().view()[0..produced]);
+        }
+        match (errorOf(stream, this.raw)?) {
+            Some(p) => { return emitError(env, stream, this.raw, object, borrow p); }
+            null => {}
+        }
+        writeResultOf(env, stream, left)?;
+        let callback = (match (stream.callback.read().data()) {
+            Some(kept) => Some(kept.value(env)?),
+            null => null,
+        });
+        match (callback) {
+            Some(function) => {
+                let context = stream.context.read();
+                match (context.data()) {
+                    Some(async_) => { function.makeCallback(async_, object, [])?; }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        if (stream.pendingClose.get()) { closeStream(stream, this.raw); }
+        return Ok();
+    }
+}
+
+// The methods.
+
+/// ToUint32, as V8's Uint32Value: a getter or valueOf may run.
+fn uint32Of(value: Value) -> Result<u32, Failure> => Ok(truncate<u32>(value.toInt32()?));
+
+/// Node's Buffer::IsWithinBounds.
+fn within(offset: u32, length: u32, size: usize) -> bool => (offset as usize) + (length as usize) <= size;
+
+/// A view's length in bytes; null for any other value.
+/// Safety: only the length is read.
+fn viewLength(value: Value) -> Result<usize?, Failure> => match (unsafe { value.viewMemory()? }) {
+    Some(bytes) => Ok(Some(bytes.length)),
+    null => Ok(null),
+};
+
+fn misuse(env: Env, message: StringView) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", message);
+fn badState(env: Env, message: StringView) -> Failure => env.throwError("ERR_INVALID_STATE", message);
+
+/// write(flush, in, in_off, in_len, out, out_off, out_len), on the pool, and writeSync(...), here: Node's Write.
+fn writeAsync(call: Call) -> Result<Value, Failure> => writeWith(call, true);
+fn writeInPlace(call: Call) -> Result<Value, Failure> => writeWith(call, false);
+
+/// Safety: the views' memory is read after every conversion that could run JavaScript; the sync work runs in it while
+/// no JavaScript can, the async one in copies.
+fn writeWith<region s>(call: Call<s>, async_: bool) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    if (call.count() != 7) { return Err(misuse(env, "write needs 7 arguments")); }
+    let flushValue = call.argument(0);
+    if (flushValue.kind()? == Kind.Undefined) { return Err(misuse(env, "must provide flush value")); }
+    let flush = uint32Of(flushValue)?;
+    if (flush > 5) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "Invalid flush value")); }
+    let inValue = call.argument(1);
+    let hasInput = inValue.kind()? != Kind.Null;
+    var inOff: u32 = 0;
+    var inLen: u32 = 0;
+    if (hasInput) {
+        if (viewLength(inValue)? == null) { return Err(misuse(env, "in must be a Buffer, a TypedArray or a DataView")); }
+        inOff = uint32Of(call.argument(2))?;
+        inLen = uint32Of(call.argument(3))?;
+    }
+    let outValue = call.argument(4);
+    if (viewLength(outValue)? == null) { return Err(misuse(env, "out must be a Buffer, a TypedArray or a DataView")); }
+    let outOff = uint32Of(call.argument(5))?;
+    let outLen = uint32Of(call.argument(6))?;
+    let raw = rawOf(call)?;
+    let stream = streamOf(call)?;
+    if (!stream.initDone.get()) { return Err(badState(env, "write before init")); }
+    if (stream.closed.get()) { return Err(badState(env, "already finalized")); }
+    if (stream.writing.get() || stream.pendingClose.get()) { return Err(badState(env, "a write is in progress")); }
+    if (!contextReady(stream)) { return Err(badState(env, "the stream's library state could not be made")); }
+    // From here no JavaScript runs until the work is set up.
+    let inMemory: Slice<u8> = if (hasInput) (unsafe { inValue.viewMemory()? } ?? []) else [];
+    if (hasInput && !within(inOff, inLen, inMemory.length)) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "in_off and in_len are outside the input"));
+    }
+    let outMemory = unsafe { outValue.viewMemory()? } ?? [];
+    if (!within(outOff, outLen, outMemory.length)) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "out_off and out_len are outside the output"));
+    }
+    stream.flush.set(truncate<i32>(flush));
+    if (!async_) {
+        stream.writing.set(true);
+        let inPtr: *u8 = if (hasInput) unsafe { inMemory.ptr.add(inOff as usize) } else (0 as *u8);
+        let outPtr = unsafe { outMemory.ptr.add(outOff as usize) } as *mut u8;
+        setBuffers(stream, raw, inPtr, if (hasInput) inLen else 0, outPtr, outLen);
+        doWork(stream, raw);
+        stream.writing.set(false);
+        let left = leftOf(stream, raw);
+        let found = errorOf(stream, raw);
+        // The buffers are JavaScript's: none of the libraries keeps them past the call.
+        setBuffers(stream, raw, 0 as *u8, 0, 0 as *mut u8, 0);
+        reportMemory(stream);
+        match (found?) {
+            Some(p) => { emitError(env, stream, raw, call.receiver(), borrow p)?; }
+            null => { writeResultOf(env, stream, left)?; }
+        }
+        return env.undefined();
+    }
+    let loop_ = stream.host.eventLoop()? as *mut uv_loop_s;
+    {
+        var input = stream.input.write();
+        let copy = input.data();
+        copy.truncate(0);
+        if (hasInput) { copy.extend(inMemory[(inOff as usize)..((inOff as usize) + (inLen as usize))])?; }
+        var output = stream.output.write();
+        let room = output.data();
+        room.truncate(0);
+        room.reserve(outLen as usize)?;
+        while (room.length < (outLen as usize)) { room.push(0)?; }
+    }
+    let _ = stream.target.replace(Some(Reference.of(outValue)?));
+    stream.targetOffset.set(outOff as usize);
+    let _ = stream.wrapper.replace(Some(Reference.of(call.receiver())?));
+    {
+        let input = stream.input.read();
+        var output = stream.output.write();
+        let inPtr: *u8 = if (hasInput) input.data().view().ptr else (0 as *u8);
+        let outPtr = output.data().viewMut().ptr;
+        setBuffers(stream, raw, inPtr, if (hasInput) inLen else 0, outPtr, outLen);
+    }
+    let work = unsafe { borrow mut Ptr.toBorrowMut(raw).work as *mut uv_work_s };
+    unsafe { uv_req_set_data(work as *mut uv_req_s, raw as *mut void); }
+    stream.writing.set(true);
+    stream.onPool.store(1);
+    let queued = unsafe { uv_queue_work(loop_, work, workRun, afterWork) };
+    if (queued < 0) {
+        stream.writing.set(false);
+        stream.onPool.store(0);
+        let _ = stream.target.replace(null);
+        let _ = stream.wrapper.replace(null);
+        return Err(env.throwError("ERR_INVALID_STATE", "the write could not be queued"));
+    }
+    return env.undefined();
+}
+
+/// close(): Node's Close.
+fn closeHandle(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = rawOf(call)?;
+    let stream = streamOf(call)?;
+    if (!stream.initDone.get()) { return Err(badState(env, "close before init")); }
+    closeStream(stream, raw);
+    return env.undefined();
+}
+
+/// reset(): each library's ResetStream; its error goes to onerror.
+fn resetHandle(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = rawOf(call)?;
+    let stream = streamOf(call)?;
+    if (stream.writing.get()) { return Err(badState(env, "a write is in progress")); }
+    let found = match (stream.family) {
+        Family.Zlib => resetZlib(stream, raw)?,
+        Family.BrotliEncoder | Family.BrotliDecoder => startBrotli(stream, raw)?,
+        Family.ZstdCompress => startZstd(stream, stream.pledged.get(), [])?,
+        Family.ZstdDecompress => startZstd(stream, CONTENTSIZE_UNKNOWN, [])?,
+    };
+    reportMemory(stream);
+    match (found) {
+        Some(p) => { emitError(env, stream, raw, call.receiver(), borrow p)?; }
+        null => {}
+    }
+    return env.undefined();
+}
+
+/// params(level, strategy) for zlib: Node's SetParams; Brotli's and Zstandard's do nothing.
+/// Safety: zlib works on the stream's own z_stream, which no write uses meanwhile.
+fn paramsHandle(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let raw = rawOf(call)?;
+    let stream = streamOf(call)?;
+    if (stream.family != Family.Zlib) { return env.undefined(); }
+    if (call.count() != 2) { return Err(misuse(env, "params(level, strategy)")); }
+    let level = call.argument(0).toInt32()?;
+    let strategy = call.argument(1).toInt32()?;
+    if (stream.writing.get()) { return Err(badState(env, "a write is in progress")); }
+    let first = startZlib(stream, raw);
+    var found: Problem? = null;
+    if (first && stream.err.get() != ZLIB_OK) {
+        found = zlibProblem(stream, raw, "Failed to init stream before set parameters")?;
+    } else {
+        stream.err.set(ZLIB_OK);
+        let mode = stream.mode.get();
+        if (mode == MODE_DEFLATE || mode == MODE_DEFLATERAW) {
+            stream.err.set(unsafe { deflateParams(zstreamOf(raw), level, strategy) });
+        }
+        let err = stream.err.get() as i64;
+        if (err != Z_OK && err != Z_BUF_ERROR) { found = zlibProblem(stream, raw, "Failed to set parameters")?; }
+    }
+    reportMemory(stream);
+    match (found) {
+        Some(p) => { emitError(env, stream, raw, call.receiver(), borrow p)?; }
+        null => {}
+    }
+    return env.undefined();
+}
+
+/// The Uint32Array and the function init is given, kept as Node's InitStream keeps them.
+fn initStream(env: Env, stream: borrow Stream, writeResult: Value, callback: Value) -> Result<void, Failure> {
+    let _ = stream.writeResult.replace(Some(Reference.of(writeResult)?));
+    let _ = stream.callback.replace(Some(Reference.of(callback)?));
+    stream.initDone.set(true);
+    return Ok();
+}
+
+fn uint32ArrayOfTwo(env: Env, value: Value, name: StringView) -> Result<void, Failure> {
+    let length = value.uint32ArrayLength()? ?? 0;
+    if (length < 2) { return Err(misuse(env, name)); }
+    return Ok();
+}
+
+/// init(windowBits, level, memLevel, strategy, writeResult, writeCallback, dictionary) for zlib.
+/// Safety: the dictionary is copied before any JavaScript runs.
+fn initZlib<region s>(call: Call<s>, stream: borrow Stream, raw: *mut Stream) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    if (call.count() == 5) {
+        // Node's warning for the node-tar of npm 5.4 and 5.5, which called init with five arguments.
+        Console.writeError("WARNING: You are likely using a version of node-tar or npm that is incompatible with this version of Node.js.\nPlease use either the version of npm that is bundled with Node.js, or a version of npm (> 5.5.1 or < 5.4.0) or node-tar (> 4.0.1) that is compatible with Node.js 9 and above.\n");
+    }
+    if (call.count() != 7) {
+        return Err(misuse(env, "init(windowBits, level, memLevel, strategy, writeResult, writeCallback, dictionary)"));
+    }
+    let windowBits = uint32Of(call.argument(0))?;
+    let level = call.argument(1).toInt32()?;
+    let memLevel = uint32Of(call.argument(2))?;
+    let strategy = uint32Of(call.argument(3))?;
+    uint32ArrayOfTwo(env, call.argument(4), "writeResult must be a Uint32Array of at least 2 elements")?;
+    if (call.argument(5).kind()? != Kind.Function) { return Err(misuse(env, "writeCallback must be a function")); }
+    var dictionary = Vector<u8>.create();
+    match (unsafe { call.argument(6).viewMemory()? }) {
+        Some(bytes) => { dictionary.extend(bytes)?; }
+        null => {}
+    }
+    let mode = stream.mode.get();
+    if (!(windowBits == 0 && (mode == MODE_INFLATE || mode == MODE_GUNZIP || mode == MODE_UNZIP))) {
+        if (windowBits < MIN_WINDOWBITS || windowBits > MAX_WINDOWBITS) {
+            return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "invalid windowBits"));
+        }
+    }
+    if (level < MIN_LEVEL || level > MAX_LEVEL) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "invalid compression level")); }
+    if (memLevel < MIN_MEMLEVEL || memLevel > MAX_MEMLEVEL) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "invalid memlevel")); }
+    let s = strategy as i64;
+    if (!(s == Z_FILTERED || s == Z_HUFFMAN_ONLY || s == Z_RLE || s == Z_FIXED || s == Z_DEFAULT_STRATEGY)) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "invalid strategy"));
+    }
+    if (stream.writing.get()) { return Err(badState(env, "a write is in progress")); }
+    initStream(env, stream, call.argument(4), call.argument(5))?;
+    var bits = truncate<i32>(windowBits);
+    if (mode == MODE_GZIP || mode == MODE_GUNZIP) { bits += 16; }
+    if (mode == MODE_UNZIP) { bits += 32; }
+    if (mode == MODE_DEFLATERAW || mode == MODE_INFLATERAW) { bits = 0 - bits; }
+    stream.level.set(level);
+    stream.windowBits.set(bits);
+    stream.memLevel.set(truncate<i32>(memLevel));
+    stream.strategy.set(truncate<i32>(strategy));
+    stream.flush.set(ZLIB_NO_FLUSH);
+    stream.err.set(ZLIB_OK);
+    let _ = stream.dictionary.replace(dictionary);
+    reportMemory(stream);
+    return env.undefined();
+}
+
+/// Each parameter of a Uint32Array that is not 0xFFFFFFFF set in turn, as Node's Init for Brotli and Zstandard; the
+/// first that fails goes to onerror and is thrown.
+/// Safety: the array's elements are read one at a time, between which no JavaScript runs.
+fn setParameters(env: Env, stream: borrow Stream, raw: *mut Stream, object: Value, params: Value) -> Result<void, Failure> {
+    var i: usize = 0;
+    while (true) {
+        let value = params.getUint32(i)? ?? { break; };
+        if (value != 0xffffffff) {
+            var failed = false;
+            match (stream.family) {
+                Family.BrotliEncoder => {
+                    failed = unsafe { BrotliEncoderSetParameter(stream.encoder.get(), truncate<u32>(i) as BrotliEncoderParameter, value) } == 0;
+                }
+                Family.BrotliDecoder => {
+                    failed = unsafe { BrotliDecoderSetParameter(stream.decoder.get(), truncate<u32>(i) as BrotliDecoderParameter, value) } == 0;
+                }
+                Family.ZstdCompress => {
+                    let result = unsafe { ZSTD_CCtx_setParameter(stream.cctx.get(), truncate<u32>(i) as ZSTD_cParameter, truncate<i32>(value)) };
+                    failed = unsafe { ZSTD_isError(result) } != 0;
+                }
+                _ => {
+                    let result = unsafe { ZSTD_DCtx_setParameter(stream.dctx.get(), truncate<u32>(i) as ZSTD_dParameter, truncate<i32>(value)) };
+                    failed = unsafe { ZSTD_isError(result) } != 0;
+                }
+            }
+            if (failed) {
+                let brotli = stream.family == Family.BrotliEncoder || stream.family == Family.BrotliDecoder;
+                let code = if (brotli) "ERR_BROTLI_PARAM_SET_FAILED" else "ERR_ZSTD_PARAM_SET_FAILED";
+                let found = problem("Setting parameter failed".bytes(), code.bytes(), -1)? ?? { break; };
+                emitError(env, stream, raw, object, borrow found)?;
+                // Node's Brotli throws its own message; its Zstandard the error's.
+                let message = if (brotli) "Initialization failed" else "Setting parameter failed";
+                return Err(env.throwError("ERR_ZLIB_INITIALIZATION_FAILED", message));
+            }
+        }
+        i += 1;
+    }
+    return Ok();
+}
+
+/// init(params, writeResult, writeCallback) for Brotli.
+fn initBrotli<region s>(call: Call<s>, stream: borrow Stream, raw: *mut Stream) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    if (call.count() != 3) { return Err(misuse(env, "init(params, writeResult, writeCallback)")); }
+    uint32ArrayOfTwo(env, call.argument(1), "writeResult must be a Uint32Array of at least 2 elements")?;
+    if (call.argument(2).kind()? != Kind.Function) { return Err(misuse(env, "writeCallback must be a function")); }
+    if (stream.writing.get()) { return Err(badState(env, "a write is in progress")); }
+    initStream(env, stream, call.argument(1), call.argument(2))?;
+    let found = startBrotli(stream, raw)?;
+    reportMemory(stream);
+    match (found) {
+        Some(p) => {
+            emitError(env, stream, raw, call.receiver(), borrow p)?;
+            return Err(env.throwError("ERR_ZLIB_INITIALIZATION_FAILED", "Initialization failed"));
+        }
+        null => {}
+    }
+    let params = call.argument(0);
+    if (params.uint32ArrayLength()? == null) { return Err(misuse(env, "params must be a Uint32Array")); }
+    setParameters(env, stream, raw, call.receiver(), params)?;
+    return env.undefined();
+}
+
+/// init(params, pledgedSrcSize, writeResult, writeCallback[, dictionary]) for Zstandard.
+/// Safety: the dictionary is read during startZstd, after which no conversion runs.
+fn initZstd<region s>(call: Call<s>, stream: borrow Stream, raw: *mut Stream) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    if (call.count() != 4 && call.count() != 5) {
+        return Err(misuse(env, "init(params, pledgedSrcSize, writeResult, writeCallback[, dictionary])"));
+    }
+    uint32ArrayOfTwo(env, call.argument(2), "writeResult must be a Uint32Array of at least 2 elements")?;
+    if (call.argument(3).kind()? != Kind.Function) { return Err(misuse(env, "writeCallback must be a function")); }
+    if (stream.writing.get()) { return Err(badState(env, "a write is in progress")); }
+    initStream(env, stream, call.argument(2), call.argument(3))?;
+    var pledged = CONTENTSIZE_UNKNOWN;
+    let size = call.argument(1);
+    if (size.kind()? == Kind.Number) {
+        // IntegerValue: NaN is 0, and the infinities the int64 bounds.
+        let n = saturatingTruncate<i64>(size.asNumber()?);
+        if (n < 0) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "pledgedSrcSize may not be negative")); }
+        pledged = truncate<u64>(n);
+    }
+    let dictionaryValue = call.argument(4);
+    let hasDictionary = call.count() == 5 && dictionaryValue.kind()? != Kind.Undefined;
+    var dictionary = Vector<u8>.create();
+    if (hasDictionary) {
+        match (unsafe { dictionaryValue.viewMemory()? }) {
+            Some(bytes) => { dictionary.extend(bytes)?; }
+            null => { return Err(misuse(env, "dictionary must be an ArrayBufferView if provided")); }
+        }
+    }
+    let found = startZstd(stream, pledged, dictionary.view())?;
+    reportMemory(stream);
+    match (found) {
+        Some(p) => {
+            let message = StringView.fromUtf8(p.message.view()) ?? "Initialization failed";
+            emitError(env, stream, raw, call.receiver(), borrow p)?;
+            return Err(env.throwError("ERR_ZLIB_INITIALIZATION_FAILED", message));
+        }
+        null => {}
+    }
+    if (call.argument(0).uint32ArrayLength()? == null) { return Err(misuse(env, "params must be a Uint32Array")); }
+    setParameters(env, stream, raw, call.receiver(), call.argument(0))?;
+    return env.undefined();
+}
+
+fn initHandle(call: Call) -> Result<Value, Failure> {
+    let raw = rawOf(call)?;
+    let stream = streamOf(call)?;
+    return match (stream.family) {
+        Family.Zlib => initZlib(call, stream, raw),
+        Family.BrotliEncoder | Family.BrotliDecoder => initBrotli(call, stream, raw),
+        _ => initZstd(call, stream, raw),
+    };
+}
+
+/// A new handle's native side, attached to the object, with its cleanup hook and its async context.
+/// Safety: the box is the object's alone until a write gives libuv its request; the z_stream is zeroed, as Node's
+/// value-initialized one, so that its allocator is set only by init.
+fn construct(call: Call, family: Family, mode: i32) -> Result<void, Failure> {
+    let env = call.env();
+    let raw = Box.intoRaw(Box.create(Stream {
+        host: env.host(),
+        family: family,
+        mode: Cell.create(mode),
+        level: Cell<i32>.create(0),
+        windowBits: Cell<i32>.create(0),
+        memLevel: Cell<i32>.create(0),
+        strategy: Cell<i32>.create(0),
+        err: Cell<i32>.create(0),
+        flush: Cell<i32>.create(0),
+        zlibStarted: Cell.create(false),
+        gzipIdBytesRead: Cell<u8>.create(0),
+        dictionary: RefCell.create(Vector<u8>.create()),
+        encoder: Cell.create(0 as *mut BrotliEncoderStateStruct),
+        decoder: Cell.create(0 as *mut BrotliDecoderStateStruct),
+        availIn: Cell<usize>.create(0),
+        availOut: Cell<usize>.create(0),
+        nextIn: Cell.create(0 as *u8),
+        nextOut: Cell.create(0 as *mut u8),
+        lastResult: Cell<u32>.create(1),
+        brotliError: Cell<i32>.create(0),
+        brotliErrorName: RefCell.create(Vector<u8>.create()),
+        cctx: Cell.create(0 as *mut ZSTD_CCtx_s),
+        dctx: Cell.create(0 as *mut ZSTD_DCtx_s),
+        pledged: Cell.create(CONTENTSIZE_UNKNOWN),
+        zstdError: Cell<u32>.create(0),
+        initDone: Cell.create(false),
+        writing: Cell.create(false),
+        pendingClose: Cell.create(false),
+        closed: Cell.create(false),
+        input: RefCell.create(Vector<u8>.create()),
+        output: RefCell.create(Vector<u8>.create()),
+        target: RefCell<Reference?>.create(null),
+        targetOffset: Cell<usize>.create(0),
+        allocated: Cell<i64>.create(0),
+        reported: Cell<i64>.create(0),
+        writeResult: RefCell<Reference?>.create(null),
+        callback: RefCell<Reference?>.create(null),
+        wrapper: RefCell<Reference?>.create(null),
+        context: RefCell<AsyncContext?>.create(null),
+        orphan: Cell.create(false),
+        onPool: AtomicU32.create(0),
+        teardown: Cell.create(false),
+    })?);
+    // zlib's allocator from the start, so that every block of the stream has its size in front, whichever call starts
+    // zlib (a reset or params may, before init).
+    {
+        let z = unsafe { Ptr.toBorrowMut(zstreamOf(raw)) };
+        z.zalloc = zlibAlloc;
+        z.zfree = zlibFree;
+        z.opaque = raw as *mut void;
+    }
+    let hooked = unsafe { env.host().addCleanup(streamTornDown, raw as *mut void) };
+    match (hooked) {
+        Ok(_) => {}
+        Err(e) => {
+            let freed: Box<Stream> = unsafe { Box.fromRaw(raw) };
+            return Err(e);
+        }
+    }
+    Native.attach(call.receiver(), ZlibHandle { stream: raw })?;
+    let stream = unsafe { Ptr.toBorrow(raw as *Stream) };
+    let _ = stream.context.replace(Some(AsyncContext.of(call.receiver(), "ZLIB")?));
+    return Ok();
+}
+
+/// The mode a Zlib or a Brotli handle is made with: an int32, as Node CHECKs, and one of its family's.
+fn modeOf(call: Call, low: i32, high: i32) -> Result<i32, Failure> {
+    let env = call.env();
+    let value = call.argument(0);
+    if (!int32Valued(value)?) { return Err(misuse(env, "mode must be an int32")); }
+    let mode = value.asInt32()?;
+    if (mode < low || mode > high) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "mode is not one of this class's")); }
+    return Ok(mode);
+}
+
+/// The methods of every handle's prototype, in Node's order.
+fn streamMethod(index: usize) -> Method<static>? => match (index) {
+    0 => Method { name: c"write", call: writeAsync },
+    1 => Method { name: c"writeSync", call: writeInPlace },
+    2 => Method { name: c"close", call: closeHandle },
+    3 => Method { name: c"init", call: initHandle },
+    4 => Method { name: c"params", call: paramsHandle },
+    5 => Method { name: c"reset", call: resetHandle },
+    _ => null,
+};
+
+struct ZlibClass {}
+impl Methods for ZlibClass { fn method(index: usize) -> Method<static>? => streamMethod(index); }
+impl Class for ZlibClass {
+    fn name() -> CStr<static> => c"Zlib";
+    /// Any int32 mode, as Node takes: one it does not know starts no stream, and its writes fail with Z_STREAM_ERROR.
+    fn construct(call: Call) -> Result<void, Failure> => construct(call, Family.Zlib, modeOf(call, -2147483648, 2147483647)?);
+}
+
+struct BrotliEncoderClass {}
+impl Methods for BrotliEncoderClass { fn method(index: usize) -> Method<static>? => streamMethod(index); }
+impl Class for BrotliEncoderClass {
+    fn name() -> CStr<static> => c"BrotliEncoder";
+    fn construct(call: Call) -> Result<void, Failure> =>
+        construct(call, Family.BrotliEncoder, modeOf(call, -2147483648, 2147483647)?);
+}
+
+struct BrotliDecoderClass {}
+impl Methods for BrotliDecoderClass { fn method(index: usize) -> Method<static>? => streamMethod(index); }
+impl Class for BrotliDecoderClass {
+    fn name() -> CStr<static> => c"BrotliDecoder";
+    fn construct(call: Call) -> Result<void, Failure> =>
+        construct(call, Family.BrotliDecoder, modeOf(call, -2147483648, 2147483647)?);
+}
+
+struct ZstdCompressClass {}
+impl Methods for ZstdCompressClass { fn method(index: usize) -> Method<static>? => streamMethod(index); }
+impl Class for ZstdCompressClass {
+    fn name() -> CStr<static> => c"ZstdCompress";
+    fn construct(call: Call) -> Result<void, Failure> => construct(call, Family.ZstdCompress, MODE_NONE);
+}
+
+struct ZstdDecompressClass {}
+impl Methods for ZstdDecompressClass { fn method(index: usize) -> Method<static>? => streamMethod(index); }
+impl Class for ZstdDecompressClass {
+    fn name() -> CStr<static> => c"ZstdDecompress";
+    fn construct(call: Call) -> Result<void, Failure> => construct(call, Family.ZstdDecompress, MODE_NONE);
+}
+
+/// crc32(data, value): zlib's CRC-32 of a string's UTF-8 or of a view's bytes, from `value`.
+/// Safety: a view's bytes are read while no JavaScript can run.
+fn crc32Of(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let data = call.argument(0);
+    let start = call.argument(1);
+    if (!uint32Valued(start)?) { return Err(misuse(env, "value must be a uint32")); }
+    var crc = start.asUint32()? as CULong;
+    if (data.kind()? == Kind.String) {
+        let text = data.utf8()?;
+        crc = crcOver(crc, text.view());
+    } else {
+        let bytes = unsafe { data.viewMemory()? } ?? { return Err(misuse(env, "data must be a string or an ArrayBufferView")); };
+        crc = crcOver(crc, bytes);
+    }
+    return env.uint32(truncate<u32>(crc));
+}
+
+/// zlib's crc32 over any length, in pieces it can take.
+/// Safety: the bytes live for the call.
+fn crcOver(start: CULong, bytes: Slice<u8>) -> CULong {
+    var crc = start;
+    var at: usize = 0;
+    while (at < bytes.length) {
+        let piece = if (bytes.length - at > 1073741824) 1073741824 else bytes.length - at;
+        crc = unsafe { crc32(crc, bytes.ptr.add(at), truncate<u32>(piece)) };
+        at += piece;
+    }
+    return crc;
+}
+
+/// V8's IsUint32: a number that is a uint32, and not -0.
+fn uint32Valued(value: Value) -> Result<bool, Failure> {
+    if (value.kind()? != Kind.Number) { return Ok(false); }
+    let n = value.asNumber()?;
+    if (n != n || n < 0.0 || n > 4294967295.0) { return Ok(false); }
+    if (n == 0.0 && 1.0 / n < 0.0) { return Ok(false); }
+    return Ok(truncate<u32>(n) as f64 == n);
+}
+
+/// crc32 under the name "", as V8 gives Node's, whose fast path makes it nameless.
+struct Crc32Holder {}
+impl Methods for Crc32Holder {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"", call: crc32Of },
+        _ => null,
+    };
+}
+
+/// Safety: zlibVersion gives a static C string.
+fn zlibBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.set(c"Zlib", classOf<ZlibClass>(env)?)?;
+    binding.set(c"BrotliEncoder", classOf<BrotliEncoderClass>(env)?)?;
+    binding.set(c"BrotliDecoder", classOf<BrotliDecoderClass>(env)?)?;
+    binding.set(c"ZstdCompress", classOf<ZstdCompressClass>(env)?)?;
+    binding.set(c"ZstdDecompress", classOf<ZstdDecompressClass>(env)?)?;
+    let holder = env.object()?;
+    holder.methods<Crc32Holder>()?;
+    binding.set(c"crc32", holder.get(c"")?)?;
+    binding.set(c"ZLIB_VERSION", env.latin1(unsafe { cBytes(zlibVersion()) })?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitZlib")
+unsafe fn installZlib(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, zlibBinding) as *mut napi_value__;

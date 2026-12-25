@@ -212,6 +212,19 @@ sub("src/internal_binding/binding_initializers.h", "napi_value InitFsEventWrap(n
     'extern "C" napi_value InitFsEventWrap(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitFsDir(napi_env env);\n",
     'extern "C" napi_value InitFsDir(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitZlib(napi_env env);\n",
+    'extern "C" napi_value InitZlib(napi_env env);  // or CeeSafe\'s\n')
+# zlib: zstd's pledged size is an unsigned long long, which CeeSafe's u64 (uint64_t, an unsigned long here) cannot
+# declare without a conflict, so CeeSafe calls it through this.
+sub("src/edge_runtime.cc", '#include "edge_async_wrap.h"\n', '''#include "edge_async_wrap.h"
+
+struct ZSTD_CCtx_s;
+extern "C" size_t ZSTD_CCtx_setPledgedSrcSize(ZSTD_CCtx_s* cctx, unsigned long long size);
+// C, for CeeSafe's zlib.
+extern "C" size_t EdgeZstdSetPledgedSrcSize(ZSTD_CCtx_s* cctx, uint64_t size) {
+  return ZSTD_CCtx_setPledgedSrcSize(cctx, size);
+}
+''')
 # fs_dir: an FSReqCallback is tagged, so that C can tell one from any other object, and gets three C functions: the tag
 # checked, the request made active, and its oncomplete called in its async context, as Node's Resolve and Reject do.
 sub("src/internal_binding/binding_fs.cc", """struct FsReqCallbackWrap {
@@ -410,6 +423,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
   )
 endif()
 ''', encoding="utf8")
@@ -426,6 +440,8 @@ if(EDGE_CEESAFE_BINDINGS)
   else()
     target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
   endif()
+  # zlib's binding calls the libraries Edge.js builds.
+  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd)
   target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
   # The bindings in the module loader's file that CeeSafe has.
   target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)

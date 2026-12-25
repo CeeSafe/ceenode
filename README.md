@@ -23,6 +23,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `symbols` (the symbols lib/ and the runtime's C++ share: a handle's owner, async ids, MessagePort's hooks, transfer) | `binding_symbols.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `config` (`navigator.language`, `process.features`, what lib/ knows of the build) | `binding_config.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `process_wrap` (`child_process.spawn()`, `exec()`, `execFile()`, `fork()`, and `cluster`'s workers) | `edge_process_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `zlib` (`zlib`'s streams and sync and callback functions for deflate, gzip, Brotli and Zstandard, `zlib.crc32()`, `CompressionStream` and `DecompressionStream`) | `binding_zlib.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -36,12 +37,12 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `test-perf-hooks-worker-timeorigin`, `test-performance-nodetiming` and `-uvmetricsinfo`, `sequential/test-perf-hooks`,
 `sequential/test-performance-eventloopdelay`), uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`) and
 `test-binding-constants`, and two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), so
-319, and a few more or fewer as races are lost or won (320 in the last run). The tests that differ from run
+319, and a few more or fewer as races are lost or won (317 in the last run). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
-fixtures below fill the cap) and
-`test-eventtarget-memoryleakwarning`.
+fixtures below fill the cap),
+`test-eventtarget-memoryleakwarning`, `abort/test-abort-fatal-error` and `report/test-report-fatalerror-oomerror-not-set`.
 
 Known gaps:
 - In the C++ `messaging` binding: a `BlockList`, `SocketAddress` or histogram posted to a worker does not arrive.
@@ -127,6 +128,19 @@ Known gaps:
   the async ids on the object as symbols, and its queue of destroy hooks runs a turn sooner than Node's. Not here:
   AsyncWrap's methods, the list `process._getActiveHandles()` reads, and the permission model's child-process check,
   which Edge.js does not have.
+- `zlib` follows Node's node_zlib.cc over the same zlib, Brotli and Zstandard that Edge.js builds. A handle is an
+  async resource from `new` (`ZLIB`), and Node's prototype order, errors (`onerror(message, errno, code)`), lazy start of
+  zlib, gzip-member and dictionary handling are all kept. The libraries' memory is reported to the engine, as Node's
+  allocators do, so unused handles are collected (`test-zlib-unused-weak` passes when run without the V8 flag Edge.js
+  refuses). A write on libuv's thread pool works on copies of its input and output, and the output is copied into the
+  buffer when the write is done; an output buffer detached or shrunk during the write is reported through `onerror`
+  (`ERR_INVALID_STATE`). A sync write works in place. Where Node stops the process (arguments of the wrong kind or out of range, a
+  flush it does not know, a handle used before `init`, after `close` or while a write runs, a parameter it CHECKs) it
+  throws. An env torn down while a write runs waits for the write to leave the pool, as Node's cleanup waits for its
+  requests: Edge.js's C++ did not, and its build crashes when a Worker is terminated while Brotli compresses. zstd's
+  pledged size is set through a small C++ function in the patch, as its `unsigned long long` has no CeeSafe type. Not
+  here: AsyncWrap's methods, V8's fast path for `crc32` (the function is still named `""`, as Node's is), and
+  `--trace-sync-io`, which Edge.js does not have.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one
