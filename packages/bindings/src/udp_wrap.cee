@@ -1,0 +1,1186 @@
+import napi;
+
+// `internalBinding('udp_wrap')`: the UDP sockets under dgram. It follows Node's udp_wrap.cc and handle_wrap.cc, not
+// Edge.js's C++. A UDP is a libuv handle and an async resource (UDPWRAP) from `new` to its close, held until then as
+// Node holds a handle, and listed by process.getActiveResourcesInfo() as a UDPWrap while it keeps the loop alive.
+// onmessage gets each datagram in a Buffer of its own, with where it came from. send() sends at once when the socket
+// takes the datagram, and returns its length plus one; otherwise the SendWrap is a request (UDPSENDWRAP), listed as a
+// SendWrap, whose oncomplete, when asked for, gets the status and the length. The bytes of a request that waits are
+// copied, where Node sends from the buffers in place. Under HandleWrap's close, hasRef, ref and unref are AsyncWrap's
+// getAsyncId, asyncReset and getProviderType; asyncReset is a handle's, whose second argument, an async id to take, is
+// not used, as N-API's contexts make their own.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws. On a handle that
+// is closing, the calls that would use its socket return UV_EBADF.
+// Not here: the close callback as a property under a symbol (it is kept natively), and trace events.
+
+extern "C" {
+    /// Edge.js's list of active handles, which process.getActiveResourcesInfo() and process._getActiveHandles() read,
+    /// with C names in the patch: the handle is listed as `name`, a static string, while `hasRef` says so, with what
+    /// `owner` gives as its object, until its token is given back, and Edge.js holds `keep` until then. No close
+    /// callback: the env's cleanup hook closes the handle.
+    fn EdgeRegisterActiveHandle(
+        env: *mut void,
+        keep: *mut void,
+        name: *CChar,
+        hasRef: extern "C" fn(*mut void) -> bool,
+        owner: extern "C" fn(*mut void, *mut void) -> *mut void,
+        data: *mut void,
+        close: *mut void,
+    ) -> *mut void;
+    fn EdgeUnregisterActiveHandle(env: *mut void, token: *mut void);
+    /// Whether the process was started with the flag: a C name in the patch.
+    fn EdgeExecArgvHasFlag(flag: *CChar) -> bool;
+    /// A napi_async_context's async id; and the default trigger id, swapped for another and back, as Node's
+    /// DefaultTriggerAsyncIdScope does: C functions that the patch adds.
+    fn EdgeNapiAsyncContextId(context: *mut void) -> f64;
+    fn EdgeAsyncWrapSwapDefaultTriggerAsyncId(env: *mut void, id: f64) -> f64;
+}
+
+@header("netinet/in.h", "sys/socket.h", "stddef.h")
+extern "C" {
+    @cvalue("offsetof(struct sockaddr_in, sin_port)")
+    const IN4_PORT_AT: usize = 2;
+    @cvalue("offsetof(struct sockaddr_in6, sin6_port)")
+    const IN6_PORT_AT: usize = 2;
+    @cvalue("sizeof(struct sockaddr_storage)")
+    const STORAGE_SIZE: i32 = 128;
+}
+
+/// async_wrap's Providers.UDPSENDWRAP and Providers.UDPWRAP, as Node 24 numbers them.
+const UDPSENDWRAP_PROVIDER: i32 = 43;
+const UDPWRAP_PROVIDER: i32 = 44;
+
+/// The longest address text: INET6_ADDRSTRLEN, then a scope's interface name, UV_IF_NAMESIZE, as Node's AddressToJS has.
+const ADDRESS_ROOM: usize = 63;
+
+/// Where a handle is: open from `new`; closing once close() or the env's teardown has asked; closed while its close
+/// callback runs; gone after, when Node has deleted its wrap and the methods find none.
+enum UdpPhase { Open, Closing, Closed, Gone }
+
+/// The libuv side of a UDP: a box of its own, whose address libuv keeps from uv_udp_init to the close callback. It is
+/// freed by whichever of the UDP's drop and the close callback is second.
+struct Udp {
+    uv: uv_udp_s;
+    host: Host;
+    env: *mut void;
+    /// The handle in the box, set once the box has its address.
+    handle: Cell<*mut uv_udp_s>;
+    phase: Cell<UdpPhase>;
+    /// The UDP was dropped before the handle closed: the close callback frees this.
+    orphan: Cell<bool>;
+    /// The env's teardown closed it: no more JavaScript.
+    teardown: Cell<bool>;
+    /// The env's cleanup hook was added, which the close callback removes.
+    hooked: Cell<bool>;
+    /// The object, held while the handle is open, so that it lives as long as libuv may call back to it.
+    wrapper: RefCell<Reference?>;
+    onclose: RefCell<Reference?>;
+    /// The async resource, lent out while a callback runs in it; asyncReset puts a new one in its place.
+    context: RefCell<AsyncContext?>;
+    asyncId: Cell<f64>;
+    /// Edge.js's token for the handle in its list, or null.
+    token: Cell<*mut void>;
+    /// Room for the next datagram, which libuv asks for before each read, and its size.
+    room: RefCell<Vector<u8>>;
+    roomSize: Cell<usize>;
+}
+
+/// What the JavaScript object owns.
+struct UdpHandle {
+    handle: *mut Udp;
+
+    /// The object is gone: after the close, since the handle holds it while open, or at the env's teardown.
+    /// Safety: the box is live until it is freed here or by `udpClosed`, whichever runs second; `orphan` says which.
+    drop {
+        let udp = unsafe { Ptr.toBorrow(this.handle as *Udp) };
+        match (udp.phase.get()) {
+            UdpPhase.Open => {
+                udp.orphan.set(true);
+                closeUdp(udp);
+            }
+            UdpPhase.Closing | UdpPhase.Closed => { udp.orphan.set(true); }
+            UdpPhase.Gone => { let freed: Box<Udp> = unsafe { Box.fromRaw(this.handle) }; }
+        }
+    }
+}
+
+/// Safety: its data is the Udp that owns it, set after uv_udp_init, and live until the close callback ends.
+fn udpOf<region h>(uv: *mut uv_handle_s) -> borrow(h) Udp =>
+    unsafe { Ptr.toBorrow(uv_handle_get_data(uv as *uv_handle_s) as *Udp) };
+
+/// The UDP that the call is on; V8's TypeError for any other receiver, as Node's signature gives.
+/// Safety: the object keeps its box until it is dropped, and is borrowed for the call.
+fn udpIn<region s>(call: Call<s>) -> Result<borrow(s) Udp, Failure> {
+    let handle = Native.of<UdpHandle>(call.receiver())?;
+    return Ok(unsafe { Ptr.toBorrow(handle.handle as *Udp) });
+}
+
+/// The UDP that `value` is, or null.
+/// Safety: as udpIn.
+fn udpFound<region s>(value: Value<s>) -> Result<(borrow(s) Udp)?, Failure> {
+    return match (Native.find<UdpHandle>(value)?) {
+        Some(handle) => Ok(Some(unsafe { Ptr.toBorrow(handle.handle as *Udp) })),
+        null => Ok(null),
+    };
+}
+
+fn udpGone(udp: borrow Udp) -> bool => udp.phase.get() == UdpPhase.Gone;
+
+fn udpOpen(udp: borrow Udp) -> bool => udp.phase.get() == UdpPhase.Open;
+
+/// Made and not closed, as Node's HandleWrap::IsAlive: closing counts.
+fn udpAlive(udp: borrow Udp) -> bool => udp.phase.get() == UdpPhase.Open || udp.phase.get() == UdpPhase.Closing;
+
+/// Starts closing an open handle.
+/// Safety: the handle is the box's own, made by uv_udp_init; `udpClosed` runs once, from the loop.
+fn closeUdp(udp: borrow Udp) {
+    udp.phase.set(UdpPhase.Closing);
+    unsafe { uv_close(udp.handle.get() as *mut uv_handle_s, udpClosed); }
+}
+
+/// libuv is done with the handle, after every send's callback.
+/// Safety: libuv calls this once, on the loop's thread, with the handle `closeUdp` closed; its box is freed last.
+@callback
+fn udpClosed(uv: *mut uv_handle_s) {
+    let udp = udpOf(uv);
+    let raw = unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut Udp;
+    udp.phase.set(UdpPhase.Closed);
+    let token = udp.token.get();
+    udp.token.set(0 as *mut void);
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveHandle(udp.env, token); } }
+    if (udp.hooked.get() && !udp.teardown.get()) { unsafe { udp.host.removeCleanup(udpTornDown, raw as *mut void); } }
+    unsafe { udp.host.enter(borrow UdpClosing { udp: udp }); }
+    udp.phase.set(UdpPhase.Gone);
+    if (udp.orphan.get()) { let freed: Box<Udp> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// The close callback's JavaScript: close()'s function with the object as `this`; the context ends after, which is
+/// async_hooks' destroy.
+struct UdpClosing<region h> { udp: borrow(h) Udp; }
+
+impl<region h> Entry for UdpClosing<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let onclose = this.udp.onclose.take();
+        let wrapper = this.udp.wrapper.take();
+        let context = this.udp.context.take();
+        if (this.udp.orphan.get() || this.udp.teardown.get()) { return Ok(); }
+        let function = onclose ?? { return Ok(); };
+        let object = wrapper ?? { return Ok(); };
+        let async_ = context ?? { return Ok(); };
+        function.value(env)?.makeCallback(borrow async_, object.value(env)?, [])?;
+        return Ok();
+    }
+}
+
+/// The env is being torn down: the handle closes while it can, without JavaScript.
+/// Safety: `data` is the Udp that added this hook, which `udpClosed` removes before the box can be freed.
+@callback
+fn udpTornDown(data: *mut void) {
+    let udp = unsafe { Ptr.toBorrow(data as *Udp) };
+    udp.teardown.set(true);
+    if (udpOpen(udp)) { closeUdp(udp); }
+}
+
+/// Whether the active-handle list shows the handle: Node lists one that keeps the loop alive until its close callback.
+/// Safety: Edge.js calls this with the Udp it registered, whose token `udpClosed` gives back before it is freed.
+@callback
+fn udpHasRef(data: *mut void) -> bool {
+    let udp = unsafe { Ptr.toBorrow(data as *Udp) };
+    return udpAlive(udp) && unsafe { uv_has_ref(udp.handle.get() as *uv_handle_s) } != 0;
+}
+
+/// The handle's entry in process._getActiveHandles(): its owner (the dgram Socket), else the object, as Node gives.
+/// Safety: as udpHasRef; Edge.js calls this in a handle scope, on the env's thread.
+@callback
+fn udpOwnerOf(env: *mut void, data: *mut void) -> *mut void => unsafe { enterWith(env, data, udpOwner) };
+
+/// Safety: Edge.js gives the Udp it registered, live while it is listed.
+fn udpOwner(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let udp = unsafe { Ptr.toBorrow(data as *Udp) };
+    let object = (match (udp.wrapper.read().data()) {
+        Some(wrapper) => Some(wrapper.value(env)?),
+        null => null,
+    }) ?? { return Err(Failure.Pending); };
+    let owner = object.property(perIsolate(env)?.get(c"owner_symbol")?)?;
+    if (owner.kind()? == Kind.Undefined) { return Ok(object); }
+    return Ok(owner);
+}
+
+/// Calls the object's function `name`, when it is one, in the handle's async context, as Node's MakeCallback with a
+/// name: the context is lent for the call, and one that asyncReset made meanwhile takes its place, the lent one ending.
+fn callUdp<region s>(env: Env<s>, udp: borrow Udp, object: Value<s>, name: CStr, arguments: Slice<Value>) -> Result<void, Failure> {
+    let function = object.get(name)?;
+    if (function.kind()? != Kind.Function) { return Ok(); }
+    let context = udp.context.take() ?? { return Ok(); };
+    let result = function.makeCallback(borrow context, object, arguments);
+    let empty = match (udp.context.read().data()) { Some(_) => false, null => true };
+    if (empty) { let _ = udp.context.replace(Some(context)); }
+    let _ = result?;
+    return Ok();
+}
+
+// Receiving.
+
+/// Room for the next datagram: the size libuv suggests, kept from one read to the next; none if it cannot be made,
+/// which libuv reads as UV_ENOBUFS.
+/// Safety: libuv asks for one buffer at a time for each handle and gives it to `udpReceived` before it asks again; the
+/// room handed out is the vector's spare capacity, which nothing else touches.
+@callback
+fn udpRoom(handle: *mut uv_handle_s, suggested: usize, buf: *mut uv_buf_t) {
+    let udp = udpOf(handle);
+    var room = UvBuf { base: 0 as *mut CChar, len: 0 };
+    var ready = udp.roomSize.get() >= suggested && suggested > 0;
+    if (!ready && suggested > 0) {
+        match (Vector<u8>.withCapacity(suggested)) {
+            Ok(bytes) => {
+                let _ = udp.room.replace(bytes);
+                udp.roomSize.set(suggested);
+                ready = true;
+            }
+            Err(_) => {}
+        }
+    }
+    if (ready) {
+        var guard = udp.room.write();
+        room = UvBuf { base: guard.data().viewMut().ptr as *mut CChar, len: suggested };
+    }
+    unsafe { (buf as *mut UvBuf).write(room); }
+}
+
+/// A datagram, or an error, from the socket. Nothing read and no sender is libuv's "nothing for now".
+/// Safety: libuv calls this on the loop's thread with the room `udpRoom` gave, of which `nread` bytes are the datagram,
+/// and the sender's address, when there is one, for the call.
+@callback
+fn udpReceived(uv: *mut uv_udp_s, nread: isize, buf: *uv_buf_t, addr: *sockaddr, flags: u32) {
+    if (nread == 0 && addr.isNull()) { return; }
+    let udp = udpOf(uv as *mut uv_handle_s);
+    if (udp.teardown.get() || !udpOpen(udp)) { return; }
+    let base = unsafe { Ptr.toBorrow(buf as *UvBuf).base };
+    unsafe { udp.host.enter(borrow Datagram { udp: udp, nread: nread, base: base, addr: addr }); }
+}
+
+/// onmessage(nread, handle, buffer, rinfo) on the object, as Node's OnRecv calls it: for an error, nread is it and the
+/// rest undefined; where the sender's address cannot be given, onerror(nread, handle, error) instead.
+struct Datagram<region h> {
+    udp: borrow(h) Udp;
+    nread: isize;
+    base: *mut CChar;
+    addr: *sockaddr;
+}
+
+impl<region h> Entry for Datagram<h> {
+    /// Safety: `base` holds `nread` bytes and `addr` is the sender's, for this call, as udpReceived has them.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = (match (this.udp.wrapper.read().data()) {
+            Some(wrapper) => Some(wrapper.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let count = env.int32(truncate<i32>(this.nread))?;
+        let nothing = env.undefined()?;
+        if (this.nread < 0) { return callUdp(env, this.udp, object, c"onmessage", [count, object, nothing, nothing][..]); }
+        let rinfo = match (unsafe { addressInfo(env, this.addr, null) }) {
+            Ok(info) => info,
+            Err(Failure.Pending) => {
+                let error = env.takePending()?;
+                return callUdp(env, this.udp, object, c"onerror", [count, object, error, nothing][..]);
+            }
+            Err(failure) => { return Err(failure); }
+        };
+        let size = truncate<usize>(this.nread);
+        var buffer = nothing;
+        if (size == 0) {
+            buffer = env.buffer([])?;
+        } else {
+            buffer = env.buffer(unsafe { Slice.fromRaw(this.base as *u8, size) })?;
+        }
+        return callUdp(env, this.udp, object, c"onmessage", [count, object, buffer, rinfo][..]);
+    }
+}
+
+/// The address as Node's AddressToJS gives it, set on `into` or on a new object: `address`, `family` ('IPv4' or
+/// 'IPv6') and `port`, a link-local IPv6 address with `%` and its interface; for another family, `address` alone, "".
+/// Safety: `address` points to a live sockaddr_in or sockaddr_in6 of its family, or another sockaddr, whose family is
+/// read alone; libuv writes at most ADDRESS_ROOM bytes with a zero byte.
+unsafe fn addressInfo<region s>(env: Env<s>, address: *sockaddr, into: Value<s>?) -> Result<Value<s>, Failure> {
+    let info = match (into) {
+        Some(given) => given,
+        null => env.object()?,
+    };
+    let base = address as *u8;
+    let family = ((base.add(FAMILY_AT)) as *u16).read() as i32;
+    var text = [0u8; 63];
+    if (family == AF_INET6) {
+        let place = base.add(IN6_ADDRESS_AT);
+        let _ = uv_inet_ntop(AF_INET6, place as *void, borrow mut text[0] as *mut u8 as *mut CChar, ADDRESS_ROOM);
+        var length = upToZero(text[..]).length;
+        let scope = Ptr.toBorrow(address as *sockaddr_in6).sin6_scope_id;
+        let linkLocal = place.read() == 0xfe && (place.add(1).read() & 0xc0) == 0x80;
+        if (linkLocal && scope > 0 && length + 1 < ADDRESS_ROOM) {
+            text[length] = '%' as u8;
+            var room: usize = ADDRESS_ROOM - length - 1;
+            let error = uv_if_indextoiid(scope, borrow mut text[length + 1] as *mut u8 as *mut CChar, borrow mut room as *mut usize);
+            if (error != 0) { return Err(env.throw_(uvException(env, error, "uv_if_indextoiid", null, null)?)); }
+            length = upToZero(text[..]).length;
+        }
+        info.set(c"address", env.latin1(text[..length])?)?;
+        info.set(c"family", env.string("IPv6")?)?;
+        info.set(c"port", env.uint32(portAt(base.add(IN6_PORT_AT)))?)?;
+    } else if (family == AF_INET) {
+        let _ = uv_inet_ntop(AF_INET, base.add(IN4_ADDRESS_AT) as *void, borrow mut text[0] as *mut u8 as *mut CChar, ADDRESS_ROOM);
+        let length = upToZero(text[..]).length;
+        info.set(c"address", env.latin1(text[..length])?)?;
+        info.set(c"family", env.string("IPv4")?)?;
+        info.set(c"port", env.uint32(portAt(base.add(IN4_PORT_AT)))?)?;
+    } else {
+        info.set(c"address", env.string("")?)?;
+    }
+    return Ok(info);
+}
+
+/// A port as the network orders it: two bytes, high first.
+/// Safety: the two bytes are a live address's.
+unsafe fn portAt(at: *u8) -> u32 => ((at.read() as u32) << 8) | (at.add(1).read() as u32);
+
+/// The address of `family` for `text` and `port`, as Node's sockaddr_for_family: 0, or libuv's error.
+/// Safety: `text` ends in a zero byte; the storage has room for either kind.
+unsafe fn addressFor(family: i32, text: *CChar, port: u32, storage: *mut sockaddr_storage) -> i32 {
+    let short = truncate<i32>(port & 65535);
+    if (family == AF_INET) { return uv_ip4_addr(text, short, storage as *mut sockaddr_in); }
+    return uv_ip6_addr(text, short, storage as *mut sockaddr_in6);
+}
+
+// Sending.
+
+/// What a SendWrap object owns: the async id of its request while one runs, as Node's SendWrap is one while it is sent;
+/// -1 otherwise.
+struct SendState {
+    current: Cell<f64>;
+}
+
+/// A send that waits: libuv's request, the bytes it sends, which are a copy, and the request's object and async
+/// resource, held until libuv calls back. A box of its own, freed by `udpSent`.
+struct Flight {
+    uv: uv_udp_send_s;
+    host: Host;
+    env: *mut void;
+    /// The handle's box, which libuv keeps until after this request's callback.
+    udp: *mut Udp;
+    bytes: Vector<u8>;
+    buf: UvBuf;
+    request: RefCell<Reference?>;
+    context: RefCell<AsyncContext?>;
+    id: f64;
+    callback: bool;
+    size: usize;
+    token: Cell<*mut void>;
+}
+
+/// Node's --test-udp-no-try-send: every send waits for libuv.
+/// Safety: Edge.js reads its arguments, which do not change once the process has started.
+fn noTrySend() -> bool => unsafe { EdgeExecArgvHasFlag(c"--test-udp-no-try-send".ptr()) };
+
+/// send(req, list, count, port, address, hasCallback), or send(req, list, count, hasCallback) on a connected socket:
+/// the buffers of `list`, its first `count`, as one datagram. The length plus one when it went at once; 0 when it
+/// waits, and then req's oncomplete(status, length) runs once it is done, if hasCallback; otherwise libuv's error.
+/// Safety: the elements are read first, so that no getter runs once their memory is in hand; nothing runs JavaScript
+/// from there to the try and the copy, which are done before the call returns.
+fn sendWith(call: Call, family: i32) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    let count = call.count();
+    if (count != 4 && count != 6) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "send() takes 4 or 6 arguments")); }
+    let request = call.argument(0);
+    if (!objectLike(request)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"req\" argument must be an object")); }
+    let list = call.argument(1);
+    if (!list.isArray()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"list\" argument must be an array")); }
+    let length = call.argument(2);
+    if (!uint32Valued(length)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"count\" argument must be a uint32")); }
+    let sendto = count == 6;
+    var hasCallback = false;
+    if (sendto) {
+        if (!uint32Valued(call.argument(3))?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"port\" argument must be a uint32")); }
+        if (call.argument(4).kind()? != Kind.String) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"address\" argument must be of type string"));
+        }
+        if (call.argument(5).kind()? != Kind.Boolean) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"hasCallback\" argument must be of type boolean"));
+        }
+        hasCallback = call.argument(5).asBool()?;
+    } else {
+        if (call.argument(3).kind()? != Kind.Boolean) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"hasCallback\" argument must be of type boolean"));
+        }
+        hasCallback = call.argument(3).asBool()?;
+    }
+    let n = length.asUint32()?;
+    let held = env.array(0)?;
+    for (i in 0u32..n) { held.setAt(i, list.at(i)?)?; }
+    var bufs = Vector<UvBuf>.create();
+    for (i in 0u32..n) {
+        let chunk = held.at(i)?;
+        if (!chunk.isArrayBufferView()?) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Each chunk must be a Buffer, a TypedArray or a DataView"));
+        }
+        let bytes = unsafe { chunk.contents()? } ?? { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Each chunk must be a Buffer")); };
+        bufs.push(UvBuf { base: bytes.ptr as *mut CChar, len: bytes.length })?;
+    }
+    var storage: sockaddr_storage;
+    var addr = 0 as *sockaddr;
+    if (sendto) {
+        let text = jsCString(call.argument(4))?;
+        let port = call.argument(3).asUint32()?;
+        let error = unsafe { addressFor(family, text.view().ptr as *CChar, port, borrow mut storage as *mut sockaddr_storage) };
+        if (error != 0) { return env.int32(error); }
+        addr = borrow storage as *sockaddr_storage as *sockaddr;
+    }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (bufs.length == 0) {
+        // libuv refuses no buffers, with UV_EINVAL after its other checks, where its send that waits would assert.
+        return env.int32(unsafe { uv_udp_try_send(udp.handle.get(), bufs.view().ptr as *uv_buf_t, 0, addr) });
+    }
+    var size: usize = 0;
+    for (i in 0usize..bufs.length) { size += bufs[i].len; }
+    var first: usize = 0;
+    var skip: usize = 0;
+    if (!noTrySend()) {
+        let tried = unsafe { uv_udp_try_send(udp.handle.get(), bufs.view().ptr as *uv_buf_t, truncate<u32>(bufs.length), addr) };
+        if (tried >= 0) {
+            var sent = truncate<usize>(tried);
+            while (first < bufs.length && bufs[first].len <= sent) {
+                sent -= bufs[first].len;
+                first += 1;
+            }
+            if (first == bufs.length) { return env.int32(truncate<i32>(size + 1)); }
+            skip = sent;
+        } else if (tried != UV_ENOSYS as i32 && tried != UV_EAGAIN as i32) {
+            return env.int32(tried);
+        }
+    }
+    var rest = Vector<u8>.withCapacity(size)?;
+    for (i in first..bufs.length) {
+        let from = if (i == first) skip else 0usize;
+        if (bufs[i].len > from) {
+            rest.extend(unsafe { Slice.fromRaw((bufs[i].base as *u8).add(from), bufs[i].len - from) })?;
+        }
+    }
+    return dispatchSend(env, udp, request, rest, size, addr, hasCallback);
+}
+
+/// The send that waits: req becomes a request (UDPSENDWRAP), made with the handle's async id as its trigger, as Node
+/// makes it, and is listed until its callback is done.
+/// Safety: libuv has the box's request, buffer and bytes from uv_udp_send to `udpSent`, which frees the box; when the
+/// send cannot start the box is freed here. `addr`, when not null, is live for the call, and libuv copies it.
+fn dispatchSend<region s>(
+    env: Env<s>,
+    udp: borrow Udp,
+    request: Value<s>,
+    bytes: Vector<u8>,
+    size: usize,
+    addr: *sockaddr,
+    hasCallback: bool,
+) -> Result<Value<s>, Failure> {
+    let state = Native.find<SendState>(request)? ?? {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"req\" argument must be a SendWrap"));
+    };
+    let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), udp.asyncId.get()) };
+    let made = AsyncContext.of(request, "UDPSENDWRAP");
+    let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+    let context = made?;
+    let id = unsafe { EdgeNapiAsyncContextId(context.pointer()) };
+    let raw = Box.intoRaw(Box.create(Flight {
+        host: env.host(),
+        env: unsafe { env.raw() },
+        udp: unsafe { uv_handle_get_data(udp.handle.get() as *uv_handle_s) } as *mut Udp,
+        bytes: bytes,
+        buf: UvBuf { base: 0 as *mut CChar, len: 0 },
+        request: RefCell<Reference?>.create(Some(Reference.of(request)?)),
+        context: RefCell<AsyncContext?>.create(Some(context)),
+        id: id,
+        callback: hasCallback,
+        size: size,
+        token: Cell.create(0 as *mut void),
+    })?);
+    let flight = unsafe { Ptr.toBorrowMut(raw) };
+    flight.buf = UvBuf { base: flight.bytes.viewMut().ptr as *mut CChar, len: flight.bytes.length };
+    let uv = borrow mut flight.uv as *mut uv_udp_send_s;
+    unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
+    let error = unsafe { uv_udp_send(uv, udp.handle.get(), borrow flight.buf as *UvBuf as *uv_buf_t, 1, addr, udpSent) };
+    if (error != 0) {
+        let freed: Box<Flight> = unsafe { Box.fromRaw(raw) };
+        return env.int32(error);
+    }
+    flight.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), c"SendWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
+    state.current.set(id);
+    return env.int32(0);
+}
+
+/// libuv is done with a send: sent, failed, or cancelled by the handle's close.
+/// Safety: libuv calls this once for each request, on the loop's thread, before the handle's close callback; its data is
+/// its Flight, freed here, last.
+@callback
+fn udpSent(req: *mut uv_udp_send_s, status: i32) {
+    let raw = unsafe { uv_req_get_data(req as *uv_req_s) } as *mut Flight;
+    let flight = unsafe { Ptr.toBorrow(raw as *Flight) };
+    let udp = unsafe { Ptr.toBorrow(flight.udp as *Udp) };
+    if (!udp.teardown.get()) { unsafe { flight.host.enter(borrow SendDone { flight: flight, status: status }); } }
+    let token = flight.token.get();
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveRequestToken(flight.env, token); } }
+    let freed: Box<Flight> = unsafe { Box.fromRaw(raw) };
+}
+
+/// req's oncomplete(status, length), when it was asked for, in the request's async context, as Node's OnSendDone; then
+/// the SendWrap is no request any more.
+struct SendDone<region h> { flight: borrow(h) Flight; status: i32; }
+
+impl<region h> Entry for SendDone<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let request = (match (this.flight.request.read().data()) {
+            Some(held) => Some(held.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let result = if (this.flight.callback) sendCallback(env, this.flight, request, this.status) else Ok();
+        match (Native.find<SendState>(request)?) {
+            Some(state) => { if (state.current.get() == this.flight.id) { state.current.set(-1.0); } }
+            null => {}
+        }
+        return result;
+    }
+}
+
+/// oncomplete(status, length) on the request's object, when it is a function.
+fn sendCallback<region s>(env: Env<s>, flight: borrow Flight, request: Value<s>, status: i32) -> Result<void, Failure> {
+    let function = request.get(c"oncomplete")?;
+    if (function.kind()? != Kind.Function) { return Ok(); }
+    let arguments = [env.int32(status)?, env.number(round<f64>(flight.size))?];
+    let context = flight.context.read();
+    match (context.data()) {
+        Some(async_) => { let _ = function.makeCallback(async_, request, arguments[..])?; }
+        null => {}
+    }
+    return Ok();
+}
+
+// The UDP's methods.
+
+fn sendIpv4(call: Call) -> Result<Value, Failure> => sendWith(call, AF_INET);
+
+fn sendIpv6(call: Call) -> Result<Value, Failure> => sendWith(call, AF_INET6);
+
+/// bind(address, port, flags): libuv's error, or 0.
+/// Safety: the handle is the box's own, live while the object is; the address is the call's.
+fn bindWith(call: Call, family: i32) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (call.count() != 3) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "bind() takes 3 arguments")); }
+    let text = jsCString(call.argument(0))?;
+    let port = uint32Of(call.argument(1))?;
+    let flags = uint32Of(call.argument(2))?;
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    var storage: sockaddr_storage;
+    var error = unsafe { addressFor(family, text.view().ptr as *CChar, port, borrow mut storage as *mut sockaddr_storage) };
+    if (error == 0) {
+        error = unsafe { uv_udp_bind(udp.handle.get(), borrow storage as *sockaddr_storage as *sockaddr, flags) };
+    }
+    return env.int32(error);
+}
+
+fn bindIpv4(call: Call) -> Result<Value, Failure> => bindWith(call, AF_INET);
+
+fn bindIpv6(call: Call) -> Result<Value, Failure> => bindWith(call, AF_INET6);
+
+/// connect(address, port): libuv's error, or 0.
+/// Safety: as bindWith.
+fn connectWith(call: Call, family: i32) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (call.count() != 2) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "connect() takes 2 arguments")); }
+    let text = jsCString(call.argument(0))?;
+    let port = uint32Of(call.argument(1))?;
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    var storage: sockaddr_storage;
+    var error = unsafe { addressFor(family, text.view().ptr as *CChar, port, borrow mut storage as *mut sockaddr_storage) };
+    if (error == 0) {
+        error = unsafe { uv_udp_connect(udp.handle.get(), borrow storage as *sockaddr_storage as *sockaddr) };
+    }
+    return env.int32(error);
+}
+
+fn connectIpv4(call: Call) -> Result<Value, Failure> => connectWith(call, AF_INET);
+
+fn connectIpv6(call: Call) -> Result<Value, Failure> => connectWith(call, AF_INET6);
+
+/// disconnect(): libuv's error, or 0.
+/// Safety: as bindWith.
+fn disconnectUdp(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (call.count() != 0) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "disconnect() takes no arguments")); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    return env.int32(unsafe { uv_udp_connect(udp.handle.get(), 0 as *sockaddr) });
+}
+
+/// open(fd): the socket `fd` as the handle's; libuv's error, or 0.
+/// Safety: as bindWith; libuv checks the descriptor.
+fn openUdp(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    let fd = call.argument(0);
+    if (!int32Valued(fd)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"fd\" argument must be an int32")); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    return env.int32(unsafe { uv_udp_open(udp.handle.get(), fd.asInt32()?) });
+}
+
+/// recvStart(): onmessage gets the datagrams from now on; libuv's error, or 0, when it was receiving already too.
+/// Safety: as bindWith; libuv calls udpRoom and udpReceived with the handle until it stops or closes.
+fn recvStart(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    let error = unsafe { uv_udp_recv_start(udp.handle.get(), udpRoom, udpReceived) };
+    if (error == UV_EALREADY as i32) { return env.int32(0); }
+    return env.int32(error);
+}
+
+/// Safety: as bindWith.
+fn recvStop(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    return env.int32(unsafe { uv_udp_recv_stop(udp.handle.get()) });
+}
+
+/// getsockname(out) or getpeername(out): the address set on `out`; libuv's error, or 0.
+/// Safety: as bindWith; libuv writes at most the storage's size, and the family it writes says the kind.
+fn nameWith(call: Call, peer: bool) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    let out = call.argument(0);
+    if (!objectLike(out)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"out\" argument must be an object")); }
+    var storage: sockaddr_storage;
+    var size = STORAGE_SIZE;
+    let place = borrow mut storage as *mut sockaddr_storage as *mut sockaddr;
+    let handle = udp.handle.get() as *uv_udp_s;
+    let error = if (peer) unsafe { uv_udp_getpeername(handle, place, borrow mut size as *mut i32) }
+        else unsafe { uv_udp_getsockname(handle, place, borrow mut size as *mut i32) };
+    if (error == 0) { let _ = unsafe { addressInfo(env, place as *sockaddr, Some(out)) }?; }
+    return env.int32(error);
+}
+
+fn getSockName(call: Call) -> Result<Value, Failure> => nameWith(call, false);
+
+fn getPeerName(call: Call) -> Result<Value, Failure> => nameWith(call, true);
+
+/// addMembership(group, interface) or dropMembership: an interface of null or undefined is libuv's choice.
+/// Safety: as bindWith; the strings end in zero bytes and live for the call.
+fn membershipWith(call: Call, membership: uv_membership) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (call.count() != 2) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The membership takes 2 arguments")); }
+    let group = jsCString(call.argument(0))?;
+    let iface = jsCString(call.argument(1))?;
+    let none = nullish(call.argument(1))?;
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    let at = if (none) 0 as *CChar else iface.view().ptr as *CChar;
+    return env.int32(unsafe { uv_udp_set_membership(udp.handle.get(), group.view().ptr as *CChar, at, membership) });
+}
+
+fn addMembership(call: Call) -> Result<Value, Failure> => membershipWith(call, UV_JOIN_GROUP);
+
+fn dropMembership(call: Call) -> Result<Value, Failure> => membershipWith(call, UV_LEAVE_GROUP);
+
+/// addSourceSpecificMembership(source, group, interface) or dropSourceSpecificMembership.
+/// Safety: as membershipWith.
+fn sourceMembershipWith(call: Call, membership: uv_membership) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (call.count() != 3) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The membership takes 3 arguments")); }
+    let source = jsCString(call.argument(0))?;
+    let group = jsCString(call.argument(1))?;
+    let iface = jsCString(call.argument(2))?;
+    let none = nullish(call.argument(2))?;
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    let at = if (none) 0 as *CChar else iface.view().ptr as *CChar;
+    return env.int32(unsafe {
+        uv_udp_set_source_membership(udp.handle.get(), group.view().ptr as *CChar, at, source.view().ptr as *CChar, membership)
+    });
+}
+
+fn addSourceMembership(call: Call) -> Result<Value, Failure> => sourceMembershipWith(call, UV_JOIN_GROUP);
+
+fn dropSourceMembership(call: Call) -> Result<Value, Failure> => sourceMembershipWith(call, UV_LEAVE_GROUP);
+
+/// setMulticastInterface(interface): a string, which libuv reads as an address.
+/// Safety: as membershipWith.
+fn setMulticastInterface(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (call.count() != 1) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "setMulticastInterface() takes 1 argument")); }
+    if (call.argument(0).kind()? != Kind.String) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"interface\" argument must be of type string"));
+    }
+    let iface = jsCString(call.argument(0))?;
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    return env.int32(unsafe { uv_udp_set_multicast_interface(udp.handle.get(), iface.view().ptr as *CChar) });
+}
+
+/// setMulticastTTL, setMulticastLoopback, setBroadcast and setTTL: one value, as an int32.
+/// Safety: as bindWith.
+fn setOption(call: Call, which: u32) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (call.count() != 1) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The option takes 1 argument")); }
+    let value = call.argument(0).toInt32()?;
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    let handle = udp.handle.get();
+    let error = match (which) {
+        0 => unsafe { uv_udp_set_multicast_ttl(handle, value) },
+        1 => unsafe { uv_udp_set_multicast_loop(handle, value) },
+        2 => unsafe { uv_udp_set_broadcast(handle, value) },
+        _ => unsafe { uv_udp_set_ttl(handle, value) },
+    };
+    return env.int32(error);
+}
+
+fn setMulticastTtl(call: Call) -> Result<Value, Failure> => setOption(call, 0);
+
+fn setMulticastLoopback(call: Call) -> Result<Value, Failure> => setOption(call, 1);
+
+fn setBroadcast(call: Call) -> Result<Value, Failure> => setOption(call, 2);
+
+fn setTtl(call: Call) -> Result<Value, Failure> => setOption(call, 3);
+
+/// bufferSize(size, isReceive, ctx): the socket's buffer size, set first unless `size` is 0; where it fails, undefined,
+/// with the error's errno, code, message and syscall set on ctx, as Node's CollectUVExceptionInfo.
+/// Safety: as bindWith; libuv writes one int.
+fn bufferSize(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    let given = call.argument(0);
+    if (!uint32Valued(given)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"size\" argument must be a uint32")); }
+    if (call.argument(1).kind()? != Kind.Boolean) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"isReceive\" argument must be of type boolean"));
+    }
+    let receive = call.argument(1).asBool()?;
+    let syscall = if (receive) "uv_recv_buffer_size" else "uv_send_buffer_size";
+    let context = call.argument(2);
+    if (!int32Valued(given)?) {
+        collectUvError(env, context, UV_EINVAL as i32, syscall)?;
+        return env.undefined();
+    }
+    var size = given.asInt32()?;
+    let handle = udp.handle.get() as *mut uv_handle_s;
+    let error = if (receive) unsafe { uv_recv_buffer_size(handle, borrow mut size as *mut i32) }
+        else unsafe { uv_send_buffer_size(handle, borrow mut size as *mut i32) };
+    if (error != 0) {
+        collectUvError(env, context, error, syscall)?;
+        return env.undefined();
+    }
+    return env.int32(size);
+}
+
+/// Node's CollectUVExceptionInfo: on an object, and for an error, errno, code, message and syscall.
+fn collectUvError(env: Env, target: Value, code: i32, syscall: StringView) -> Result<void, Failure> {
+    if (!objectLike(target)? || code == 0) { return Ok(); }
+    target.set(c"errno", env.int32(code)?)?;
+    target.set(c"code", env.latin1(uvText(code, false)?.view())?)?;
+    target.set(c"message", env.latin1(uvText(code, true)?.view())?)?;
+    target.set(c"syscall", env.string(syscall)?)?;
+    return Ok();
+}
+
+/// Safety: as bindWith.
+fn getSendQueueSize(call: Call) -> Result<Value, Failure> {
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return call.env().int32(UV_EBADF as i32); }
+    let size = unsafe { uv_udp_get_send_queue_size(udp.handle.get() as *uv_udp_s) };
+    return call.env().number(round<f64>(size));
+}
+
+/// Safety: as bindWith.
+fn getSendQueueCount(call: Call) -> Result<Value, Failure> {
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return call.env().int32(UV_EBADF as i32); }
+    let count = unsafe { uv_udp_get_send_queue_count(udp.handle.get() as *uv_udp_s) };
+    return call.env().number(round<f64>(count));
+}
+
+/// The `fd` getter: the socket's, or UV_EBADF when it has none.
+/// Safety: as bindWith; libuv writes one int.
+fn udpFd(call: Call) -> Result<Value, Failure> {
+    let udp = udpIn(call)?;
+    var fd = UV_EBADF as i32;
+    if (!udpGone(udp)) { let _ = unsafe { uv_fileno(udp.handle.get() as *uv_handle_s, borrow mut fd as *mut i32) }; }
+    return call.env().int32(fd);
+}
+
+// HandleWrap's methods.
+
+/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts.
+/// Safety: as bindWith.
+fn udpClose(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let udp = udpIn(call)?;
+    if (udpOpen(udp)) {
+        closeUdp(udp);
+        let callback = call.argument(0);
+        if (callback.kind()? == Kind.Function) { let _ = udp.onclose.replace(Some(Reference.of(callback)?)); }
+    }
+    return env.undefined();
+}
+
+/// Safety: libuv allows ref and unref on a closing handle; one that has closed is not touched.
+fn udpRef(call: Call) -> Result<Value, Failure> {
+    let udp = udpIn(call)?;
+    if (udpAlive(udp)) { unsafe { uv_ref(udp.handle.get() as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as udpRef.
+fn udpUnref(call: Call) -> Result<Value, Failure> {
+    let udp = udpIn(call)?;
+    if (udpAlive(udp)) { unsafe { uv_unref(udp.handle.get() as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// hasRef(): libuv's ref, while the handle is made and not closed; undefined once it is gone.
+/// Safety: as udpRef.
+fn udpHasRefOf(call: Call) -> Result<Value, Failure> {
+    let udp = udpIn(call)?;
+    if (udpGone(udp)) { return call.env().undefined(); }
+    let alive_ = udpAlive(udp);
+    return call.env().boolean(alive_ && unsafe { uv_has_ref(udp.handle.get() as *uv_handle_s) } != 0);
+}
+
+// AsyncWrap's methods, for a UDP and a SendWrap; V8's TypeError for anything else.
+
+/// getAsyncId(): the handle's async id until it is gone, a SendWrap's while it is sent; -1 otherwise.
+fn getAsyncId(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    match (udpFound(call.receiver())?) {
+        Some(udp) => { return env.number(if (udpGone(udp)) -1.0 else udp.asyncId.get()); }
+        null => {}
+    }
+    let state = Native.of<SendState>(call.receiver())?;
+    return env.number(state.current.get());
+}
+
+/// getProviderType(): async_wrap's Providers number, as for getAsyncId; 0, Providers.NONE, otherwise.
+fn getProviderType(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    match (udpFound(call.receiver())?) {
+        Some(udp) => { return env.int32(if (udpGone(udp)) 0 else UDPWRAP_PROVIDER); }
+        null => {}
+    }
+    let state = Native.of<SendState>(call.receiver())?;
+    return env.int32(if (state.current.get() >= 0.0) UDPSENDWRAP_PROVIDER else 0);
+}
+
+/// asyncReset(resource): the handle's async resource ends, which is async_hooks' destroy, and a new one, with
+/// `resource` as its object, begins. Nothing for a SendWrap.
+/// Safety: Edge.js gives the id of the context it made, which is live.
+fn asyncReset(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let resource = call.argument(0);
+    let found = udpFound(call.receiver())?;
+    let udp = found ?? {
+        let _ = Native.of<SendState>(call.receiver())?;
+        if (!objectLike(resource)?) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"resource\" argument must be an object"));
+        }
+        return env.undefined();
+    };
+    if (!objectLike(resource)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"resource\" argument must be an object")); }
+    if (udpGone(udp)) { return env.undefined(); }
+    let old = udp.context.take();
+    let fresh = AsyncContext.of(resource, "UDPWRAP")?;
+    udp.asyncId.set(unsafe { EdgeNapiAsyncContextId(fresh.pointer()) });
+    let _ = udp.context.replace(Some(fresh));
+    let _ = old;
+    return env.undefined();
+}
+
+// The classes.
+
+/// UDP: its methods are set after the fd getter, in Node's order.
+struct UdpClass {}
+
+impl Methods for UdpClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for UdpClass {
+    fn name() -> CStr<static> => c"UDP";
+
+    /// A UDP: its handle is made now, as in Node, and the object held until its close.
+    /// Safety: the box is the object's once it is attached; before that a failure frees it, or closes the handle that
+    /// libuv has, which then frees it.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let host = env.host();
+        let loop_ = host.eventLoop()? as *mut uv_loop_s;
+        let raw = Box.intoRaw(Box.create(Udp {
+            host: host,
+            env: unsafe { env.raw() },
+            handle: Cell.create(0 as *mut uv_udp_s),
+            phase: Cell.create(UdpPhase.Open),
+            orphan: Cell.create(false),
+            teardown: Cell.create(false),
+            hooked: Cell.create(false),
+            wrapper: RefCell<Reference?>.create(null),
+            onclose: RefCell<Reference?>.create(null),
+            context: RefCell<AsyncContext?>.create(null),
+            asyncId: Cell<f64>.create(-1.0),
+            token: Cell.create(0 as *mut void),
+            room: RefCell<Vector<u8>>.create(Vector<u8>.create()),
+            roomSize: Cell<usize>.create(0),
+        })?);
+        let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_udp_s };
+        let udp = unsafe { Ptr.toBorrow(raw as *Udp) };
+        udp.handle.set(uv);
+        let made = unsafe { uv_udp_init(loop_, uv) };
+        if (made != 0) {
+            let freed: Box<Udp> = unsafe { Box.fromRaw(raw) };
+            return Err(env.throw_(uvException(env, made, "uv_udp_init", null, null)?));
+        }
+        unsafe { uv_handle_set_data(uv as *mut uv_handle_s, raw as *mut void); }
+        let object = call.receiver();
+        match (Native.attach(object, UdpHandle { handle: raw })) {
+            Ok(_) => {}
+            Err(failure) => {
+                udp.orphan.set(true);
+                closeUdp(udp);
+                return Err(failure);
+            }
+        }
+        unsafe { host.addCleanup(udpTornDown, raw as *mut void)?; }
+        udp.hooked.set(true);
+        let context = AsyncContext.of(object, "UDPWRAP")?;
+        udp.asyncId.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+        let _ = udp.context.replace(Some(context));
+        let _ = udp.wrapper.replace(Some(Reference.of(object)?));
+        udp.token.set(unsafe {
+            EdgeRegisterActiveHandle(env.raw(), object.handle(), c"UDPWrap".ptr(), udpHasRef, udpOwnerOf, raw as *mut void, 0 as *mut void)
+        });
+        return Ok();
+    }
+}
+
+/// UDP.prototype's methods, in Node's order.
+struct UdpMethods {}
+
+impl Methods for UdpMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"recvStart", call: recvStart },
+        1 => Method { name: c"recvStop", call: recvStop },
+        2 => Method { name: c"open", call: openUdp },
+        3 => Method { name: c"bind", call: bindIpv4 },
+        4 => Method { name: c"connect", call: connectIpv4 },
+        5 => Method { name: c"send", call: sendIpv4 },
+        6 => Method { name: c"bind6", call: bindIpv6 },
+        7 => Method { name: c"connect6", call: connectIpv6 },
+        8 => Method { name: c"send6", call: sendIpv6 },
+        9 => Method { name: c"disconnect", call: disconnectUdp },
+        10 => Method { name: c"getpeername", call: getPeerName },
+        11 => Method { name: c"getsockname", call: getSockName },
+        12 => Method { name: c"addMembership", call: addMembership },
+        13 => Method { name: c"dropMembership", call: dropMembership },
+        14 => Method { name: c"addSourceSpecificMembership", call: addSourceMembership },
+        15 => Method { name: c"dropSourceSpecificMembership", call: dropSourceMembership },
+        16 => Method { name: c"setMulticastInterface", call: setMulticastInterface },
+        17 => Method { name: c"setMulticastTTL", call: setMulticastTtl },
+        18 => Method { name: c"setMulticastLoopback", call: setMulticastLoopback },
+        19 => Method { name: c"setBroadcast", call: setBroadcast },
+        20 => Method { name: c"setTTL", call: setTtl },
+        21 => Method { name: c"bufferSize", call: bufferSize },
+        22 => Method { name: c"getSendQueueSize", call: getSendQueueSize },
+        23 => Method { name: c"getSendQueueCount", call: getSendQueueCount },
+        _ => null,
+    };
+}
+
+/// UDP.prototype's `fd`, a getter, as a template's accessor: enumerable, not configurable.
+struct UdpGetters {}
+
+impl Methods for UdpGetters {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"fd", call: udpFd },
+        _ => null,
+    };
+}
+
+/// HandleWrap: close, hasRef, ref and unref, under UDP.prototype.
+struct UdpHandleWrap {}
+
+impl Methods for UdpHandleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: udpClose },
+        1 => Method { name: c"hasRef", call: udpHasRefOf },
+        2 => Method { name: c"ref", call: udpRef },
+        3 => Method { name: c"unref", call: udpUnref },
+        _ => null,
+    };
+}
+
+impl Class for UdpHandleWrap {
+    fn name() -> CStr<static> => c"HandleWrap";
+
+    /// Node's has no constructor of its own: `new` makes a plain object.
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// AsyncWrap: getAsyncId, asyncReset and getProviderType, under HandleWrap.prototype and SendWrap.prototype.
+struct UdpAsyncWrap {}
+
+impl Methods for UdpAsyncWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getAsyncId", call: getAsyncId },
+        1 => Method { name: c"asyncReset", call: asyncReset },
+        2 => Method { name: c"getProviderType", call: getProviderType },
+        _ => null,
+    };
+}
+
+impl Class for UdpAsyncWrap {
+    fn name() -> CStr<static> => c"AsyncWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// SendWrap: an object for send() to make a request of, with no methods of its own.
+struct SendWrapClass {}
+
+impl Methods for SendWrapClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for SendWrapClass {
+    fn name() -> CStr<static> => c"SendWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), SendState { current: Cell<f64>.create(-1.0) });
+}
+
+/// Each env's UDP class, for Edge.js's pipes, which make a UDP for a handle another process sends.
+static UDP_CLASSES: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
+
+/// Keeps the env's UDP class, in place of one an earlier install kept, until the env's teardown.
+/// Safety: a registered address is a Reference's box, which only `udpClassTornDown` frees, on the env's thread.
+fn keepUdpClass(env: Env, class_: Value) -> Result<void, Failure> {
+    let raw = Box.intoRaw(Box.create(Reference.of(class_)?)?);
+    var earlier = 0usize;
+    {
+        var guard = UDP_CLASSES.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].env == env.id()) {
+                earlier = list[i].state;
+                list[i].state = raw as usize;
+                break;
+            }
+        }
+        if (earlier == 0) {
+            if (list.push(Registered { env: env.id(), state: raw as usize }) is Err(e)) {
+                let freed: Box<Reference> = unsafe { Box.fromRaw(raw) };
+                return Err(Failure.OutOfMemory(e));
+            }
+        }
+    }
+    if (earlier != 0) {
+        unsafe { env.host().removeCleanup(udpClassTornDown, earlier as *mut void); }
+        let freed: Box<Reference> = unsafe { Box.fromRaw(earlier as *mut Reference) };
+    }
+    unsafe { env.host().addCleanup(udpClassTornDown, raw as *mut void)?; }
+    return Ok();
+}
+
+/// Safety: `data` is the class's Reference box that keepUdpClass registered with this hook.
+@callback
+fn udpClassTornDown(data: *mut void) {
+    {
+        var guard = UDP_CLASSES.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].state == data as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let freed: Box<Reference> = unsafe { Box.fromRaw(data as *mut Reference) };
+}
+
+/// The env's UDP class; null, with no exception, before the binding is installed.
+/// Safety: as keepUdpClass: the box is live while it is registered.
+fn udpClassOf(env: Env) -> Result<Value, Failure> {
+    var found = 0usize;
+    {
+        var guard = UDP_CLASSES.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].env == env.id()) { found = list[i].state; }
+        }
+    }
+    if (found == 0) { return Err(Failure.Pending); }
+    return unsafe { Ptr.toBorrow(found as *Reference) }.value(env);
+}
+
+/// The libuv handle of a UDP that is open, for Edge.js's pipes, which send it to another process or accept one into it;
+/// null for any other value.
+fn udpHandleIn(value: Value) -> Result<*mut void, Failure> {
+    let udp = udpFound(value)? ?? { return Ok(0 as *mut void); };
+    if (!udpOpen(udp)) { return Ok(0 as *mut void); }
+    return Ok(udp.handle.get() as *mut void);
+}
+
+fn udpWrap(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let object = env.global()?.get(c"Object")?;
+    let setPrototypeOf = object.get(c"setPrototypeOf")?;
+    let asyncWrap = classOf<UdpAsyncWrap>(env)?.get(c"prototype")?;
+    let handleWrap = classOf<UdpHandleWrap>(env)?.get(c"prototype")?;
+    let _ = setPrototypeOf.call(object, [handleWrap, asyncWrap][..])?;
+    let udp = defineClass<UdpClass>(env)?;
+    let prototype = udp.get(c"prototype")?;
+    let _ = prototype.remove(c"constructor")?;
+    prototype.getters<UdpGetters>(false)?;
+    prototype.methods<UdpMethods>()?;
+    prototype.define(c"constructor", udp, true, false, true)?;
+    let _ = setPrototypeOf.call(object, [prototype, handleWrap][..])?;
+    let sendWrap = classOf<SendWrapClass>(env)?;
+    let _ = setPrototypeOf.call(object, [sendWrap.get(c"prototype")?, asyncWrap][..])?;
+    let constants = env.object()?;
+    constants.define(c"UV_UDP_IPV6ONLY", env.uint32(UV_UDP_IPV6ONLY as u32)?, false, true, false)?;
+    constants.define(c"UV_UDP_REUSEADDR", env.uint32(UV_UDP_REUSEADDR as u32)?, false, true, false)?;
+    constants.define(c"UV_UDP_REUSEPORT", env.uint32(UV_UDP_REUSEPORT as u32)?, false, true, false)?;
+    binding.set(c"UDP", udp)?;
+    binding.set(c"SendWrap", sendWrap)?;
+    binding.set(c"constants", constants)?;
+    keepUdpClass(env, udp)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallUdpWrapBinding")
+unsafe fn installUdpWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, udpWrap) as *mut napi_value__;
+
+/// Safety: as installUdpWrap; Edge.js's pipes call this in a handle scope.
+@export("EdgeGetUdpWrapConstructor")
+unsafe fn udpConstructor(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, udpClassOf) as *mut napi_value__;
+
+/// Safety: `inspect`'s; Edge.js's pipes call this with a value of the env, in a handle scope.
+@export("EdgeUdpWrapGetHandle")
+unsafe fn udpHandleOf(env: *mut napi_env__, value: *mut napi_value__) -> *mut uv_handle_s =>
+    inspect(env as *mut void, value as *mut void, udpHandleIn) as *mut uv_handle_s;

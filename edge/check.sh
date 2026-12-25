@@ -31,6 +31,7 @@ same icu "$N" icu-dump.js
 same http_parser "$N" http-parser-dump.js
 same url_pattern "$N" url-pattern-dump.js
 same cares_wrap "$N" cares-dump.js
+same udp_wrap "$N" udp-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -57,6 +58,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/http-parser-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/url-pattern-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/cares-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/udp-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -94,6 +96,9 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # The cares_wrap binding's are dns's, c-ares's and those of what looks names up through it (net, dgram, http, tls,
 # workers), with the async hooks of its requests; the four test-snapshot-dns ones, which fail on both builds and on Node
 # too in this container, are not among them.
+# The udp_wrap binding's are dgram's, cluster's over dgram, those that pass a UDP socket to a child, the async hooks
+# of its handles and requests, and AsyncLocalStorage's store in its callbacks; sequential/test-async-wrap-getasyncid
+# fails on both builds, at bindings before this one.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -115,6 +120,8 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/async-hooks | sed -nE 's/^(test-(httpparser|graph\.http|http-).*)\.js$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(c-ares|dns|destroy-socket-in-lookup|dgram-bind-socket-close-before-lookup|dgram-custom-lookup|http-dns-error|net-.*lookup|net-dns|net-server-close-before-calling-lookup-callback|tls-0-dns-altname|worker-dns).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(getaddrinforeqwrap|getnameinforeqwrap|querywrap))\.js$/async-hooks\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(dgram|cluster-dgram|cluster-.*udp|child-process-.*dgram|socket-address|net-.*udp).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/async-hooks | sed -nE 's/^(test-(udpwrap|udpsendwrap|async-local-storage-dgram))\.js$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
@@ -125,7 +132,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-http-agent-domain-reused-gc$|test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
-{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process|fs-opendir|zlib|https?-).*)\.js$/sequential\/\1/p' \
+{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process|fs-opendir|zlib|https?-|dgram).*)\.js$/sequential\/\1/p' \
     | grep -vE 'test-zlib-crc32-fast-api$'
   ls test/pummel | sed -nE 's/^(test-fs-watch.*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1

@@ -419,6 +419,64 @@ sub("src/edge_active_resource.h", """void* EdgeRegisterActiveRequest(napi_env en
 """)
 sub("src/edge_active_resource.h", "void EdgeUnregisterActiveRequestToken(napi_env env, void* token);\n",
     'extern "C" void EdgeUnregisterActiveRequestToken(napi_env env, void* token);  // C, for CeeSafe\n')
+sub("src/edge_udp_wrap.h", """napi_value EdgeInstallUdpWrapBinding(napi_env env);
+napi_value EdgeGetUdpWrapConstructor(napi_env env);
+uv_handle_t* EdgeUdpWrapGetHandle(napi_env env, napi_value value);
+EdgeUdpSendWrap* EdgeUdpWrapUnwrapSendWrap(napi_env env, napi_value value);
+""", """extern "C" napi_value EdgeInstallUdpWrapBinding(napi_env env);  // or CeeSafe's
+extern "C" napi_value EdgeGetUdpWrapConstructor(napi_env env);  // or CeeSafe's
+extern "C" uv_handle_t* EdgeUdpWrapGetHandle(napi_env env, napi_value value);  // or CeeSafe's
+// Absent with CeeSafe's: JSUDPWrap, whose listener only this file's UDPWrap was, then has no SendWrap to finish.
+__attribute__((weak)) EdgeUdpSendWrap* EdgeUdpWrapUnwrapSendWrap(napi_env env, napi_value value);
+""")
+sub("src/edge_js_udp_wrap.cc", "  EdgeUdpSendWrap* req_wrap = EdgeUdpWrapUnwrapSendWrap(env, argv[0]);\n",
+    "  EdgeUdpSendWrap* req_wrap =\n"
+    "      &EdgeUdpWrapUnwrapSendWrap != nullptr ? EdgeUdpWrapUnwrapSendWrap(env, argv[0]) : nullptr;\n")
+# udp_wrap: a UDP is listed among the active handles, through Edge.js's list; send() reads --test-udp-no-try-send.
+sub("src/edge_active_resource.h", "void* EdgeRegisterActiveHandle(napi_env env,\n",
+    'extern "C" void* EdgeRegisterActiveHandle(napi_env env,  // C, for CeeSafe\n')
+sub("src/edge_active_resource.h", "void EdgeUnregisterActiveHandle(napi_env env, void* token);\n",
+    'extern "C" void EdgeUnregisterActiveHandle(napi_env env, void* token);  // C, for CeeSafe\n')
+sub("src/edge_runtime.h", "bool EdgeExecArgvHasFlag(const char* flag);\n",
+    'extern "C" bool EdgeExecArgvHasFlag(const char* flag);  // C, for CeeSafe\n')
+# udp_wrap: getAsyncId reads a context's async id, and a send's request is made with the socket's id as its default
+# trigger, as Node's DefaultTriggerAsyncIdScope makes it.
+sub("src/node_api.cc", """napi_status NAPI_CDECL napi_async_destroy(napi_env env,
+""", """// A context's async id, for CeeSafe's AsyncWrap methods.
+extern "C" double EdgeNapiAsyncContextId(napi_async_context async_context) {
+  return async_context != nullptr ? static_cast<double>(async_context->async_id) : -1;
+}
+
+napi_status NAPI_CDECL napi_async_destroy(napi_env env,
+""")
+sub("src/edge_async_wrap.cc", """int64_t EdgeAsyncWrapDefaultTriggerAsyncId(napi_env env) {
+  double* fields = GetAsyncIdFields(env);
+  if (fields == nullptr) return 0;
+  constexpr size_t kExecutionAsyncId = 0;
+  constexpr size_t kDefaultTriggerAsyncId = 3;
+  if (fields[kDefaultTriggerAsyncId] >= 0) return static_cast<int64_t>(fields[kDefaultTriggerAsyncId]);
+  return static_cast<int64_t>(fields[kExecutionAsyncId]);
+}
+""", """int64_t EdgeAsyncWrapDefaultTriggerAsyncId(napi_env env) {
+  double* fields = GetAsyncIdFields(env);
+  if (fields == nullptr) return 0;
+  constexpr size_t kExecutionAsyncId = 0;
+  constexpr size_t kDefaultTriggerAsyncId = 3;
+  if (fields[kDefaultTriggerAsyncId] >= 0) return static_cast<int64_t>(fields[kDefaultTriggerAsyncId]);
+  return static_cast<int64_t>(fields[kExecutionAsyncId]);
+}
+
+// Sets the default trigger id and gives the one it replaces, which a second call puts back: Node's
+// DefaultTriggerAsyncIdScope, for CeeSafe's bindings.
+extern "C" double EdgeAsyncWrapSwapDefaultTriggerAsyncId(napi_env env, double id) {
+  double* fields = GetAsyncIdFields(env);
+  if (fields == nullptr) return -1;
+  constexpr size_t kDefaultTriggerAsyncId = 3;
+  double previous = fields[kDefaultTriggerAsyncId];
+  fields[kDefaultTriggerAsyncId] = id;
+  return previous;
+}
+""")
 # http_parser: Node's parser runs its callbacks in an InternalCallbackScope that skips the task queues
 # (kSkipTaskQueues), which N-API cannot ask for: this closes a callback scope as napi_close_callback_scope does,
 # without the queues.
@@ -456,6 +514,104 @@ sub("src/node_api.cc", """  if (!EdgeTriggerUncaughtException(env, err, false, /
       return napi_ok;
     }
     napi_value thrown = nullptr;""")
+# N-API: a context's callbacks run in the async context frame (AsyncLocalStorage's store) of the time napi_async_init
+# made it, and the caller's is put back as the scope closes: napi_make_callback's and an async work's, as Node's, and a
+# callback scope's too, through which CeeSafe's bindings call back as Node's MakeCallback does (Node's
+# napi_open_callback_scope runs with no store). Edge.js's kept the caller's.
+sub("src/edge_async_wrap.h", "void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);\n",
+    "void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);\n"
+    "napi_value EdgeAsyncWrapEnterContextFrame(napi_env env, int64_t async_id);\n"
+    "void EdgeAsyncWrapRestoreContextFrame(napi_env env, napi_value prior);\n")
+sub("src/edge_async_wrap.cc", """void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id) {
+""", """// Makes the frame stored at the init of async_id the current one, and gives the one it replaces.
+napi_value EdgeAsyncWrapEnterContextFrame(napi_env env, int64_t async_id) {
+  napi_value prior = GetCurrentAsyncContextFrame(env);
+  SetCurrentAsyncContextFrame(env, GetStoredAsyncContextFrame(env, async_id));
+  return prior;
+}
+
+void EdgeAsyncWrapRestoreContextFrame(napi_env env, napi_value prior) {
+  SetCurrentAsyncContextFrame(env, prior);
+}
+
+void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id) {
+""")
+sub("src/node_api.cc", """                           bool skip_task_queues = false) {""", """                           bool skip_task_queues = false,
+                           bool restore_frame = false,
+                           napi_value prior_frame = nullptr) {""")
+sub("src/node_api.cc", """  (void)EdgeAsyncWrapPopContext(env, async_context->async_id);
+
+  size_t callback_scope_depth = 0;""", """  (void)EdgeAsyncWrapPopContext(env, async_context->async_id);
+  if (restore_frame) EdgeAsyncWrapRestoreContextFrame(env, prior_frame);
+
+  size_t callback_scope_depth = 0;""")
+sub("src/node_api.cc", """    const napi_status scope_status = EnterAsyncContextScope(env, async_context);
+    if (scope_status != napi_ok) return scope_status;
+
+    call_status =
+        EdgeCallCallbackWithDomain(env, recv, func, argc, const_cast<napi_value*>(argv), result);
+    const bool failed = (call_status != napi_ok) || HasPendingException(env);
+    ExitAsyncContextScope(env, async_context, failed);""", """    napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(env, async_context->async_id);
+    const napi_status scope_status = EnterAsyncContextScope(env, async_context);
+    if (scope_status != napi_ok) {
+      EdgeAsyncWrapRestoreContextFrame(env, prior_frame);
+      return scope_status;
+    }
+
+    call_status =
+        EdgeCallCallbackWithDomain(env, recv, func, argc, const_cast<napi_value*>(argv), result);
+    const bool failed = (call_status != napi_ok) || HasPendingException(env);
+    ExitAsyncContextScope(env, async_context, failed, false, true, prior_frame);""")
+sub("src/node_api.cc", """struct napi_callback_scope__ {
+  napi_env env = nullptr;
+  napi_async_context async_context = nullptr;
+  bool entered = false;
+};""", """struct napi_callback_scope__ {
+  napi_env env = nullptr;
+  napi_async_context async_context = nullptr;
+  bool entered = false;
+  napi_ref prior_frame = nullptr;
+};""")
+sub("src/node_api.cc", """  scope->env = env;
+  scope->async_context = context;
+  const napi_status status = EnterAsyncContextScope(env, context);
+  if (status != napi_ok) {
+    delete scope;
+    return status;
+  }""", """  scope->env = env;
+  scope->async_context = context;
+  napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(env, context->async_id);
+  const napi_status status = EnterAsyncContextScope(env, context);
+  if (status != napi_ok) {
+    EdgeAsyncWrapRestoreContextFrame(env, prior_frame);
+    delete scope;
+    return status;
+  }
+  if (prior_frame != nullptr) (void)napi_create_reference(env, prior_frame, 1, &scope->prior_frame);""")
+sub("src/node_api.cc", """  if (scope->entered) {
+    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env), skip_task_queues);
+  }""", """  if (scope->entered) {
+    napi_value prior_frame = nullptr;
+    if (scope->prior_frame != nullptr) {
+      (void)napi_get_reference_value(env, scope->prior_frame, &prior_frame);
+      (void)napi_delete_reference(env, scope->prior_frame);
+      scope->prior_frame = nullptr;
+    }
+    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env), skip_task_queues, true, prior_frame);
+  }""")
+sub("src/node_api.cc", """    const napi_status scope_status = EnterAsyncContextScope(work->env, work->async_context);
+    const bool scope_entered = (scope_status == napi_ok);
+    work->complete(work->env, napi_status_code, work->data);
+    if (scope_entered) {
+      ExitAsyncContextScope(work->env, work->async_context, HasPendingException(work->env));
+    }""", """    napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(work->env, work->async_context->async_id);
+    const napi_status scope_status = EnterAsyncContextScope(work->env, work->async_context);
+    const bool scope_entered = (scope_status == napi_ok);
+    if (!scope_entered) EdgeAsyncWrapRestoreContextFrame(work->env, prior_frame);
+    work->complete(work->env, napi_status_code, work->data);
+    if (scope_entered) {
+      ExitAsyncContextScope(work->env, work->async_context, HasPendingException(work->env), false, true, prior_frame);
+    }""")
 # http_parser: consume() makes the parser a listener of the stream, as Node's StreamBase::PushStreamListener does. Its
 # reads go to C, into a read buffer of 64 KiB that the thread's parsers share, as Node's env's do, or into one of their
 # own while that is in use; a read error goes on to the listener before it, as Node's PassReadErrorToPreviousListener.
@@ -586,6 +742,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_http_parser.cc"
     "${EDGE_ROOT}/src/edge_url_pattern.cc"
     "${EDGE_ROOT}/src/edge_cares_wrap.cc"
+    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"

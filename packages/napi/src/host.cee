@@ -113,4 +113,8 @@ public struct AsyncContext {
         ) })?;
         return Ok(AsyncContext { env: resource.scope.env, raw: raw });
     }
+
+    /// The context as N-API has it, for a host's own calls about it, which a package declares.
+    /// Safety: it is live for as long as this value.
+    public unsafe fn pointer(borrow this) -> *mut void => this.raw as *mut void;
 }

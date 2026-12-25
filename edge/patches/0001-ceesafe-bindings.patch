@@ -25,10 +25,10 @@ index 58d164cc..7d158a10 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..b7ab90b9 100644
+index d6364884..dd010704 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,37 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,38 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -52,6 +52,7 @@ index d6364884..b7ab90b9 100644
 +    "${EDGE_ROOT}/src/edge_http_parser.cc"
 +    "${EDGE_ROOT}/src/edge_url_pattern.cc"
 +    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
++    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -67,12 +68,23 @@ index d6364884..b7ab90b9 100644
 +  )
 +endif()
 diff --git a/src/edge_active_resource.h b/src/edge_active_resource.h
-index 4e5b0c7e..0313cd48 100644
+index 4e5b0c7e..416ed480 100644
 --- a/src/edge_active_resource.h
 +++ b/src/edge_active_resource.h
-@@ -18,13 +18,13 @@ void* EdgeRegisterActiveHandle(napi_env env,
+@@ -9,22 +9,22 @@ using EdgeActiveHandleClose = void (*)(void* data);
+ using EdgeActiveRequestCancel = void (*)(void* data);
+ using EdgeActiveRequestGetOwner = napi_value (*)(napi_env env, void* data);
+ 
+-void* EdgeRegisterActiveHandle(napi_env env,
++extern "C" void* EdgeRegisterActiveHandle(napi_env env,  // C, for CeeSafe
+                               napi_value keepalive_owner,
+                               const char* resource_name,
+                               EdgeActiveHandleHasRef has_ref,
+                               EdgeActiveHandleGetOwner get_owner,
+                               void* data,
                                EdgeActiveHandleClose close_callback = nullptr);
- void EdgeUnregisterActiveHandle(napi_env env, void* token);
+-void EdgeUnregisterActiveHandle(napi_env env, void* token);
++extern "C" void EdgeUnregisterActiveHandle(napi_env env, void* token);  // C, for CeeSafe
  
 -void* EdgeRegisterActiveRequest(napi_env env,
 +extern "C" void* EdgeRegisterActiveRequest(napi_env env,  // C, for CeeSafe
@@ -87,10 +99,10 @@ index 4e5b0c7e..0313cd48 100644
  void EdgeUntrackActiveRequest(napi_env env, napi_value req);
  
 diff --git a/src/edge_async_wrap.cc b/src/edge_async_wrap.cc
-index 215a9809..103f64b0 100644
+index 215a9809..740270aa 100644
 --- a/src/edge_async_wrap.cc
 +++ b/src/edge_async_wrap.cc
-@@ -276,6 +276,15 @@ int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env) {
+@@ -276,6 +276,26 @@ int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env) {
    return static_cast<int64_t>(fields[kExecutionAsyncId]);
  }
  
@@ -103,14 +115,48 @@ index 215a9809..103f64b0 100644
 +  return static_cast<int64_t>(fields[kExecutionAsyncId]);
 +}
 +
++// Sets the default trigger id and gives the one it replaces, which a second call puts back: Node's
++// DefaultTriggerAsyncIdScope, for CeeSafe's bindings.
++extern "C" double EdgeAsyncWrapSwapDefaultTriggerAsyncId(napi_env env, double id) {
++  double* fields = GetAsyncIdFields(env);
++  if (fields == nullptr) return -1;
++  constexpr size_t kDefaultTriggerAsyncId = 3;
++  double previous = fields[kDefaultTriggerAsyncId];
++  fields[kDefaultTriggerAsyncId] = id;
++  return previous;
++}
++
  const char* EdgeAsyncWrapProviderName(int32_t provider_type) {
    switch (provider_type) {
      case kEdgeProviderHttpClientRequest:
+@@ -484,6 +504,17 @@ napi_status EdgeAsyncWrapMakeCallback(napi_env env,
+   return status;
+ }
+ 
++// Makes the frame stored at the init of async_id the current one, and gives the one it replaces.
++napi_value EdgeAsyncWrapEnterContextFrame(napi_env env, int64_t async_id) {
++  napi_value prior = GetCurrentAsyncContextFrame(env);
++  SetCurrentAsyncContextFrame(env, GetStoredAsyncContextFrame(env, async_id));
++  return prior;
++}
++
++void EdgeAsyncWrapRestoreContextFrame(napi_env env, napi_value prior) {
++  SetCurrentAsyncContextFrame(env, prior);
++}
++
+ void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id) {
+   if (env == nullptr || async_id <= 0) return;
+   DeleteStoredAsyncContextFrame(env, async_id);
 diff --git a/src/edge_async_wrap.h b/src/edge_async_wrap.h
-index b2a3eca8..cc020673 100644
+index b2a3eca8..7ee3e2ec 100644
 --- a/src/edge_async_wrap.h
 +++ b/src/edge_async_wrap.h
-@@ -34,6 +34,7 @@ void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);
+@@ -31,9 +31,12 @@ enum EdgeAsyncProviderType : int32_t {
+ 
+ int64_t EdgeAsyncWrapNextId(napi_env env);
+ void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);
++napi_value EdgeAsyncWrapEnterContextFrame(napi_env env, int64_t async_id);
++void EdgeAsyncWrapRestoreContextFrame(napi_env env, napi_value prior);
  void EdgeAsyncWrapReset(napi_env env, int64_t* async_id);
  int64_t EdgeAsyncWrapExecutionAsyncId(napi_env env);
  int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env);
@@ -200,6 +246,20 @@ index ea1feb9a..94206a9a 100644
 +extern "C" napi_value EdgeInstallHttpParserBinding(napi_env env);  // or CeeSafe's
  
  #endif  // EDGE_HTTP_PARSER_H_
+diff --git a/src/edge_js_udp_wrap.cc b/src/edge_js_udp_wrap.cc
+index 35d5a3f7..4db0afce 100644
+--- a/src/edge_js_udp_wrap.cc
++++ b/src/edge_js_udp_wrap.cc
+@@ -273,7 +273,8 @@ napi_value JsUdpWrapOnSendDone(napi_env env, napi_callback_info info) {
+   napi_get_undefined(env, &undefined);
+   if (wrap == nullptr || wrap->listener() == nullptr || argc < 2) return undefined;
+ 
+-  EdgeUdpSendWrap* req_wrap = EdgeUdpWrapUnwrapSendWrap(env, argv[0]);
++  EdgeUdpSendWrap* req_wrap =
++      &EdgeUdpWrapUnwrapSendWrap != nullptr ? EdgeUdpWrapUnwrapSendWrap(env, argv[0]) : nullptr;
+   if (req_wrap == nullptr) return undefined;
+   int32_t status = 0;
+   napi_get_value_int32(env, argv[1], &status);
 diff --git a/src/edge_loader_bindings.h b/src/edge_loader_bindings.h
 index bbf23764..3d4ed857 100644
 --- a/src/edge_loader_bindings.h
@@ -448,6 +508,19 @@ index a1793128..872cb94e 100644
    entry_callback_scope.Close();
    if (status == napi_ok) {
      napi_value wait_target = result;
+diff --git a/src/edge_runtime.h b/src/edge_runtime.h
+index e0666b27..1ff041a9 100644
+--- a/src/edge_runtime.h
++++ b/src/edge_runtime.h
+@@ -35,7 +35,7 @@ bool EdgeValidateOpenSslCsprng();
+ void EdgeSetCurrentScriptPath(const std::string& script_path);
+ void EdgeSetScriptArgv(const std::vector<std::string>& script_argv);
+ void EdgeSetExecArgv(const std::vector<std::string>& exec_argv);
+-bool EdgeExecArgvHasFlag(const char* flag);
++extern "C" bool EdgeExecArgvHasFlag(const char* flag);  // C, for CeeSafe
+ bool EdgeReadExecArgvUint64Option(const char* prefix, uint64_t* out, bool* found);
+ bool EdgeFinalizeFatalExceptionNow(napi_env env,
+                                    napi_value exception,
 diff --git a/src/edge_signal_wrap.h b/src/edge_signal_wrap.h
 index 666bc467..d2facf3e 100644
 --- a/src/edge_signal_wrap.h
@@ -621,6 +694,25 @@ index 599e8754..b5141182 100644
 +extern "C" napi_value EdgeInstallStringDecoderBinding(napi_env env);  // or CeeSafe's
  
  #endif  // EDGE_STRING_DECODER_H_
+diff --git a/src/edge_udp_wrap.h b/src/edge_udp_wrap.h
+index 31624a3e..0b4b26f4 100644
+--- a/src/edge_udp_wrap.h
++++ b/src/edge_udp_wrap.h
+@@ -6,9 +6,10 @@
+ #include "node_api.h"
+ #include "edge_udp_listener.h"
+ 
+-napi_value EdgeInstallUdpWrapBinding(napi_env env);
+-napi_value EdgeGetUdpWrapConstructor(napi_env env);
+-uv_handle_t* EdgeUdpWrapGetHandle(napi_env env, napi_value value);
+-EdgeUdpSendWrap* EdgeUdpWrapUnwrapSendWrap(napi_env env, napi_value value);
++extern "C" napi_value EdgeInstallUdpWrapBinding(napi_env env);  // or CeeSafe's
++extern "C" napi_value EdgeGetUdpWrapConstructor(napi_env env);  // or CeeSafe's
++extern "C" uv_handle_t* EdgeUdpWrapGetHandle(napi_env env, napi_value value);  // or CeeSafe's
++// Absent with CeeSafe's: JSUDPWrap, whose listener only this file's UDPWrap was, then has no SendWrap to finish.
++__attribute__((weak)) EdgeUdpSendWrap* EdgeUdpWrapUnwrapSendWrap(napi_env env, napi_value value);
+ 
+ #endif  // EDGE_UDP_WRAP_H_
 diff --git a/src/edge_url.cc b/src/edge_url.cc
 index 99668153..ab359bb1 100644
 --- a/src/edge_url.cc
@@ -900,10 +992,18 @@ index b8f497d4..d4d3de5b 100644
                            const char* entry_type,
                            double start_time,
 diff --git a/src/node_api.cc b/src/node_api.cc
-index f63eedac..f0f99fc6 100644
+index f63eedac..acd6832d 100644
 --- a/src/node_api.cc
 +++ b/src/node_api.cc
-@@ -243,7 +243,7 @@ napi_status CreateAsyncContext(napi_env env,
+@@ -66,6 +66,7 @@ struct napi_callback_scope__ {
+   napi_env env = nullptr;
+   napi_async_context async_context = nullptr;
+   bool entered = false;
++  napi_ref prior_frame = nullptr;
+ };
+ 
+ void napi_v8_run_async_cleanup_hooks(napi_env env);
+@@ -243,7 +244,7 @@ napi_status CreateAsyncContext(napi_env env,
    if (async_context == nullptr) return napi_generic_failure;
    async_context->env = env;
    async_context->async_id = EdgeAsyncWrapNextId(env);
@@ -912,17 +1012,27 @@ index f63eedac..f0f99fc6 100644
    async_context->externally_managed_resource = externally_managed_resource;
  
    status = CopyStringValue(env, resource_name, &async_context->resource_type);
-@@ -322,7 +322,8 @@ napi_status EnterAsyncContextScope(napi_env env, napi_async_context async_contex
+@@ -322,7 +323,10 @@ napi_status EnterAsyncContextScope(napi_env env, napi_async_context async_contex
  
  void ExitAsyncContextScope(napi_env env,
                             napi_async_context async_context,
 -                           bool failed) {
 +                           bool failed,
-+                           bool skip_task_queues = false) {
++                           bool skip_task_queues = false,
++                           bool restore_frame = false,
++                           napi_value prior_frame = nullptr) {
    if (!CheckEnv(env) || async_context == nullptr) return;
    EdgeCallbackTrace(env, "napi.async_scope.exit.begin", failed ? 1 : 0);
  
-@@ -344,7 +345,7 @@ void ExitAsyncContextScope(napi_env env,
+@@ -337,6 +341,7 @@ void ExitAsyncContextScope(napi_env env,
+     EdgeAsyncWrapEmitAfter(env, async_context->async_id);
+   }
+   (void)EdgeAsyncWrapPopContext(env, async_context->async_id);
++  if (restore_frame) EdgeAsyncWrapRestoreContextFrame(env, prior_frame);
+ 
+   size_t callback_scope_depth = 0;
+   if (auto* environment = GetAttachedEnvironment(env); environment != nullptr) {
+@@ -344,7 +349,7 @@ void ExitAsyncContextScope(napi_env env,
    } else if (auto* state = GetDetachedEnvState(env); state != nullptr) {
      callback_scope_depth = state->callback_scope_depth;
    }
@@ -931,7 +1041,69 @@ index f63eedac..f0f99fc6 100644
      EdgeCallbackTrace(env,
                        "napi.async_scope.exit.end",
                        failed ? 1 : 0,
-@@ -899,7 +900,18 @@ napi_status NAPI_CDECL napi_open_callback_scope(napi_env env,
+@@ -386,11 +391,13 @@ void UvAfterWork(uv_work_t* req, int status) {
+       }
+       return;
+     }
++    napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(work->env, work->async_context->async_id);
+     const napi_status scope_status = EnterAsyncContextScope(work->env, work->async_context);
+     const bool scope_entered = (scope_status == napi_ok);
++    if (!scope_entered) EdgeAsyncWrapRestoreContextFrame(work->env, prior_frame);
+     work->complete(work->env, napi_status_code, work->data);
+     if (scope_entered) {
+-      ExitAsyncContextScope(work->env, work->async_context, HasPendingException(work->env));
++      ExitAsyncContextScope(work->env, work->async_context, HasPendingException(work->env), false, true, prior_frame);
+     }
+   }
+   work->state = AsyncWorkState::kSettled;
+@@ -804,6 +811,11 @@ napi_status NAPI_CDECL napi_async_init(napi_env env,
+   return CreateAsyncContext(env, async_resource, async_resource_name, result);
+ }
+ 
++// A context's async id, for CeeSafe's AsyncWrap methods.
++extern "C" double EdgeNapiAsyncContextId(napi_async_context async_context) {
++  return async_context != nullptr ? static_cast<double>(async_context->async_id) : -1;
++}
++
+ napi_status NAPI_CDECL napi_async_destroy(napi_env env,
+                                           napi_async_context async_context) {
+   if (!CheckEnv(env) || async_context == nullptr || async_context->env != env) {
+@@ -856,13 +868,17 @@ napi_status NAPI_CDECL napi_make_callback(napi_env env,
+       call_status = EdgeRunCallbackScopeCheckpoint(env);
+     }
+   } else {
++    napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(env, async_context->async_id);
+     const napi_status scope_status = EnterAsyncContextScope(env, async_context);
+-    if (scope_status != napi_ok) return scope_status;
++    if (scope_status != napi_ok) {
++      EdgeAsyncWrapRestoreContextFrame(env, prior_frame);
++      return scope_status;
++    }
+ 
+     call_status =
+         EdgeCallCallbackWithDomain(env, recv, func, argc, const_cast<napi_value*>(argv), result);
+     const bool failed = (call_status != napi_ok) || HasPendingException(env);
+-    ExitAsyncContextScope(env, async_context, failed);
++    ExitAsyncContextScope(env, async_context, failed, false, true, prior_frame);
+   }
+   EdgeCallbackTrace(env, "napi.make_callback.end", call_status);
+   if (result != nullptr && *result != nullptr) {
+@@ -884,11 +900,14 @@ napi_status NAPI_CDECL napi_open_callback_scope(napi_env env,
+   if (scope == nullptr) return napi_generic_failure;
+   scope->env = env;
+   scope->async_context = context;
++  napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(env, context->async_id);
+   const napi_status status = EnterAsyncContextScope(env, context);
+   if (status != napi_ok) {
++    EdgeAsyncWrapRestoreContextFrame(env, prior_frame);
+     delete scope;
+     return status;
+   }
++  if (prior_frame != nullptr) (void)napi_create_reference(env, prior_frame, 1, &scope->prior_frame);
+   scope->entered = true;
+   if (auto* environment = GetAttachedEnvironment(env); environment != nullptr) {
+     environment->IncrementOpenCallbackScopes();
+@@ -899,7 +918,18 @@ napi_status NAPI_CDECL napi_open_callback_scope(napi_env env,
    return napi_ok;
  }
  
@@ -950,16 +1122,22 @@ index f63eedac..f0f99fc6 100644
    if (!CheckEnv(env) || scope == nullptr) return napi_invalid_arg;
    if (auto* environment = GetAttachedEnvironment(env); environment != nullptr) {
      if (environment->open_callback_scopes() == 0) {
-@@ -912,7 +924,7 @@ napi_status NAPI_CDECL napi_close_callback_scope(napi_env env, napi_callback_sco
+@@ -912,7 +942,13 @@ napi_status NAPI_CDECL napi_close_callback_scope(napi_env env, napi_callback_sco
      }
    }
    if (scope->entered) {
 -    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env));
-+    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env), skip_task_queues);
++    napi_value prior_frame = nullptr;
++    if (scope->prior_frame != nullptr) {
++      (void)napi_get_reference_value(env, scope->prior_frame, &prior_frame);
++      (void)napi_delete_reference(env, scope->prior_frame);
++      scope->prior_frame = nullptr;
++    }
++    ExitAsyncContextScope(env, scope->async_context, HasPendingException(env), skip_task_queues, true, prior_frame);
    }
    if (auto* environment = GetAttachedEnvironment(env); environment != nullptr) {
      environment->DecrementOpenCallbackScopes();
-@@ -1119,6 +1131,9 @@ napi_status NAPI_CDECL napi_remove_env_cleanup_hook(node_api_basic_env basic_env
+@@ -1119,6 +1155,9 @@ napi_status NAPI_CDECL napi_remove_env_cleanup_hook(node_api_basic_env basic_env
  napi_status NAPI_CDECL napi_fatal_exception(napi_env env, napi_value err) {
    if (!CheckEnv(env) || err == nullptr) return napi_invalid_arg;
    if (!EdgeTriggerUncaughtException(env, err, false, /*keep_worker_stopped=*/true)) {

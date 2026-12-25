@@ -28,6 +28,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `http_parser` (`http` and `https`: the HTTP/1 parser of requests and responses, and the server's list of connections for its timeouts) | `edge_http_parser.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `url_pattern` (`URLPattern`) | `edge_url_pattern.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `cares_wrap` (`dns`: `lookup()` and `lookupService()`, and the c-ares queries behind `dns.Resolver`, `resolve*()` and `reverse()`, callbacks and promises) | `edge_cares_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `udp_wrap` (`dgram`: UDP sockets, their sends and messages, multicast and buffer sizes, and `cluster`'s over them) | `edge_udp_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -43,9 +44,9 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `test-binding-constants`, two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), and four
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
 `-textdecoder-utf16-surrogates`), and two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
-`.response`), so 313, and a few more or fewer as races are lost or won (312 in the last run, with
-`cares_wrap`). The tests that differ from run
-to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
+`.response`), so 313, and a few more or fewer as races are lost or won (313 in the last run, with
+`udp_wrap`). The tests that differ from run
+to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
 fixtures below fill the cap),
@@ -193,6 +194,26 @@ Known gaps:
   C++ listed queries there as well, and made no async resource of a channel. Where Node stops the process on misuse
   (arguments of the wrong kinds, counts or values) it throws. Not here: AsyncWrap's methods under the prototypes and
   trace events.
+- `udp_wrap` follows Node's udp_wrap.cc and handle_wrap.cc: a `UDP` is a libuv handle and an async resource
+  (`UDPWRAP`) from `new` to its close, held until then as Node holds a handle, under `HandleWrap`'s and `AsyncWrap`'s
+  prototypes, as in Node (`getAsyncId`, `asyncReset` and `getProviderType` among them, through two small C functions
+  the patch adds: a context's async id, and the default trigger id). `process.getActiveResourcesInfo()` lists it as a
+  `UDPWrap` while it keeps the loop alive, and `process._getActiveHandles()` gives its `dgram.Socket`, through Edge.js's
+  list. `onmessage` gets each datagram in a Buffer of its own, with Node's address object; `send()` returns the length
+  plus one when the datagram goes at once, and otherwise makes its `SendWrap` a request (`UDPSENDWRAP`, its trigger the
+  socket's), listed as a `SendWrap` until `oncomplete` is done; `--test-udp-no-try-send` makes every send wait. The
+  bytes of a send that waits are copied, where Node sends from the buffers in place. Edge.js's pipes get a socket's handle,
+  and make a `UDP` for one another process sends, from the binding by C names. The part of
+  `sequential/test-async-wrap-getasyncid` that is this binding's passes, where the C++ build fails it (the test fails
+  on both builds, at bindings before this one). Where Node stops the process on misuse (arguments of the wrong kinds,
+  counts or values) it throws; on a handle that is closing, the calls that would use its socket return `UV_EBADF`.
+  `asyncReset`'s second argument, an async id to take, is not used, as N-API makes its own. Not here: the close
+  callback as a property under a symbol (it is kept natively), and trace events.
+- Edge.js's N-API ran a context's callbacks in the caller's async context frame. The patch runs them, as Node's
+  `napi_make_callback` and async work do, in the frame of the time `napi_async_init` made the context, so
+  `AsyncLocalStorage`'s store reaches a callback from the event loop (`async-hooks/test-async-local-storage-dgram`
+  passes). `napi_open_callback_scope` does the same, as CeeSafe's bindings call back through it; Node's runs with no
+  store.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one
