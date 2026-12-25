@@ -21,6 +21,10 @@ public struct Value<region s> {
 
     public fn env(this) -> Env<s> => Env { scope: this.scope };
 
+    /// The value's napi_value, for a C function that takes one during the call.
+    /// Safety: the handle is the scope's, live while the scope is; the caller hands it only to C that uses it so.
+    public unsafe fn handle(this) -> *mut void => this.raw as *mut void;
+
     /// Safety: the value and its env are live while the scope is; N-API writes a local. So in all of these.
     public fn kind(this) -> Result<Kind, Failure> {
         var type_: napi_valuetype = napi_undefined;

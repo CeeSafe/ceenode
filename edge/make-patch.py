@@ -148,6 +148,73 @@ sub("src/internal_binding/binding_initializers.h", "napi_value InitCredentials(n
     'extern "C" napi_value InitCredentials(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitFsEventWrap(napi_env env);\n",
     'extern "C" napi_value InitFsEventWrap(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitFsDir(napi_env env);\n",
+    'extern "C" napi_value InitFsDir(napi_env env);  // or CeeSafe\'s\n')
+# fs_dir: an FSReqCallback is tagged, so that C can tell one from any other object, and gets three C functions: the tag
+# checked, the request made active, and its oncomplete called in its async context, as Node's Resolve and Reject do.
+sub("src/internal_binding/binding_fs.cc", """struct FsReqCallbackWrap {
+  napi_env env = nullptr;
+  int64_t async_id = 0;
+  bool destroy_queued = false;
+};
+""", """struct FsReqCallbackWrap {
+  napi_env env = nullptr;
+  int64_t async_id = 0;
+  bool destroy_queued = false;
+};
+
+// Marks the objects whose wrap is an FsReqCallbackWrap, for C.
+const napi_type_tag kFsReqCallbackTag = {0x4653526571436262ULL, 0x6564676543656553ULL};
+""")
+sub("src/internal_binding/binding_fs.cc", """  if (napi_wrap(env, this_arg, wrap, FSReqCallbackFinalize, nullptr, nullptr) != napi_ok) {
+    delete wrap;
+    return this_arg;
+  }
+  EdgeAsyncWrapEmitInitString(
+      env, wrap->async_id, "FSREQCALLBACK", EdgeAsyncWrapExecutionAsyncId(env), this_arg);
+""", """  if (napi_wrap(env, this_arg, wrap, FSReqCallbackFinalize, nullptr, nullptr) != napi_ok) {
+    delete wrap;
+    return this_arg;
+  }
+  napi_type_tag_object(env, this_arg, &kFsReqCallbackTag);
+  EdgeAsyncWrapEmitInitString(
+      env, wrap->async_id, "FSREQCALLBACK", EdgeAsyncWrapExecutionAsyncId(env), this_arg);
+""")
+sub("src/internal_binding/binding_fs.cc", """  napi_set_named_property(env, binding, name, cls);
+  if (out_ref != nullptr) napi_create_reference(env, cls, 1, out_ref);
+}
+
+}  // namespace
+""", """  napi_set_named_property(env, binding, name, cls);
+  if (out_ref != nullptr) napi_create_reference(env, cls, 1, out_ref);
+}
+
+}  // namespace
+
+// C, for CeeSafe's fs_dir.
+extern "C" bool EdgeIsFsReqCallback(napi_env env, napi_value value) {
+  bool tagged = false;
+  return napi_check_object_type_tag(env, value, &kFsReqCallbackTag, &tagged) == napi_ok && tagged;
+}
+
+extern "C" void EdgeFsReqCallbackBegin(napi_env env, napi_value req) {
+  if (EdgeIsFsReqCallback(env, req)) TrackActiveRequest(env, req);
+}
+
+// Node's request stays active until its callback and the microtasks after it are done.
+extern "C" void EdgeFsReqCallbackComplete(napi_env env, napi_value req, size_t argc, napi_value* argv) {
+  if (!EdgeIsFsReqCallback(env, req)) return;
+  napi_value oncomplete = nullptr;
+  napi_valuetype type = napi_undefined;
+  if (napi_get_named_property(env, req, "oncomplete", &oncomplete) == napi_ok && oncomplete != nullptr &&
+      napi_typeof(env, oncomplete, &type) == napi_ok && type == napi_function) {
+    InvokeFsReqCallback(env, req, oncomplete, argc, argv);
+  } else {
+    QueueFsReqCallbackDestroy(UnwrapFsReqCallback(env, req));
+  }
+  UntrackActiveRequest(env, req);
+}
+""")
 sub("src/internal_binding/binding_initializers.h", "napi_value InitPerformance(napi_env env);\n",
     'extern "C" napi_value InitPerformance(napi_env env);  // or CeeSafe\'s\n')
 # perf_hooks: http2's two calls get C names, and the runtime marks Node's milestones through a third, which the C++
@@ -276,6 +343,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_config.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_constants.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_fs_dir.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"

@@ -1,0 +1,707 @@
+import napi;
+
+// `internalBinding('fs_dir')`: opendir, opendirSync and DirHandle, behind fs.opendir(), fs.Dir and fs.cp(). It follows
+// Node's node_dir.cc, not Edge.js's C++. A request is an FSReqCallback of Edge.js's fs binding, whose oncomplete runs in
+// the request's async context, as in Node; a DirHandle is an async resource of its own, DIRHANDLE, and one dropped open
+// is closed, with a warning, as Node closes it on garbage collection.
+// Where Node stops the process, or works on freed memory, on misuse (too few arguments, a request that is not an
+// FSReqCallback, a bufferSize that is not a number, a handle read or closed after its close, or while a request on it
+// runs), this throws.
+// Not here: AsyncWrap's methods under DirHandle.prototype (getAsyncId, asyncReset, getProviderType); a promise for
+// kUsePromises, which lib/ never asks of this binding; and the permission model's read check and trace events, which
+// Edge.js has no model for.
+
+extern "C" {
+    /// Edge.js's fs binding, with C names in the patch: whether a value is an FSReqCallback; the request made active, as
+    /// process.getActiveResourcesInfo() lists it; and its oncomplete called in its async context, as Node's
+    /// FSReqCallback::Resolve and Reject do, after which it is no longer active and its destroy is queued.
+    fn EdgeIsFsReqCallback(env: *mut void, value: *mut void) -> bool;
+    fn EdgeFsReqCallbackBegin(env: *mut void, req: *mut void);
+    fn EdgeFsReqCallbackComplete(env: *mut void, req: *mut void, argc: usize, argv: *mut *mut void);
+}
+
+@header("uv.h", "stdint.h")
+extern "C" {
+    /// libuv's directory, through the two fields that say where uv_fs_readdir writes and how much.
+    @ctype("uv_dir_t")
+    struct UvDir {
+        dirents: *mut uv_dirent_s;
+        nentries: usize;
+    }
+    /// An entry's size in 64-bit words, which hold it aligned: the buffer is a vector of them.
+    @cvalue("sizeof(uv_dirent_t) / sizeof(uint64_t)")
+    const DIRENT_WORDS: usize = 2;
+    @cvalue("sizeof(uv_dirent_t) % sizeof(uint64_t)")
+    const DIRENT_REST: usize = 0;
+    @cvalue("_Alignof(uv_dirent_t) <= _Alignof(uint64_t)")
+    const DIRENT_ALIGNED: i32 = 1;
+}
+
+/// What a request does.
+@derive(Equal)
+enum DirOp { Open, Read, Close }
+
+/// libuv's side of a DirHandle, a box of its own, so that its address lasts while a request on it runs. It is freed by
+/// whichever of the DirHandle's drop and the end of that request is second.
+struct Dir {
+    host: Host;
+    loop_: *mut uv_loop_s;
+    /// The directory; null once it is closed, or a close of it is on its way.
+    dir: Cell<*mut UvDir>;
+    /// A read or a close of it runs.
+    busy: Cell<bool>;
+    /// The DirHandle was dropped while a request ran: that request's end closes the directory and frees this.
+    orphan: Cell<bool>;
+    /// The env is being torn down: no more JavaScript.
+    teardown: Cell<bool>;
+    /// The cleanup hook is on.
+    hooked: Cell<bool>;
+    /// The bufferSize of the last read, which Node keeps as its buffer's size.
+    entries: Cell<usize>;
+    /// Where libuv writes what it reads, uv_dirent_t's, DIRENT_WORDS words each. A read of 0 after a larger one keeps
+    /// the buffer, as Node's vector does.
+    dirents: RefCell<Vector<u64>>;
+}
+
+/// What the JavaScript object owns.
+struct DirHandle {
+    dir: *mut Dir;
+    context: AsyncContext;
+
+    /// The object is gone, at garbage collection or with the env. One still open is closed now; outside the env's
+    /// teardown, a warning follows, or the close's error, as in Node. While a request on it runs, that request's end
+    /// closes it, quietly.
+    /// Safety: the Dir is live until it is freed here or by the request that `orphan` hands it to.
+    drop {
+        let dir = unsafe { Ptr.toBorrow(this.dir as *Dir) };
+        if (dir.busy.get()) {
+            dir.orphan.set(true);
+        } else {
+            let open = !dir.dir.get().isNull();
+            let error = closeNow(dir);
+            if (open && !dir.teardown.get()) { notice(dir.host, dir.loop_, error); }
+            freeDir(this.dir);
+        }
+    }
+}
+
+/// Safety: the DirHandle keeps its Dir until it is dropped, and is borrowed for as long.
+fn dirIn<region s>(handle: borrow(s) DirHandle) -> borrow(s) Dir => unsafe { Ptr.toBorrow(handle.dir as *Dir) };
+
+/// Closes the directory, if it is open, and gives closedir's result.
+/// Safety: an open directory is libuv's, from uv_fs_opendir, and no request on it runs (the callers check `busy`);
+/// libuv frees it whatever closedir says.
+fn closeNow(dir: borrow Dir) -> i32 {
+    let raw = dir.dir.get();
+    if (raw.isNull()) { return 0; }
+    dir.dir.set(0 as *mut UvDir);
+    var fs: uv_fs_s;
+    let error = unsafe { uv_fs_closedir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, raw as *mut uv_dir_s, 0 as extern "C" fn(*mut uv_fs_s)) };
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    return error;
+}
+
+/// Frees a Dir that is closed, with its hook.
+/// Safety: `raw` is the Dir's box, which nothing uses after this.
+fn freeDir(raw: *mut Dir) {
+    let dir = unsafe { Ptr.toBorrow(raw as *Dir) };
+    if (dir.hooked.get()) { unsafe { dir.host.removeCleanup(dirTornDown, raw as *mut void); } }
+    let freed: Box<Dir> = unsafe { Box.fromRaw(raw) };
+}
+
+/// The env is being torn down: the directory closes while it can, unless a request on it runs, whose end closes it.
+/// Safety: `data` is the Dir that added this hook, which freeDir removes before the Dir is freed.
+@callback
+fn dirTornDown(data: *mut void) {
+    let dir = unsafe { Ptr.toBorrow(data as *Dir) };
+    dir.teardown.set(true);
+    dir.hooked.set(false);
+    if (!dir.busy.get()) { let _ = closeNow(dir); }
+}
+
+// What a DirHandle closed on garbage collection says: Node's SetImmediate, a check handle here, which runs the warning
+// (unreferenced, so that it does not keep the loop alive) or throws the close's error.
+
+/// A warning on its way: libuv has `uv` from uv_check_init until the close callback, which frees this.
+struct Notice {
+    uv: uv_check_s;
+    host: Host;
+    error: i32;
+}
+
+/// Starts a notice. If libuv cannot, there is none, as nothing can say so.
+/// Safety: the box is libuv's from uv_check_init until `noticeClosed`; the data is set before the check can run.
+fn notice(host: Host, loop_: *mut uv_loop_s, error: i32) {
+    let made = Box.create(Notice { host: host, error: error });
+    let boxed = match (made) { Ok(b) => b, Err(_) => { return; } };
+    let raw = Box.intoRaw(boxed);
+    let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_check_s };
+    if (unsafe { uv_check_init(loop_, uv) } != 0) {
+        let freed: Box<Notice> = unsafe { Box.fromRaw(raw) };
+        return;
+    }
+    unsafe { uv_handle_set_data(uv as *mut uv_handle_s, raw as *mut void); }
+    if (unsafe { host.addCleanup(noticeTornDown, raw as *mut void) } is Err(_)) {
+        unsafe { uv_close(uv as *mut uv_handle_s, noticeClosed); }
+        return;
+    }
+    let _ = unsafe { uv_check_start(uv, noticeDue) };
+    if (error == 0) { unsafe { uv_unref(uv as *mut uv_handle_s); } }
+}
+
+/// Safety: the handle's data is its Notice, live until `noticeClosed`.
+fn noticeOf<region h>(uv: *mut uv_handle_s) -> borrow(h) Notice =>
+    unsafe { Ptr.toBorrow(uv_handle_get_data(uv as *uv_handle_s) as *Notice) };
+
+/// The check phase: the notice says its piece, once.
+/// Safety: libuv calls this on the loop's thread with the started handle; its Notice lives until the close callback.
+@callback
+fn noticeDue(uv: *mut uv_check_s) {
+    let handle = uv as *mut uv_handle_s;
+    let notice_ = noticeOf(handle);
+    let _ = unsafe { uv_check_stop(uv) };
+    unsafe { notice_.host.removeCleanup(noticeTornDown, uv_handle_get_data(handle as *uv_handle_s)); }
+    unsafe { uv_close(handle, noticeClosed); }
+    unsafe { notice_.host.enter(NoticeSaid { notice: notice_ }); }
+}
+
+/// The env is being torn down: the notice goes unsaid.
+/// Safety: `data` is the Notice that added this hook, removed before the handle closes otherwise.
+@callback
+fn noticeTornDown(data: *mut void) {
+    let raw = data as *mut Notice;
+    let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_check_s };
+    unsafe { uv_close(uv as *mut uv_handle_s, noticeClosed); }
+}
+
+/// Safety: libuv is done with the handle: its Notice is freed, once.
+@callback
+fn noticeClosed(uv: *mut uv_handle_s) {
+    let freed: Box<Notice> = unsafe { Box.fromRaw(uv_handle_get_data(uv as *uv_handle_s) as *mut Notice) };
+}
+
+/// The notice's JavaScript: process.emitWarning(message), or the close's error thrown, as Node's ThrowUVException.
+struct NoticeSaid<region h> { notice: borrow(h) Notice; }
+
+impl<region h> Entry for NoticeSaid<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        if (this.notice.error != 0) {
+            let message = "Closing directory handle on garbage collection failed".bytes();
+            return Err(env.throw_(uvException(env, this.notice.error, "close", Some(message), null)?));
+        }
+        let process = env.global()?.get(c"process")?;
+        if (!process.isObject()) { return Ok(); }
+        let emit = process.get(c"emitWarning")?;
+        if (emit.kind()? != Kind.Function) { return Ok(); }
+        let _ = emit.call(process, [env.string("Closing directory handle on garbage collection")?][..])?;
+        return Ok();
+    }
+}
+
+// Errors.
+
+/// Node's UVException: "CODE: message, syscall 'path'", where the message is libuv's unless one is given, with errno,
+/// code, syscall and the path, when there is one, set on it in that order.
+fn uvException<region s>(env: Env<s>, code: i32, syscall: StringView, message: Slice<u8>?, path: Slice<u8>?) -> Result<Value<s>, Failure> {
+    let name = uvText(code, false)?;
+    var text = Vector<u8>.create();
+    text.extend(name.view())?;
+    text.extend(": ".bytes())?;
+    match (message) {
+        Some(given) => { text.extend(given)?; }
+        null => { text.extend(uvText(code, true)?.view())?; }
+    }
+    text.extend(", ".bytes())?;
+    text.extend(syscall.bytes())?;
+    if (path is Some(p)) {
+        text.extend(" '".bytes())?;
+        text.extend(p)?;
+        text.extend("'".bytes())?;
+    }
+    let error = env.errorWith(env.decoded(text.view())?)?;
+    error.set(c"errno", env.int32(code)?)?;
+    error.set(c"code", env.decoded(name.view())?)?;
+    error.set(c"syscall", env.string(syscall)?)?;
+    if (path is Some(p)) { error.set(c"path", env.decoded(p)?)?; }
+    return Ok(error);
+}
+
+/// lib/'s ERR_DIR_CLOSED, for a handle used after its close.
+fn dirClosed(env: Env) -> Failure => env.throwError("ERR_DIR_CLOSED", "Directory handle was closed");
+
+/// A read or a close while one runs, which lib/'s queue never lets happen: Node's would share libuv's buffer with it.
+fn dirBusy(env: Env) -> Failure => env.throwError("ERR_DIR_CONCURRENT_OPERATION",
+    "Cannot do synchronous work on directory handle with concurrent asynchronous operations");
+
+/// The request argument: an FSReqCallback, whose oncomplete gets the answer.
+/// Safety: Edge.js reads the handle during the call.
+fn requestOf<region s>(env: Env<s>, value: Value<s>) -> Result<Value<s>, Failure> {
+    if (value.isObject() && unsafe { EdgeIsFsReqCallback(env.raw(), value.handle()) }) { return Ok(value); }
+    return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"req\" argument must be an FSReqCallback"));
+}
+
+// Handles.
+
+/// A DirHandle for a directory just opened, from the class the binding was made with, as Node's from its template.
+/// The directory is the handle's from here on, or closed when no handle can be made.
+/// Safety: `raw` is libuv's from uv_fs_opendir, open and used by nothing else; the Dir box is the handle's alone, and
+/// the cleanup hook is added before it can be needed, and removed by freeDir.
+fn makeHandle<region s>(env: Env<s>, raw: *mut UvDir) -> Result<Value<s>, Failure> {
+    let made = Box.create(Dir {
+        host: env.host(),
+        loop_: 0 as *mut uv_loop_s,
+        dir: Cell.create(raw),
+        busy: Cell.create(false),
+        orphan: Cell.create(false),
+        teardown: Cell.create(false),
+        hooked: Cell.create(false),
+        entries: Cell<usize>.create(0),
+        dirents: RefCell<Vector<u64>>.create(Vector<u64>.create()),
+    });
+    let boxed = match (made) {
+        Ok(b) => b,
+        Err(e) => {
+            var fs: uv_fs_s;
+            let _ = unsafe { uv_fs_closedir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, raw as *mut uv_dir_s, 0 as extern "C" fn(*mut uv_fs_s)) };
+            unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+            return Err(Failure.OutOfMemory(e));
+        }
+    };
+    let dirRaw = Box.intoRaw(boxed);
+    let dir = unsafe { Ptr.toBorrow(dirRaw as *Dir) };
+    let uvDir = unsafe { Ptr.toBorrowMut(raw) };
+    uvDir.dirents = 0 as *mut uv_dirent_s;
+    uvDir.nentries = 0;
+    let set = handleOn(env, dir, dirRaw);
+    if (set is Err(e)) {
+        let _ = closeNow(dir);
+        freeDir(dirRaw);
+        return Err(e);
+    }
+    return set;
+}
+
+/// The rest of makeHandle: the loop, the hook, the object and its state. Once the object owns the state, a failure
+/// leaves the Dir to the state's drop, which `orphan` marks.
+/// Safety: as makeHandle.
+fn handleOn<region s>(env: Env<s>, dir: borrow Dir, dirRaw: *mut Dir) -> Result<Value<s>, Failure> {
+    let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+    unsafe { Ptr.toBorrowMut(dirRaw).loop_ = loop_; }
+    let hooked = unsafe { env.host().addCleanup(dirTornDown, dirRaw as *mut void) };
+    hooked?;
+    dir.hooked.set(true);
+    let class_ = match (envArrayOf(env.id(), DIR_HANDLE_CLASS)) {
+        Some(kept) => kept.value(env)?,
+        null => { return Err(env.throwError("ERR_INVALID_STATE", "the fs_dir binding is not set up")); }
+    };
+    let object = class_.construct([])?;
+    let context = AsyncContext.of(object, "DIRHANDLE")?;
+    // From here the state's drop owns the Dir, even when attach refuses it.
+    dir.orphan.set(true);
+    dir.busy.set(true);
+    let attached = Native.attach(object, DirHandle { dir: dirRaw, context: context });
+    dir.busy.set(false);
+    dir.orphan.set(false);
+    attached?;
+    return Ok(object);
+}
+
+/// bufferSize: a number, cut toward zero as Node's static_cast to uint64_t does one in range; out of 0 to 2^32 - 1,
+/// which lib/ checks too, it throws.
+fn bufferSizeOf(env: Env, value: Value) -> Result<usize, Failure> {
+    if (value.kind()? != Kind.Number) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"bufferSize\" argument must be of type number"));
+    }
+    let n = value.asNumber()?;
+    if (n != n || n <= -1.0 || n >= 4294967296.0) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The value of \"bufferSize\" is out of range. It must be >= 0 && <= 4294967295"));
+    }
+    if (n < 1.0) { return Ok(0); }
+    return Ok(truncate<usize>(n));
+}
+
+/// Makes the buffer `size` entries, as Node's resize, and points libuv's directory at it.
+/// Safety: no request on the directory runs (the callers check), so libuv is not using the old buffer; the directory
+/// is open.
+fn sizeBuffer(dir: borrow Dir, size: usize) -> Result<void, Failure> {
+    if (size == dir.entries.get()) { return Ok(); }
+    var buffer = dir.dirents.write();
+    let words = buffer.data();
+    if (size > 0) {
+        let want = size * DIRENT_WORDS;
+        if (words.length > want) { words.truncate(want); }
+        if (words.length < want) {
+            words.reserve(want - words.length)?;
+            while (words.length < want) { words.push(0)?; }
+        }
+    }
+    let uvDir = unsafe { Ptr.toBorrowMut(dir.dir.get()) };
+    uvDir.dirents = if (words.length > 0) (borrow mut words[0] as *mut u64 as *mut uv_dirent_s) else (0 as *mut uv_dirent_s);
+    uvDir.nentries = size;
+    dir.entries.set(size);
+    return Ok();
+}
+
+/// The first `count` entries libuv read, as [name, type, name, type, …], each name in `encoding`.
+/// Safety: libuv wrote `count` entries into the buffer, each name a C string that lives until uv_fs_req_cleanup.
+fn entriesOf<region s>(env: Env<s>, dir: borrow Dir, count: usize, encoding: u8) -> Result<Value<s>, Failure> {
+    let buffer = dir.dirents.read();
+    let words = buffer.data();
+    let out = env.array(count * 2)?;
+    for (i in 0..count) {
+        let entry = unsafe { Ptr.toBorrow(borrow words[i * DIRENT_WORDS] as *u64 as *uv_dirent_s) };
+        let bytes = entry.name as *u8;
+        var length: usize = 0;
+        while (unsafe { bytes.add(length).read() } != 0) { length += 1; }
+        let name = unsafe { Slice.fromRaw(bytes, length) };
+        out.setAt(truncate<u32>(i * 2), filenameOf(env, encoding, name)?)?;
+        out.setAt(truncate<u32>(i * 2 + 1), env.int32(truncate<i32>(entry.type_ as u32))?)?;
+    }
+    return Ok(out);
+}
+
+// Requests.
+
+/// A request on its way: libuv has `fs` from the dispatch until the callback, after which this is freed.
+struct Request {
+    fs: uv_fs_s;
+    host: Host;
+    op: DirOp;
+    encoding: u8;
+    /// opendir's path, for its error.
+    path: Vector<u8>;
+    /// The FSReqCallback; null once the env is torn down.
+    req: RefCell<Reference?>;
+    /// The DirHandle's object, kept alive while a read or a close of it runs; and its Dir.
+    handle: RefCell<Reference?>;
+    dir: *mut Dir;
+    /// uv_fs_req_cleanup has run, as it must once, before JavaScript can use the directory again.
+    cleaned: Cell<bool>;
+    /// opendir's directory is a handle's now.
+    taken: Cell<bool>;
+    teardown: Cell<bool>;
+}
+
+/// Starts a request: boxed, with its hook, active, and given to libuv by `start`. An error libuv gives at once comes
+/// back now, through oncomplete, as Node's AsyncCall does.
+/// Safety: the box is libuv's from a dispatch that succeeds until afterRequest, and freed on every other path; the
+/// hook is removed before the box is freed.
+fn dispatch<region s>(env: Env<s>, req: Value<s>, op: DirOp, encoding: u8, handle: Value<s>?, dir: *mut Dir, path: Vector<u8>) -> Result<Value<s>, Failure> {
+    let kept = Reference.of(req)?;
+    let keptHandle: Reference? = match (handle) {
+        Some(object) => Some(Reference.of(object)?),
+        null => null,
+    };
+    let raw = Box.intoRaw(Box.create(Request {
+        host: env.host(),
+        op: op,
+        encoding: encoding,
+        path: path,
+        req: RefCell<Reference?>.create(Some(kept)),
+        handle: RefCell<Reference?>.create(keptHandle),
+        dir: dir,
+        cleaned: Cell.create(false),
+        taken: Cell.create(false),
+        teardown: Cell.create(false),
+    })?);
+    let request = unsafe { Ptr.toBorrow(raw as *Request) };
+    let loop_ = match (env.host().eventLoop()) {
+        Ok(l) => l as *mut uv_loop_s,
+        Err(e) => {
+            let freed: Box<Request> = unsafe { Box.fromRaw(raw) };
+            return Err(e);
+        }
+    };
+    if (unsafe { env.host().addCleanup(requestTornDown, raw as *mut void) } is Err(e)) {
+        let freed: Box<Request> = unsafe { Box.fromRaw(raw) };
+        return Err(e);
+    }
+    let fs = unsafe { borrow mut Ptr.toBorrowMut(raw).fs as *mut uv_fs_s };
+    unsafe { uv_req_set_data(fs as *mut uv_req_s, raw as *mut void); }
+    unsafe { EdgeFsReqCallbackBegin(env.raw(), req.handle()); }
+    let started = match (op) {
+        DirOp.Open => unsafe { uv_fs_opendir(loop_, fs, request.path.view().ptr as *CChar, afterRequest) },
+        DirOp.Read => unsafe { uv_fs_readdir(loop_, fs, dirOf(request).dir.get() as *mut uv_dir_s, afterRequest) },
+        DirOp.Close => unsafe { uv_fs_closedir(loop_, fs, dirOf(request).dir.get() as *mut uv_dir_s, afterRequest) },
+    };
+    if (op == DirOp.Close) { dirOf(request).dir.set(0 as *mut UvDir); }
+    if (started < 0) {
+        unsafe { env.host().removeCleanup(requestTornDown, raw as *mut void); }
+        let answered = answerRequest(env, request, truncate<isize>(started as i64));
+        finish(request);
+        let freed: Box<Request> = unsafe { Box.fromRaw(raw) };
+        answered?;
+        return env.undefined();
+    }
+    if (op != DirOp.Open) { dirOf(request).busy.set(true); }
+    return env.undefined();
+}
+
+/// Safety: a read's or a close's request keeps its DirHandle's object, and so its Dir, until it is freed; at the env's
+/// teardown the Dir's `busy` keeps it, as its drop hands it to the request.
+fn dirOf<region h>(request: borrow(h) Request) -> borrow(h) Dir => unsafe { Ptr.toBorrow(request.dir as *Dir) };
+
+/// Once, before JavaScript runs: libuv's cleanup (a read's names), and the directory free for the next request.
+/// Safety: the request's fs is libuv's no longer; a read's directory is still open and its buffer unchanged, as `busy`
+/// kept both.
+fn settle(request: borrow Request) {
+    if (request.cleaned.get()) { return; }
+    request.cleaned.set(true);
+    let fs = unsafe { borrow mut Ptr.toBorrowMut(request as *Request as *mut Request).fs as *mut uv_fs_s };
+    unsafe { uv_fs_req_cleanup(fs); }
+    if (request.op != DirOp.Open) { dirOf(request).busy.set(false); }
+}
+
+/// After JavaScript, or without it: opendir's directory closed if no handle took it, and a Dir whose handle was
+/// dropped meanwhile closed and freed.
+/// Safety: as settle; an orphaned Dir is this request's alone.
+fn finish(request: borrow Request) {
+    settle(request);
+    if (request.op == DirOp.Open) {
+        if (!request.taken.get()) {
+            let opened = unsafe { uv_fs_get_ptr(borrow request.fs as *uv_fs_s) };
+            if (!opened.isNull() && unsafe { uv_fs_get_result(borrow request.fs as *uv_fs_s) } >= 0) {
+                var fs: uv_fs_s;
+                let _ = unsafe { uv_fs_closedir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, opened as *mut uv_dir_s, 0 as extern "C" fn(*mut uv_fs_s)) };
+                unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+            }
+        }
+        return;
+    }
+    let dir = dirOf(request);
+    if (dir.orphan.get() && !dir.busy.get()) {
+        let _ = closeNow(dir);
+        freeDir(request.dir);
+    }
+}
+
+/// libuv is done with the request.
+/// Safety: libuv calls this once, on the loop's thread, with the fs of a Request box that dispatch gave it.
+@callback
+fn afterRequest(fs: *mut uv_fs_s) {
+    let raw = unsafe { uv_req_get_data(fs as *uv_req_s) } as *mut Request;
+    let request = unsafe { Ptr.toBorrow(raw as *Request) };
+    if (!request.teardown.get()) {
+        unsafe { request.host.removeCleanup(requestTornDown, raw as *mut void); }
+        let result = unsafe { uv_fs_get_result(fs as *uv_fs_s) };
+        unsafe { request.host.enter(Answer { request: request, result: result }); }
+    }
+    finish(request);
+    let freed: Box<Request> = unsafe { Box.fromRaw(raw) };
+}
+
+/// The env is being torn down: the request's objects go while the env can still let them go, and its end runs no
+/// JavaScript.
+/// Safety: `data` is the Request that added this hook, which afterRequest removes before it frees the request.
+@callback
+fn requestTornDown(data: *mut void) {
+    let request = unsafe { Ptr.toBorrow(data as *Request) };
+    request.teardown.set(true);
+    let _ = request.req.replace(null);
+    let _ = request.handle.replace(null);
+}
+
+/// The request's JavaScript.
+struct Answer<region h> { request: borrow(h) Request; result: isize; }
+
+impl<region h> Entry for Answer<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => answerRequest(env, this.request, this.result);
+}
+
+/// oncomplete with the request's result, as Node's After* functions give it: (error), (null, value), or (null) for a
+/// close.
+/// Safety: libuv is done with the request's fs, whose result and directory these read.
+fn answerRequest<region s>(env: Env<s>, request: borrow Request, result: isize) -> Result<void, Failure> {
+    let req = match (request.req.read().data()) {
+        Some(kept) => kept.value(env)?,
+        null => { return Ok(); }
+    };
+    let nothing = env.null_()?;
+    if (result < 0) {
+        let code = truncate<i32>(result as i64);
+        let error = match (request.op) {
+            DirOp.Open => uvException(env, code, "opendir", null, Some(upToZero(request.path.view())))?,
+            DirOp.Read => uvException(env, code, "readdir", null, null)?,
+            DirOp.Close => uvException(env, code, "closedir", null, null)?,
+        };
+        settle(request);
+        return complete(env, req, [error][..]);
+    }
+    match (request.op) {
+        DirOp.Open => {
+            let opened = unsafe { uv_fs_get_ptr(borrow request.fs as *uv_fs_s) } as *mut UvDir;
+            request.taken.set(true);
+            let handle = makeHandle(env, opened)?;
+            settle(request);
+            return complete(env, req, [nothing, handle][..]);
+        }
+        DirOp.Read => {
+            if (result == 0) {
+                settle(request);
+                return complete(env, req, [nothing, nothing][..]);
+            }
+            let entries = entriesOf(env, dirOf(request), truncate<usize>(result as i64), request.encoding)?;
+            settle(request);
+            return complete(env, req, [nothing, entries][..]);
+        }
+        DirOp.Close => {
+            settle(request);
+            return complete(env, req, [nothing][..]);
+        }
+    }
+}
+
+/// Calls the request's oncomplete with `arguments`.
+/// Safety: the handles are the scope's, live for the call, which Edge.js makes in its own scope.
+fn complete(env: Env, req: Value, arguments: Slice<Value>) -> Result<void, Failure> {
+    var argv: [*mut void; 2] = [0 as *mut void; 2];
+    for (i in 0..arguments.length) { argv[i] = unsafe { arguments[i].handle() }; }
+    unsafe { EdgeFsReqCallbackComplete(env.raw(), req.handle(), arguments.length, borrow mut argv[0] as *mut *mut void); }
+    return Ok();
+}
+
+// The binding's functions.
+
+/// The path argument, as Node's BufferValue: a string's UTF-8 or a Buffer's bytes, then a zero byte.
+fn dirPath(call: Call, count: usize) -> Result<Vector<u8>, Failure> {
+    let env = call.env();
+    if (call.count() < count) {
+        return Err(env.throwTypeError("ERR_MISSING_ARGS", "The \"path\" and \"encoding\" arguments must be specified"));
+    }
+    return pathOf(env, call.argument(0));
+}
+
+/// opendir(path, encoding, req): a DirHandle through req's oncomplete; with no req, at once, its error naming the path.
+/// Safety: libuv's synchronous opendir uses the path for the call and gives a directory that is the handle's.
+fn opendir(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let path = dirPath(call, 2)?;
+    let encoding = encodingOf(call.argument(1))?;
+    let reqv = call.argument(2);
+    if (reqv.kind()? != Kind.Undefined) {
+        let req = requestOf(env, reqv)?;
+        return dispatch(env, req, DirOp.Open, encoding, null, 0 as *mut Dir, path);
+    }
+    return openNow(env, path, true);
+}
+
+/// opendirSync(path): a DirHandle, or the error, which does not name the path, as in Node.
+fn opendirSync(call: Call) -> Result<Value, Failure> {
+    let path = dirPath(call, 1)?;
+    return openNow(call.env(), path, false);
+}
+
+/// Safety: as opendir.
+fn openNow<region s>(env: Env<s>, path: Vector<u8>, named: bool) -> Result<Value<s>, Failure> {
+    var fs: uv_fs_s;
+    let error = unsafe { uv_fs_opendir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, path.view().ptr as *CChar, 0 as extern "C" fn(*mut uv_fs_s)) };
+    let opened = unsafe { uv_fs_get_ptr(borrow fs as *uv_fs_s) } as *mut UvDir;
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    if (error < 0) {
+        let shown: Slice<u8>? = if (named) Some(upToZero(path.view())) else null;
+        return Err(env.throw_(uvException(env, error, "opendir", null, shown)?));
+    }
+    return makeHandle(env, opened);
+}
+
+/// The DirHandle a method is called on; null for an object `new DirHandle()` made, which has none, as Node's methods
+/// do nothing then.
+fn dirHandleOf<region s>(call: Call<s>) -> Result<(borrow(s) DirHandle)?, Failure> => Native.find<DirHandle>(call.receiver());
+
+/// A Dir that a read or a close can use: open, its close not on its way, and no read of it running.
+fn usable(env: Env, dir: borrow Dir) -> Result<void, Failure> {
+    if (dir.dir.get().isNull()) { return Err(dirClosed(env)); }
+    if (dir.busy.get()) { return Err(dirBusy(env)); }
+    return Ok();
+}
+
+/// read(encoding, bufferSize, req): up to bufferSize entries as [name, type, …], or null at the end; through req's
+/// oncomplete, or at once without it.
+/// Safety: the directory is open and no request on it runs (`usable`); libuv's synchronous readdir writes into the
+/// buffer, whose names live until the cleanup.
+fn readDir(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() < 2) {
+        return Err(env.throwTypeError("ERR_MISSING_ARGS", "The \"encoding\" and \"bufferSize\" arguments must be specified"));
+    }
+    let encoding = encodingOf(call.argument(0))?;
+    let handle = dirHandleOf(call)? ?? { return env.undefined(); };
+    let size = bufferSizeOf(env, call.argument(1))?;
+    let dir = dirIn(handle);
+    usable(env, dir)?;
+    sizeBuffer(dir, size)?;
+    let reqv = call.argument(2);
+    if (reqv.kind()? != Kind.Undefined) {
+        let req = requestOf(env, reqv)?;
+        return dispatch(env, req, DirOp.Read, encoding, Some(call.receiver()), handle.dir, Vector<u8>.create());
+    }
+    var fs: uv_fs_s;
+    let result = unsafe { uv_fs_readdir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, dir.dir.get() as *mut uv_dir_s, 0 as extern "C" fn(*mut uv_fs_s)) };
+    if (result <= 0) {
+        unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+        if (result < 0) { return Err(env.throw_(uvException(env, result, "readdir", null, null)?)); }
+        return env.null_();
+    }
+    let entries = entriesOf(env, dir, truncate<usize>(result), encoding);
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    return entries;
+}
+
+/// close(req): through req's oncomplete, or at once without it.
+/// Safety: as readDir; libuv frees the directory whatever closedir says.
+fn closeDir(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let handle = dirHandleOf(call)? ?? { return env.undefined(); };
+    let dir = dirIn(handle);
+    usable(env, dir)?;
+    let reqv = call.argument(0);
+    if (reqv.kind()? != Kind.Undefined) {
+        let req = requestOf(env, reqv)?;
+        return dispatch(env, req, DirOp.Close, UTF8, Some(call.receiver()), handle.dir, Vector<u8>.create());
+    }
+    let error = closeNow(dir);
+    if (error < 0) { return Err(env.throw_(uvException(env, error, "closedir", null, null)?)); }
+    return env.undefined();
+}
+
+/// DirHandle's class: its prototype's read and close. `new DirHandle()` makes an object with no directory, as Node's.
+struct DirHandleClass {}
+
+impl Methods for DirHandleClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"read", call: readDir },
+        1 => Method { name: c"close", call: closeDir },
+        _ => null,
+    };
+}
+
+impl Class for DirHandleClass {
+    fn name() -> CStr<static> => c"DirHandle";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// The binding's functions, in Node's order.
+struct FsDirFunctions {}
+
+impl Methods for FsDirFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"opendir", call: opendir },
+        1 => Method { name: c"opendirSync", call: opendirSync },
+        _ => null,
+    };
+}
+
+fn fsDir(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<FsDirFunctions>()?;
+    let class_ = classOf<DirHandleClass>(env)?;
+    binding.set(c"DirHandle", class_)?;
+    keepEnvArray(env.host(), env.id(), DIR_HANDLE_CLASS, class_)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitFsDir")
+unsafe fn installFsDir(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, fsDir) as *mut napi_value__;

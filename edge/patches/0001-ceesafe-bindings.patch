@@ -23,10 +23,10 @@ index 58d164cc..10cd416f 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..ae69c3ed 100644
+index d6364884..c298e5cc 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,30 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,31 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -52,6 +52,7 @@ index d6364884..ae69c3ed 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_config.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_constants.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_fs_dir.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
@@ -479,8 +480,61 @@ index bf6ed0a6..e787815e 100644
  napi_status EdgeGetOwnNonIndexProperties(napi_env env,
                                           napi_value value,
                                           uint32_t filter_bits,
+diff --git a/src/internal_binding/binding_fs.cc b/src/internal_binding/binding_fs.cc
+index 8de9dae0..18ff386c 100644
+--- a/src/internal_binding/binding_fs.cc
++++ b/src/internal_binding/binding_fs.cc
+@@ -678,6 +678,9 @@ struct FsReqCallbackWrap {
+   bool destroy_queued = false;
+ };
+ 
++// Marks the objects whose wrap is an FsReqCallbackWrap, for C.
++const napi_type_tag kFsReqCallbackTag = {0x4653526571436262ULL, 0x6564676543656553ULL};
++
+ void TrackActiveRequest(napi_env env, napi_value req) {
+   if (req == nullptr || IsUndefined(env, req)) return;
+   EdgeTrackActiveRequest(env, req, "FSReqCallback");
+@@ -2742,6 +2745,7 @@ napi_value FSReqCallbackCtor(napi_env env, napi_callback_info info) {
+     delete wrap;
+     return this_arg;
+   }
++  napi_type_tag_object(env, this_arg, &kFsReqCallbackTag);
+   EdgeAsyncWrapEmitInitString(
+       env, wrap->async_id, "FSREQCALLBACK", EdgeAsyncWrapExecutionAsyncId(env), this_arg);
+   return this_arg != nullptr ? this_arg : Undefined(env);
+@@ -4787,6 +4791,30 @@ void EnsureClassProperty(napi_env env,
+ 
+ }  // namespace
+ 
++// C, for CeeSafe's fs_dir.
++extern "C" bool EdgeIsFsReqCallback(napi_env env, napi_value value) {
++  bool tagged = false;
++  return napi_check_object_type_tag(env, value, &kFsReqCallbackTag, &tagged) == napi_ok && tagged;
++}
++
++extern "C" void EdgeFsReqCallbackBegin(napi_env env, napi_value req) {
++  if (EdgeIsFsReqCallback(env, req)) TrackActiveRequest(env, req);
++}
++
++// Node's request stays active until its callback and the microtasks after it are done.
++extern "C" void EdgeFsReqCallbackComplete(napi_env env, napi_value req, size_t argc, napi_value* argv) {
++  if (!EdgeIsFsReqCallback(env, req)) return;
++  napi_value oncomplete = nullptr;
++  napi_valuetype type = napi_undefined;
++  if (napi_get_named_property(env, req, "oncomplete", &oncomplete) == napi_ok && oncomplete != nullptr &&
++      napi_typeof(env, oncomplete, &type) == napi_ok && type == napi_function) {
++    InvokeFsReqCallback(env, req, oncomplete, argc, argv);
++  } else {
++    QueueFsReqCallbackDestroy(UnwrapFsReqCallback(env, req));
++  }
++  UntrackActiveRequest(env, req);
++}
++
+ napi_value InitFs(napi_env env) {
+   napi_value binding = EdgeInstallFsBinding(env);
+   if (binding == nullptr || IsUndefined(env, binding)) return Undefined(env);
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..34a79fc0 100644
+index 2f0cb465..a6b6c469 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
 @@ -8,14 +8,14 @@ namespace internal_binding {
@@ -497,8 +551,9 @@ index 2f0cb465..34a79fc0 100644
 +extern "C" napi_value InitCredentials(napi_env env);  // or CeeSafe's
  napi_value InitCrypto(napi_env env);
  napi_value InitFs(napi_env env);
- napi_value InitFsDir(napi_env env);
+-napi_value InitFsDir(napi_env env);
 -napi_value InitFsEventWrap(napi_env env);
++extern "C" napi_value InitFsDir(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitFsEventWrap(napi_env env);  // or CeeSafe's
  napi_value InitHeapUtils(napi_env env);
  napi_value InitHttp2(napi_env env);

@@ -1,7 +1,8 @@
 import napi;
 
 // The arrays a binding writes its answers into, one for each env, as Node's BindingData keeps its own: the array the
-// binding was made with, whatever has since been set on the binding. lib/ reads them after each call.
+// binding was made with, whatever has since been set on the binding. lib/ reads them after each call. A class whose
+// instances the binding makes itself, as Node's from a template, is kept here too.
 
 /// Which value: encoding_binding's encodeIntoResults, url's urlComponents, or one of uv's markers, an object whose
 /// presence says that errname has looked at --pending-deprecation.
@@ -9,6 +10,8 @@ const ENCODE_INTO_RESULTS: u8 = 0;
 const URL_COMPONENTS: u8 = 1;
 const ERRNAME_NOT_PENDING: u8 = 2;
 const ERRNAME_WARNED: u8 = 3;
+/// fs_dir's DirHandle.
+const DIR_HANDLE_CLASS: u8 = 4;
 
 struct EnvArray {
     env: u64;

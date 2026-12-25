@@ -19,6 +19,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `url` (`URL`, its setters, `URL.canParse()`, `url.format()` of a URL, `url.pathToFileURL()`, `url.domainToASCII()`) | `edge_url.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `spawn_sync` (`child_process.spawnSync()`, `execSync()`, `execFileSync()`) | `edge_spawn_sync.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `uv` (`util.getSystemErrorName()`, `getSystemErrorMap()` and `getSystemErrorMessage()`, the message of every system error) | the uv binding in `edge_module_loader.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `fs_dir` (`fs.opendir()`, `fs.opendirSync()`, `fs.Dir`, and what reads directories through them, as `fs.cp()`) | `binding_fs_dir.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `symbols` (the symbols lib/ and the runtime's C++ share: a handle's owner, async ids, MessagePort's hooks, transfer) | `binding_symbols.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `config` (`navigator.language`, `process.features`, what lib/ knows of the build) | `binding_config.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
@@ -33,7 +34,7 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `async-hooks/test-signalwrap`, seven of perf_hooks' (`test-perf-hooks-timerify-histogram-async` and `-sync`,
 `test-perf-hooks-worker-timeorigin`, `test-performance-nodetiming` and `-uvmetricsinfo`, `sequential/test-perf-hooks`,
 `sequential/test-performance-eventloopdelay`), uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`) and
-`test-binding-constants`, so 321, and a few more or fewer as races are lost or won (319 in the last run). The tests that differ from run
+`test-binding-constants`, so 321, and a few more or fewer as races are lost or won (321 in the last run). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -100,6 +101,16 @@ Known gaps:
   a time, so one that only claims a huge length is refused at its first entry. `--trace-sync-io` gives no warning and
   the permission model's `--allow-child-process` is not checked, as Edge.js has neither. How far past `maxBuffer` a
   child gets before it is stopped depends on the kernel's timing, as on Node: it is stopped at the first read past it.
+- `fs_dir` runs each request's `oncomplete` in the request's async context, before and after hooks and all, and makes
+  a DirHandle an async resource of its own (`DIRHANDLE`), as Node does: Edge.js's C++ called back outside any context.
+  Its errors are Node's: an `opendirSync()` error does not name the path, an `opendir()` one does, and a close gives
+  `null`. A handle dropped open is closed on garbage collection with Node's warning. Its requests are Edge.js's
+  `FSReqCallback`s, which the patch tags so that a request can be told from any other object; their async ids and
+  `process.getActiveResourcesInfo()` are Edge.js's. Where Node stops the process or works on freed memory (too few
+  arguments, a request that is not an `FSReqCallback`, a `bufferSize` that is not a number, a read or close after the
+  close or while a request on the handle runs) it throws. Not here: AsyncWrap's methods under `DirHandle.prototype`, a
+  promise for `kUsePromises` (lib/ never asks this binding for one), and the permission model's read check and trace
+  events, which Edge.js does not have.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one
