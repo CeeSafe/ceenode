@@ -14,9 +14,9 @@ def guard(name, macro, start, last=None):
     b = s.index("\n}\n", s.index(last) if last else a) + 3
     p.write_text(s[:a] + "#ifndef %s  // CeeSafe's binding\n" % macro + s[a:b] + "#endif  // %s\n" % macro + s[b:],
                  encoding="utf8")
-sub("src/edge_os.h", "napi_value EdgeInstallOsBinding(napi_env env);\nnapi_value EdgeGetOsConstants(napi_env env);\n",
-    '// C names: edge_os.cc defines these, or CeeSafe does (EDGE_CEESAFE_BINDINGS).\nextern "C" {\n'
-    "napi_value EdgeInstallOsBinding(napi_env env);\nnapi_value EdgeGetOsConstants(napi_env env);\n}\n")
+sub("src/edge_os.h", "napi_value EdgeInstallOsBinding(napi_env env);\n",
+    '// A C name: edge_os.cc defines it, or CeeSafe does (EDGE_CEESAFE_BINDINGS).\n'
+    'extern "C" napi_value EdgeInstallOsBinding(napi_env env);\n')
 sub("src/edge_string_decoder.h", "napi_value EdgeInstallStringDecoderBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallStringDecoderBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_encoding.h", "napi_value EdgeInstallEncodingBinding(napi_env env);\n",
@@ -132,6 +132,8 @@ sub("src/edge_signal_wrap.h", "napi_value EdgeInstallSignalWrapBinding(napi_env 
     'extern "C" napi_value EdgeInstallSignalWrapBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(napi_env env);\n",
     'extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitConstants(napi_env env);\n",
+    'extern "C" napi_value InitConstants(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitCredentials(napi_env env);\n",
     'extern "C" napi_value InitCredentials(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitFsEventWrap(napi_env env);\n",
@@ -261,6 +263,7 @@ if(EDGE_CEESAFE_BINDINGS)
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_constants.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"

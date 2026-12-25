@@ -3,6 +3,12 @@
 set -euo pipefail
 E=/work/edgejs
 export NAPI_INCLUDE=$E/napi/include NODE_API_INCLUDE=$E/include UV_INCLUDE=$E/deps/uv/include
+# The constants binding checks its values against the headers of the libraries Edge.js builds: OpenSSL's for this
+# machine first, so that its configuration.h is the one found.
+export OPENSSL_CONFIG_INCLUDE=$E/deps/openssl/config/archs/linux-x86_64/asm/include OPENSSL_INCLUDE=$E/deps/openssl/openssl/include
+export ZLIB_INCLUDE=$E/deps/zlib BROTLI_INCLUDE=$E/deps/brotli/c/include ZSTD_INCLUDE=$E/deps/zstd/lib
+# zlib's zconf.h is made when CMake configures, after this; its template has every macro the binding reads.
+export ZCONF_INCLUDE=/work/packages/zconf
 cd $E
 # Only what the patch changed is touched, so that make rebuilds no more than it must.
 patch=/ceenode/edge/patches/0001-ceesafe-bindings.patch
@@ -13,6 +19,7 @@ if ! diff -q <(git add -N $(sed -n 's#^+++ b/##p' $patch) 2>/dev/null; git diff)
   git apply $patch
 fi
 rm -rf /work/packages && cp -r /ceenode/packages /work/packages
+mkdir -p $ZCONF_INCLUDE && cp $E/deps/zlib/zconf.h.in $ZCONF_INCLUDE/zconf.h
 cd /work/packages/bindings && mkdir -p out
 ceesafec build --emit lib --cc clang --cflag -O2 --cflag -g1 --cflag -fPIC --cflag -D_GNU_SOURCE -o out/libceesafe_bindings.a
 # A new archive is not a reason to link again for make, so the old binary goes.

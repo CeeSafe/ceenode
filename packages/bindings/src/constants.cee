@@ -1,0 +1,894 @@
+import napi;
+
+// internalBinding('constants'): the tables behind os.constants, fs.constants, crypto.constants and zlib.constants, as
+// Node 24's node_constants.cc and node_zlib.cc define them on Linux, in their order. Written by gen-constants.py from
+// Node's own binding; each value is Node's, and the C compiler checks it against the header that defines it. The
+// values Node defines itself (zlib's limits and modes, trace event phases, the module formats) are written here.
+
+@header("dlfcn.h")
+extern "C" {
+    const RTLD_LAZY: i64 = 1;
+    const RTLD_NOW: i64 = 2;
+    const RTLD_GLOBAL: i64 = 256;
+    const RTLD_LOCAL: i64 = 0;
+    const RTLD_DEEPBIND: i64 = 8;
+}
+
+@header("errno.h")
+extern "C" {
+    const E2BIG: i32 = 7;
+    const EACCES: i32 = 13;
+    const EADDRINUSE: i32 = 98;
+    const EADDRNOTAVAIL: i32 = 99;
+    const EAFNOSUPPORT: i32 = 97;
+    const EAGAIN: i32 = 11;
+    const EALREADY: i32 = 114;
+    const EBADF: i32 = 9;
+    const EBADMSG: i32 = 74;
+    const EBUSY: i32 = 16;
+    const ECANCELED: i32 = 125;
+    const ECHILD: i32 = 10;
+    const ECONNABORTED: i32 = 103;
+    const ECONNREFUSED: i32 = 111;
+    const ECONNRESET: i32 = 104;
+    const EDEADLK: i32 = 35;
+    const EDESTADDRREQ: i32 = 89;
+    const EDOM: i32 = 33;
+    const EDQUOT: i32 = 122;
+    const EEXIST: i32 = 17;
+    const EFAULT: i32 = 14;
+    const EFBIG: i32 = 27;
+    const EHOSTUNREACH: i32 = 113;
+    const EIDRM: i32 = 43;
+    const EILSEQ: i32 = 84;
+    const EINPROGRESS: i32 = 115;
+    const EINTR: i32 = 4;
+    const EINVAL: i32 = 22;
+    const EIO: i32 = 5;
+    const EISCONN: i32 = 106;
+    const EISDIR: i32 = 21;
+    const ELOOP: i32 = 40;
+    const EMFILE: i32 = 24;
+    const EMLINK: i32 = 31;
+    const EMSGSIZE: i32 = 90;
+    const EMULTIHOP: i32 = 72;
+    const ENAMETOOLONG: i32 = 36;
+    const ENETDOWN: i32 = 100;
+    const ENETRESET: i32 = 102;
+    const ENETUNREACH: i32 = 101;
+    const ENFILE: i32 = 23;
+    const ENOBUFS: i32 = 105;
+    const ENODATA: i32 = 61;
+    const ENODEV: i32 = 19;
+    const ENOENT: i32 = 2;
+    const ENOEXEC: i32 = 8;
+    const ENOLCK: i32 = 37;
+    const ENOLINK: i32 = 67;
+    const ENOMEM: i32 = 12;
+    const ENOMSG: i32 = 42;
+    const ENOPROTOOPT: i32 = 92;
+    const ENOSPC: i32 = 28;
+    const ENOSR: i32 = 63;
+    const ENOSTR: i32 = 60;
+    const ENOSYS: i32 = 38;
+    const ENOTCONN: i32 = 107;
+    const ENOTDIR: i32 = 20;
+    const ENOTEMPTY: i32 = 39;
+    const ENOTSOCK: i32 = 88;
+    const ENOTSUP: i32 = 95;
+    const ENOTTY: i32 = 25;
+    const ENXIO: i32 = 6;
+    const EOPNOTSUPP: i32 = 95;
+    const EOVERFLOW: i32 = 75;
+    const EPERM: i32 = 1;
+    const EPIPE: i32 = 32;
+    const EPROTO: i32 = 71;
+    const EPROTONOSUPPORT: i32 = 93;
+    const EPROTOTYPE: i32 = 91;
+    const ERANGE: i32 = 34;
+    const EROFS: i32 = 30;
+    const ESPIPE: i32 = 29;
+    const ESRCH: i32 = 3;
+    const ESTALE: i32 = 116;
+    const ETIME: i32 = 62;
+    const ETIMEDOUT: i32 = 110;
+    const ETXTBSY: i32 = 26;
+    const EWOULDBLOCK: i32 = 11;
+    const EXDEV: i32 = 18;
+}
+
+@header("signal.h")
+extern "C" {
+    const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
+    const SIGQUIT: i32 = 3;
+    const SIGILL: i32 = 4;
+    const SIGTRAP: i32 = 5;
+    const SIGABRT: i32 = 6;
+    const SIGIOT: i32 = 6;
+    const SIGBUS: i32 = 7;
+    const SIGFPE: i32 = 8;
+    const SIGKILL: i32 = 9;
+    const SIGUSR1: i32 = 10;
+    const SIGSEGV: i32 = 11;
+    const SIGUSR2: i32 = 12;
+    const SIGPIPE: i32 = 13;
+    const SIGALRM: i32 = 14;
+    const SIGTERM: i32 = 15;
+    const SIGCHLD: i32 = 17;
+    const SIGSTKFLT: i32 = 16;
+    const SIGCONT: i32 = 18;
+    const SIGSTOP: i32 = 19;
+    const SIGTSTP: i32 = 20;
+    const SIGTTIN: i32 = 21;
+    const SIGTTOU: i32 = 22;
+    const SIGURG: i32 = 23;
+    const SIGXCPU: i32 = 24;
+    const SIGXFSZ: i32 = 25;
+    const SIGVTALRM: i32 = 26;
+    const SIGPROF: i32 = 27;
+    const SIGWINCH: i32 = 28;
+    const SIGIO: i32 = 29;
+    const SIGPOLL: i32 = 29;
+    const SIGPWR: i32 = 30;
+    const SIGSYS: i32 = 31;
+}
+
+@header("fcntl.h", "sys/stat.h", "unistd.h", "uv.h")
+extern "C" {
+    const O_RDONLY: i64 = 0;
+    const O_WRONLY: i64 = 1;
+    const O_RDWR: i64 = 2;
+    const S_IFMT: i64 = 61440;
+    const S_IFREG: i64 = 32768;
+    const S_IFDIR: i64 = 16384;
+    const S_IFCHR: i64 = 8192;
+    const S_IFBLK: i64 = 24576;
+    const S_IFIFO: i64 = 4096;
+    const S_IFLNK: i64 = 40960;
+    const S_IFSOCK: i64 = 49152;
+    const O_CREAT: i64 = 64;
+    const O_EXCL: i64 = 128;
+    const UV_FS_O_FILEMAP: i64 = 0;
+    const O_NOCTTY: i64 = 256;
+    const O_TRUNC: i64 = 512;
+    const O_APPEND: i64 = 1024;
+    const O_DIRECTORY: i64 = 65536;
+    const O_NOATIME: i64 = 262144;
+    const O_NOFOLLOW: i64 = 131072;
+    const O_SYNC: i64 = 1052672;
+    const O_DSYNC: i64 = 4096;
+    const O_DIRECT: i64 = 16384;
+    const O_NONBLOCK: i64 = 2048;
+    const S_IRWXU: i64 = 448;
+    const S_IRUSR: i64 = 256;
+    const S_IWUSR: i64 = 128;
+    const S_IXUSR: i64 = 64;
+    const S_IRWXG: i64 = 56;
+    const S_IRGRP: i64 = 32;
+    const S_IWGRP: i64 = 16;
+    const S_IXGRP: i64 = 8;
+    const S_IRWXO: i64 = 7;
+    const S_IROTH: i64 = 4;
+    const S_IWOTH: i64 = 2;
+    const S_IXOTH: i64 = 1;
+    const F_OK: i64 = 0;
+    const R_OK: i64 = 4;
+    const W_OK: i64 = 2;
+    const X_OK: i64 = 1;
+}
+
+@header("openssl/opensslv.h", "openssl/ssl.h", "openssl/engine.h", "openssl/ec.h", "openssl/rsa.h", "openssl/dh.h")
+extern "C" {
+    const OPENSSL_VERSION_NUMBER: i64 = 810549328;
+    const SSL_OP_ALL: i64 = 2147485776;
+    const SSL_OP_ALLOW_NO_DHE_KEX: i64 = 1024;
+    const SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: i64 = 262144;
+    const SSL_OP_CIPHER_SERVER_PREFERENCE: i64 = 4194304;
+    const SSL_OP_CISCO_ANYCONNECT: i64 = 32768;
+    const SSL_OP_COOKIE_EXCHANGE: i64 = 8192;
+    const SSL_OP_CRYPTOPRO_TLSEXT_BUG: i64 = 2147483648;
+    const SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS: i64 = 2048;
+    const SSL_OP_LEGACY_SERVER_CONNECT: i64 = 4;
+    const SSL_OP_NO_COMPRESSION: i64 = 131072;
+    const SSL_OP_NO_ENCRYPT_THEN_MAC: i64 = 524288;
+    const SSL_OP_NO_QUERY_MTU: i64 = 4096;
+    const SSL_OP_NO_RENEGOTIATION: i64 = 1073741824;
+    const SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION: i64 = 65536;
+    const SSL_OP_NO_SSLv2: i64 = 0;
+    const SSL_OP_NO_SSLv3: i64 = 33554432;
+    const SSL_OP_NO_TICKET: i64 = 16384;
+    const SSL_OP_NO_TLSv1: i64 = 67108864;
+    const SSL_OP_NO_TLSv1_1: i64 = 268435456;
+    const SSL_OP_NO_TLSv1_2: i64 = 134217728;
+    const SSL_OP_NO_TLSv1_3: i64 = 536870912;
+    const SSL_OP_PRIORITIZE_CHACHA: i64 = 2097152;
+    const SSL_OP_TLS_ROLLBACK_BUG: i64 = 8388608;
+    const ENGINE_METHOD_RSA: i64 = 1;
+    const ENGINE_METHOD_DSA: i64 = 2;
+    const ENGINE_METHOD_DH: i64 = 4;
+    const ENGINE_METHOD_RAND: i64 = 8;
+    const ENGINE_METHOD_EC: i64 = 2048;
+    const ENGINE_METHOD_CIPHERS: i64 = 64;
+    const ENGINE_METHOD_DIGESTS: i64 = 128;
+    const ENGINE_METHOD_PKEY_METHS: i64 = 512;
+    const ENGINE_METHOD_PKEY_ASN1_METHS: i64 = 1024;
+    const ENGINE_METHOD_ALL: i64 = 65535;
+    const ENGINE_METHOD_NONE: i64 = 0;
+    const DH_CHECK_P_NOT_SAFE_PRIME: i64 = 2;
+    const DH_CHECK_P_NOT_PRIME: i64 = 1;
+    const DH_UNABLE_TO_CHECK_GENERATOR: i64 = 4;
+    const DH_NOT_SUITABLE_GENERATOR: i64 = 8;
+    const RSA_PKCS1_PADDING: i64 = 1;
+    const RSA_NO_PADDING: i64 = 3;
+    const RSA_PKCS1_OAEP_PADDING: i64 = 4;
+    const RSA_X931_PADDING: i64 = 5;
+    const RSA_PKCS1_PSS_PADDING: i64 = 6;
+    const RSA_PSS_SALTLEN_DIGEST: i64 = -1;
+    const RSA_PSS_SALTLEN_MAX_SIGN: i64 = -2;
+    const RSA_PSS_SALTLEN_AUTO: i64 = -2;
+    const TLS1_VERSION: i64 = 769;
+    const TLS1_1_VERSION: i64 = 770;
+    const TLS1_2_VERSION: i64 = 771;
+    const TLS1_3_VERSION: i64 = 772;
+    const POINT_CONVERSION_COMPRESSED: i64 = 2;
+    const POINT_CONVERSION_UNCOMPRESSED: i64 = 4;
+    const POINT_CONVERSION_HYBRID: i64 = 6;
+}
+
+@header("zlib.h", "brotli/decode.h", "brotli/encode.h", "zstd.h", "zstd_errors.h")
+extern "C" {
+    const Z_NO_FLUSH: i64 = 0;
+    const Z_PARTIAL_FLUSH: i64 = 1;
+    const Z_SYNC_FLUSH: i64 = 2;
+    const Z_FULL_FLUSH: i64 = 3;
+    const Z_FINISH: i64 = 4;
+    const Z_BLOCK: i64 = 5;
+    const Z_OK: i64 = 0;
+    const Z_STREAM_END: i64 = 1;
+    const Z_NEED_DICT: i64 = 2;
+    const Z_ERRNO: i64 = -1;
+    const Z_STREAM_ERROR: i64 = -2;
+    const Z_DATA_ERROR: i64 = -3;
+    const Z_MEM_ERROR: i64 = -4;
+    const Z_BUF_ERROR: i64 = -5;
+    const Z_VERSION_ERROR: i64 = -6;
+    const Z_NO_COMPRESSION: i64 = 0;
+    const Z_BEST_SPEED: i64 = 1;
+    const Z_BEST_COMPRESSION: i64 = 9;
+    const Z_DEFAULT_COMPRESSION: i64 = -1;
+    const Z_FILTERED: i64 = 1;
+    const Z_HUFFMAN_ONLY: i64 = 2;
+    const Z_RLE: i64 = 3;
+    const Z_FIXED: i64 = 4;
+    const Z_DEFAULT_STRATEGY: i64 = 0;
+    const ZLIB_VERNUM: i64 = 4880;
+    const BROTLI_OPERATION_PROCESS: i64 = 0;
+    const BROTLI_OPERATION_FLUSH: i64 = 1;
+    const BROTLI_OPERATION_FINISH: i64 = 2;
+    const BROTLI_OPERATION_EMIT_METADATA: i64 = 3;
+    const BROTLI_PARAM_MODE: i64 = 0;
+    const BROTLI_MODE_GENERIC: i64 = 0;
+    const BROTLI_MODE_TEXT: i64 = 1;
+    const BROTLI_MODE_FONT: i64 = 2;
+    const BROTLI_DEFAULT_MODE: i64 = 0;
+    const BROTLI_PARAM_QUALITY: i64 = 1;
+    const BROTLI_MIN_QUALITY: i64 = 0;
+    const BROTLI_MAX_QUALITY: i64 = 11;
+    const BROTLI_DEFAULT_QUALITY: i64 = 11;
+    const BROTLI_PARAM_LGWIN: i64 = 2;
+    const BROTLI_MIN_WINDOW_BITS: i64 = 10;
+    const BROTLI_MAX_WINDOW_BITS: i64 = 24;
+    const BROTLI_LARGE_MAX_WINDOW_BITS: i64 = 30;
+    const BROTLI_DEFAULT_WINDOW: i64 = 22;
+    const BROTLI_PARAM_LGBLOCK: i64 = 3;
+    const BROTLI_MIN_INPUT_BLOCK_BITS: i64 = 16;
+    const BROTLI_MAX_INPUT_BLOCK_BITS: i64 = 24;
+    const BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: i64 = 4;
+    const BROTLI_PARAM_SIZE_HINT: i64 = 5;
+    const BROTLI_PARAM_LARGE_WINDOW: i64 = 6;
+    const BROTLI_PARAM_NPOSTFIX: i64 = 7;
+    const BROTLI_PARAM_NDIRECT: i64 = 8;
+    const BROTLI_DECODER_RESULT_ERROR: i64 = 0;
+    const BROTLI_DECODER_RESULT_SUCCESS: i64 = 1;
+    const BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT: i64 = 2;
+    const BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT: i64 = 3;
+    const BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION: i64 = 0;
+    const BROTLI_DECODER_PARAM_LARGE_WINDOW: i64 = 1;
+    const BROTLI_DECODER_NO_ERROR: i64 = 0;
+    const BROTLI_DECODER_SUCCESS: i64 = 1;
+    const BROTLI_DECODER_NEEDS_MORE_INPUT: i64 = 2;
+    const BROTLI_DECODER_NEEDS_MORE_OUTPUT: i64 = 3;
+    const BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE: i64 = -1;
+    const BROTLI_DECODER_ERROR_FORMAT_RESERVED: i64 = -2;
+    const BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_META_NIBBLE: i64 = -3;
+    const BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET: i64 = -4;
+    const BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_SAME: i64 = -5;
+    const BROTLI_DECODER_ERROR_FORMAT_CL_SPACE: i64 = -6;
+    const BROTLI_DECODER_ERROR_FORMAT_HUFFMAN_SPACE: i64 = -7;
+    const BROTLI_DECODER_ERROR_FORMAT_CONTEXT_MAP_REPEAT: i64 = -8;
+    const BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_1: i64 = -9;
+    const BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_2: i64 = -10;
+    const BROTLI_DECODER_ERROR_FORMAT_TRANSFORM: i64 = -11;
+    const BROTLI_DECODER_ERROR_FORMAT_DICTIONARY: i64 = -12;
+    const BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS: i64 = -13;
+    const BROTLI_DECODER_ERROR_FORMAT_PADDING_1: i64 = -14;
+    const BROTLI_DECODER_ERROR_FORMAT_PADDING_2: i64 = -15;
+    const BROTLI_DECODER_ERROR_FORMAT_DISTANCE: i64 = -16;
+    const BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET: i64 = -19;
+    const BROTLI_DECODER_ERROR_INVALID_ARGUMENTS: i64 = -20;
+    const BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES: i64 = -21;
+    const BROTLI_DECODER_ERROR_ALLOC_TREE_GROUPS: i64 = -22;
+    const BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MAP: i64 = -25;
+    const BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1: i64 = -26;
+    const BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_2: i64 = -27;
+    const BROTLI_DECODER_ERROR_ALLOC_BLOCK_TYPE_TREES: i64 = -30;
+    const BROTLI_DECODER_ERROR_UNREACHABLE: i64 = -31;
+    const ZSTD_e_continue: i64 = 0;
+    const ZSTD_e_flush: i64 = 1;
+    const ZSTD_e_end: i64 = 2;
+    const ZSTD_fast: i64 = 1;
+    const ZSTD_dfast: i64 = 2;
+    const ZSTD_greedy: i64 = 3;
+    const ZSTD_lazy: i64 = 4;
+    const ZSTD_lazy2: i64 = 5;
+    const ZSTD_btlazy2: i64 = 6;
+    const ZSTD_btopt: i64 = 7;
+    const ZSTD_btultra: i64 = 8;
+    const ZSTD_btultra2: i64 = 9;
+    const ZSTD_c_compressionLevel: i64 = 100;
+    const ZSTD_c_windowLog: i64 = 101;
+    const ZSTD_c_hashLog: i64 = 102;
+    const ZSTD_c_chainLog: i64 = 103;
+    const ZSTD_c_searchLog: i64 = 104;
+    const ZSTD_c_minMatch: i64 = 105;
+    const ZSTD_c_targetLength: i64 = 106;
+    const ZSTD_c_strategy: i64 = 107;
+    const ZSTD_c_enableLongDistanceMatching: i64 = 160;
+    const ZSTD_c_ldmHashLog: i64 = 161;
+    const ZSTD_c_ldmMinMatch: i64 = 162;
+    const ZSTD_c_ldmBucketSizeLog: i64 = 163;
+    const ZSTD_c_ldmHashRateLog: i64 = 164;
+    const ZSTD_c_contentSizeFlag: i64 = 200;
+    const ZSTD_c_checksumFlag: i64 = 201;
+    const ZSTD_c_dictIDFlag: i64 = 202;
+    const ZSTD_c_nbWorkers: i64 = 400;
+    const ZSTD_c_jobSize: i64 = 401;
+    const ZSTD_c_overlapLog: i64 = 402;
+    const ZSTD_d_windowLogMax: i64 = 100;
+    const ZSTD_CLEVEL_DEFAULT: i64 = 3;
+    const ZSTD_error_no_error: i64 = 0;
+    const ZSTD_error_GENERIC: i64 = 1;
+    const ZSTD_error_prefix_unknown: i64 = 10;
+    const ZSTD_error_version_unsupported: i64 = 12;
+    const ZSTD_error_frameParameter_unsupported: i64 = 14;
+    const ZSTD_error_frameParameter_windowTooLarge: i64 = 16;
+    const ZSTD_error_corruption_detected: i64 = 20;
+    const ZSTD_error_checksum_wrong: i64 = 22;
+    const ZSTD_error_literals_headerWrong: i64 = 24;
+    const ZSTD_error_dictionary_corrupted: i64 = 30;
+    const ZSTD_error_dictionary_wrong: i64 = 32;
+    const ZSTD_error_dictionaryCreation_failed: i64 = 34;
+    const ZSTD_error_parameter_unsupported: i64 = 40;
+    const ZSTD_error_parameter_combination_unsupported: i64 = 41;
+    const ZSTD_error_parameter_outOfBound: i64 = 42;
+    const ZSTD_error_tableLog_tooLarge: i64 = 44;
+    const ZSTD_error_maxSymbolValue_tooLarge: i64 = 46;
+    const ZSTD_error_maxSymbolValue_tooSmall: i64 = 48;
+    const ZSTD_error_stabilityCondition_notRespected: i64 = 50;
+    const ZSTD_error_stage_wrong: i64 = 60;
+    const ZSTD_error_init_missing: i64 = 62;
+    const ZSTD_error_memory_allocation: i64 = 64;
+    const ZSTD_error_workSpace_tooSmall: i64 = 66;
+    const ZSTD_error_dstSize_tooSmall: i64 = 70;
+    const ZSTD_error_srcSize_wrong: i64 = 72;
+    const ZSTD_error_dstBuffer_null: i64 = 74;
+    const ZSTD_error_noForwardProgress_destFull: i64 = 80;
+    const ZSTD_error_noForwardProgress_inputEmpty: i64 = 82;
+}
+
+/// A constant: its name and value.
+struct Constant<region n> {
+    name: CStr<n>;
+    value: i64;
+}
+
+/// Defines each constant on `object` as Node's NODE_DEFINE_CONSTANT does: read-only, enumerable, not configurable.
+fn defineAll(object: Value, constants: Slice<Constant>) -> Result<void, Failure> {
+    for (constant in constants) { object.define(constant.name, object.env().int64(constant.value)?, false, true, false)?; }
+    return Ok();
+}
+
+/// `internalBinding('constants')`, made as Node's CreatePerContextProperties makes it.
+fn constants(env: Env) -> Result<Value, Failure> {
+    let all = env.nullObject()?;
+
+    let os = env.nullObject()?;
+    defineAll(os, [
+        Constant { name: c"UV_UDP_REUSEADDR", value: UV_UDP_REUSEADDR as i64 },
+    ][..])?;
+    let dlopen = env.nullObject()?;
+    defineAll(dlopen, [
+        Constant { name: c"RTLD_LAZY", value: RTLD_LAZY },
+        Constant { name: c"RTLD_NOW", value: RTLD_NOW },
+        Constant { name: c"RTLD_GLOBAL", value: RTLD_GLOBAL },
+        Constant { name: c"RTLD_LOCAL", value: RTLD_LOCAL },
+        Constant { name: c"RTLD_DEEPBIND", value: RTLD_DEEPBIND },
+    ][..])?;
+    os.set(c"dlopen", dlopen)?;
+    let errors = env.nullObject()?;
+    defineAll(errors, [
+        Constant { name: c"E2BIG", value: E2BIG as i64 },
+        Constant { name: c"EACCES", value: EACCES as i64 },
+        Constant { name: c"EADDRINUSE", value: EADDRINUSE as i64 },
+        Constant { name: c"EADDRNOTAVAIL", value: EADDRNOTAVAIL as i64 },
+        Constant { name: c"EAFNOSUPPORT", value: EAFNOSUPPORT as i64 },
+        Constant { name: c"EAGAIN", value: EAGAIN as i64 },
+        Constant { name: c"EALREADY", value: EALREADY as i64 },
+        Constant { name: c"EBADF", value: EBADF as i64 },
+        Constant { name: c"EBADMSG", value: EBADMSG as i64 },
+        Constant { name: c"EBUSY", value: EBUSY as i64 },
+        Constant { name: c"ECANCELED", value: ECANCELED as i64 },
+        Constant { name: c"ECHILD", value: ECHILD as i64 },
+        Constant { name: c"ECONNABORTED", value: ECONNABORTED as i64 },
+        Constant { name: c"ECONNREFUSED", value: ECONNREFUSED as i64 },
+        Constant { name: c"ECONNRESET", value: ECONNRESET as i64 },
+        Constant { name: c"EDEADLK", value: EDEADLK as i64 },
+        Constant { name: c"EDESTADDRREQ", value: EDESTADDRREQ as i64 },
+        Constant { name: c"EDOM", value: EDOM as i64 },
+        Constant { name: c"EDQUOT", value: EDQUOT as i64 },
+        Constant { name: c"EEXIST", value: EEXIST as i64 },
+        Constant { name: c"EFAULT", value: EFAULT as i64 },
+        Constant { name: c"EFBIG", value: EFBIG as i64 },
+        Constant { name: c"EHOSTUNREACH", value: EHOSTUNREACH as i64 },
+        Constant { name: c"EIDRM", value: EIDRM as i64 },
+        Constant { name: c"EILSEQ", value: EILSEQ as i64 },
+        Constant { name: c"EINPROGRESS", value: EINPROGRESS as i64 },
+        Constant { name: c"EINTR", value: EINTR as i64 },
+        Constant { name: c"EINVAL", value: EINVAL as i64 },
+        Constant { name: c"EIO", value: EIO as i64 },
+        Constant { name: c"EISCONN", value: EISCONN as i64 },
+        Constant { name: c"EISDIR", value: EISDIR as i64 },
+        Constant { name: c"ELOOP", value: ELOOP as i64 },
+        Constant { name: c"EMFILE", value: EMFILE as i64 },
+        Constant { name: c"EMLINK", value: EMLINK as i64 },
+        Constant { name: c"EMSGSIZE", value: EMSGSIZE as i64 },
+        Constant { name: c"EMULTIHOP", value: EMULTIHOP as i64 },
+        Constant { name: c"ENAMETOOLONG", value: ENAMETOOLONG as i64 },
+        Constant { name: c"ENETDOWN", value: ENETDOWN as i64 },
+        Constant { name: c"ENETRESET", value: ENETRESET as i64 },
+        Constant { name: c"ENETUNREACH", value: ENETUNREACH as i64 },
+        Constant { name: c"ENFILE", value: ENFILE as i64 },
+        Constant { name: c"ENOBUFS", value: ENOBUFS as i64 },
+        Constant { name: c"ENODATA", value: ENODATA as i64 },
+        Constant { name: c"ENODEV", value: ENODEV as i64 },
+        Constant { name: c"ENOENT", value: ENOENT as i64 },
+        Constant { name: c"ENOEXEC", value: ENOEXEC as i64 },
+        Constant { name: c"ENOLCK", value: ENOLCK as i64 },
+        Constant { name: c"ENOLINK", value: ENOLINK as i64 },
+        Constant { name: c"ENOMEM", value: ENOMEM as i64 },
+        Constant { name: c"ENOMSG", value: ENOMSG as i64 },
+        Constant { name: c"ENOPROTOOPT", value: ENOPROTOOPT as i64 },
+        Constant { name: c"ENOSPC", value: ENOSPC as i64 },
+        Constant { name: c"ENOSR", value: ENOSR as i64 },
+        Constant { name: c"ENOSTR", value: ENOSTR as i64 },
+        Constant { name: c"ENOSYS", value: ENOSYS as i64 },
+        Constant { name: c"ENOTCONN", value: ENOTCONN as i64 },
+        Constant { name: c"ENOTDIR", value: ENOTDIR as i64 },
+        Constant { name: c"ENOTEMPTY", value: ENOTEMPTY as i64 },
+        Constant { name: c"ENOTSOCK", value: ENOTSOCK as i64 },
+        Constant { name: c"ENOTSUP", value: ENOTSUP as i64 },
+        Constant { name: c"ENOTTY", value: ENOTTY as i64 },
+        Constant { name: c"ENXIO", value: ENXIO as i64 },
+        Constant { name: c"EOPNOTSUPP", value: EOPNOTSUPP as i64 },
+        Constant { name: c"EOVERFLOW", value: EOVERFLOW as i64 },
+        Constant { name: c"EPERM", value: EPERM as i64 },
+        Constant { name: c"EPIPE", value: EPIPE as i64 },
+        Constant { name: c"EPROTO", value: EPROTO as i64 },
+        Constant { name: c"EPROTONOSUPPORT", value: EPROTONOSUPPORT as i64 },
+        Constant { name: c"EPROTOTYPE", value: EPROTOTYPE as i64 },
+        Constant { name: c"ERANGE", value: ERANGE as i64 },
+        Constant { name: c"EROFS", value: EROFS as i64 },
+        Constant { name: c"ESPIPE", value: ESPIPE as i64 },
+        Constant { name: c"ESRCH", value: ESRCH as i64 },
+        Constant { name: c"ESTALE", value: ESTALE as i64 },
+        Constant { name: c"ETIME", value: ETIME as i64 },
+        Constant { name: c"ETIMEDOUT", value: ETIMEDOUT as i64 },
+        Constant { name: c"ETXTBSY", value: ETXTBSY as i64 },
+        Constant { name: c"EWOULDBLOCK", value: EWOULDBLOCK as i64 },
+        Constant { name: c"EXDEV", value: EXDEV as i64 },
+    ][..])?;
+    os.set(c"errno", errors)?;
+    let signals = env.nullObject()?;
+    defineAll(signals, [
+        Constant { name: c"SIGHUP", value: SIGHUP as i64 },
+        Constant { name: c"SIGINT", value: SIGINT as i64 },
+        Constant { name: c"SIGQUIT", value: SIGQUIT as i64 },
+        Constant { name: c"SIGILL", value: SIGILL as i64 },
+        Constant { name: c"SIGTRAP", value: SIGTRAP as i64 },
+        Constant { name: c"SIGABRT", value: SIGABRT as i64 },
+        Constant { name: c"SIGIOT", value: SIGIOT as i64 },
+        Constant { name: c"SIGBUS", value: SIGBUS as i64 },
+        Constant { name: c"SIGFPE", value: SIGFPE as i64 },
+        Constant { name: c"SIGKILL", value: SIGKILL as i64 },
+        Constant { name: c"SIGUSR1", value: SIGUSR1 as i64 },
+        Constant { name: c"SIGSEGV", value: SIGSEGV as i64 },
+        Constant { name: c"SIGUSR2", value: SIGUSR2 as i64 },
+        Constant { name: c"SIGPIPE", value: SIGPIPE as i64 },
+        Constant { name: c"SIGALRM", value: SIGALRM as i64 },
+        Constant { name: c"SIGTERM", value: SIGTERM as i64 },
+        Constant { name: c"SIGCHLD", value: SIGCHLD as i64 },
+        Constant { name: c"SIGSTKFLT", value: SIGSTKFLT as i64 },
+        Constant { name: c"SIGCONT", value: SIGCONT as i64 },
+        Constant { name: c"SIGSTOP", value: SIGSTOP as i64 },
+        Constant { name: c"SIGTSTP", value: SIGTSTP as i64 },
+        Constant { name: c"SIGTTIN", value: SIGTTIN as i64 },
+        Constant { name: c"SIGTTOU", value: SIGTTOU as i64 },
+        Constant { name: c"SIGURG", value: SIGURG as i64 },
+        Constant { name: c"SIGXCPU", value: SIGXCPU as i64 },
+        Constant { name: c"SIGXFSZ", value: SIGXFSZ as i64 },
+        Constant { name: c"SIGVTALRM", value: SIGVTALRM as i64 },
+        Constant { name: c"SIGPROF", value: SIGPROF as i64 },
+        Constant { name: c"SIGWINCH", value: SIGWINCH as i64 },
+        Constant { name: c"SIGIO", value: SIGIO as i64 },
+        Constant { name: c"SIGPOLL", value: SIGPOLL as i64 },
+        Constant { name: c"SIGPWR", value: SIGPWR as i64 },
+        Constant { name: c"SIGSYS", value: SIGSYS as i64 },
+    ][..])?;
+    os.set(c"signals", signals)?;
+    let priority = env.nullObject()?;
+    defineAll(priority, [
+        Constant { name: c"PRIORITY_LOW", value: UV_PRIORITY_LOW as i64 },
+        Constant { name: c"PRIORITY_BELOW_NORMAL", value: UV_PRIORITY_BELOW_NORMAL as i64 },
+        Constant { name: c"PRIORITY_NORMAL", value: UV_PRIORITY_NORMAL as i64 },
+        Constant { name: c"PRIORITY_ABOVE_NORMAL", value: UV_PRIORITY_ABOVE_NORMAL as i64 },
+        Constant { name: c"PRIORITY_HIGH", value: UV_PRIORITY_HIGH as i64 },
+        Constant { name: c"PRIORITY_HIGHEST", value: UV_PRIORITY_HIGHEST as i64 },
+    ][..])?;
+    os.set(c"priority", priority)?;
+    all.set(c"os", os)?;
+
+    let fs = env.nullObject()?;
+    defineAll(fs, [
+        Constant { name: c"UV_FS_SYMLINK_DIR", value: UV_FS_SYMLINK_DIR as i64 },
+        Constant { name: c"UV_FS_SYMLINK_JUNCTION", value: UV_FS_SYMLINK_JUNCTION as i64 },
+        Constant { name: c"O_RDONLY", value: O_RDONLY },
+        Constant { name: c"O_WRONLY", value: O_WRONLY },
+        Constant { name: c"O_RDWR", value: O_RDWR },
+        Constant { name: c"UV_DIRENT_UNKNOWN", value: UV_DIRENT_UNKNOWN as i64 },
+        Constant { name: c"UV_DIRENT_FILE", value: UV_DIRENT_FILE as i64 },
+        Constant { name: c"UV_DIRENT_DIR", value: UV_DIRENT_DIR as i64 },
+        Constant { name: c"UV_DIRENT_LINK", value: UV_DIRENT_LINK as i64 },
+        Constant { name: c"UV_DIRENT_FIFO", value: UV_DIRENT_FIFO as i64 },
+        Constant { name: c"UV_DIRENT_SOCKET", value: UV_DIRENT_SOCKET as i64 },
+        Constant { name: c"UV_DIRENT_CHAR", value: UV_DIRENT_CHAR as i64 },
+        Constant { name: c"UV_DIRENT_BLOCK", value: UV_DIRENT_BLOCK as i64 },
+        Constant { name: c"S_IFMT", value: S_IFMT },
+        Constant { name: c"S_IFREG", value: S_IFREG },
+        Constant { name: c"S_IFDIR", value: S_IFDIR },
+        Constant { name: c"S_IFCHR", value: S_IFCHR },
+        Constant { name: c"S_IFBLK", value: S_IFBLK },
+        Constant { name: c"S_IFIFO", value: S_IFIFO },
+        Constant { name: c"S_IFLNK", value: S_IFLNK },
+        Constant { name: c"S_IFSOCK", value: S_IFSOCK },
+        Constant { name: c"O_CREAT", value: O_CREAT },
+        Constant { name: c"O_EXCL", value: O_EXCL },
+        Constant { name: c"UV_FS_O_FILEMAP", value: UV_FS_O_FILEMAP },
+        Constant { name: c"O_NOCTTY", value: O_NOCTTY },
+        Constant { name: c"O_TRUNC", value: O_TRUNC },
+        Constant { name: c"O_APPEND", value: O_APPEND },
+        Constant { name: c"O_DIRECTORY", value: O_DIRECTORY },
+        Constant { name: c"O_NOATIME", value: O_NOATIME },
+        Constant { name: c"O_NOFOLLOW", value: O_NOFOLLOW },
+        Constant { name: c"O_SYNC", value: O_SYNC },
+        Constant { name: c"O_DSYNC", value: O_DSYNC },
+        Constant { name: c"O_DIRECT", value: O_DIRECT },
+        Constant { name: c"O_NONBLOCK", value: O_NONBLOCK },
+        Constant { name: c"S_IRWXU", value: S_IRWXU },
+        Constant { name: c"S_IRUSR", value: S_IRUSR },
+        Constant { name: c"S_IWUSR", value: S_IWUSR },
+        Constant { name: c"S_IXUSR", value: S_IXUSR },
+        Constant { name: c"S_IRWXG", value: S_IRWXG },
+        Constant { name: c"S_IRGRP", value: S_IRGRP },
+        Constant { name: c"S_IWGRP", value: S_IWGRP },
+        Constant { name: c"S_IXGRP", value: S_IXGRP },
+        Constant { name: c"S_IRWXO", value: S_IRWXO },
+        Constant { name: c"S_IROTH", value: S_IROTH },
+        Constant { name: c"S_IWOTH", value: S_IWOTH },
+        Constant { name: c"S_IXOTH", value: S_IXOTH },
+        Constant { name: c"F_OK", value: F_OK },
+        Constant { name: c"R_OK", value: R_OK },
+        Constant { name: c"W_OK", value: W_OK },
+        Constant { name: c"X_OK", value: X_OK },
+        Constant { name: c"UV_FS_COPYFILE_EXCL", value: UV_FS_COPYFILE_EXCL as i64 },
+        Constant { name: c"COPYFILE_EXCL", value: UV_FS_COPYFILE_EXCL as i64 },
+        Constant { name: c"UV_FS_COPYFILE_FICLONE", value: UV_FS_COPYFILE_FICLONE as i64 },
+        Constant { name: c"COPYFILE_FICLONE", value: UV_FS_COPYFILE_FICLONE as i64 },
+        Constant { name: c"UV_FS_COPYFILE_FICLONE_FORCE", value: UV_FS_COPYFILE_FICLONE_FORCE as i64 },
+        Constant { name: c"COPYFILE_FICLONE_FORCE", value: UV_FS_COPYFILE_FICLONE_FORCE as i64 },
+    ][..])?;
+    all.set(c"fs", fs)?;
+
+    let crypto = env.nullObject()?;
+    defineAll(crypto, [
+        Constant { name: c"OPENSSL_VERSION_NUMBER", value: OPENSSL_VERSION_NUMBER },
+        Constant { name: c"SSL_OP_ALL", value: SSL_OP_ALL },
+        Constant { name: c"SSL_OP_ALLOW_NO_DHE_KEX", value: SSL_OP_ALLOW_NO_DHE_KEX },
+        Constant { name: c"SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION", value: SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION },
+        Constant { name: c"SSL_OP_CIPHER_SERVER_PREFERENCE", value: SSL_OP_CIPHER_SERVER_PREFERENCE },
+        Constant { name: c"SSL_OP_CISCO_ANYCONNECT", value: SSL_OP_CISCO_ANYCONNECT },
+        Constant { name: c"SSL_OP_COOKIE_EXCHANGE", value: SSL_OP_COOKIE_EXCHANGE },
+        Constant { name: c"SSL_OP_CRYPTOPRO_TLSEXT_BUG", value: SSL_OP_CRYPTOPRO_TLSEXT_BUG },
+        Constant { name: c"SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS", value: SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS },
+        Constant { name: c"SSL_OP_LEGACY_SERVER_CONNECT", value: SSL_OP_LEGACY_SERVER_CONNECT },
+        Constant { name: c"SSL_OP_NO_COMPRESSION", value: SSL_OP_NO_COMPRESSION },
+        Constant { name: c"SSL_OP_NO_ENCRYPT_THEN_MAC", value: SSL_OP_NO_ENCRYPT_THEN_MAC },
+        Constant { name: c"SSL_OP_NO_QUERY_MTU", value: SSL_OP_NO_QUERY_MTU },
+        Constant { name: c"SSL_OP_NO_RENEGOTIATION", value: SSL_OP_NO_RENEGOTIATION },
+        Constant { name: c"SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION", value: SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION },
+        Constant { name: c"SSL_OP_NO_SSLv2", value: SSL_OP_NO_SSLv2 },
+        Constant { name: c"SSL_OP_NO_SSLv3", value: SSL_OP_NO_SSLv3 },
+        Constant { name: c"SSL_OP_NO_TICKET", value: SSL_OP_NO_TICKET },
+        Constant { name: c"SSL_OP_NO_TLSv1", value: SSL_OP_NO_TLSv1 },
+        Constant { name: c"SSL_OP_NO_TLSv1_1", value: SSL_OP_NO_TLSv1_1 },
+        Constant { name: c"SSL_OP_NO_TLSv1_2", value: SSL_OP_NO_TLSv1_2 },
+        Constant { name: c"SSL_OP_NO_TLSv1_3", value: SSL_OP_NO_TLSv1_3 },
+        Constant { name: c"SSL_OP_PRIORITIZE_CHACHA", value: SSL_OP_PRIORITIZE_CHACHA },
+        Constant { name: c"SSL_OP_TLS_ROLLBACK_BUG", value: SSL_OP_TLS_ROLLBACK_BUG },
+        Constant { name: c"ENGINE_METHOD_RSA", value: ENGINE_METHOD_RSA },
+        Constant { name: c"ENGINE_METHOD_DSA", value: ENGINE_METHOD_DSA },
+        Constant { name: c"ENGINE_METHOD_DH", value: ENGINE_METHOD_DH },
+        Constant { name: c"ENGINE_METHOD_RAND", value: ENGINE_METHOD_RAND },
+        Constant { name: c"ENGINE_METHOD_EC", value: ENGINE_METHOD_EC },
+        Constant { name: c"ENGINE_METHOD_CIPHERS", value: ENGINE_METHOD_CIPHERS },
+        Constant { name: c"ENGINE_METHOD_DIGESTS", value: ENGINE_METHOD_DIGESTS },
+        Constant { name: c"ENGINE_METHOD_PKEY_METHS", value: ENGINE_METHOD_PKEY_METHS },
+        Constant { name: c"ENGINE_METHOD_PKEY_ASN1_METHS", value: ENGINE_METHOD_PKEY_ASN1_METHS },
+        Constant { name: c"ENGINE_METHOD_ALL", value: ENGINE_METHOD_ALL },
+        Constant { name: c"ENGINE_METHOD_NONE", value: ENGINE_METHOD_NONE },
+        Constant { name: c"DH_CHECK_P_NOT_SAFE_PRIME", value: DH_CHECK_P_NOT_SAFE_PRIME },
+        Constant { name: c"DH_CHECK_P_NOT_PRIME", value: DH_CHECK_P_NOT_PRIME },
+        Constant { name: c"DH_UNABLE_TO_CHECK_GENERATOR", value: DH_UNABLE_TO_CHECK_GENERATOR },
+        Constant { name: c"DH_NOT_SUITABLE_GENERATOR", value: DH_NOT_SUITABLE_GENERATOR },
+        Constant { name: c"RSA_PKCS1_PADDING", value: RSA_PKCS1_PADDING },
+        Constant { name: c"RSA_NO_PADDING", value: RSA_NO_PADDING },
+        Constant { name: c"RSA_PKCS1_OAEP_PADDING", value: RSA_PKCS1_OAEP_PADDING },
+        Constant { name: c"RSA_X931_PADDING", value: RSA_X931_PADDING },
+        Constant { name: c"RSA_PKCS1_PSS_PADDING", value: RSA_PKCS1_PSS_PADDING },
+        Constant { name: c"RSA_PSS_SALTLEN_DIGEST", value: RSA_PSS_SALTLEN_DIGEST },
+        Constant { name: c"RSA_PSS_SALTLEN_MAX_SIGN", value: RSA_PSS_SALTLEN_MAX_SIGN },
+        Constant { name: c"RSA_PSS_SALTLEN_AUTO", value: RSA_PSS_SALTLEN_AUTO },
+    ][..])?;
+    crypto.define(c"defaultCoreCipherList", env.string("TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA")?, false, true, false)?;
+    defineAll(crypto, [
+        Constant { name: c"TLS1_VERSION", value: TLS1_VERSION },
+        Constant { name: c"TLS1_1_VERSION", value: TLS1_1_VERSION },
+        Constant { name: c"TLS1_2_VERSION", value: TLS1_2_VERSION },
+        Constant { name: c"TLS1_3_VERSION", value: TLS1_3_VERSION },
+        Constant { name: c"POINT_CONVERSION_COMPRESSED", value: POINT_CONVERSION_COMPRESSED },
+        Constant { name: c"POINT_CONVERSION_UNCOMPRESSED", value: POINT_CONVERSION_UNCOMPRESSED },
+        Constant { name: c"POINT_CONVERSION_HYBRID", value: POINT_CONVERSION_HYBRID },
+    ][..])?;
+    all.set(c"crypto", crypto)?;
+
+    let zlib = env.nullObject()?;
+    defineAll(zlib, [
+        Constant { name: c"Z_NO_FLUSH", value: Z_NO_FLUSH },
+        Constant { name: c"Z_PARTIAL_FLUSH", value: Z_PARTIAL_FLUSH },
+        Constant { name: c"Z_SYNC_FLUSH", value: Z_SYNC_FLUSH },
+        Constant { name: c"Z_FULL_FLUSH", value: Z_FULL_FLUSH },
+        Constant { name: c"Z_FINISH", value: Z_FINISH },
+        Constant { name: c"Z_BLOCK", value: Z_BLOCK },
+        Constant { name: c"Z_OK", value: Z_OK },
+        Constant { name: c"Z_STREAM_END", value: Z_STREAM_END },
+        Constant { name: c"Z_NEED_DICT", value: Z_NEED_DICT },
+        Constant { name: c"Z_ERRNO", value: Z_ERRNO },
+        Constant { name: c"Z_STREAM_ERROR", value: Z_STREAM_ERROR },
+        Constant { name: c"Z_DATA_ERROR", value: Z_DATA_ERROR },
+        Constant { name: c"Z_MEM_ERROR", value: Z_MEM_ERROR },
+        Constant { name: c"Z_BUF_ERROR", value: Z_BUF_ERROR },
+        Constant { name: c"Z_VERSION_ERROR", value: Z_VERSION_ERROR },
+        Constant { name: c"Z_NO_COMPRESSION", value: Z_NO_COMPRESSION },
+        Constant { name: c"Z_BEST_SPEED", value: Z_BEST_SPEED },
+        Constant { name: c"Z_BEST_COMPRESSION", value: Z_BEST_COMPRESSION },
+        Constant { name: c"Z_DEFAULT_COMPRESSION", value: Z_DEFAULT_COMPRESSION },
+        Constant { name: c"Z_FILTERED", value: Z_FILTERED },
+        Constant { name: c"Z_HUFFMAN_ONLY", value: Z_HUFFMAN_ONLY },
+        Constant { name: c"Z_RLE", value: Z_RLE },
+        Constant { name: c"Z_FIXED", value: Z_FIXED },
+        Constant { name: c"Z_DEFAULT_STRATEGY", value: Z_DEFAULT_STRATEGY },
+        Constant { name: c"ZLIB_VERNUM", value: ZLIB_VERNUM },
+        Constant { name: c"DEFLATE", value: 1 },
+        Constant { name: c"INFLATE", value: 2 },
+        Constant { name: c"GZIP", value: 3 },
+        Constant { name: c"GUNZIP", value: 4 },
+        Constant { name: c"DEFLATERAW", value: 5 },
+        Constant { name: c"INFLATERAW", value: 6 },
+        Constant { name: c"UNZIP", value: 7 },
+        Constant { name: c"BROTLI_DECODE", value: 8 },
+        Constant { name: c"BROTLI_ENCODE", value: 9 },
+        Constant { name: c"ZSTD_DECOMPRESS", value: 11 },
+        Constant { name: c"ZSTD_COMPRESS", value: 10 },
+        Constant { name: c"Z_MIN_WINDOWBITS", value: 8 },
+        Constant { name: c"Z_MAX_WINDOWBITS", value: 15 },
+        Constant { name: c"Z_DEFAULT_WINDOWBITS", value: 15 },
+        Constant { name: c"Z_MIN_CHUNK", value: 64 },
+    ][..])?;
+    zlib.define(c"Z_MAX_CHUNK", env.number(1.0 / 0.0)?, false, true, false)?;
+    defineAll(zlib, [
+        Constant { name: c"Z_DEFAULT_CHUNK", value: 16384 },
+        Constant { name: c"Z_MIN_MEMLEVEL", value: 1 },
+        Constant { name: c"Z_MAX_MEMLEVEL", value: 9 },
+        Constant { name: c"Z_DEFAULT_MEMLEVEL", value: 8 },
+        Constant { name: c"Z_MIN_LEVEL", value: -1 },
+        Constant { name: c"Z_MAX_LEVEL", value: 9 },
+        Constant { name: c"Z_DEFAULT_LEVEL", value: -1 },
+        Constant { name: c"BROTLI_OPERATION_PROCESS", value: BROTLI_OPERATION_PROCESS },
+        Constant { name: c"BROTLI_OPERATION_FLUSH", value: BROTLI_OPERATION_FLUSH },
+        Constant { name: c"BROTLI_OPERATION_FINISH", value: BROTLI_OPERATION_FINISH },
+        Constant { name: c"BROTLI_OPERATION_EMIT_METADATA", value: BROTLI_OPERATION_EMIT_METADATA },
+        Constant { name: c"BROTLI_PARAM_MODE", value: BROTLI_PARAM_MODE },
+        Constant { name: c"BROTLI_MODE_GENERIC", value: BROTLI_MODE_GENERIC },
+        Constant { name: c"BROTLI_MODE_TEXT", value: BROTLI_MODE_TEXT },
+        Constant { name: c"BROTLI_MODE_FONT", value: BROTLI_MODE_FONT },
+        Constant { name: c"BROTLI_DEFAULT_MODE", value: BROTLI_DEFAULT_MODE },
+        Constant { name: c"BROTLI_PARAM_QUALITY", value: BROTLI_PARAM_QUALITY },
+        Constant { name: c"BROTLI_MIN_QUALITY", value: BROTLI_MIN_QUALITY },
+        Constant { name: c"BROTLI_MAX_QUALITY", value: BROTLI_MAX_QUALITY },
+        Constant { name: c"BROTLI_DEFAULT_QUALITY", value: BROTLI_DEFAULT_QUALITY },
+        Constant { name: c"BROTLI_PARAM_LGWIN", value: BROTLI_PARAM_LGWIN },
+        Constant { name: c"BROTLI_MIN_WINDOW_BITS", value: BROTLI_MIN_WINDOW_BITS },
+        Constant { name: c"BROTLI_MAX_WINDOW_BITS", value: BROTLI_MAX_WINDOW_BITS },
+        Constant { name: c"BROTLI_LARGE_MAX_WINDOW_BITS", value: BROTLI_LARGE_MAX_WINDOW_BITS },
+        Constant { name: c"BROTLI_DEFAULT_WINDOW", value: BROTLI_DEFAULT_WINDOW },
+        Constant { name: c"BROTLI_PARAM_LGBLOCK", value: BROTLI_PARAM_LGBLOCK },
+        Constant { name: c"BROTLI_MIN_INPUT_BLOCK_BITS", value: BROTLI_MIN_INPUT_BLOCK_BITS },
+        Constant { name: c"BROTLI_MAX_INPUT_BLOCK_BITS", value: BROTLI_MAX_INPUT_BLOCK_BITS },
+        Constant { name: c"BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING", value: BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING },
+        Constant { name: c"BROTLI_PARAM_SIZE_HINT", value: BROTLI_PARAM_SIZE_HINT },
+        Constant { name: c"BROTLI_PARAM_LARGE_WINDOW", value: BROTLI_PARAM_LARGE_WINDOW },
+        Constant { name: c"BROTLI_PARAM_NPOSTFIX", value: BROTLI_PARAM_NPOSTFIX },
+        Constant { name: c"BROTLI_PARAM_NDIRECT", value: BROTLI_PARAM_NDIRECT },
+        Constant { name: c"BROTLI_DECODER_RESULT_ERROR", value: BROTLI_DECODER_RESULT_ERROR },
+        Constant { name: c"BROTLI_DECODER_RESULT_SUCCESS", value: BROTLI_DECODER_RESULT_SUCCESS },
+        Constant { name: c"BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT", value: BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT },
+        Constant { name: c"BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT", value: BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT },
+        Constant { name: c"BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION", value: BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION },
+        Constant { name: c"BROTLI_DECODER_PARAM_LARGE_WINDOW", value: BROTLI_DECODER_PARAM_LARGE_WINDOW },
+        Constant { name: c"BROTLI_DECODER_NO_ERROR", value: BROTLI_DECODER_NO_ERROR },
+        Constant { name: c"BROTLI_DECODER_SUCCESS", value: BROTLI_DECODER_SUCCESS },
+        Constant { name: c"BROTLI_DECODER_NEEDS_MORE_INPUT", value: BROTLI_DECODER_NEEDS_MORE_INPUT },
+        Constant { name: c"BROTLI_DECODER_NEEDS_MORE_OUTPUT", value: BROTLI_DECODER_NEEDS_MORE_OUTPUT },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE", value: BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_RESERVED", value: BROTLI_DECODER_ERROR_FORMAT_RESERVED },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_META_NIBBLE", value: BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_META_NIBBLE },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET", value: BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_SAME", value: BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_SAME },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_CL_SPACE", value: BROTLI_DECODER_ERROR_FORMAT_CL_SPACE },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_HUFFMAN_SPACE", value: BROTLI_DECODER_ERROR_FORMAT_HUFFMAN_SPACE },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_CONTEXT_MAP_REPEAT", value: BROTLI_DECODER_ERROR_FORMAT_CONTEXT_MAP_REPEAT },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_1", value: BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_1 },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_2", value: BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_2 },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_TRANSFORM", value: BROTLI_DECODER_ERROR_FORMAT_TRANSFORM },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_DICTIONARY", value: BROTLI_DECODER_ERROR_FORMAT_DICTIONARY },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS", value: BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_PADDING_1", value: BROTLI_DECODER_ERROR_FORMAT_PADDING_1 },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_PADDING_2", value: BROTLI_DECODER_ERROR_FORMAT_PADDING_2 },
+        Constant { name: c"BROTLI_DECODER_ERROR_FORMAT_DISTANCE", value: BROTLI_DECODER_ERROR_FORMAT_DISTANCE },
+        Constant { name: c"BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET", value: BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET },
+        Constant { name: c"BROTLI_DECODER_ERROR_INVALID_ARGUMENTS", value: BROTLI_DECODER_ERROR_INVALID_ARGUMENTS },
+        Constant { name: c"BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES", value: BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES },
+        Constant { name: c"BROTLI_DECODER_ERROR_ALLOC_TREE_GROUPS", value: BROTLI_DECODER_ERROR_ALLOC_TREE_GROUPS },
+        Constant { name: c"BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MAP", value: BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MAP },
+        Constant { name: c"BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1", value: BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1 },
+        Constant { name: c"BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_2", value: BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_2 },
+        Constant { name: c"BROTLI_DECODER_ERROR_ALLOC_BLOCK_TYPE_TREES", value: BROTLI_DECODER_ERROR_ALLOC_BLOCK_TYPE_TREES },
+        Constant { name: c"BROTLI_DECODER_ERROR_UNREACHABLE", value: BROTLI_DECODER_ERROR_UNREACHABLE },
+        Constant { name: c"ZSTD_e_continue", value: ZSTD_e_continue },
+        Constant { name: c"ZSTD_e_flush", value: ZSTD_e_flush },
+        Constant { name: c"ZSTD_e_end", value: ZSTD_e_end },
+        Constant { name: c"ZSTD_fast", value: ZSTD_fast },
+        Constant { name: c"ZSTD_dfast", value: ZSTD_dfast },
+        Constant { name: c"ZSTD_greedy", value: ZSTD_greedy },
+        Constant { name: c"ZSTD_lazy", value: ZSTD_lazy },
+        Constant { name: c"ZSTD_lazy2", value: ZSTD_lazy2 },
+        Constant { name: c"ZSTD_btlazy2", value: ZSTD_btlazy2 },
+        Constant { name: c"ZSTD_btopt", value: ZSTD_btopt },
+        Constant { name: c"ZSTD_btultra", value: ZSTD_btultra },
+        Constant { name: c"ZSTD_btultra2", value: ZSTD_btultra2 },
+        Constant { name: c"ZSTD_c_compressionLevel", value: ZSTD_c_compressionLevel },
+        Constant { name: c"ZSTD_c_windowLog", value: ZSTD_c_windowLog },
+        Constant { name: c"ZSTD_c_hashLog", value: ZSTD_c_hashLog },
+        Constant { name: c"ZSTD_c_chainLog", value: ZSTD_c_chainLog },
+        Constant { name: c"ZSTD_c_searchLog", value: ZSTD_c_searchLog },
+        Constant { name: c"ZSTD_c_minMatch", value: ZSTD_c_minMatch },
+        Constant { name: c"ZSTD_c_targetLength", value: ZSTD_c_targetLength },
+        Constant { name: c"ZSTD_c_strategy", value: ZSTD_c_strategy },
+        Constant { name: c"ZSTD_c_enableLongDistanceMatching", value: ZSTD_c_enableLongDistanceMatching },
+        Constant { name: c"ZSTD_c_ldmHashLog", value: ZSTD_c_ldmHashLog },
+        Constant { name: c"ZSTD_c_ldmMinMatch", value: ZSTD_c_ldmMinMatch },
+        Constant { name: c"ZSTD_c_ldmBucketSizeLog", value: ZSTD_c_ldmBucketSizeLog },
+        Constant { name: c"ZSTD_c_ldmHashRateLog", value: ZSTD_c_ldmHashRateLog },
+        Constant { name: c"ZSTD_c_contentSizeFlag", value: ZSTD_c_contentSizeFlag },
+        Constant { name: c"ZSTD_c_checksumFlag", value: ZSTD_c_checksumFlag },
+        Constant { name: c"ZSTD_c_dictIDFlag", value: ZSTD_c_dictIDFlag },
+        Constant { name: c"ZSTD_c_nbWorkers", value: ZSTD_c_nbWorkers },
+        Constant { name: c"ZSTD_c_jobSize", value: ZSTD_c_jobSize },
+        Constant { name: c"ZSTD_c_overlapLog", value: ZSTD_c_overlapLog },
+        Constant { name: c"ZSTD_d_windowLogMax", value: ZSTD_d_windowLogMax },
+        Constant { name: c"ZSTD_CLEVEL_DEFAULT", value: ZSTD_CLEVEL_DEFAULT },
+        Constant { name: c"ZSTD_error_no_error", value: ZSTD_error_no_error },
+        Constant { name: c"ZSTD_error_GENERIC", value: ZSTD_error_GENERIC },
+        Constant { name: c"ZSTD_error_prefix_unknown", value: ZSTD_error_prefix_unknown },
+        Constant { name: c"ZSTD_error_version_unsupported", value: ZSTD_error_version_unsupported },
+        Constant { name: c"ZSTD_error_frameParameter_unsupported", value: ZSTD_error_frameParameter_unsupported },
+        Constant { name: c"ZSTD_error_frameParameter_windowTooLarge", value: ZSTD_error_frameParameter_windowTooLarge },
+        Constant { name: c"ZSTD_error_corruption_detected", value: ZSTD_error_corruption_detected },
+        Constant { name: c"ZSTD_error_checksum_wrong", value: ZSTD_error_checksum_wrong },
+        Constant { name: c"ZSTD_error_literals_headerWrong", value: ZSTD_error_literals_headerWrong },
+        Constant { name: c"ZSTD_error_dictionary_corrupted", value: ZSTD_error_dictionary_corrupted },
+        Constant { name: c"ZSTD_error_dictionary_wrong", value: ZSTD_error_dictionary_wrong },
+        Constant { name: c"ZSTD_error_dictionaryCreation_failed", value: ZSTD_error_dictionaryCreation_failed },
+        Constant { name: c"ZSTD_error_parameter_unsupported", value: ZSTD_error_parameter_unsupported },
+        Constant { name: c"ZSTD_error_parameter_combination_unsupported", value: ZSTD_error_parameter_combination_unsupported },
+        Constant { name: c"ZSTD_error_parameter_outOfBound", value: ZSTD_error_parameter_outOfBound },
+        Constant { name: c"ZSTD_error_tableLog_tooLarge", value: ZSTD_error_tableLog_tooLarge },
+        Constant { name: c"ZSTD_error_maxSymbolValue_tooLarge", value: ZSTD_error_maxSymbolValue_tooLarge },
+        Constant { name: c"ZSTD_error_maxSymbolValue_tooSmall", value: ZSTD_error_maxSymbolValue_tooSmall },
+        Constant { name: c"ZSTD_error_stabilityCondition_notRespected", value: ZSTD_error_stabilityCondition_notRespected },
+        Constant { name: c"ZSTD_error_stage_wrong", value: ZSTD_error_stage_wrong },
+        Constant { name: c"ZSTD_error_init_missing", value: ZSTD_error_init_missing },
+        Constant { name: c"ZSTD_error_memory_allocation", value: ZSTD_error_memory_allocation },
+        Constant { name: c"ZSTD_error_workSpace_tooSmall", value: ZSTD_error_workSpace_tooSmall },
+        Constant { name: c"ZSTD_error_dstSize_tooSmall", value: ZSTD_error_dstSize_tooSmall },
+        Constant { name: c"ZSTD_error_srcSize_wrong", value: ZSTD_error_srcSize_wrong },
+        Constant { name: c"ZSTD_error_dstBuffer_null", value: ZSTD_error_dstBuffer_null },
+        Constant { name: c"ZSTD_error_noForwardProgress_destFull", value: ZSTD_error_noForwardProgress_destFull },
+        Constant { name: c"ZSTD_error_noForwardProgress_inputEmpty", value: ZSTD_error_noForwardProgress_inputEmpty },
+    ][..])?;
+    all.set(c"zlib", zlib)?;
+
+    let trace = env.nullObject()?;
+    defineAll(trace, [
+        Constant { name: c"TRACE_EVENT_PHASE_BEGIN", value: 66 },
+        Constant { name: c"TRACE_EVENT_PHASE_END", value: 69 },
+        Constant { name: c"TRACE_EVENT_PHASE_COMPLETE", value: 88 },
+        Constant { name: c"TRACE_EVENT_PHASE_INSTANT", value: 73 },
+        Constant { name: c"TRACE_EVENT_PHASE_ASYNC_BEGIN", value: 83 },
+        Constant { name: c"TRACE_EVENT_PHASE_ASYNC_STEP_INTO", value: 84 },
+        Constant { name: c"TRACE_EVENT_PHASE_ASYNC_STEP_PAST", value: 112 },
+        Constant { name: c"TRACE_EVENT_PHASE_ASYNC_END", value: 70 },
+        Constant { name: c"TRACE_EVENT_PHASE_NESTABLE_ASYNC_BEGIN", value: 98 },
+        Constant { name: c"TRACE_EVENT_PHASE_NESTABLE_ASYNC_END", value: 101 },
+        Constant { name: c"TRACE_EVENT_PHASE_NESTABLE_ASYNC_INSTANT", value: 110 },
+        Constant { name: c"TRACE_EVENT_PHASE_FLOW_BEGIN", value: 115 },
+        Constant { name: c"TRACE_EVENT_PHASE_FLOW_STEP", value: 116 },
+        Constant { name: c"TRACE_EVENT_PHASE_FLOW_END", value: 102 },
+        Constant { name: c"TRACE_EVENT_PHASE_METADATA", value: 77 },
+        Constant { name: c"TRACE_EVENT_PHASE_COUNTER", value: 67 },
+        Constant { name: c"TRACE_EVENT_PHASE_SAMPLE", value: 80 },
+        Constant { name: c"TRACE_EVENT_PHASE_CREATE_OBJECT", value: 78 },
+        Constant { name: c"TRACE_EVENT_PHASE_SNAPSHOT_OBJECT", value: 79 },
+        Constant { name: c"TRACE_EVENT_PHASE_DELETE_OBJECT", value: 68 },
+        Constant { name: c"TRACE_EVENT_PHASE_MEMORY_DUMP", value: 118 },
+        Constant { name: c"TRACE_EVENT_PHASE_MARK", value: 82 },
+        Constant { name: c"TRACE_EVENT_PHASE_CLOCK_SYNC", value: 99 },
+        Constant { name: c"TRACE_EVENT_PHASE_ENTER_CONTEXT", value: 40 },
+        Constant { name: c"TRACE_EVENT_PHASE_LEAVE_CONTEXT", value: 41 },
+        Constant { name: c"TRACE_EVENT_PHASE_LINK_IDS", value: 61 },
+    ][..])?;
+    all.set(c"trace", trace)?;
+
+    let internal = env.nullObject()?;
+    defineAll(internal, [
+        Constant { name: c"EXTENSIONLESS_FORMAT_JAVASCRIPT", value: 0 },
+        Constant { name: c"EXTENSIONLESS_FORMAT_WASM", value: 1 },
+    ][..])?;
+    all.set(c"internal", internal)?;
+    return Ok(all);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitConstants")
+unsafe fn installConstants(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, constants) as *mut napi_value__;

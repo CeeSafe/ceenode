@@ -8,7 +8,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 
 | Binding | Replaces | Judged against |
 |---|---|---|
-| `os`, and the `os` constants | `edge_os.cc` | the C++ build: the same output |
+| `os` | `edge_os.cc` | the C++ build: the same output |
 | `block_list` (`net.BlockList`, `net.SocketAddress`) | `binding_block_list.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `string_decoder` | `edge_string_decoder.cc` | Node 24.13.1: the same output |
 | `signal_wrap` (`process.on('SIGINT')` and the other signals) | `edge_signal_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
@@ -19,6 +19,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `url` (`URL`, its setters, `URL.canParse()`, `url.format()` of a URL, `url.pathToFileURL()`, `url.domainToASCII()`) | `edge_url.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `spawn_sync` (`child_process.spawnSync()`, `execSync()`, `execFileSync()`) | `edge_spawn_sync.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `uv` (`util.getSystemErrorName()`, `getSystemErrorMap()` and `getSystemErrorMessage()`, the message of every system error) | the uv binding in `edge_module_loader.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
   Callbacks from the event loop enter through `Host`, in an `AsyncContext` that `async_hooks` sees, as Node's own do.
@@ -29,8 +30,8 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 With these bindings Node's suite gives the C++ build's totals (332 fail, 321 skip) less the tests these pass and it fails:
 `async-hooks/test-signalwrap`, seven of perf_hooks' (`test-perf-hooks-timerify-histogram-async` and `-sync`,
 `test-perf-hooks-worker-timeorigin`, `test-performance-nodetiming` and `-uvmetricsinfo`, `sequential/test-perf-hooks`,
-`sequential/test-performance-eventloopdelay`) and uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`), so
-322, and one more or one less as races are lost or won. The tests that differ from run
+`sequential/test-performance-eventloopdelay`), uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`) and
+`test-binding-constants`, so 321, and one more or one less as races are lost or won. The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` (when the out-of-memory fixtures below fill the cap) and
@@ -96,6 +97,13 @@ Known gaps:
   a time, so one that only claims a huge length is refused at its first entry. `--trace-sync-io` gives no warning and
   the permission model's `--allow-child-process` is not checked, as Edge.js has neither. How far past `maxBuffer` a
   child gets before it is stopped depends on the kernel's timing, as on Node: it is stopped at the first read past it.
+- `constants` has Node's names, in Node's order, read-only as Node's are, on objects with no prototype.
+  `gen-constants.py` writes it from Node's own binding, and the C compiler checks each value against the header that
+  defines it (libc's, libuv's, zlib's, Brotli's, Zstandard's and OpenSSL's, as Edge.js builds them), so the table is
+  Linux's: another system would need its own. Edge.js's C++ had other values in other places: no SSL_OP_, ENGINE_ or
+  DH_ constants and 2 of the 26 trace phases, and in their place the crypto binding's own enums, with prototypes and
+  writable values. Edge.js's Worker loads `crypto` before the program runs, on both builds, so in a Worker
+  `crypto.constants` already has `defaultCipherList`.
 - N-API's functions are plain functions, with a `prototype`, where Node's methods have none, and its classes lack
   `arguments` and `caller`.
 - Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain

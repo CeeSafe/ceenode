@@ -286,6 +286,9 @@ fn truthy(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argum
 
 fn isView(call: Call) -> Result<Value, Failure> => call.env().boolean(call.argument(0).isArrayBufferView()?);
 
+/// The number given, made an i64 (clamped, NaN as 0) and back.
+fn numberInt64(call: Call) -> Result<Value, Failure> => call.env().int64(saturatingTruncate<i64>(call.argument(0).asNumber()?));
+
 /// A Buffer of the length given, filled with its indexes.
 /// Safety: the bytes are filled before any JavaScript runs.
 fn filledBuffer(call: Call) -> Result<Value, Failure> {
@@ -417,6 +420,7 @@ impl Methods for Addon {
         46 => Method { name: c"truthy", call: truthy },
         47 => Method { name: c"isView", call: isView },
         48 => Method { name: c"filledBuffer", call: filledBuffer },
+        49 => Method { name: c"numberInt64", call: numberInt64 },
         _ => null,
     };
 }

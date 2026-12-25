@@ -204,6 +204,16 @@ async function main() {
     assert.strictEqual(b.length, n);
     assert.deepStrictEqual([...b], Array.from({ length: n }, (_, i) => i & 255));
   }
+  for (const n of [0, -1, 1, 2147483647, 2147483648, 2147485776, 4294967296, -2147483649, 2 ** 53, -(2 ** 53), 2 ** 62]) {
+    assert.strictEqual(a.numberInt64(n), n);
+  }
+  assert.strictEqual(a.numberInt64(1.9), 1);
+  assert.strictEqual(a.numberInt64(-1.9), -1);
+  assert.strictEqual(a.numberInt64(2 ** 63), 2 ** 63);
+  assert.strictEqual(a.numberInt64(-(2 ** 64)), -(2 ** 63));
+  assert.strictEqual(a.numberInt64(Infinity), 2 ** 63);
+  assert.strictEqual(a.numberInt64(NaN), 0);
+  assert(Object.is(a.numberInt64(-0), 0));
   assert.strictEqual(a.removeX(Object.freeze({ x: 1 })), false);
   assert.strictEqual(a.same(c, c), true);
   assert.strictEqual(a.same(NaN, NaN), false);
