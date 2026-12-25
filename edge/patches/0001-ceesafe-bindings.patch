@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58d164cc..cbf4b41c 100644
+index 58d164cc..7d158a10 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -325,6 +325,21 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
@@ -15,8 +15,8 @@ index 58d164cc..cbf4b41c 100644
 +  else()
 +    target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
 +  endif()
-+  # zlib's binding and icu's call the libraries Edge.js builds.
-+  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd edge_icu_common)
++  # zlib's binding, icu's and cares_wrap call the libraries Edge.js builds.
++  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares)
 +  target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
 +  # The bindings in the module loader's file that CeeSafe has.
 +  target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
@@ -25,10 +25,10 @@ index 58d164cc..cbf4b41c 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..fa09ea22 100644
+index d6364884..b7ab90b9 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,36 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,37 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -51,6 +51,7 @@ index d6364884..fa09ea22 100644
 +    "${EDGE_ROOT}/src/edge_process_wrap.cc"
 +    "${EDGE_ROOT}/src/edge_http_parser.cc"
 +    "${EDGE_ROOT}/src/edge_url_pattern.cc"
++    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -65,6 +66,26 @@ index d6364884..fa09ea22 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
 +  )
 +endif()
+diff --git a/src/edge_active_resource.h b/src/edge_active_resource.h
+index 4e5b0c7e..0313cd48 100644
+--- a/src/edge_active_resource.h
++++ b/src/edge_active_resource.h
+@@ -18,13 +18,13 @@ void* EdgeRegisterActiveHandle(napi_env env,
+                               EdgeActiveHandleClose close_callback = nullptr);
+ void EdgeUnregisterActiveHandle(napi_env env, void* token);
+ 
+-void* EdgeRegisterActiveRequest(napi_env env,
++extern "C" void* EdgeRegisterActiveRequest(napi_env env,  // C, for CeeSafe
+                                napi_value req,
+                                const char* resource_name,
+                                void* data = nullptr,
+                                EdgeActiveRequestCancel cancel = nullptr,
+                                EdgeActiveRequestGetOwner get_owner = nullptr);
+-void EdgeUnregisterActiveRequestToken(napi_env env, void* token);
++extern "C" void EdgeUnregisterActiveRequestToken(napi_env env, void* token);  // C, for CeeSafe
+ void EdgeTrackActiveRequest(napi_env env, napi_value req, const char* resource_name);
+ void EdgeUntrackActiveRequest(napi_env env, napi_value req);
+ 
 diff --git a/src/edge_async_wrap.cc b/src/edge_async_wrap.cc
 index 215a9809..103f64b0 100644
 --- a/src/edge_async_wrap.cc
@@ -97,6 +118,20 @@ index b2a3eca8..cc020673 100644
  const char* EdgeAsyncWrapProviderName(int32_t provider_type);
  void EdgeAsyncWrapEmitInitString(napi_env env,
                                  int64_t async_id,
+diff --git a/src/edge_cares_wrap.h b/src/edge_cares_wrap.h
+index e9a6aa8a..cf7bfdaf 100644
+--- a/src/edge_cares_wrap.h
++++ b/src/edge_cares_wrap.h
+@@ -3,7 +3,7 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallCaresWrapBinding(napi_env env);
+-void EdgeRunCaresWrapEnvCleanup(napi_env env);
++extern "C" napi_value EdgeInstallCaresWrapBinding(napi_env env);  // or CeeSafe's
++extern "C" void EdgeRunCaresWrapEnvCleanup(napi_env env);  // or CeeSafe's
+ 
+ #endif  // EDGE_CARES_WRAP_H_
 diff --git a/src/edge_cli.cc b/src/edge_cli.cc
 index 6bc4b604..8388d3c9 100644
 --- a/src/edge_cli.cc

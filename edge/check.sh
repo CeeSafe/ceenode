@@ -30,6 +30,7 @@ same zlib "$N" zlib-dump.js
 same icu "$N" icu-dump.js
 same http_parser "$N" http-parser-dump.js
 same url_pattern "$N" url-pattern-dump.js
+same cares_wrap "$N" cares-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -55,6 +56,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/icu-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/http-parser-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/url-pattern-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/cares-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -89,6 +91,9 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # of the parser; four fail on both builds, waiting to see an object collected: test-http-agent-domain-reused-gc and
 # the two test-http(s)-server-connections-checking-leak see it only on a later turn of the loop than Node's, after
 # they end, and test-http-client-leaky-with-double-response never does.
+# The cares_wrap binding's are dns's, c-ares's and those of what looks names up through it (net, dgram, http, tls,
+# workers), with the async hooks of its requests; the four test-snapshot-dns ones, which fail on both builds and on Node
+# too in this container, are not among them.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -108,6 +113,8 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(icu-|buffer-transcode|console-table|readline|repl-|util-format|util-inspect).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-https?-.*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(httpparser|graph\.http|http-).*)\.js$/async-hooks\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(c-ares|dns|destroy-socket-in-lookup|dgram-bind-socket-close-before-lookup|dgram-custom-lookup|http-dns-error|net-.*lookup|net-dns|net-server-close-before-calling-lookup-callback|tls-0-dns-altname|worker-dns).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/async-hooks | sed -nE 's/^(test-(getaddrinforeqwrap|getnameinforeqwrap|querywrap))\.js$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \

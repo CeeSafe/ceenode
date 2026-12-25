@@ -1,0 +1,2186 @@
+import napi;
+
+// `internalBinding('cares_wrap')`: what dns.lookup() and dns.lookupService() run on, and the c-ares channels behind
+// dns.Resolver, dns.resolve*() and dns.reverse(), callbacks and promises alike. It follows Node's cares_wrap.cc, not
+// Edge.js's C++, over the same c-ares. A ChannelWrap is an async resource (DNSCHANNEL) with a c-ares channel whose
+// sockets libuv polls, and a query on it is one (QUERYWRAP) on its request object: c-ares answers from the poll, or at
+// once (cancel(), a query it cannot send), and oncomplete gets the answer in the check phase after, as Node's
+// SetImmediate gives it, the request object and the channel held until then. getaddrinfo and getnameinfo are libuv's
+// requests (GETADDRINFOREQWRAP, GETNAMEINFOREQWRAP), which process.getActiveResourcesInfo() lists until their oncomplete
+// is done, as Node lists its ReqWraps; a query is not listed, as in Node.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+// Not here: AsyncWrap's methods under the prototypes (getAsyncId, asyncReset, getProviderType), and trace events.
+
+extern "C" {
+    /// Edge.js's list of active requests, which process.getActiveResourcesInfo() reads, with C names in the patch: the
+    /// request is listed as `name`, a static string, until its token is given back. No cancel or owner callback.
+    fn EdgeRegisterActiveRequest(env: *mut void, req: *mut void, name: *CChar, data: *mut void, cancel: *mut void, owner: *mut void) -> *mut void;
+    fn EdgeUnregisterActiveRequestToken(env: *mut void, token: *mut void);
+}
+
+@header("ares.h", "netdb.h", "netinet/in.h", "stddef.h")
+extern "C" {
+    struct ares_channeldata;
+    struct ares_dns_record;
+    struct ares_dns_rr;
+    /// What a channel is made with: the options Node gives; the rest are zero.
+    struct ares_options {
+        flags: i32;
+        timeout: i32;
+        tries: i32;
+        sock_state_cb: extern "C" fn(*mut void, i32, i32, i32);
+        sock_state_cb_data: *mut void;
+        maxtimeout: i32;
+        qcache_max_ttl: u32;
+    }
+    /// An address's TTL; the hostent has the address.
+    struct ares_addrttl { ttl: i32; }
+    struct ares_addr6ttl { ttl: i32; }
+    struct ares_mx_reply {
+        next: *mut ares_mx_reply;
+        host: *mut CChar;
+        priority: u16;
+    }
+    struct ares_srv_reply {
+        next: *mut ares_srv_reply;
+        host: *mut CChar;
+        priority: u16;
+        weight: u16;
+        port: u16;
+    }
+    struct ares_txt_ext {
+        next: *mut ares_txt_ext;
+        txt: *mut u8;
+        length: usize;
+        record_start: u8;
+    }
+    struct ares_naptr_reply {
+        next: *mut ares_naptr_reply;
+        flags: *mut u8;
+        service: *mut u8;
+        regexp: *mut u8;
+        replacement: *mut CChar;
+        order: u16;
+        preference: u16;
+    }
+    struct ares_soa_reply {
+        nsname: *mut CChar;
+        hostmaster: *mut CChar;
+        serial: u32;
+        refresh: u32;
+        retry: u32;
+        expire: u32;
+        minttl: u32;
+    }
+    struct ares_caa_reply {
+        next: *mut ares_caa_reply;
+        critical: i32;
+        property: *mut u8;
+        value: *mut u8;
+    }
+    /// A server. Its address is a union of an in_addr and an ares_in6_addr, of which only the place is needed.
+    struct ares_addr_port_node {
+        next: *mut ares_addr_port_node;
+        family: i32;
+        udp_port: i32;
+        tcp_port: i32;
+    }
+    @cvalue("offsetof(struct ares_addr_port_node, addr)")
+    const SERVER_ADDRESS_AT: usize = 12;
+    struct hostent {
+        h_name: *mut CChar;
+        h_aliases: *mut *mut CChar;
+        h_addrtype: i32;
+        h_addr_list: *mut *mut CChar;
+    }
+    /// getaddrinfo's hints and answers, through the fields that are set or read.
+    struct addrinfo {
+        ai_flags: i32;
+        ai_family: i32;
+        ai_socktype: i32;
+        ai_addr: *mut sockaddr;
+        ai_next: *mut addrinfo;
+    }
+    @cvalue("offsetof(struct sockaddr_in, sin_addr)")
+    const IN4_ADDRESS_AT: usize = 4;
+    @cvalue("offsetof(struct sockaddr_in6, sin6_addr)")
+    const IN6_ADDRESS_AT: usize = 8;
+
+    @ctype("ares_status_t")
+    enum ares_status_t: u32;
+    const ARES_SUCCESS: ares_status_t = 0;
+    const ARES_ENODATA: ares_status_t = 1;
+    const ARES_EFORMERR: ares_status_t = 2;
+    const ARES_ESERVFAIL: ares_status_t = 3;
+    const ARES_ENOTFOUND: ares_status_t = 4;
+    const ARES_ENOTIMP: ares_status_t = 5;
+    const ARES_EREFUSED: ares_status_t = 6;
+    const ARES_EBADQUERY: ares_status_t = 7;
+    const ARES_EBADNAME: ares_status_t = 8;
+    const ARES_EBADFAMILY: ares_status_t = 9;
+    const ARES_EBADRESP: ares_status_t = 10;
+    const ARES_ECONNREFUSED: ares_status_t = 11;
+    const ARES_ETIMEOUT: ares_status_t = 12;
+    const ARES_EOF: ares_status_t = 13;
+    const ARES_EFILE: ares_status_t = 14;
+    const ARES_ENOMEM: ares_status_t = 15;
+    const ARES_EDESTRUCTION: ares_status_t = 16;
+    const ARES_EBADSTR: ares_status_t = 17;
+    const ARES_EBADFLAGS: ares_status_t = 18;
+    const ARES_ENONAME: ares_status_t = 19;
+    const ARES_EBADHINTS: ares_status_t = 20;
+    const ARES_ENOTINITIALIZED: ares_status_t = 21;
+    const ARES_ELOADIPHLPAPI: ares_status_t = 22;
+    const ARES_EADDRGETNETWORKPARAMS: ares_status_t = 23;
+    const ARES_ECANCELLED: ares_status_t = 24;
+    @ctype("ares_dns_class_t")
+    enum ares_dns_class_t: u32;
+    const ARES_CLASS_IN: ares_dns_class_t = 1;
+    @ctype("ares_dns_rec_type_t")
+    enum ares_dns_rec_type_t: u32;
+    const ARES_REC_TYPE_A: ares_dns_rec_type_t = 1;
+    const ARES_REC_TYPE_NS: ares_dns_rec_type_t = 2;
+    const ARES_REC_TYPE_CNAME: ares_dns_rec_type_t = 5;
+    const ARES_REC_TYPE_SOA: ares_dns_rec_type_t = 6;
+    const ARES_REC_TYPE_PTR: ares_dns_rec_type_t = 12;
+    const ARES_REC_TYPE_MX: ares_dns_rec_type_t = 15;
+    const ARES_REC_TYPE_TXT: ares_dns_rec_type_t = 16;
+    const ARES_REC_TYPE_AAAA: ares_dns_rec_type_t = 28;
+    const ARES_REC_TYPE_SRV: ares_dns_rec_type_t = 33;
+    const ARES_REC_TYPE_NAPTR: ares_dns_rec_type_t = 35;
+    const ARES_REC_TYPE_TLSA: ares_dns_rec_type_t = 52;
+    const ARES_REC_TYPE_ANY: ares_dns_rec_type_t = 255;
+    const ARES_REC_TYPE_CAA: ares_dns_rec_type_t = 257;
+    @ctype("ares_dns_section_t")
+    enum ares_dns_section_t: u32;
+    const ARES_SECTION_ANSWER: ares_dns_section_t = 1;
+    @ctype("ares_dns_rr_key_t")
+    enum ares_dns_rr_key_t: u32;
+    const ARES_RR_TLSA_CERT_USAGE: ares_dns_rr_key_t = 5201;
+    const ARES_RR_TLSA_SELECTOR: ares_dns_rr_key_t = 5202;
+    const ARES_RR_TLSA_MATCH: ares_dns_rr_key_t = 5203;
+    const ARES_RR_TLSA_DATA: ares_dns_rr_key_t = 5204;
+    const ARES_FLAG_NOCHECKRESP: i32;
+    const ARES_OPT_FLAGS: i32;
+    const ARES_OPT_TIMEOUTMS: i32;
+    const ARES_OPT_SOCK_STATE_CB: i32;
+    const ARES_OPT_TRIES: i32;
+    const ARES_OPT_QUERY_CACHE: i32;
+    const ARES_OPT_MAXTIMEOUTMS: i32;
+    const ARES_LIB_INIT_ALL: i32;
+    const ARES_SOCKET_BAD: i32;
+    const AF_UNSPEC: i32;
+    const AI_ADDRCONFIG: i32;
+    const AI_ALL: i32;
+    const AI_V4MAPPED: i32;
+    const SOCK_STREAM: i32;
+    const NI_NAMEREQD: i32;
+
+    fn ares_library_init(flags: i32) -> i32;
+    fn ares_library_cleanup();
+    fn ares_init_options(channelptr: *mut *mut ares_channeldata, options: *ares_options, optmask: i32) -> i32;
+    fn ares_destroy(channel: *mut ares_channeldata);
+    fn ares_cancel(channel: *mut ares_channeldata);
+    fn ares_set_local_ip4(channel: *mut ares_channeldata, local_ip: u32);
+    fn ares_set_local_ip6(channel: *mut ares_channeldata, local_ip6: *u8);
+    fn ares_get_servers_ports(channel: *ares_channeldata, servers: *mut *mut ares_addr_port_node) -> i32;
+    fn ares_set_servers_ports(channel: *mut ares_channeldata, servers: *ares_addr_port_node) -> i32;
+    fn ares_query_dnsrec(
+        channel: *mut ares_channeldata,
+        name: *CChar,
+        dnsclass: ares_dns_class_t,
+        type_: ares_dns_rec_type_t,
+        callback: extern "C" fn(*mut void, ares_status_t, usize, *ares_dns_record),
+        arg: *mut void,
+        qid: *mut u16,
+    ) -> ares_status_t;
+    fn ares_gethostbyaddr(
+        channel: *mut ares_channeldata,
+        addr: *void,
+        addrlen: i32,
+        family: i32,
+        callback: extern "C" fn(*mut void, i32, i32, *mut hostent),
+        arg: *mut void,
+    );
+    fn ares_process_fd(channel: *mut ares_channeldata, read_fd: i32, write_fd: i32);
+    fn ares_dns_write(dnsrec: *ares_dns_record, buf: *mut *mut u8, buf_len: *mut usize) -> ares_status_t;
+    fn ares_dns_parse(buf: *u8, buf_len: usize, flags: u32, dnsrec: *mut *mut ares_dns_record) -> ares_status_t;
+    fn ares_dns_record_destroy(dnsrec: *mut ares_dns_record);
+    fn ares_dns_record_rr_cnt(dnsrec: *ares_dns_record, sect: ares_dns_section_t) -> usize;
+    fn ares_dns_record_rr_get(dnsrec: *mut ares_dns_record, sect: ares_dns_section_t, idx: usize) -> *mut ares_dns_rr;
+    fn ares_dns_rr_get_type(rr: *ares_dns_rr) -> ares_dns_rec_type_t;
+    fn ares_dns_rr_get_u8(dns_rr: *ares_dns_rr, key: ares_dns_rr_key_t) -> u8;
+    fn ares_dns_rr_get_bin(dns_rr: *ares_dns_rr, key: ares_dns_rr_key_t, len: *mut usize) -> *u8;
+    fn ares_expand_name(encoded: *u8, abuf: *u8, alen: i32, s: *mut *mut CChar, enclen: *mut CLong) -> i32;
+    fn ares_parse_a_reply(abuf: *u8, alen: i32, host: *mut *mut hostent, addrttls: *mut ares_addrttl, naddrttls: *mut i32) -> i32;
+    fn ares_parse_aaaa_reply(abuf: *u8, alen: i32, host: *mut *mut hostent, addrttls: *mut ares_addr6ttl, naddrttls: *mut i32) -> i32;
+    fn ares_parse_ns_reply(abuf: *u8, alen: i32, host: *mut *mut hostent) -> i32;
+    fn ares_parse_ptr_reply(abuf: *u8, alen: i32, addr: *void, addrlen: i32, family: i32, host: *mut *mut hostent) -> i32;
+    fn ares_parse_mx_reply(abuf: *u8, alen: i32, mx_out: *mut *mut ares_mx_reply) -> i32;
+    fn ares_parse_caa_reply(abuf: *u8, alen: i32, caa_out: *mut *mut ares_caa_reply) -> i32;
+    fn ares_parse_txt_reply_ext(abuf: *u8, alen: i32, txt_out: *mut *mut ares_txt_ext) -> i32;
+    fn ares_parse_srv_reply(abuf: *u8, alen: i32, srv_out: *mut *mut ares_srv_reply) -> i32;
+    fn ares_parse_naptr_reply(abuf: *u8, alen: i32, naptr_out: *mut *mut ares_naptr_reply) -> i32;
+    fn ares_parse_soa_reply(abuf: *u8, alen: i32, soa_out: *mut *mut ares_soa_reply) -> i32;
+    fn ares_free_string(str: *mut void);
+    fn ares_free_hostent(host: *mut hostent);
+    fn ares_free_data(dataptr: *mut void);
+    fn ares_strerror(code: i32) -> *CChar;
+}
+
+/// Node's DNS_ESETSRVPENDING: setServers() while queries run.
+const SERVERS_PENDING: i32 = -1000;
+/// The longest address text uv_inet_ntop writes, with its zero byte: INET6_ADDRSTRLEN.
+const ADDRESS_TEXT: usize = 46;
+/// What Node's ParseGeneralReply is asked for: CnameOrA is queryAny's first, a CNAME when the answer names one, else A.
+@derive(Equal)
+enum General { A, Aaaa, Ns, Ptr, Cname, CnameOrA }
+
+/// What a query asks for.
+@derive(Equal)
+enum QueryKind { Any, A, Aaaa, Caa, Cname, Mx, Naptr, Ns, Ptr, Srv, Soa, Tlsa, Txt, Reverse }
+
+/// The lock Node takes around c-ares's library count, which c-ares itself does not lock: how many channels hold it.
+static ARES_LIBRARY: Mutex<u32> = Mutex<u32>.constant(0);
+
+/// c-ares's status as an int, as its parsers give it.
+fn aresStatus(status: ares_status_t) -> i32 => truncate<i32>(status as u32);
+
+fn aresOk() -> i32 => aresStatus(ARES_SUCCESS);
+
+/// Node's ToErrorCodeString: c-ares's name for a status, or UNKNOWN_ARES_ERROR.
+fn aresCode(status: i32) -> StringView<static> {
+    let names = [
+        "SUCCESS", "ENODATA", "EFORMERR", "ESERVFAIL", "ENOTFOUND", "ENOTIMP", "EREFUSED", "EBADQUERY", "EBADNAME",
+        "EBADFAMILY", "EBADRESP", "ECONNREFUSED", "ETIMEOUT", "EOF", "EFILE", "ENOMEM", "EDESTRUCTION", "EBADSTR",
+        "EBADFLAGS", "ENONAME", "EBADHINTS", "ENOTINITIALIZED", "ELOADIPHLPAPI", "EADDRGETNETWORKPARAMS", "ECANCELLED",
+    ];
+    if (status > 0 && status <= aresStatus(ARES_ECANCELLED)) { return names[truncate<usize>(status)]; }
+    return "UNKNOWN_ARES_ERROR";
+}
+
+/// The bytes of the C string at `p`, up to its zero byte; none for a null `p`.
+/// Safety: `p` is null or points to bytes that end in a zero byte, which stay as they are while the result is used.
+unsafe fn aresBytes<region r>(p: *CChar) -> Slice<r, u8> {
+    if (p.isNull()) { return "".bytes(); }
+    let bytes = p as *u8;
+    var length: usize = 0;
+    while (bytes.add(length).read() != 0) { length += 1; }
+    return if (length == 0) "".bytes() else Slice.fromRaw(bytes, length);
+}
+
+/// The C string at `p` as Node's OneByteString makes it: a character for each byte.
+/// Safety: as aresBytes; N-API copies the bytes.
+fn aresString<region s>(env: Env<s>, p: *CChar) -> Result<Value<s>, Failure> => env.latin1(unsafe { aresBytes(p) });
+
+/// ada's idna::to_ascii of a string's UTF-8, with a zero byte after it, as Node passes its c_str(): empty when ada
+/// refuses the name.
+/// Safety: ada reads `length` bytes of the text, which lives for the call, and gives `length` bytes of its own, or none,
+/// until ada_free_owned_string.
+fn dnsAscii(value: Value) -> Result<Vector<u8>, Failure> {
+    let text = value.utf8()?;
+    let owned = unsafe { ada_idna_to_ascii(text.view().ptr as *CChar, text.length) };
+    var out = Vector<u8>.create();
+    let copied = if (owned.data.isNull() || owned.length == 0) out.push(0) else {
+        match (out.extend(unsafe { Slice.fromRaw(owned.data as *u8, owned.length) })) {
+            Ok(_) => out.push(0),
+            Err(e) => Err(e),
+        }
+    };
+    unsafe { ada_free_owned_string(owned); }
+    copied?;
+    return Ok(out);
+}
+
+/// A record as Node's DictionaryTemplate makes it: each field an own property, defined in order, so that no setter runs.
+fn dnsField(record: Value, name: CStr, value: Value) -> Result<void, Failure> => record.define(name, value, true, true, true);
+
+/// Node's Integer::New of an unsigned int: the int it converts to.
+fn wrappedInt<region s>(env: Env<s>, value: u32) -> Result<Value<s>, Failure> => env.int32(truncate<i32>(value));
+
+/// The address text libuv writes for `address`, of `family`; null when it cannot.
+/// Safety: libuv reads 4 or 16 bytes at `address` and writes at most ADDRESS_TEXT bytes, with a zero, into the buffer.
+fn aresAddress<region s>(env: Env<s>, family: i32, address: *void) -> Result<Value<s>?, Failure> {
+    var buffer = [0u8; 46];
+    let error = unsafe { uv_inet_ntop(family, address, borrow mut buffer[0] as *mut u8 as *mut CChar, ADDRESS_TEXT) };
+    if (error != 0) { return Ok(null); }
+    return Ok(Some(env.latin1(upToZero(buffer[..]))?));
+}
+
+/// Lists the request in process.getActiveResourcesInfo() as a GetAddrInfoReqWrap, or with `names` a GetNameInfoReqWrap,
+/// as Node lists a ReqWrap while it runs; null when Edge.js cannot.
+/// Safety: Edge.js keeps its own reference to the object, and the name, which is static.
+fn dnsTrack(env: Env, object: Value, names: bool) -> *mut void {
+    let name = if (names) c"GetNameInfoReqWrap" else c"GetAddrInfoReqWrap";
+    return unsafe { EdgeRegisterActiveRequest(env.raw(), object.handle(), name.ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) };
+}
+
+// The check phase's queue, as Node's native SetImmediate.
+
+/// The env's answers waiting for the check phase, oldest first: c-ares answers from the poll or from a call, and
+/// oncomplete runs from the check after, as Node runs its native immediates, those added meanwhile too, and then
+/// process.nextTick's queue and the microtasks, once, as Node runs them after its immediates: an answer that those add
+/// waits for the next check, after the JavaScript immediates. While answers wait the check runs, with an idle handle so
+/// that the poll does not block. A box of its own, freed once both handles
+/// have closed at the env's teardown.
+struct DnsQueue {
+    check: uv_check_s;
+    idle: uv_idle_s;
+    host: Host;
+    /// Query boxes.
+    due: RefCell<Vector<usize>>;
+    started: Cell<bool>;
+    teardown: Cell<bool>;
+    /// The handles not yet closed.
+    open: Cell<u32>;
+}
+
+static DNS_QUEUES: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
+
+/// The env's queue, made the first time.
+/// Safety: a registered address is a DnsQueue's box, which only its teardown frees, on the env's thread, the only one that
+/// looks it up. libuv has the handles from their init until their close callbacks, which the teardown asks for.
+fn dnsQueueFor(env: Env) -> Result<*mut DnsQueue, Failure> {
+    {
+        var guard = DNS_QUEUES.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].env == env.id()) { return Ok(list[i].state as *mut DnsQueue); }
+        }
+    }
+    let host = env.host();
+    let loop_ = host.eventLoop()? as *mut uv_loop_s;
+    let raw = Box.intoRaw(Box.create(DnsQueue {
+        host: host,
+        due: RefCell<Vector<usize>>.create(Vector<usize>.create()),
+        started: Cell.create(false),
+        teardown: Cell.create(false),
+        open: Cell<u32>.create(0),
+    })?);
+    let queue = unsafe { Ptr.toBorrowMut(raw) };
+    let check = borrow mut queue.check as *mut uv_check_s;
+    let idle = borrow mut queue.idle as *mut uv_idle_s;
+    let checked = unsafe { uv_check_init(loop_, check) };
+    if (checked != 0) {
+        let freed: Box<DnsQueue> = unsafe { Box.fromRaw(raw) };
+        return Err(env.throw_(uvException(env, checked, "uv_check_init", null, null)?));
+    }
+    unsafe {
+        uv_handle_set_data(check as *mut uv_handle_s, raw as *mut void);
+        uv_unref(check as *mut uv_handle_s);
+    }
+    queue.open.set(1);
+    let idled = unsafe { uv_idle_init(loop_, idle) };
+    if (idled != 0) {
+        unsafe { uv_close(check as *mut uv_handle_s, dnsQueueClosed); }
+        return Err(env.throw_(uvException(env, idled, "uv_idle_init", null, null)?));
+    }
+    unsafe { uv_handle_set_data(idle as *mut uv_handle_s, raw as *mut void); }
+    queue.open.set(2);
+    if (unsafe { host.addCleanup(dnsQueueTornDown, raw as *mut void) } is Err(e)) {
+        dnsQueueClose(raw);
+        return Err(e);
+    }
+    var guard = DNS_QUEUES.lock();
+    if (guard.data().push(Registered { env: env.id(), state: raw as usize }) is Err(e)) {
+        unsafe { host.removeCleanup(dnsQueueTornDown, raw as *mut void); }
+        dnsQueueClose(raw);
+        return Err(Failure.OutOfMemory(e));
+    }
+    return Ok(raw);
+}
+
+/// Safety: the queue is live until its handles have closed, which only its teardown asks for.
+fn dnsQueueOf<region h>(raw: *mut DnsQueue) -> borrow(h) DnsQueue => unsafe { Ptr.toBorrow(raw as *DnsQueue) };
+
+/// Queues a query's answer for the check phase. Once the env is torn down there is none: the query goes.
+/// Safety: `query` is a Query box that c-ares has given back, which the queue owns from here; the handles are open
+/// until the teardown, which drops what waits and sets `teardown`.
+fn dnsQueuePush(raw: *mut DnsQueue, query: *mut Query) {
+    let queue = dnsQueueOf(raw);
+    if (queue.teardown.get() || queue.due.write().data().push(query as usize) is Err(_)) {
+        let freed: Box<Query> = unsafe { Box.fromRaw(query) };
+        return;
+    }
+    if (!queue.started.get()) {
+        queue.started.set(true);
+        let writable = unsafe { Ptr.toBorrowMut(raw) };
+        unsafe {
+            let _ = uv_check_start(borrow mut writable.check as *mut uv_check_s, dnsQueueDue);
+            let _ = uv_idle_start(borrow mut writable.idle as *mut uv_idle_s, dnsQueueIdle);
+        }
+    }
+}
+
+/// The check phase: each answer in turn, those queued meanwhile too, then the tick queue and the microtasks; the
+/// handles stop unless those queued more.
+/// Safety: libuv calls this on the loop's thread with the started check, whose data is its queue; each box taken is a
+/// Query the queue owned.
+@callback
+fn dnsQueueDue(check: *mut uv_check_s) {
+    let raw = unsafe { uv_handle_get_data(check as *uv_handle_s) } as *mut DnsQueue;
+    let queue = dnsQueueOf(raw);
+    var ran = false;
+    while (dnsQueueNext(queue) is Some(next)) {
+        let query: Box<Query> = unsafe { Box.fromRaw(next as *mut Query) };
+        if (!queue.teardown.get()) {
+            unsafe { queue.host.enter(borrow QueryAnswer { query: borrow query }); }
+            ran = true;
+        }
+    }
+    if (ran && !queue.teardown.get()) { unsafe { queue.host.enter(borrow DnsTicks {}); } }
+    if (queue.due.read().data().length != 0) { return; }
+    queue.started.set(false);
+    let writable = unsafe { Ptr.toBorrowMut(raw) };
+    unsafe {
+        let _ = uv_check_stop(borrow mut writable.check as *mut uv_check_s);
+        let _ = uv_idle_stop(borrow mut writable.idle as *mut uv_idle_s);
+    }
+}
+
+/// The oldest answer waiting, taken from the queue.
+fn dnsQueueNext(queue: borrow DnsQueue) -> usize? {
+    var guard = queue.due.write();
+    let due = guard.data();
+    if (due.length == 0) { return null; }
+    return Some(due.remove(0));
+}
+
+/// The end of Node's RunAndClearNativeImmediates: process.nextTick's queue and the microtasks.
+struct DnsTicks {}
+
+impl Entry for DnsTicks {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => env.drainTicks();
+}
+
+/// Keeps the poll from blocking while answers wait.
+@callback
+fn dnsQueueIdle(idle: *mut uv_idle_s) {}
+
+/// The env is being torn down: what waits goes, without JavaScript, and the handles close.
+/// Safety: `data` is the queue that added this hook, taken out of the registry here.
+@callback
+fn dnsQueueTornDown(data: *mut void) {
+    let raw = data as *mut DnsQueue;
+    {
+        var guard = DNS_QUEUES.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].state == raw as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let queue = dnsQueueOf(raw);
+    queue.teardown.set(true);
+    let due = queue.due.replace(Vector<usize>.create());
+    for (entry in due.view()) { let freed: Box<Query> = unsafe { Box.fromRaw(entry as *mut Query) }; }
+    dnsQueueClose(raw);
+}
+
+/// Closes both handles; the second close callback frees the queue.
+/// Safety: the handles were initialised and are closed once, here.
+fn dnsQueueClose(raw: *mut DnsQueue) {
+    let writable = unsafe { Ptr.toBorrowMut(raw) };
+    unsafe {
+        uv_close(borrow mut writable.check as *mut uv_check_s as *mut uv_handle_s, dnsQueueClosed);
+        if (writable.open.get() == 2) { uv_close(borrow mut writable.idle as *mut uv_idle_s as *mut uv_handle_s, dnsQueueClosed); }
+    }
+}
+
+/// Safety: libuv is done with one of the queue's handles; the last one frees it, once.
+@callback
+fn dnsQueueClosed(handle: *mut uv_handle_s) {
+    let raw = unsafe { uv_handle_get_data(handle as *uv_handle_s) } as *mut DnsQueue;
+    let queue = dnsQueueOf(raw);
+    queue.open.set(queue.open.get() - 1);
+    if (queue.open.get() == 0) { let freed: Box<DnsQueue> = unsafe { Box.fromRaw(raw) }; }
+}
+
+// Channels.
+
+/// A ChannelWrap's c-ares channel and its libuv side: a box whose address c-ares (as the socket callback's data) and
+/// libuv (through the timer's and the polls' boxes) keep. Its holders are the ChannelWrap and each query on it; the last
+/// to let go frees it.
+struct Channel {
+    host: Host;
+    loop_: *mut uv_loop_s;
+    queue: *mut DnsQueue;
+    /// The channel; null once it is destroyed, or when it could not be made again.
+    ares: Cell<*mut ares_channeldata>;
+    timeout: i32;
+    tries: i32;
+    maxTimeout: i32;
+    /// The timer that has c-ares look at its timeouts, while it has sockets; null otherwise.
+    timer: Cell<*mut AresTimer>;
+    /// A poll for each of c-ares's sockets: AresTask boxes.
+    tasks: RefCell<Vector<usize>>;
+    /// Node's query_last_ok_ and is_servers_default_, for EnsureServers.
+    lastOk: Cell<bool>;
+    serversDefault: Cell<bool>;
+    /// This channel holds c-ares's library.
+    library: Cell<bool>;
+    /// The queries sent and not answered.
+    active: Cell<i32>;
+    holders: Cell<usize>;
+    /// The env is being torn down: the channel is destroyed and its cleanup hook gone.
+    teardown: Cell<bool>;
+}
+
+/// The timer, a box that its close callback frees.
+struct AresTimer {
+    uv: uv_timer_s;
+    channel: *mut Channel;
+}
+
+/// One of c-ares's sockets, polled: a box that its close callback frees.
+struct AresTask {
+    uv: uv_poll_s;
+    channel: *mut Channel;
+    socket: i32;
+}
+
+/// What the ChannelWrap object owns.
+struct ChannelHandle {
+    channel: *mut Channel;
+    context: AsyncContext;
+
+    /// The object is gone.
+    drop { channelRelease(this.channel); }
+}
+
+/// Safety: the channel is live while it has a holder, and the caller is one, or c-ares or libuv calling back for it.
+fn channelOf<region h>(raw: *mut Channel) -> borrow(h) Channel => unsafe { Ptr.toBorrow(raw as *Channel) };
+
+/// A holder lets go: the last frees the channel. One that the env's teardown did not destroy is destroyed now, with no
+/// query on it, so that c-ares calls back to none.
+/// Safety: `raw` is a Channel box with a holder, this one; once none is left, nothing else uses it.
+fn channelRelease(raw: *mut Channel) {
+    let channel = channelOf(raw);
+    channel.holders.set(channel.holders.get() - 1);
+    if (channel.holders.get() != 0) { return; }
+    if (!channel.teardown.get()) { unsafe { channel.host.removeCleanup(channelTornDown, raw as *mut void); } }
+    channelShutdown(raw);
+    let freed: Box<Channel> = unsafe { Box.fromRaw(raw) };
+}
+
+/// The env is being torn down: the channel is destroyed while the env is live, its queries answered EDESTRUCTION into
+/// the queue, which drops them without JavaScript.
+/// Safety: `data` is the Channel that added this hook, which channelRelease removes before freeing it.
+@callback
+fn channelTornDown(data: *mut void) {
+    let raw = data as *mut Channel;
+    channelOf(raw).teardown.set(true);
+    channelShutdown(raw);
+}
+
+/// Destroys the c-ares channel, which closes its sockets through the socket callback and answers what it has pending,
+/// gives back the library, and closes the timer and any poll left.
+/// Safety: the channel is live; c-ares calls back during ares_destroy only, with this channel, while no borrow of the
+/// tasks is held.
+fn channelShutdown(raw: *mut Channel) {
+    let channel = channelOf(raw);
+    let ares = channel.ares.get();
+    channel.ares.set(0 as *mut ares_channeldata);
+    if (!ares.isNull()) { unsafe { ares_destroy(ares); } }
+    if (channel.library.get()) {
+        channel.library.set(false);
+        var guard = ARES_LIBRARY.lock();
+        let users = guard.data();
+        users -= 1;
+        unsafe { ares_library_cleanup(); }
+    }
+    aresCloseTimer(channel);
+    let left = channel.tasks.replace(Vector<usize>.create());
+    for (task in left.view()) { aresCloseTask(task as *mut AresTask); }
+}
+
+/// Node's Setup: the c-ares channel, with Node's options, and the library held first; the c-ares status.
+/// Safety: c-ares copies the options; the socket callback's data is the channel, live until channelShutdown destroys
+/// what is made here.
+fn channelSetup(raw: *mut Channel) -> i32 {
+    let channel = channelOf(raw);
+    var options: ares_options;
+    options.flags = ARES_FLAG_NOCHECKRESP;
+    options.sock_state_cb = aresSocketState;
+    options.sock_state_cb_data = raw as *mut void;
+    options.timeout = channel.timeout;
+    options.tries = channel.tries;
+    options.qcache_max_ttl = 0;
+    var held = false;
+    if (!channel.library.get()) {
+        var guard = ARES_LIBRARY.lock();
+        let status = unsafe { ares_library_init(ARES_LIB_INIT_ALL) };
+        if (status != aresOk()) { return status; }
+        let users = guard.data();
+        users += 1;
+        held = true;
+    }
+    var mask = truncate<u32>(ARES_OPT_FLAGS) | truncate<u32>(ARES_OPT_TIMEOUTMS) | truncate<u32>(ARES_OPT_SOCK_STATE_CB) |
+        truncate<u32>(ARES_OPT_TRIES) | truncate<u32>(ARES_OPT_QUERY_CACHE);
+    if (channel.maxTimeout > 0) {
+        options.maxtimeout = channel.maxTimeout;
+        mask = mask | truncate<u32>(ARES_OPT_MAXTIMEOUTMS);
+    }
+    var made = 0 as *mut ares_channeldata;
+    let status = unsafe { ares_init_options(borrow mut made as *mut *mut ares_channeldata, borrow options as *ares_options, truncate<i32>(mask)) };
+    if (status != aresOk()) {
+        if (held) {
+            var guard = ARES_LIBRARY.lock();
+            let users = guard.data();
+            users -= 1;
+            unsafe { ares_library_cleanup(); }
+        }
+        return status;
+    }
+    channel.ares.set(made);
+    channel.library.set(true);
+    return aresOk();
+}
+
+/// Node's EnsureServers: a channel that fell back to 127.0.0.1, with no server of its own, whose last query was
+/// refused, is made again, so that it reads the system's servers again; the c-ares status of making it.
+/// Safety: c-ares gives a list of its own, freed here, whose address is where SERVER_ADDRESS_AT says.
+fn ensureServers(raw: *mut Channel) -> i32 {
+    let channel = channelOf(raw);
+    if (channel.lastOk.get() || !channel.serversDefault.get()) { return aresOk(); }
+    let ares = channel.ares.get();
+    if (ares.isNull()) { return aresOk(); }
+    var servers = 0 as *mut ares_addr_port_node;
+    let _ = unsafe { ares_get_servers_ports(ares as *ares_channeldata, borrow mut servers as *mut *mut ares_addr_port_node) };
+    if (servers.isNull()) { return aresOk(); }
+    let server = unsafe { Ptr.toBorrow(servers as *ares_addr_port_node) };
+    let address = unsafe { Slice.fromRaw((servers as *u8).add(SERVER_ADDRESS_AT), 4) };
+    let loopback = address[0] == 127 && address[1] == 0 && address[2] == 0 && address[3] == 1;
+    let fallback = server.next.isNull() && server.family == AF_INET && loopback && server.tcp_port == 0 && server.udp_port == 0;
+    unsafe { ares_free_data(servers as *mut void); }
+    if (!fallback) {
+        channel.serversDefault.set(false);
+        return aresOk();
+    }
+    channel.ares.set(0 as *mut ares_channeldata);
+    unsafe { ares_destroy(ares); }
+    aresCloseTimer(channel);
+    return channelSetup(raw);
+}
+
+/// Node's ares_sockstate_cb: c-ares opens, watches or closes a socket. A new one is polled, with the timer started; a
+/// closed one's poll closes, and with the last the timer.
+/// Safety: c-ares calls this with the channel's own data while it is live, on the env's thread.
+@callback
+fn aresSocketState(data: *mut void, socket: i32, readable: i32, writable: i32) {
+    let raw = data as *mut Channel;
+    let channel = channelOf(raw);
+    var found: usize? = null;
+    {
+        let tasks = channel.tasks.read();
+        let list = tasks.data();
+        for (i in 0..list.length) {
+            if (unsafe { Ptr.toBorrow(list[i] as *AresTask) }.socket == socket) { found = Some(i); }
+        }
+    }
+    if (readable != 0 || writable != 0) {
+        let task = match (found) {
+            Some(i) => channel.tasks.read().data()[i] as *mut AresTask,
+            null => {
+                aresStartTimer(raw);
+                let made = Box.create(AresTask { channel: raw, socket: socket });
+                let boxed = match (made) { Ok(b) => b, Err(_) => { return; } };
+                let task = Box.intoRaw(boxed);
+                let poll = unsafe { borrow mut Ptr.toBorrowMut(task).uv as *mut uv_poll_s };
+                if (unsafe { uv_poll_init_socket(channel.loop_, poll, socket) } < 0) {
+                    let freed: Box<AresTask> = unsafe { Box.fromRaw(task) };
+                    return;
+                }
+                unsafe { uv_handle_set_data(poll as *mut uv_handle_s, task as *mut void); }
+                if (channel.tasks.write().data().push(task as usize) is Err(_)) {
+                    aresCloseTask(task);
+                    return;
+                }
+                task
+            }
+        };
+        let events = (if (readable != 0) UV_READABLE as u32 else 0) | (if (writable != 0) UV_WRITABLE as u32 else 0);
+        let poll = unsafe { borrow mut Ptr.toBorrowMut(task).uv as *mut uv_poll_s };
+        let _ = unsafe { uv_poll_start(poll, truncate<i32>(events), aresPolled) };
+    } else {
+        if (found is Some(i)) {
+            let task = channel.tasks.write().data().remove(i);
+            aresCloseTask(task as *mut AresTask);
+        }
+        if (channel.tasks.read().data().length == 0) { aresCloseTimer(channel); }
+    }
+}
+
+/// Node's ares_poll_cb: the timer starts over, and c-ares reads or writes the socket; on an error, both.
+/// Safety: libuv calls this with an open poll, whose data is its task; the task's channel is live while the poll is
+/// open, since the channel closes its polls before it is freed.
+@callback
+fn aresPolled(poll: *mut uv_poll_s, status: i32, events: i32) {
+    let task = unsafe { Ptr.toBorrow(uv_handle_get_data(poll as *uv_handle_s) as *AresTask) };
+    let channel = channelOf(task.channel);
+    let timer = channel.timer.get();
+    if (!timer.isNull()) { let _ = unsafe { uv_timer_again(borrow mut Ptr.toBorrowMut(timer).uv as *mut uv_timer_s) }; }
+    let ares = channel.ares.get();
+    if (ares.isNull()) { return; }
+    let socket = task.socket;
+    if (status < 0) {
+        unsafe { ares_process_fd(ares, socket, socket); }
+        return;
+    }
+    let flags = truncate<u32>(events);
+    let read = if (flags & (UV_READABLE as u32) != 0) socket else ARES_SOCKET_BAD;
+    let write = if (flags & (UV_WRITABLE as u32) != 0) socket else ARES_SOCKET_BAD;
+    unsafe { ares_process_fd(ares, read, write); }
+}
+
+/// Safety: the poll is open and closed once, here; its close callback frees the task.
+fn aresCloseTask(task: *mut AresTask) {
+    let poll = unsafe { borrow mut Ptr.toBorrowMut(task).uv as *mut uv_poll_s };
+    unsafe { uv_close(poll as *mut uv_handle_s, aresTaskClosed); }
+}
+
+/// Safety: libuv is done with the poll: its task is freed, once.
+@callback
+fn aresTaskClosed(handle: *mut uv_handle_s) {
+    let freed: Box<AresTask> = unsafe { Box.fromRaw(uv_handle_get_data(handle as *uv_handle_s) as *mut AresTask) };
+}
+
+/// Node's StartTimer: every second, or the channel's timeout when that is shorter, c-ares looks at its timeouts.
+/// Safety: the timer's box is libuv's from uv_timer_init until its close callback; its data is set before it starts.
+fn aresStartTimer(raw: *mut Channel) {
+    let channel = channelOf(raw);
+    var timer = channel.timer.get();
+    if (timer.isNull()) {
+        let made = Box.create(AresTimer { channel: raw });
+        let boxed = match (made) { Ok(b) => b, Err(_) => { return; } };
+        timer = Box.intoRaw(boxed);
+        let uv = unsafe { borrow mut Ptr.toBorrowMut(timer).uv as *mut uv_timer_s };
+        if (unsafe { uv_timer_init(channel.loop_, uv) } != 0) {
+            let freed: Box<AresTimer> = unsafe { Box.fromRaw(timer) };
+            return;
+        }
+        unsafe { uv_handle_set_data(uv as *mut uv_handle_s, timer as *mut void); }
+        channel.timer.set(timer);
+    } else if (unsafe { uv_is_active(borrow Ptr.toBorrow(timer as *AresTimer).uv as *uv_timer_s as *uv_handle_s) } != 0) {
+        return;
+    }
+    var timeout = channel.timeout;
+    if (timeout <= 0 || timeout > 1000) { timeout = 1000; }
+    let uv = unsafe { borrow mut Ptr.toBorrowMut(timer).uv as *mut uv_timer_s };
+    let _ = unsafe { uv_timer_start(uv, aresTimedOut, truncate<u64>(timeout), truncate<u64>(timeout)) };
+}
+
+/// Node's AresTimeout.
+/// Safety: libuv calls this with the started timer, whose data is its box; the channel closes it before it is freed.
+@callback
+fn aresTimedOut(handle: *mut uv_timer_s) {
+    let timer = unsafe { Ptr.toBorrow(uv_handle_get_data(handle as *uv_handle_s) as *AresTimer) };
+    let ares = channelOf(timer.channel).ares.get();
+    if (!ares.isNull()) { unsafe { ares_process_fd(ares, ARES_SOCKET_BAD, ARES_SOCKET_BAD); } }
+}
+
+/// Node's CloseTimer.
+/// Safety: the timer is open and closed once, here; its close callback frees it.
+fn aresCloseTimer(channel: borrow Channel) {
+    let timer = channel.timer.get();
+    if (timer.isNull()) { return; }
+    channel.timer.set(0 as *mut AresTimer);
+    let uv = unsafe { borrow mut Ptr.toBorrowMut(timer).uv as *mut uv_timer_s };
+    unsafe { uv_close(uv as *mut uv_handle_s, aresTimerClosed); }
+}
+
+/// Safety: libuv is done with the timer: its box is freed, once.
+@callback
+fn aresTimerClosed(handle: *mut uv_handle_s) {
+    let freed: Box<AresTimer> = unsafe { Box.fromRaw(uv_handle_get_data(handle as *uv_handle_s) as *mut AresTimer) };
+}
+
+// Queries.
+
+/// A query on a channel: c-ares has its box from the send until its callback, and the queue from then until the
+/// answer is given. It holds the channel, the ChannelWrap and the request object until then, as Node's QueryWrap.
+struct Query {
+    kind: QueryKind;
+    channel: *mut Channel;
+    channelObject: Reference;
+    object: Reference;
+    context: AsyncContext;
+    status: Cell<i32>;
+    /// The answer, as c-ares writes it again, for the parsers.
+    answer: RefCell<Vector<u8>>;
+    /// getHostByAddr's names: the hostent's aliases.
+    names: RefCell<Vector<Vector<u8>>>;
+
+    drop { channelRelease(this.channel); }
+}
+
+/// c-ares answers a query, now or from the poll: a copy of the answer goes to the queue.
+/// Safety: `arg` is the Query box given to ares_query_dnsrec, which c-ares calls back once; the record is c-ares's for
+/// the call, and what ares_dns_write makes is freed here.
+@callback
+fn aresAnswered(arg: *mut void, status: ares_status_t, timeouts: usize, record: *ares_dns_record) {
+    let raw = arg as *mut Query;
+    let query = unsafe { Ptr.toBorrow(raw as *Query) };
+    let code = aresStatus(status);
+    if (code == aresOk()) {
+        var written = 0 as *mut u8;
+        var length: usize = 0;
+        let _ = unsafe { ares_dns_write(record, borrow mut written as *mut *mut u8, borrow mut length as *mut usize) };
+        if (!written.isNull()) {
+            let copied = query.answer.write().data().extend(unsafe { Slice.fromRaw(written as *u8, length) });
+            unsafe { ares_free_string(written as *mut void); }
+            if (copied is Err(_)) { query.answer.write().data().clear(); }
+        }
+    }
+    queryAnswered(raw, code);
+}
+
+/// c-ares answers getHostByAddr: its names go to the queue.
+/// Safety: as aresAnswered, with ares_gethostbyaddr's; the hostent is c-ares's for the call.
+@callback
+fn aresReversed(arg: *mut void, status: i32, timeouts: i32, host: *mut hostent) {
+    let raw = arg as *mut Query;
+    let query = unsafe { Ptr.toBorrow(raw as *Query) };
+    if (status == aresOk() && !host.isNull()) {
+        let entry = unsafe { Ptr.toBorrow(host as *hostent) };
+        if (!entry.h_aliases.isNull()) {
+            var i: usize = 0;
+            while (true) {
+                let alias = unsafe { entry.h_aliases.add(i).read() };
+                if (alias.isNull()) { break; }
+                var name = Vector<u8>.create();
+                if (name.extend(unsafe { aresBytes(alias as *CChar) }) is Err(_)) { break; }
+                if (query.names.write().data().push(name) is Err(_)) { break; }
+                i += 1;
+            }
+        }
+    }
+    queryAnswered(raw, status);
+}
+
+/// Node's QueueResponseCallback: the answer waits for the check phase, and the channel counts the query done.
+/// Safety: `raw` is a Query box that c-ares has given back; the queue owns it from here.
+fn queryAnswered(raw: *mut Query, status: i32) {
+    let query = unsafe { Ptr.toBorrow(raw as *Query) };
+    query.status.set(status);
+    let channel = channelOf(query.channel);
+    let queue = channel.queue;
+    channel.lastOk.set(status != aresStatus(ARES_ECONNREFUSED));
+    channel.active.set(channel.active.get() - 1);
+    dnsQueuePush(queue, raw);
+}
+
+/// The answer's JavaScript, from the check phase: Node's AfterResponse.
+struct QueryAnswer<region h> { query: borrow(h) Query; }
+
+impl<region h> Entry for QueryAnswer<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let query = this.query;
+        let status = query.status.get();
+        if (status != aresOk()) { return queryFailed(env, query, status); }
+        let answer = query.answer.replace(Vector<u8>.create());
+        let parsed = match (query.kind) {
+            QueryKind.Any => anyAnswer(env, query, answer.view())?,
+            QueryKind.A => addressAnswer(env, query, answer.view(), false)?,
+            QueryKind.Aaaa => addressAnswer(env, query, answer.view(), true)?,
+            QueryKind.Caa => listAnswer(env, query, answer.view(), QueryKind.Caa)?,
+            QueryKind.Cname => generalAnswer(env, query, answer.view(), General.Cname)?,
+            QueryKind.Mx => listAnswer(env, query, answer.view(), QueryKind.Mx)?,
+            QueryKind.Naptr => listAnswer(env, query, answer.view(), QueryKind.Naptr)?,
+            QueryKind.Ns => generalAnswer(env, query, answer.view(), General.Ns)?,
+            QueryKind.Ptr => generalAnswer(env, query, answer.view(), General.Ptr)?,
+            QueryKind.Srv => listAnswer(env, query, answer.view(), QueryKind.Srv)?,
+            QueryKind.Soa => soaAnswer(env, query, answer.view())?,
+            QueryKind.Tlsa => listAnswer(env, query, answer.view(), QueryKind.Tlsa)?,
+            QueryKind.Txt => listAnswer(env, query, answer.view(), QueryKind.Txt)?,
+            QueryKind.Reverse => reverseAnswer(env, query)?,
+        };
+        if (parsed != aresOk()) { return queryFailed(env, query, parsed); }
+        return Ok();
+    }
+}
+
+/// oncomplete in the query's context, as Node calls it from a native immediate: an exception goes to process
+/// 'uncaughtException', and the tick queue and the microtasks wait for the end of the check phase.
+/// Safety: Edge.js's close of a callback scope without the task queues takes the env and the scope.
+fn queryCallback<region s>(query: borrow Query, oncomplete: Value<s>, object: Value<s>, arguments: Slice<Value>) -> Result<void, Failure> {
+    let _ = oncomplete.callIn(borrow query.context, object, arguments, Some(EdgeCloseCallbackScopeSkipTaskQueues), Thrown.Reported)?;
+    return Ok();
+}
+
+/// Node's CallOnComplete: oncomplete(0, answer[, extra]) on the request object, in the query's context.
+fn queryComplete<region s>(env: Env<s>, query: borrow Query, answer: Value<s>, extra: Value<s>?) -> Result<void, Failure> {
+    let object = query.object.value(env)?;
+    let oncomplete = object.get(c"oncomplete")?;
+    if (oncomplete.kind()? != Kind.Function) { return Ok(); }
+    let zero = env.int32(0)?;
+    match (extra) {
+        Some(more) => { queryCallback(query, oncomplete, object, [zero, answer, more][..])?; }
+        null => { queryCallback(query, oncomplete, object, [zero, answer][..])?; }
+    }
+    return Ok();
+}
+
+/// Node's ParseError: oncomplete(code) with c-ares's name for the status.
+fn queryFailed<region s>(env: Env<s>, query: borrow Query, status: i32) -> Result<void, Failure> {
+    let object = query.object.value(env)?;
+    let oncomplete = object.get(c"oncomplete")?;
+    if (oncomplete.kind()? != Kind.Function) { return Ok(); }
+    let code = env.latin1(aresCode(status).bytes())?;
+    queryCallback(query, oncomplete, object, [code][..])?;
+    return Ok();
+}
+
+/// A buffer's length as c-ares's parsers take it.
+fn aresLength(buffer: Slice<u8>) -> i32 => saturatingTruncate<i32>(buffer.length);
+
+/// Node's ParseGeneralReply: what the answer holds of `type_`, appended to `ret`, and the c-ares status. A CnameOrA
+/// becomes Cname when the answer names one, else A. `v4` and `v6`, when not null, get the TTLs, and `count` their number.
+/// Safety: c-ares reads the answer, writes at most `count` TTLs, and gives a hostent of its own, freed here.
+fn generalReply<region s>(
+    env: Env<s>,
+    answer: Slice<u8>,
+    type_: borrow mut General,
+    ret: Value<s>,
+    v4: *mut ares_addrttl,
+    v6: *mut ares_addr6ttl,
+    count: *mut i32,
+) -> Result<i32, Failure> {
+    var host = 0 as *mut hostent;
+    let at = borrow mut host as *mut *mut hostent;
+    let length = aresLength(answer);
+    let status = if (type_ == General.Aaaa) unsafe { ares_parse_aaaa_reply(answer.ptr, length, at, v6, count) }
+        else if (type_ == General.Ns) unsafe { ares_parse_ns_reply(answer.ptr, length, at) }
+        else if (type_ == General.Ptr) unsafe { ares_parse_ptr_reply(answer.ptr, length, 0 as *void, 0, AF_INET, at) }
+        else unsafe { ares_parse_a_reply(answer.ptr, length, at, v4, count) };
+    if (status != aresOk()) { return Ok(status); }
+    if (host.isNull()) { return Ok(aresStatus(ARES_EBADRESP)); }
+    let made = hostentInto(env, unsafe { Ptr.toBorrow(host as *hostent) }, type_, ret);
+    unsafe { ares_free_hostent(host); }
+    made?;
+    return Ok(aresOk());
+}
+
+/// The hostent's part that `type_` asks for, appended to `ret`.
+/// Safety: the hostent's lists end in a null pointer, and their strings in a zero byte.
+fn hostentInto<region s>(env: Env<s>, host: borrow hostent, type_: borrow mut General, ret: Value<s>) -> Result<void, Failure> {
+    let hasAlias = !host.h_aliases.isNull() && !unsafe { host.h_aliases.read() }.isNull();
+    if ((type_ == General.CnameOrA && !host.h_name.isNull() && hasAlias) || type_ == General.Cname) {
+        type_ = General.Cname;
+        ret.setAt(ret.length()?, aresString(env, host.h_name as *CChar)?)?;
+        return Ok();
+    }
+    if (type_ == General.CnameOrA) { type_ = General.A; }
+    let offset = ret.length()?;
+    let names = type_ == General.Ns || type_ == General.Ptr;
+    let list = if (names) host.h_aliases else host.h_addr_list;
+    if (list.isNull()) { return Ok(); }
+    var i: usize = 0;
+    while (true) {
+        let item = unsafe { list.add(i).read() };
+        if (item.isNull()) { break; }
+        if (names) {
+            ret.setAt(offset + truncate<u32>(i), aresString(env, item as *CChar)?)?;
+        } else if (aresAddress(env, host.h_addrtype, item as *void)? is Some(written)) {
+            ret.setAt(offset + truncate<u32>(i), written)?;
+        } else {
+            ret.setAt(offset + truncate<u32>(i), env.latin1("".bytes())?)?;
+        }
+        i += 1;
+    }
+    return Ok();
+}
+
+/// queryA and queryAaaa: the addresses, and their TTLs.
+fn addressAnswer<region s>(env: Env<s>, query: borrow Query, answer: Slice<u8>, v6: bool) -> Result<i32, Failure> {
+    let ret = env.array(0)?;
+    var v4Ttls: [ares_addrttl; 256];
+    var v6Ttls: [ares_addr6ttl; 256];
+    var count: i32 = 256;
+    var type_ = if (v6) General.Aaaa else General.A;
+    let status = generalReply(
+        env, answer, mut type_, ret,
+        borrow mut v4Ttls[0] as *mut ares_addrttl, borrow mut v6Ttls[0] as *mut ares_addr6ttl, borrow mut count as *mut i32,
+    )?;
+    if (status != aresOk()) { return Ok(status); }
+    let n: usize = if (count < 0) 0 else truncate<usize>(count);
+    let list = env.array(n)?;
+    for (i in 0usize..n) {
+        let ttl = if (v6) v6Ttls[i].ttl else v4Ttls[i].ttl;
+        list.setAt(truncate<u32>(i), env.uint32(truncate<u32>(ttl))?)?;
+    }
+    queryComplete(env, query, ret, Some(list))?;
+    return Ok(aresOk());
+}
+
+/// queryCname, queryNs and queryPtr: the names.
+fn generalAnswer<region s>(env: Env<s>, query: borrow Query, answer: Slice<u8>, kind: General) -> Result<i32, Failure> {
+    let ret = env.array(0)?;
+    var type_ = kind;
+    let status = generalReply(env, answer, mut type_, ret, 0 as *mut ares_addrttl, 0 as *mut ares_addr6ttl, 0 as *mut i32)?;
+    if (status != aresOk()) { return Ok(status); }
+    queryComplete(env, query, ret, null)?;
+    return Ok(aresOk());
+}
+
+/// The queries whose answer is one list of records.
+fn listAnswer<region s>(env: Env<s>, query: borrow Query, answer: Slice<u8>, kind: QueryKind) -> Result<i32, Failure> {
+    let ret = env.array(0)?;
+    let status = match (kind) {
+        QueryKind.Caa => caaReply(env, answer, ret)?,
+        QueryKind.Mx => mxReply(env, answer, ret)?,
+        QueryKind.Naptr => naptrReply(env, answer, ret, false)?,
+        QueryKind.Srv => srvReply(env, answer, ret)?,
+        QueryKind.Tlsa => tlsaReply(env, answer, ret)?,
+        _ => txtReply(env, answer, ret, false)?,
+    };
+    if (status != aresOk()) { return Ok(status); }
+    queryComplete(env, query, ret, null)?;
+    return Ok(aresOk());
+}
+
+/// Node's ParseMxReply: { exchange, priority, type: 'MX' } for each record.
+/// Safety: c-ares gives a list of its own, freed here, whose strings end in a zero byte.
+fn mxReply<region s>(env: Env<s>, answer: Slice<u8>, ret: Value<s>) -> Result<i32, Failure> {
+    var start = 0 as *mut ares_mx_reply;
+    let status = unsafe { ares_parse_mx_reply(answer.ptr, aresLength(answer), borrow mut start as *mut *mut ares_mx_reply) };
+    if (status != aresOk()) { return Ok(status); }
+    let made = mxRecords(env, start, ret);
+    unsafe { ares_free_data(start as *mut void); }
+    made?;
+    return Ok(aresOk());
+}
+
+/// Safety: as mxReply.
+fn mxRecords<region s>(env: Env<s>, start: *mut ares_mx_reply, ret: Value<s>) -> Result<void, Failure> {
+    let offset = ret.length()?;
+    var current = start;
+    var i: u32 = 0;
+    while (!current.isNull()) {
+        let reply = unsafe { Ptr.toBorrow(current as *ares_mx_reply) };
+        let record = env.object()?;
+        dnsField(record, c"exchange", aresString(env, reply.host as *CChar)?)?;
+        dnsField(record, c"priority", env.int32(reply.priority as i32)?)?;
+        dnsField(record, c"type", env.string("MX")?)?;
+        ret.setAt(offset + i, record)?;
+        current = reply.next;
+        i += 1;
+    }
+    return Ok();
+}
+
+/// Node's ParseCaaReply: { critical, type: 'CAA' } for each record, and the record's property set to its value.
+/// Safety: as mxReply.
+fn caaReply<region s>(env: Env<s>, answer: Slice<u8>, ret: Value<s>) -> Result<i32, Failure> {
+    var start = 0 as *mut ares_caa_reply;
+    let status = unsafe { ares_parse_caa_reply(answer.ptr, aresLength(answer), borrow mut start as *mut *mut ares_caa_reply) };
+    if (status != aresOk()) { return Ok(status); }
+    let made = caaRecords(env, start, ret);
+    unsafe { ares_free_data(start as *mut void); }
+    made?;
+    return Ok(aresOk());
+}
+
+/// Safety: as mxReply.
+fn caaRecords<region s>(env: Env<s>, start: *mut ares_caa_reply, ret: Value<s>) -> Result<void, Failure> {
+    let offset = ret.length()?;
+    var current = start;
+    var i: u32 = 0;
+    while (!current.isNull()) {
+        let reply = unsafe { Ptr.toBorrow(current as *ares_caa_reply) };
+        let record = env.object()?;
+        dnsField(record, c"critical", env.int32(reply.critical)?)?;
+        dnsField(record, c"type", env.string("CAA")?)?;
+        record.setProperty(aresString(env, reply.property as *CChar)?, aresString(env, reply.value as *CChar)?)?;
+        ret.setAt(offset + i, record)?;
+        current = reply.next;
+        i += 1;
+    }
+    return Ok();
+}
+
+/// Node's ParseTlsaReply: { certUsage, selector, match, data } for each TLSA answer with data, at the answer's own
+/// index, so that the others leave holes, as in Node; `data` is an ArrayBuffer.
+/// Safety: c-ares gives a record of its own, freed here.
+fn tlsaReply<region s>(env: Env<s>, answer: Slice<u8>, ret: Value<s>) -> Result<i32, Failure> {
+    var record = 0 as *mut ares_dns_record;
+    let parsed = unsafe { ares_dns_parse(answer.ptr, answer.length, 0, borrow mut record as *mut *mut ares_dns_record) };
+    let status = aresStatus(parsed);
+    if (status != aresOk()) {
+        unsafe { ares_dns_record_destroy(record); }
+        return Ok(status);
+    }
+    let made = tlsaRecords(env, record, ret);
+    unsafe { ares_dns_record_destroy(record); }
+    made?;
+    return Ok(aresOk());
+}
+
+/// Safety: as tlsaReply; c-ares's data is its own while the record lives, `length` bytes of it.
+fn tlsaRecords<region s>(env: Env<s>, record: *mut ares_dns_record, ret: Value<s>) -> Result<void, Failure> {
+    let offset = ret.length()?;
+    let count = unsafe { ares_dns_record_rr_cnt(record as *ares_dns_record, ARES_SECTION_ANSWER) };
+    for (i in 0..count) {
+        let rr = unsafe { ares_dns_record_rr_get(record, ARES_SECTION_ANSWER, i) } as *ares_dns_rr;
+        if (unsafe { ares_dns_rr_get_type(rr) } as u32 != ARES_REC_TYPE_TLSA as u32) { continue; }
+        let usage = unsafe { ares_dns_rr_get_u8(rr, ARES_RR_TLSA_CERT_USAGE) };
+        let selector = unsafe { ares_dns_rr_get_u8(rr, ARES_RR_TLSA_SELECTOR) };
+        let matching = unsafe { ares_dns_rr_get_u8(rr, ARES_RR_TLSA_MATCH) };
+        var length: usize = 0;
+        let data = unsafe { ares_dns_rr_get_bin(rr, ARES_RR_TLSA_DATA, borrow mut length as *mut usize) };
+        if (data.isNull() || length == 0) { continue; }
+        let buffer = env.arrayBuffer(length)?;
+        match (unsafe { buffer.contents()? }) {
+            Some(memory) => { memory.copyFrom(unsafe { Slice.fromRaw(data, length) }); }
+            null => {}
+        }
+        let entry = env.object()?;
+        dnsField(entry, c"certUsage", env.uint32(usage as u32)?)?;
+        dnsField(entry, c"selector", env.uint32(selector as u32)?)?;
+        dnsField(entry, c"match", env.uint32(matching as u32)?)?;
+        dnsField(entry, c"data", buffer)?;
+        ret.setAt(offset + truncate<u32>(i), entry)?;
+    }
+    return Ok();
+}
+
+/// Node's ParseTxtReply: each record's strings in an array, or, with `withType`, in { entries, type: 'TXT' }.
+/// Safety: as mxReply; each string is `length` bytes of c-ares's.
+fn txtReply<region s>(env: Env<s>, answer: Slice<u8>, ret: Value<s>, withType: bool) -> Result<i32, Failure> {
+    var start = 0 as *mut ares_txt_ext;
+    let status = unsafe { ares_parse_txt_reply_ext(answer.ptr, aresLength(answer), borrow mut start as *mut *mut ares_txt_ext) };
+    if (status != aresOk()) { return Ok(status); }
+    let made = txtRecords(env, start, ret, withType);
+    unsafe { ares_free_data(start as *mut void); }
+    made?;
+    return Ok(aresOk());
+}
+
+/// Safety: as txtReply.
+fn txtRecords<region s>(env: Env<s>, start: *mut ares_txt_ext, ret: Value<s>, withType: bool) -> Result<void, Failure> {
+    let offset = ret.length()?;
+    var i: u32 = 0;
+    var chunks = env.array(0)?;
+    var count: u32 = 0;
+    var current = start;
+    while (!current.isNull()) {
+        let reply = unsafe { Ptr.toBorrow(current as *ares_txt_ext) };
+        let bytes: Slice<u8> = if (reply.txt.isNull() || reply.length == 0) "".bytes() else unsafe {
+            Slice.fromRaw(reply.txt as *u8, reply.length)
+        };
+        let text = env.latin1(bytes)?;
+        if (reply.record_start != 0) {
+            if (count > 0) {
+                txtRecord(env, ret, offset + i, chunks, withType)?;
+                i += 1;
+            }
+            chunks = env.array(0)?;
+            count = 0;
+        }
+        chunks.setAt(count, text)?;
+        count += 1;
+        current = reply.next;
+    }
+    if (count > 0) { txtRecord(env, ret, offset + i, chunks, withType)?; }
+    return Ok();
+}
+
+fn txtRecord<region s>(env: Env<s>, ret: Value<s>, index: u32, chunks: Value<s>, withType: bool) -> Result<void, Failure> {
+    if (!withType) { return ret.setAt(index, chunks); }
+    let record = env.object()?;
+    dnsField(record, c"entries", chunks)?;
+    dnsField(record, c"type", env.string("TXT")?)?;
+    return ret.setAt(index, record);
+}
+
+/// Node's ParseSrvReply: { name, port, priority, weight, type: 'SRV' } for each record.
+/// Safety: as mxReply.
+fn srvReply<region s>(env: Env<s>, answer: Slice<u8>, ret: Value<s>) -> Result<i32, Failure> {
+    var start = 0 as *mut ares_srv_reply;
+    let status = unsafe { ares_parse_srv_reply(answer.ptr, aresLength(answer), borrow mut start as *mut *mut ares_srv_reply) };
+    if (status != aresOk()) { return Ok(status); }
+    let made = srvRecords(env, start, ret);
+    unsafe { ares_free_data(start as *mut void); }
+    made?;
+    return Ok(aresOk());
+}
+
+/// Safety: as mxReply.
+fn srvRecords<region s>(env: Env<s>, start: *mut ares_srv_reply, ret: Value<s>) -> Result<void, Failure> {
+    let offset = ret.length()?;
+    var current = start;
+    var i: u32 = 0;
+    while (!current.isNull()) {
+        let reply = unsafe { Ptr.toBorrow(current as *ares_srv_reply) };
+        let record = env.object()?;
+        dnsField(record, c"name", aresString(env, reply.host as *CChar)?)?;
+        dnsField(record, c"port", env.int32(reply.port as i32)?)?;
+        dnsField(record, c"priority", env.int32(reply.priority as i32)?)?;
+        dnsField(record, c"weight", env.int32(reply.weight as i32)?)?;
+        dnsField(record, c"type", env.string("SRV")?)?;
+        ret.setAt(offset + i, record)?;
+        current = reply.next;
+        i += 1;
+    }
+    return Ok();
+}
+
+/// Node's ParseNaptrReply: { flags, service, regexp, replacement, order, preference, type } for each record, the type
+/// 'NAPTR' with `withType` and undefined without.
+/// Safety: as mxReply.
+fn naptrReply<region s>(env: Env<s>, answer: Slice<u8>, ret: Value<s>, withType: bool) -> Result<i32, Failure> {
+    var start = 0 as *mut ares_naptr_reply;
+    let status = unsafe { ares_parse_naptr_reply(answer.ptr, aresLength(answer), borrow mut start as *mut *mut ares_naptr_reply) };
+    if (status != aresOk()) { return Ok(status); }
+    let made = naptrRecords(env, start, ret, withType);
+    unsafe { ares_free_data(start as *mut void); }
+    made?;
+    return Ok(aresOk());
+}
+
+/// Safety: as mxReply.
+fn naptrRecords<region s>(env: Env<s>, start: *mut ares_naptr_reply, ret: Value<s>, withType: bool) -> Result<void, Failure> {
+    let offset = ret.length()?;
+    var current = start;
+    var i: u32 = 0;
+    while (!current.isNull()) {
+        let reply = unsafe { Ptr.toBorrow(current as *ares_naptr_reply) };
+        let record = env.object()?;
+        dnsField(record, c"flags", aresString(env, reply.flags as *CChar)?)?;
+        dnsField(record, c"service", aresString(env, reply.service as *CChar)?)?;
+        dnsField(record, c"regexp", aresString(env, reply.regexp as *CChar)?)?;
+        dnsField(record, c"replacement", aresString(env, reply.replacement as *CChar)?)?;
+        dnsField(record, c"order", env.int32(reply.order as i32)?)?;
+        dnsField(record, c"preference", env.int32(reply.preference as i32)?)?;
+        dnsField(record, c"type", if (withType) env.string("NAPTR")? else env.undefined()?)?;
+        ret.setAt(offset + i, record)?;
+        current = reply.next;
+        i += 1;
+    }
+    return Ok();
+}
+
+/// An SOA record as Node makes it: refresh, retry and expire as Integer::New converts an unsigned int.
+fn soaRecord<region s>(
+    env: Env<s>,
+    nsname: Value<s>,
+    hostmaster: Value<s>,
+    numbers: [u32; 5],
+    type_: Value<s>,
+) -> Result<Value<s>, Failure> {
+    let record = env.object()?;
+    dnsField(record, c"nsname", nsname)?;
+    dnsField(record, c"hostmaster", hostmaster)?;
+    dnsField(record, c"serial", env.uint32(numbers[0])?)?;
+    dnsField(record, c"refresh", wrappedInt(env, numbers[1])?)?;
+    dnsField(record, c"retry", wrappedInt(env, numbers[2])?)?;
+    dnsField(record, c"expire", wrappedInt(env, numbers[3])?)?;
+    dnsField(record, c"minttl", env.uint32(numbers[4])?)?;
+    dnsField(record, c"type", type_)?;
+    return Ok(record);
+}
+
+/// querySoa: c-ares's SOA, whose type is left undefined, as Node leaves it.
+/// Safety: c-ares gives a reply of its own, freed here.
+fn soaAnswer<region s>(env: Env<s>, query: borrow Query, answer: Slice<u8>) -> Result<i32, Failure> {
+    var soa = 0 as *mut ares_soa_reply;
+    let status = unsafe { ares_parse_soa_reply(answer.ptr, aresLength(answer), borrow mut soa as *mut *mut ares_soa_reply) };
+    if (status != aresOk()) { return Ok(status); }
+    let made = soaOf(env, soa);
+    unsafe { ares_free_data(soa as *mut void); }
+    queryComplete(env, query, made?, null)?;
+    return Ok(aresOk());
+}
+
+/// Safety: as soaAnswer.
+fn soaOf<region s>(env: Env<s>, soa: *mut ares_soa_reply) -> Result<Value<s>, Failure> {
+    let reply = unsafe { Ptr.toBorrow(soa as *ares_soa_reply) };
+    let numbers = [reply.serial, reply.refresh, reply.retry, reply.expire, reply.minttl];
+    return soaRecord(
+        env,
+        aresString(env, reply.nsname as *CChar)?,
+        aresString(env, reply.hostmaster as *CChar)?,
+        numbers,
+        env.undefined()?,
+    );
+}
+
+/// A name ares_expand_name read: its text, how many bytes it took, and the status, EBADRESP for one it cannot read, as
+/// Node's.
+struct Expanded {
+    status: i32;
+    name: Vector<u8>;
+    used: usize;
+}
+
+/// The name at `at` in the answer. A place past the end is EBADNAME for c-ares, which Node makes EBADRESP.
+/// Safety: c-ares reads the answer, from `at`, which is within it, and gives a name of its own, freed here.
+fn aresExpand(answer: Slice<u8>, at: usize) -> Result<Expanded, Failure> {
+    if (at >= answer.length) { return Ok(Expanded { status: aresStatus(ARES_EBADRESP), name: Vector<u8>.create(), used: 0 }); }
+    var name = 0 as *mut CChar;
+    var used: CLong = 0;
+    let status = unsafe { ares_expand_name(
+        answer.ptr.add(at), answer.ptr, aresLength(answer), borrow mut name as *mut *mut CChar, borrow mut used as *mut CLong,
+    ) };
+    if (status != aresOk()) {
+        let code = if (status == aresStatus(ARES_EBADNAME)) aresStatus(ARES_EBADRESP) else status;
+        return Ok(Expanded { status: code, name: Vector<u8>.create(), used: 0 });
+    }
+    var text = Vector<u8>.create();
+    let copied = text.extend(unsafe { aresBytes(name as *CChar) });
+    unsafe { ares_free_string(name as *mut void); }
+    copied?;
+    return Ok(Expanded { status: aresOk(), name: text, used: truncate<usize>(used) });
+}
+
+/// Two bytes of the answer, big-endian.
+fn answer16(answer: Slice<u8>, at: usize) -> u32 => (answer[at] as u32) << 8 | answer[at + 1] as u32;
+
+fn answer32(answer: Slice<u8>, at: usize) -> u32 => answer16(answer, at) << 16 | answer16(answer, at + 2);
+
+/// Node's ParseSoaReply for queryAny, which reads the answers itself: the first SOA among them, appended to `ret`.
+fn anySoa<region s>(env: Env<s>, answer: Slice<u8>, ret: Value<s>) -> Result<i32, Failure> {
+    let length = answer.length;
+    if (length < 12) { return Ok(aresStatus(ARES_EBADRESP)); }
+    let count = answer16(answer, 6);
+    let question = aresExpand(answer, 12)?;
+    if (question.status != aresOk()) { return Ok(question.status); }
+    if (12 + question.used + 4 > length) { return Ok(aresStatus(ARES_EBADRESP)); }
+    var at = 12 + question.used + 4;
+    for (i in 0..count) {
+        let owner = aresExpand(answer, at)?;
+        if (owner.status != aresOk()) { return Ok(owner.status); }
+        at += owner.used;
+        if (at + 10 > length) { return Ok(aresStatus(ARES_EBADRESP)); }
+        let type_ = answer16(answer, at);
+        let size = answer16(answer, at + 8) as usize;
+        at += 10;
+        if (type_ == ARES_REC_TYPE_SOA as u32) {
+            let nsname = aresExpand(answer, at)?;
+            if (nsname.status != aresOk()) { return Ok(nsname.status); }
+            at += nsname.used;
+            let hostmaster = aresExpand(answer, at)?;
+            if (hostmaster.status != aresOk()) { return Ok(hostmaster.status); }
+            at += hostmaster.used;
+            if (at + 20 > length) { return Ok(aresStatus(ARES_EBADRESP)); }
+            let numbers = [answer32(answer, at), answer32(answer, at + 4), answer32(answer, at + 8), answer32(answer, at + 12), answer32(answer, at + 16)];
+            let record = soaRecord(env, env.latin1(nsname.name.view())?, env.latin1(hostmaster.name.view())?, numbers, env.string("SOA")?)?;
+            ret.setAt(ret.length()?, record)?;
+            break;
+        }
+        at += size;
+    }
+    return Ok(aresOk());
+}
+
+/// Whether a status lets queryAny go on: success, or no data of that type.
+fn anyGoesOn(status: i32) -> bool => status == aresOk() || status == aresStatus(ARES_ENODATA);
+
+/// Each element of `ret` from `from` on, made { value, type }.
+fn namedValues<region s>(env: Env<s>, ret: Value<s>, from: u32, type_: StringView) -> Result<void, Failure> {
+    let end = ret.length()?;
+    var i = from;
+    while (i < end) {
+        let record = env.object()?;
+        dnsField(record, c"value", ret.at(i)?)?;
+        dnsField(record, c"type", env.string(type_)?)?;
+        ret.setAt(i, record)?;
+        i += 1;
+    }
+    return Ok();
+}
+
+/// Node's AnyTraits::Parse: every kind of record it reads, each with its type, in Node's order.
+fn anyAnswer<region s>(env: Env<s>, query: borrow Query, answer: Slice<u8>) -> Result<i32, Failure> {
+    let ret = env.array(0)?;
+    var v4Ttls: [ares_addrttl; 256];
+    var v6Ttls: [ares_addr6ttl; 256];
+    var count4: i32 = 256;
+    var type_ = General.CnameOrA;
+    var status = generalReply(
+        env, answer, mut type_, ret,
+        borrow mut v4Ttls[0] as *mut ares_addrttl, 0 as *mut ares_addr6ttl, borrow mut count4 as *mut i32,
+    )?;
+    let aCount = ret.length()?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+    if (type_ == General.A) {
+        for (i in 0..aCount) {
+            let record = env.object()?;
+            dnsField(record, c"address", ret.at(i)?)?;
+            let ttl = if (count4 >= 0 && i < truncate<u32>(count4)) env.uint32(truncate<u32>(v4Ttls[i as usize].ttl))?
+                else env.undefined()?;
+            dnsField(record, c"ttl", ttl)?;
+            dnsField(record, c"type", env.string("A")?)?;
+            ret.setAt(i, record)?;
+        }
+    } else {
+        namedValues(env, ret, 0, "CNAME")?;
+    }
+
+    var count6: i32 = 256;
+    type_ = General.Aaaa;
+    status = generalReply(
+        env, answer, mut type_, ret,
+        0 as *mut ares_addrttl, borrow mut v6Ttls[0] as *mut ares_addr6ttl, borrow mut count6 as *mut i32,
+    )?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+    let end = ret.length()?;
+    var i = aCount;
+    while (i < end) {
+        let record = env.object()?;
+        dnsField(record, c"address", ret.at(i)?)?;
+        let index = i - aCount;
+        let ttl = if (count6 >= 0 && index < truncate<u32>(count6)) env.uint32(truncate<u32>(v6Ttls[index as usize].ttl))?
+            else env.undefined()?;
+        dnsField(record, c"ttl", ttl)?;
+        dnsField(record, c"type", env.string("AAAA")?)?;
+        ret.setAt(i, record)?;
+        i += 1;
+    }
+
+    status = mxReply(env, answer, ret)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+
+    type_ = General.Ns;
+    var old = ret.length()?;
+    status = generalReply(env, answer, mut type_, ret, 0 as *mut ares_addrttl, 0 as *mut ares_addr6ttl, 0 as *mut i32)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+    namedValues(env, ret, old, "NS")?;
+
+    status = txtReply(env, answer, ret, true)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+
+    status = srvReply(env, answer, ret)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+
+    type_ = General.Ptr;
+    old = ret.length()?;
+    status = generalReply(env, answer, mut type_, ret, 0 as *mut ares_addrttl, 0 as *mut ares_addr6ttl, 0 as *mut i32)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+    namedValues(env, ret, old, "PTR")?;
+
+    status = naptrReply(env, answer, ret, true)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+
+    status = anySoa(env, answer, ret)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+
+    status = tlsaReply(env, answer, ret)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+
+    status = caaReply(env, answer, ret)?;
+    if (!anyGoesOn(status)) { return Ok(status); }
+
+    queryComplete(env, query, ret, null)?;
+    return Ok(aresOk());
+}
+
+/// getHostByAddr: the names c-ares found.
+fn reverseAnswer<region s>(env: Env<s>, query: borrow Query) -> Result<i32, Failure> {
+    let names = query.names.replace(Vector<Vector<u8>>.create());
+    let ret = env.array(names.length)?;
+    for (i in 0usize..names.length) { ret.setAt(truncate<u32>(i), env.latin1(names[i].view())?)?; }
+    queryComplete(env, query, ret, null)?;
+    return Ok(aresOk());
+}
+
+// ChannelWrap's methods.
+
+/// The receiver's channel, or null for a value that is not a ChannelWrap, for which Node's methods return undefined.
+fn channelIn<region s>(call: Call<s>) -> Result<(borrow(s) ChannelHandle)?, Failure> => Native.find<ChannelHandle>(call.receiver());
+
+/// Node's Query<Wrap>: query(req, name) sends a query of `kind` for the name, made ASCII by IDNA, and gives 0, or for
+/// getHostByAddr an error when the name is no address. The request gets its answer through oncomplete.
+/// Safety: c-ares copies the name; the Query box is c-ares's from the send until its callback, which may run before
+/// the send returns.
+fn sendQuery(call: Call, kind: QueryKind) -> Result<Value, Failure> {
+    let env = call.env();
+    let handle = channelIn(call)? ?? { return env.undefined(); };
+    let req = call.argument(0);
+    if (!objectLike(req)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"req\" argument must be an object")); }
+    let name = call.argument(1);
+    if (name.kind()? != Kind.String) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"name\" argument must be of type string"));
+    }
+    let raw = handle.channel;
+    let channel = channelOf(raw);
+    let boxed = Box.create(Query {
+        kind: kind,
+        channel: raw,
+        channelObject: Reference.of(call.receiver())?,
+        object: Reference.of(req)?,
+        context: AsyncContext.of(req, "QUERYWRAP")?,
+        status: Cell<i32>.create(0),
+        answer: RefCell<Vector<u8>>.create(Vector<u8>.create()),
+        names: RefCell<Vector<Vector<u8>>>.create(Vector<Vector<u8>>.create()),
+    });
+    let made = match (boxed) {
+        Ok(b) => b,
+        Err(e) => { return Err(Failure.OutOfMemory(e)); }
+    };
+    channel.holders.set(channel.holders.get() + 1);
+    let query = Box.intoRaw(made);
+    let ascii = match (dnsAscii(name)) {
+        Ok(text) => text,
+        Err(failure) => {
+            let freed: Box<Query> = unsafe { Box.fromRaw(query) };
+            return Err(failure);
+        }
+    };
+    channel.active.set(channel.active.get() + 1);
+    let error = if (kind == QueryKind.Reverse) sendReverse(raw, query, ascii.view()) else {
+        let made_ = ensureServers(raw);
+        let ares = channel.ares.get();
+        if (made_ != aresOk() || ares.isNull()) {
+            channel.active.set(channel.active.get() - 1);
+            let freed: Box<Query> = unsafe { Box.fromRaw(query) };
+            let code = if (made_ != aresOk()) made_ else aresStatus(ARES_ENOTINITIALIZED);
+            return Err(env.throw_(env.error(aresCode(code))?));
+        }
+        let _ = unsafe { ares_query_dnsrec(
+            ares, ascii.view().ptr as *CChar, ARES_CLASS_IN, recordType(kind), aresAnswered, query as *mut void, 0 as *mut u16,
+        ) };
+        0
+    };
+    if (error != 0) {
+        channel.active.set(channel.active.get() - 1);
+        let freed: Box<Query> = unsafe { Box.fromRaw(query) };
+    }
+    return env.int32(error);
+}
+
+/// The record type a query asks c-ares for.
+fn recordType(kind: QueryKind) -> ares_dns_rec_type_t => match (kind) {
+    QueryKind.Any => ARES_REC_TYPE_ANY,
+    QueryKind.A => ARES_REC_TYPE_A,
+    QueryKind.Aaaa => ARES_REC_TYPE_AAAA,
+    QueryKind.Caa => ARES_REC_TYPE_CAA,
+    QueryKind.Cname => ARES_REC_TYPE_CNAME,
+    QueryKind.Mx => ARES_REC_TYPE_MX,
+    QueryKind.Naptr => ARES_REC_TYPE_NAPTR,
+    QueryKind.Ns => ARES_REC_TYPE_NS,
+    QueryKind.Ptr => ARES_REC_TYPE_PTR,
+    QueryKind.Srv => ARES_REC_TYPE_SRV,
+    QueryKind.Soa => ARES_REC_TYPE_SOA,
+    QueryKind.Tlsa => ARES_REC_TYPE_TLSA,
+    _ => ARES_REC_TYPE_TXT,
+};
+
+/// Node's ReverseTraits::Send: getHostByAddr for an IPv4 or IPv6 address; UV_EINVAL for a name that is neither.
+/// Safety: libuv writes 4 or 16 bytes; c-ares copies the address. The name ends in a zero byte.
+fn sendReverse(raw: *mut Channel, query: *mut Query, name: Slice<u8>) -> i32 {
+    var address = [0u8; 16];
+    let text = name.ptr as *CChar;
+    let place = borrow mut address[0] as *mut u8 as *mut void;
+    var length: i32 = 4;
+    var family = AF_INET;
+    if (unsafe { uv_inet_pton(AF_INET, text, place) } != 0) {
+        if (unsafe { uv_inet_pton(AF_INET6, text, place) } != 0) { return UV_EINVAL as i32; }
+        length = 16;
+        family = AF_INET6;
+    }
+    let ares = channelOf(raw).ares.get();
+    if (ares.isNull()) { return aresStatus(ARES_ENOTINITIALIZED); }
+    unsafe { ares_gethostbyaddr(ares, borrow address[0] as *u8 as *void, length, family, aresReversed, query as *mut void); }
+    return 0;
+}
+
+fn queryAny(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Any);
+fn queryA(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.A);
+fn queryAaaa(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Aaaa);
+fn queryCaa(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Caa);
+fn queryCname(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Cname);
+fn queryMx(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Mx);
+fn queryNaptr(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Naptr);
+fn queryNs(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Ns);
+fn queryPtr(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Ptr);
+fn querySrv(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Srv);
+fn querySoa(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Soa);
+fn queryTlsa(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Tlsa);
+fn queryTxt(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Txt);
+fn getHostByAddr(call: Call) -> Result<Value, Failure> => sendQuery(call, QueryKind.Reverse);
+
+/// getServers(): [[address, port], ...], the port c-ares reads and writes UDP on.
+/// Safety: c-ares gives a list of its own, freed here, whose addresses are where SERVER_ADDRESS_AT says.
+fn getServers(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let handle = channelIn(call)? ?? { return env.undefined(); };
+    let ares = channelOf(handle.channel).ares.get();
+    let list = env.array(0)?;
+    if (ares.isNull()) { return Ok(list); }
+    var servers = 0 as *mut ares_addr_port_node;
+    let status = unsafe { ares_get_servers_ports(ares as *ares_channeldata, borrow mut servers as *mut *mut ares_addr_port_node) };
+    if (status != aresOk()) { return Err(env.throw_(env.error(aresCode(status))?)); }
+    let made = serverList(env, servers, list);
+    unsafe { ares_free_data(servers as *mut void); }
+    made?;
+    return Ok(list);
+}
+
+/// Safety: as getServers.
+fn serverList<region s>(env: Env<s>, servers: *mut ares_addr_port_node, list: Value<s>) -> Result<void, Failure> {
+    var current = servers;
+    var i: u32 = 0;
+    while (!current.isNull()) {
+        let server = unsafe { Ptr.toBorrow(current as *ares_addr_port_node) };
+        let place = unsafe { (current as *u8).add(SERVER_ADDRESS_AT) } as *void;
+        let address = if (aresAddress(env, server.family, place)? is Some(written)) written else env.latin1("".bytes())?;
+        let entry = env.array(0)?;
+        entry.setAt(0, address)?;
+        entry.setAt(1, env.int32(server.udp_port)?)?;
+        list.setAt(i, entry)?;
+        current = server.next;
+        i += 1;
+    }
+    return Ok();
+}
+
+/// A server for ares_set_servers_ports, zero but for what setServers sets: a box, so that its address lasts.
+struct ServerNode { node: ares_addr_port_node; }
+
+/// setServers([[family, address, port], ...]): c-ares's status, after the servers are the channel's; while queries run,
+/// DNS_ESETSRVPENDING, and EBADSTR for an address that is not of its family. An empty list leaves the channel none.
+/// Safety: libuv writes 4 or 16 bytes at the node's address; the nodes live until c-ares, which copies them, returns.
+fn setServers(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let handle = channelIn(call)? ?? { return env.undefined(); };
+    let channel = channelOf(handle.channel);
+    if (channel.active.get() != 0) { return env.int32(SERVERS_PENDING); }
+    let list = call.argument(0);
+    if (!list.isArray()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"servers\" argument must be an array")); }
+    let ares = channel.ares.get();
+    if (ares.isNull()) { return env.int32(aresStatus(ARES_ENOTINITIALIZED)); }
+    let count = list.length()?;
+    if (count == 0) { return env.int32(unsafe { ares_set_servers_ports(ares, 0 as *ares_addr_port_node) }); }
+    var nodes = Vector<Box<ServerNode>>.create();
+    var error: i32 = 0;
+    for (i in 0..count) {
+        let entry = list.at(i)?;
+        if (!entry.isArray()?) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Each server must be an array"));
+        }
+        let family = entry.at(0)?;
+        let ip = entry.at(1)?;
+        let port = entry.at(2)?;
+        if (family.toInt32()? == 0) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "A server's family must not be 0")); }
+        if (ip.kind()? != Kind.String) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "A server's address must be a string")); }
+        if (port.toInt32()? == 0) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "A server's port must not be 0")); }
+        let fam = family.toInt32()?;
+        let text = jsCString(ip)?;
+        let number = port.toInt32()?;
+        let af = if (fam == 4) AF_INET else if (fam == 6) AF_INET6 else {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "A server's family must be 4 or 6"));
+        };
+        var node = Box.create(ServerNode {})?;
+        node.node.tcp_port = number;
+        node.node.udp_port = number;
+        node.node.family = af;
+        let place = unsafe { (borrow mut node.node as *mut ares_addr_port_node as *mut u8).add(SERVER_ADDRESS_AT) } as *mut void;
+        error = unsafe { uv_inet_pton(af, text.view().ptr as *CChar, place) };
+        if (error != 0) { break; }
+        nodes.push(node)?;
+    }
+    for (k in 1..nodes.length) {
+        let next = borrow mut nodes[k].node as *mut ares_addr_port_node;
+        nodes[k - 1].node.next = next;
+    }
+    let status = if (error != 0) aresStatus(ARES_EBADSTR) else
+        unsafe { ares_set_servers_ports(ares, borrow nodes[0].node as *ares_addr_port_node) };
+    if (status == aresOk()) { channel.serversDefault.set(false); }
+    return env.int32(status);
+}
+
+/// An IP address's bytes as libuv parses it: 4 for IPv4, 6 for IPv6, 0 for neither.
+/// Safety: libuv reads the text up to its zero byte and writes 4 or 16 bytes.
+fn localAddress(text: Slice<u8>, out: borrow mut [u8; 16]) -> i32 {
+    let spelled = text.ptr as *CChar;
+    let place = borrow mut out[0] as *mut u8 as *mut void;
+    if (unsafe { uv_inet_pton(AF_INET, spelled, place) } == 0) { return 4; }
+    if (unsafe { uv_inet_pton(AF_INET6, spelled, place) } == 0) { return 6; }
+    return 0;
+}
+
+/// An IPv4 address's bytes as Node's ReadUint32BE reads them.
+fn bigEndian(address: borrow [u8; 16]) -> u32 =>
+    (address[0] as u32) << 24 | (address[1] as u32) << 16 | (address[2] as u32) << 8 | address[3] as u32;
+
+/// setLocalAddress(ip[, otherIp]): the addresses c-ares sends from, one of each family at most; the family not given
+/// is any.
+/// Safety: c-ares copies the IPv6 address.
+fn setLocalAddress(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let handle = channelIn(call)? ?? { return env.undefined(); };
+    if (call.count() != 2) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "setLocalAddress takes two arguments")); }
+    let first = call.argument(0);
+    if (first.kind()? != Kind.String) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"ipv4\" argument must be of type string")); }
+    let ares = channelOf(handle.channel).ares.get();
+    var address = [0u8; 16];
+    let firstFamily = localAddress(jsCString(first)?.view(), mut address);
+    if (firstFamily == 0) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "Invalid IP address.")); }
+    if (!ares.isNull()) {
+        if (firstFamily == 4) { unsafe { ares_set_local_ip4(ares, bigEndian(borrow address)); } }
+        else { unsafe { ares_set_local_ip6(ares, borrow address[0] as *u8); } }
+    }
+    let second = call.argument(1);
+    if (second.kind()? != Kind.Undefined) {
+        if (second.kind()? != Kind.String) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"ipv6\" argument must be of type string"));
+        }
+        var other = [0u8; 16];
+        let otherFamily = localAddress(jsCString(second)?.view(), mut other);
+        if (otherFamily == 4) {
+            if (firstFamily == 4) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "Cannot specify two IPv4 addresses.")); }
+            if (!ares.isNull()) { unsafe { ares_set_local_ip4(ares, bigEndian(borrow other)); } }
+        } else if (otherFamily == 6) {
+            if (firstFamily == 6) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "Cannot specify two IPv6 addresses.")); }
+            if (!ares.isNull()) { unsafe { ares_set_local_ip6(ares, borrow other[0] as *u8); } }
+        } else {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "Invalid IP address."));
+        }
+    } else if (!ares.isNull()) {
+        let any = [0u8; 16];
+        if (firstFamily == 4) { unsafe { ares_set_local_ip6(ares, borrow any[0] as *u8); } }
+        else { unsafe { ares_set_local_ip4(ares, 0); } }
+    }
+    return env.undefined();
+}
+
+/// cancel(): c-ares answers each query ECANCELLED, into the queue.
+/// Safety: c-ares calls back during the call only with the channel's own queries.
+fn cancelQueries(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let handle = channelIn(call)? ?? { return env.undefined(); };
+    let ares = channelOf(handle.channel).ares.get();
+    if (!ares.isNull()) { unsafe { ares_cancel(ares); } }
+    return env.undefined();
+}
+
+struct ChannelClass {}
+
+impl Methods for ChannelClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getHostByAddr", call: getHostByAddr },
+        1 => Method { name: c"queryA", call: queryA },
+        2 => Method { name: c"queryAny", call: queryAny },
+        3 => Method { name: c"queryAaaa", call: queryAaaa },
+        4 => Method { name: c"queryCaa", call: queryCaa },
+        5 => Method { name: c"queryCname", call: queryCname },
+        6 => Method { name: c"queryMx", call: queryMx },
+        7 => Method { name: c"queryNaptr", call: queryNaptr },
+        8 => Method { name: c"queryNs", call: queryNs },
+        9 => Method { name: c"queryPtr", call: queryPtr },
+        10 => Method { name: c"querySrv", call: querySrv },
+        11 => Method { name: c"querySoa", call: querySoa },
+        12 => Method { name: c"queryTlsa", call: queryTlsa },
+        13 => Method { name: c"queryTxt", call: queryTxt },
+        14 => Method { name: c"getServers", call: getServers },
+        15 => Method { name: c"setServers", call: setServers },
+        16 => Method { name: c"setLocalAddress", call: setLocalAddress },
+        17 => Method { name: c"cancel", call: cancelQueries },
+        _ => null,
+    };
+}
+
+impl Class for ChannelClass {
+    fn name() -> CStr<static> => c"ChannelWrap";
+
+    /// new ChannelWrap(timeout, tries, maxTimeout): an async resource from now (DNSCHANNEL), with its c-ares channel;
+    /// c-ares's error code as the message of an Error when it cannot make one.
+    /// Safety: the Channel box is the ChannelWrap's, its one holder, from Native.attach; until then it is freed here.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        if (call.count() != 3) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "ChannelWrap takes three arguments")); }
+        for (i in 0..3) {
+            if (!int32Valued(call.argument(i))?) {
+                return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "ChannelWrap's arguments must be int32s"));
+            }
+        }
+        let context = AsyncContext.of(call.receiver(), "DNSCHANNEL")?;
+        let host = env.host();
+        let queue = dnsQueueFor(env)?;
+        let raw = Box.intoRaw(Box.create(Channel {
+            host: host,
+            loop_: host.eventLoop()? as *mut uv_loop_s,
+            queue: queue,
+            ares: Cell.create(0 as *mut ares_channeldata),
+            timeout: call.argument(0).asInt32()?,
+            tries: call.argument(1).asInt32()?,
+            maxTimeout: call.argument(2).asInt32()?,
+            timer: Cell.create(0 as *mut AresTimer),
+            tasks: RefCell<Vector<usize>>.create(Vector<usize>.create()),
+            lastOk: Cell.create(true),
+            serversDefault: Cell.create(true),
+            library: Cell.create(false),
+            active: Cell<i32>.create(0),
+            holders: Cell<usize>.create(1),
+            teardown: Cell.create(false),
+        })?);
+        let status = channelSetup(raw);
+        if (status != aresOk()) {
+            channelShutdown(raw);
+            let freed: Box<Channel> = unsafe { Box.fromRaw(raw) };
+            return Err(env.throw_(env.error(aresCode(status))?));
+        }
+        if (unsafe { host.addCleanup(channelTornDown, raw as *mut void) } is Err(e)) {
+            channelShutdown(raw);
+            let freed: Box<Channel> = unsafe { Box.fromRaw(raw) };
+            return Err(e);
+        }
+        Native.attach(call.receiver(), ChannelHandle { channel: raw, context: context })?;
+        return Ok();
+    }
+}
+
+// getaddrinfo and getnameinfo.
+
+/// getaddrinfo's request: libuv has the box from uv_getaddrinfo until its callback, which frees it.
+struct AddressLookup {
+    uv: uv_getaddrinfo_s;
+    host: Host;
+    env: *mut void;
+    object: Reference;
+    context: AsyncContext;
+    /// Node keeps the order as a uint8_t.
+    order: u8;
+    token: Cell<*mut void>;
+    teardown: Cell<bool>;
+}
+
+/// getnameinfo's request, as getaddrinfo's.
+struct NameLookup {
+    uv: uv_getnameinfo_s;
+    host: Host;
+    env: *mut void;
+    object: Reference;
+    context: AsyncContext;
+    token: Cell<*mut void>;
+    teardown: Cell<bool>;
+}
+
+/// getaddrinfo(req, hostname, family, flags, order): libuv's lookup of the name, made ASCII by IDNA, for family 0, 4
+/// or 6 and the flags when they are an int32; its error, or 0 with req.oncomplete(status, addresses) to come, the
+/// addresses in `order`: libuv's, IPv4 first or IPv6 first.
+/// Safety: libuv copies the name and the hints; the box is libuv's from the call until addressesFound, which the
+/// cleanup hook, removed there, can only hasten.
+fn getaddrinfo(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let req = call.argument(0);
+    if (!objectLike(req)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"req\" argument must be an object")); }
+    let hostname = call.argument(1);
+    if (hostname.kind()? != Kind.String) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"hostname\" argument must be of type string"));
+    }
+    if (!int32Valued(call.argument(2))?) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"family\" argument must be an int32"));
+    }
+    if (!uint32Valued(call.argument(4))?) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"order\" argument must be a uint32"));
+    }
+    let ascii = dnsAscii(hostname)?;
+    let flags = if (int32Valued(call.argument(3))?) call.argument(3).asInt32()? else 0;
+    let family = match (call.argument(2).asInt32()?) {
+        0 => AF_UNSPEC,
+        4 => AF_INET,
+        6 => AF_INET6,
+        _ => { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"family\" argument must be 0, 4 or 6")); }
+    };
+    let order = call.argument(4).asUint32()?;
+    let host = env.host();
+    let loop_ = host.eventLoop()? as *mut uv_loop_s;
+    let raw = Box.intoRaw(Box.create(AddressLookup {
+        host: host,
+        env: unsafe { env.raw() },
+        object: Reference.of(req)?,
+        context: AsyncContext.of(req, "GETADDRINFOREQWRAP")?,
+        order: truncate<u8>(order),
+        token: Cell.create(0 as *mut void),
+        teardown: Cell.create(false),
+    })?);
+    var hints: addrinfo;
+    hints.ai_family = family;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = flags;
+    let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_getaddrinfo_s };
+    unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
+    let error = unsafe { uv_getaddrinfo(loop_, uv, addressesFound, ascii.view().ptr as *CChar, 0 as *CChar, borrow hints as *addrinfo) };
+    if (error != 0) {
+        let freed: Box<AddressLookup> = unsafe { Box.fromRaw(raw) };
+        return env.int32(error);
+    }
+    let lookup = unsafe { Ptr.toBorrow(raw as *AddressLookup) };
+    lookup.token.set(dnsTrack(env, req, false));
+    if (unsafe { host.addCleanup(addressLookupTornDown, raw as *mut void) } is Err(_)) { lookup.teardown.set(true); }
+    return env.int32(0);
+}
+
+/// libuv's answer: oncomplete runs, unless the env is torn down, then the request is no longer listed, and goes.
+/// Safety: libuv calls this once, on the loop's thread, with the request getaddrinfo made, whose data is its box; libuv
+/// gives `addresses` to be freed here.
+@callback
+fn addressesFound(uv: *mut uv_getaddrinfo_s, status: i32, addresses: *mut addrinfo) {
+    let raw = unsafe { uv_req_get_data(uv as *uv_req_s) } as *mut AddressLookup;
+    let lookup: Box<AddressLookup> = unsafe { Box.fromRaw(raw) };
+    if (!lookup.teardown.get()) {
+        unsafe { lookup.host.removeCleanup(addressLookupTornDown, raw as *mut void); }
+        unsafe { lookup.host.enter(borrow AddressesGiven { lookup: borrow lookup, status: status, addresses: addresses }); }
+    }
+    unsafe { EdgeUnregisterActiveRequestToken(lookup.env, lookup.token.get()); }
+    unsafe { uv_freeaddrinfo(addresses); }
+}
+
+/// The env is being torn down: the lookup is cancelled if it has not started, and its callback runs no JavaScript.
+/// Safety: `data` is the request that added this hook, which its callback removes before freeing it.
+@callback
+fn addressLookupTornDown(data: *mut void) {
+    let raw = data as *mut AddressLookup;
+    let lookup = unsafe { Ptr.toBorrow(raw as *AddressLookup) };
+    lookup.teardown.set(true);
+    let _ = unsafe { uv_cancel(borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_getaddrinfo_s as *mut uv_req_s) };
+}
+
+/// Node's AfterGetAddrInfo: oncomplete(status, addresses), the addresses in the request's order; with none, status
+/// UV_EAI_NODATA and an empty list; null for an error.
+struct AddressesGiven<region h> { lookup: borrow(h) AddressLookup; status: i32; addresses: *mut addrinfo; }
+
+impl<region h> Entry for AddressesGiven<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        var status = this.status;
+        var results = env.null_()?;
+        if (status == 0) {
+            let list = env.array(0)?;
+            var count: u32 = 0;
+            let order = this.lookup.order as i32;
+            if (order == 1) {
+                count = addressesInto(env, this.addresses, list, count, true, false)?;
+                count = addressesInto(env, this.addresses, list, count, false, true)?;
+            } else if (order == 2) {
+                count = addressesInto(env, this.addresses, list, count, false, true)?;
+                count = addressesInto(env, this.addresses, list, count, true, false)?;
+            } else {
+                count = addressesInto(env, this.addresses, list, count, true, true)?;
+            }
+            if (count == 0) { status = UV_EAI_NODATA as i32; }
+            results = list;
+        }
+        let object = this.lookup.object.value(env)?;
+        let oncomplete = object.get(c"oncomplete")?;
+        if (oncomplete.kind()? != Kind.Function) { return Ok(); }
+        let _ = oncomplete.makeCallback(borrow this.lookup.context, object, [env.int32(status)?, results][..])?;
+        return Ok();
+    }
+}
+
+/// The answers' addresses of the families wanted, appended to `list` from `count` on; the new count.
+/// Safety: libuv's list ends in a null pointer, and each address is a sockaddr_in or sockaddr_in6 of its family.
+fn addressesInto<region s>(env: Env<s>, addresses: *mut addrinfo, list: Value<s>, count: u32, v4: bool, v6: bool) -> Result<u32, Failure> {
+    var n = count;
+    var current = addresses;
+    while (!current.isNull()) {
+        let info = unsafe { Ptr.toBorrow(current as *addrinfo) };
+        current = info.ai_next;
+        let at = if (v4 && info.ai_family == AF_INET) IN4_ADDRESS_AT else if (v6 && info.ai_family == AF_INET6) IN6_ADDRESS_AT
+            else { continue; };
+        let place = unsafe { (info.ai_addr as *u8).add(at) } as *void;
+        if (aresAddress(env, info.ai_family, place)? is Some(written)) {
+            list.setAt(n, written)?;
+            n += 1;
+        }
+    }
+    return Ok(n);
+}
+
+/// getnameinfo(req, ip, port): libuv's lookup of the host and service names for the address, which must be one; its
+/// error, or 0 with req.oncomplete(status, hostname, service) to come.
+/// Safety: libuv copies the address; the box is libuv's from the call until namesFound, as getaddrinfo's.
+fn getnameinfo(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let req = call.argument(0);
+    if (!objectLike(req)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"req\" argument must be an object")); }
+    let ip = call.argument(1);
+    if (ip.kind()? != Kind.String) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"ip\" argument must be of type string")); }
+    if (!uint32Valued(call.argument(2))?) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"port\" argument must be a uint32"));
+    }
+    let text = jsCString(ip)?;
+    let port = truncate<i32>(call.argument(2).asUint32()?);
+    let host = env.host();
+    let loop_ = host.eventLoop()? as *mut uv_loop_s;
+    let raw = Box.intoRaw(Box.create(NameLookup {
+        host: host,
+        env: unsafe { env.raw() },
+        object: Reference.of(req)?,
+        context: AsyncContext.of(req, "GETNAMEINFOREQWRAP")?,
+        token: Cell.create(0 as *mut void),
+        teardown: Cell.create(false),
+    })?);
+    let lookup = unsafe { Ptr.toBorrowMut(raw) };
+    let storage = borrow mut lookup.uv.storage as *mut sockaddr_storage;
+    let spelled = text.view().ptr as *CChar;
+    if (unsafe { uv_ip4_addr(spelled, port, storage as *mut sockaddr_in) } != 0 &&
+        unsafe { uv_ip6_addr(spelled, port, storage as *mut sockaddr_in6) } != 0) {
+        let freed: Box<NameLookup> = unsafe { Box.fromRaw(raw) };
+        return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"ip\" argument must be an IP address"));
+    }
+    let uv = borrow mut lookup.uv as *mut uv_getnameinfo_s;
+    unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
+    let error = unsafe { uv_getnameinfo(loop_, uv, namesFound, storage as *sockaddr, NI_NAMEREQD) };
+    if (error != 0) {
+        let freed: Box<NameLookup> = unsafe { Box.fromRaw(raw) };
+        return env.int32(error);
+    }
+    let made = unsafe { Ptr.toBorrow(raw as *NameLookup) };
+    made.token.set(dnsTrack(env, req, true));
+    if (unsafe { host.addCleanup(nameLookupTornDown, raw as *mut void) } is Err(_)) { made.teardown.set(true); }
+    return env.int32(0);
+}
+
+/// libuv's answer, as addressesFound's.
+/// Safety: as addressesFound; the names are libuv's for the call.
+@callback
+fn namesFound(uv: *mut uv_getnameinfo_s, status: i32, hostname: *CChar, service: *CChar) {
+    let raw = unsafe { uv_req_get_data(uv as *uv_req_s) } as *mut NameLookup;
+    let lookup: Box<NameLookup> = unsafe { Box.fromRaw(raw) };
+    if (!lookup.teardown.get()) {
+        unsafe { lookup.host.removeCleanup(nameLookupTornDown, raw as *mut void); }
+        unsafe { lookup.host.enter(borrow NamesGiven { lookup: borrow lookup, status: status, hostname: hostname, service: service }); }
+    }
+    unsafe { EdgeUnregisterActiveRequestToken(lookup.env, lookup.token.get()); }
+}
+
+/// Safety: as addressLookupTornDown.
+@callback
+fn nameLookupTornDown(data: *mut void) {
+    let raw = data as *mut NameLookup;
+    let lookup = unsafe { Ptr.toBorrow(raw as *NameLookup) };
+    lookup.teardown.set(true);
+    let _ = unsafe { uv_cancel(borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_getnameinfo_s as *mut uv_req_s) };
+}
+
+/// Node's AfterGetNameInfo: oncomplete(status, hostname, service), the names null for an error.
+struct NamesGiven<region h> { lookup: borrow(h) NameLookup; status: i32; hostname: *CChar; service: *CChar; }
+
+impl<region h> Entry for NamesGiven<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let found = this.status == 0;
+        let hostname = if (found) aresString(env, this.hostname)? else env.null_()?;
+        let service = if (found) aresString(env, this.service)? else env.null_()?;
+        let object = this.lookup.object.value(env)?;
+        let oncomplete = object.get(c"oncomplete")?;
+        if (oncomplete.kind()? != Kind.Function) { return Ok(); }
+        let _ = oncomplete.makeCallback(borrow this.lookup.context, object, [env.int32(this.status)?, hostname, service][..])?;
+        return Ok();
+    }
+}
+
+// The binding's other functions.
+
+/// canonicalizeIP(ip): the address as libuv writes it, for an IPv4 or IPv6 one; undefined for anything else. The
+/// argument is String(ip), up to a zero byte, as Node's Utf8Value gives it to libuv.
+/// Safety: libuv reads the text up to its zero byte and writes 4 or 16 bytes.
+fn canonicalizeIP(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let text = jsCString(call.argument(0))?;
+    var address = [0u8; 16];
+    let spelled = text.view().ptr as *CChar;
+    let place = borrow mut address[0] as *mut u8 as *mut void;
+    var family = AF_INET;
+    if (unsafe { uv_inet_pton(AF_INET, spelled, place) } != 0) {
+        family = AF_INET6;
+        if (unsafe { uv_inet_pton(AF_INET6, spelled, place) } != 0) { return env.undefined(); }
+    }
+    if (aresAddress(env, family, borrow address[0] as *u8 as *void)? is Some(written)) { return Ok(written); }
+    return env.undefined();
+}
+
+/// convertIpv6StringToBuffer(ip): the IPv6 address's 16 bytes in a Buffer; an Error for anything else.
+/// Safety: as canonicalizeIP.
+fn convertIpv6StringToBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let text = jsCString(call.argument(0))?;
+    var address = [0u8; 16];
+    if (unsafe { uv_inet_pton(AF_INET6, text.view().ptr as *CChar, borrow mut address[0] as *mut u8 as *mut void) } != 0) {
+        return Err(env.throw_(env.error("Invalid IPv6 address")?));
+    }
+    return env.buffer(address[..]);
+}
+
+/// strerror(code): c-ares's text for the code, as Int32Value converts it, or Node's for DNS_ESETSRVPENDING.
+/// Safety: c-ares's texts are static and end in a zero byte.
+fn caresStrerror(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let code = call.argument(0).toInt32()?;
+    if (code == SERVERS_PENDING) { return env.latin1("There are pending queries.".bytes()); }
+    return aresString(env, unsafe { ares_strerror(code) });
+}
+
+struct CaresMethods {}
+
+impl Methods for CaresMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getaddrinfo", call: getaddrinfo },
+        1 => Method { name: c"getnameinfo", call: getnameinfo },
+        2 => Method { name: c"canonicalizeIP", call: canonicalizeIP },
+        3 => Method { name: c"convertIpv6StringToBuffer", call: convertIpv6StringToBuffer },
+        4 => Method { name: c"strerror", call: caresStrerror },
+        _ => null,
+    };
+}
+
+/// GetAddrInfoReqWrap, GetNameInfoReqWrap and QueryReqWrap: Node's lazily made templates, whose `new` makes a plain
+/// object; getaddrinfo, getnameinfo and the queries give it its native side.
+struct GetAddrInfoReqClass {}
+struct GetNameInfoReqClass {}
+struct QueryReqClass {}
+
+impl Methods for GetAddrInfoReqClass { fn method(index: usize) -> Method<static>? => null; }
+impl Methods for GetNameInfoReqClass { fn method(index: usize) -> Method<static>? => null; }
+impl Methods for QueryReqClass { fn method(index: usize) -> Method<static>? => null; }
+
+impl Class for GetAddrInfoReqClass {
+    fn name() -> CStr<static> => c"GetAddrInfoReqWrap";
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+impl Class for GetNameInfoReqClass {
+    fn name() -> CStr<static> => c"GetNameInfoReqWrap";
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+impl Class for QueryReqClass {
+    fn name() -> CStr<static> => c"QueryReqWrap";
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// A constant as NODE_DEFINE_CONSTANT defines it: enumerable, neither writable nor configurable.
+fn caresConstant(binding: Value, name: CStr, value: i32) -> Result<void, Failure> =>
+    binding.define(name, binding.env().int32(value)?, false, true, false);
+
+fn caresWrap(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<CaresMethods>()?;
+    caresConstant(binding, c"AF_INET", AF_INET)?;
+    caresConstant(binding, c"AF_INET6", AF_INET6)?;
+    caresConstant(binding, c"AF_UNSPEC", AF_UNSPEC)?;
+    caresConstant(binding, c"AI_ADDRCONFIG", AI_ADDRCONFIG)?;
+    caresConstant(binding, c"AI_ALL", AI_ALL)?;
+    caresConstant(binding, c"AI_V4MAPPED", AI_V4MAPPED)?;
+    caresConstant(binding, c"DNS_ORDER_VERBATIM", 0)?;
+    caresConstant(binding, c"DNS_ORDER_IPV4_FIRST", 1)?;
+    caresConstant(binding, c"DNS_ORDER_IPV6_FIRST", 2)?;
+    binding.set(c"GetAddrInfoReqWrap", classOf<GetAddrInfoReqClass>(env)?)?;
+    binding.set(c"GetNameInfoReqWrap", classOf<GetNameInfoReqClass>(env)?)?;
+    binding.set(c"QueryReqWrap", classOf<QueryReqClass>(env)?)?;
+    binding.set(c"ChannelWrap", classOf<ChannelClass>(env)?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallCaresWrapBinding")
+unsafe fn installCaresWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, caresWrap) as *mut napi_value__;
+
+/// Edge.js's runtime calls this at a stage of the env's teardown: this binding's teardown is the env's cleanup hooks.
+@export("EdgeRunCaresWrapEnvCleanup")
+fn caresWrapEnvCleanup(env: *mut napi_env__) {}

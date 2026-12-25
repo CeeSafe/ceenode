@@ -226,6 +226,11 @@ public struct Value<region s> {
         return this.env().made(status, raw);
     }
 
+    /// `this[key] = value`, for a key that is a value, setters and all.
+    /// Safety: as has.
+    public fn setProperty(this, key: Value, value: Value) -> Result<void, Failure> =>
+        check(unsafe { napi_set_property(this.scope.env, this.raw, key.raw, value.raw) });
+
     /// Defines `name` as a property that cannot be written but can be enumerated and redefined, as Node's
     /// READONLY_PROPERTY does.
     public fn setReadOnly(this, name: CStr, value: Value) -> Result<void, Failure> =>

@@ -27,6 +27,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `icu` (`TextDecoder`, `buffer.transcode()`, the column widths of `util.inspect()`, `console.table()` and `readline`) | `binding_icu.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `http_parser` (`http` and `https`: the HTTP/1 parser of requests and responses, and the server's list of connections for its timeouts) | `edge_http_parser.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `url_pattern` (`URLPattern`) | `edge_url_pattern.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `cares_wrap` (`dns`: `lookup()` and `lookupService()`, and the c-ares queries behind `dns.Resolver`, `resolve*()` and `reverse()`, callbacks and promises) | `edge_cares_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -42,8 +43,8 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `test-binding-constants`, two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), and four
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
 `-textdecoder-utf16-surrogates`), and two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
-`.response`), so 313, and a few more or fewer as races are lost or won (310 in the last run, with
-`url_pattern`, as races were won). The tests that differ from run
+`.response`), so 313, and a few more or fewer as races are lost or won (312 in the last run, with
+`cares_wrap`). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -182,6 +183,16 @@ Known gaps:
   cases; all pass here, as on Node. Where Node stops the process (arguments it does not expect)
   it throws, and the few patterns that ada does not define follow the URLPattern Standard. The getters have no
   names, as Node's have none; `exec` and `test` are plain functions (below).
+- `cares_wrap` follows Node's cares_wrap.cc over c-ares, which Edge.js builds: a channel is an async resource from `new`
+  (`DNSCHANNEL`), whose sockets libuv polls, with Node's timer and its fallback to the system's servers again after a
+  refused query; a query is one too (`QUERYWRAP`), answered in the check phase as Node's native immediates are, and
+  parsed as Node parses each type, the records' fields defined in Node's order, names as Latin-1 and TTLs, holes and
+  ANY's hand-read SOA included. `getaddrinfo` and `getnameinfo` are libuv's requests (`GETADDRINFOREQWRAP`,
+  `GETNAMEINFOREQWRAP`), with names made ASCII by ada's IDNA and addresses in the order asked for, and
+  `process.getActiveResourcesInfo()` lists them until their `oncomplete` is done, as Node lists its requests; Edge.js's
+  C++ listed queries there as well, and made no async resource of a channel. Where Node stops the process on misuse
+  (arguments of the wrong kinds, counts or values) it throws. Not here: AsyncWrap's methods under the prototypes and
+  trace events.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one

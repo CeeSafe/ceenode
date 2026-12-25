@@ -2,7 +2,6 @@
 
 @header("uv.h")
 extern "C" {
-    struct addrinfo;
     @ctype("pthread_barrier_t")
     struct pthread_barrier_t;
     @ctype("pthread_cond_t")

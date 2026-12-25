@@ -408,6 +408,17 @@ sub("src/edge_runtime.cc", """  if (!IsProcessExiting(env) && !IsEnvironmentExit
 """)
 sub("src/edge_http_parser.h", "napi_value EdgeInstallHttpParserBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallHttpParserBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_cares_wrap.h", """napi_value EdgeInstallCaresWrapBinding(napi_env env);
+void EdgeRunCaresWrapEnvCleanup(napi_env env);
+""", """extern "C" napi_value EdgeInstallCaresWrapBinding(napi_env env);  // or CeeSafe's
+extern "C" void EdgeRunCaresWrapEnvCleanup(napi_env env);  // or CeeSafe's
+""")
+# cares_wrap: process.getActiveResourcesInfo() lists getaddrinfo's and getnameinfo's requests, through Edge.js's list.
+sub("src/edge_active_resource.h", """void* EdgeRegisterActiveRequest(napi_env env,
+""", """extern "C" void* EdgeRegisterActiveRequest(napi_env env,  // C, for CeeSafe
+""")
+sub("src/edge_active_resource.h", "void EdgeUnregisterActiveRequestToken(napi_env env, void* token);\n",
+    'extern "C" void EdgeUnregisterActiveRequestToken(napi_env env, void* token);  // C, for CeeSafe\n')
 # http_parser: Node's parser runs its callbacks in an InternalCallbackScope that skips the task queues
 # (kSkipTaskQueues), which N-API cannot ask for: this closes a callback scope as napi_close_callback_scope does,
 # without the queues.
@@ -574,6 +585,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_process_wrap.cc"
     "${EDGE_ROOT}/src/edge_http_parser.cc"
     "${EDGE_ROOT}/src/edge_url_pattern.cc"
+    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -602,8 +614,8 @@ if(EDGE_CEESAFE_BINDINGS)
   else()
     target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
   endif()
-  # zlib's binding and icu's call the libraries Edge.js builds.
-  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd edge_icu_common)
+  # zlib's binding, icu's and cares_wrap call the libraries Edge.js builds.
+  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares)
   target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
   # The bindings in the module loader's file that CeeSafe has.
   target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
