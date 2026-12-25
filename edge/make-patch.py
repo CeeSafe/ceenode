@@ -44,6 +44,10 @@ sub("src/edge_spawn_sync.h", "napi_value EdgeInstallSpawnSyncBinding(napi_env en
     'extern "C" napi_value EdgeInstallSpawnSyncBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_url.h", "napi_value EdgeInstallUrlBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallUrlBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_url.h", "napi_value EdgeInstallUrlPatternBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallUrlPatternBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_url_pattern.h", "napi_value EdgeInstallUrlPatternBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallUrlPatternBinding(napi_env env);  // or CeeSafe\'s\n')
 # The module loader's pathToFileURL is not the binding's: it moves to a file of its own, which both builds compile, and
 # edge_url.cc keeps only the binding.
 sub("src/edge_url.cc", """namespace edge_url {
@@ -569,6 +573,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_spawn_sync.cc"
     "${EDGE_ROOT}/src/edge_process_wrap.cc"
     "${EDGE_ROOT}/src/edge_http_parser.cc"
+    "${EDGE_ROOT}/src/edge_url_pattern.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"

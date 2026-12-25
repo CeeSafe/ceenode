@@ -94,7 +94,7 @@ fn construct<C: Class>(env: *mut napi_env__, info: *mut napi_callback_info__) ->
     let status = unsafe { napi_get_new_target(env, info, borrow mut target as *mut *mut napi_value__) };
     let call = Call { scope: borrow scope };
     if (status != napi_ok || target.isNull()) {
-        call.env().settle(call.env().throwTypeError("ERR_CONSTRUCT_CALL_REQUIRED", "a class is constructed with new"));
+        call.env().settle(call.env().throwTypeError("ERR_CONSTRUCT_CALL_REQUIRED", "Cannot call constructor without `new`"));
         return 0 as *mut napi_value__;
     }
     match (C.construct(call)) {

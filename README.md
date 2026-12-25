@@ -26,6 +26,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `zlib` (`zlib`'s streams and sync and callback functions for deflate, gzip, Brotli and Zstandard, `zlib.crc32()`, `CompressionStream` and `DecompressionStream`) | `binding_zlib.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `icu` (`TextDecoder`, `buffer.transcode()`, the column widths of `util.inspect()`, `console.table()` and `readline`) | `binding_icu.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `http_parser` (`http` and `https`: the HTTP/1 parser of requests and responses, and the server's list of connections for its timeouts) | `edge_http_parser.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `url_pattern` (`URLPattern`) | `edge_url_pattern.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -41,8 +42,8 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `test-binding-constants`, two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), and four
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
 `-textdecoder-utf16-surrogates`), and two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
-`.response`), so 313, and a few more or fewer as races are lost or won (314 in the last run, with
-`abort/test-http-parser-consume`, which passes since). The tests that differ from run
+`.response`), so 313, and a few more or fewer as races are lost or won (310 in the last run, with
+`url_pattern`, as races were won). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -170,6 +171,17 @@ Known gaps:
   with 7 there, as if it had thrown, and now exits as asked, as in Node; three of Node's http tests pass with it.
   Two async-hooks tests of the parser that the C++ build fails pass. Not here: AsyncWrap's methods on the
   prototype (`getAsyncId`, `asyncReset`, `getProviderType`), which N-API cannot give.
+- `url_pattern` is a port of ada's URLPattern, which Node's is glue over: its tokenizer, its parsers of patterns and
+  of constructor strings, its canonicalizers and its matching, with URLs parsed by ada through its C API and the name
+  tables generated from Node's ada (`gen-id-tables.py`). The regular expressions are JavaScript's, as Node's provider
+  makes them (flags `v` and `s`, and `i` for `ignoreCase`), run as V8's `RegExp::Exec` runs them, through the
+  regular expression's `exec`. A match's groups come in Node's order, which is that of the libstdc++
+  `unordered_map` ada keeps them in: its hash and its bucket counts are emulated. A string with no base URL is
+  resolved against an empty URL, as ada resolves it, so a relative one matches. Edge.js's C++ ran its patterns with
+  `std::regex`, which drops the groups that do not take part in a match, and failed 466 of the web-platform test's
+  cases; all pass here, as on Node. Where Node stops the process (arguments it does not expect)
+  it throws, and the few patterns that ada does not define follow the URLPattern Standard. The getters have no
+  names, as Node's have none; `exec` and `test` are plain functions (below).
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one

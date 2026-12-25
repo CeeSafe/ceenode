@@ -1,0 +1,2065 @@
+import napi;
+
+// `internalBinding('url_pattern')`: URLPattern, which lib/internal/url.js gives out as it is. Node's node_url_pattern.cc
+// is glue over ada's URLPattern; this is a port of that ada code (url_pattern.cpp, url_pattern_helpers and
+// url_pattern-inl.h of ada 3.4.2, the version Node 24 has): its tokenizer, its two parsers, its canonicalizers and its
+// matching, with URLs parsed by ada through its C API, as the url binding does. The regular expressions are
+// JavaScript's, made as Node's provider makes them, with flags "v" and "s", and "i" for ignoreCase, by the RegExp
+// constructor as it was when the binding was made, and run as V8's RegExp::Exec runs them, through the regular
+// expression's `exec`. A match's groups are in the order Node gives them, which is the order of the std::unordered_map
+// that ada keeps them in: libstdc++'s hashing decides it. What ada does not define follows the URLPattern Standard.
+// Where Node stops the process on arguments it does not expect, this throws a TypeError.
+
+extern "C" {
+    fn ada_get_protocol(url: *mut void) -> AdaView;
+    fn ada_get_username(url: *mut void) -> AdaView;
+    fn ada_get_password(url: *mut void) -> AdaView;
+    fn ada_get_port(url: *mut void) -> AdaView;
+    fn ada_get_pathname(url: *mut void) -> AdaView;
+    fn ada_get_search(url: *mut void) -> AdaView;
+    fn ada_get_hash(url: *mut void) -> AdaView;
+    fn ada_has_search(url: *mut void) -> bool;
+    fn ada_has_hash(url: *mut void) -> bool;
+}
+
+// The components, in the order of the pattern, its getters and a result.
+const PROTOCOL: usize = 0;
+const USERNAME: usize = 1;
+const PASSWORD: usize = 2;
+const HOSTNAME: usize = 3;
+const PORT: usize = 4;
+const PATHNAME: usize = 5;
+const SEARCH: usize = 6;
+const HASH: usize = 7;
+
+// ---- URLs, through ada
+
+/// A part of a URL that ada keeps.
+@derive(Equal)
+enum UrlPart { Protocol, Username, Password, Hostname, Port, Pathname, Search, Hash }
+
+/// A copy of one part of a URL: the protocol with its ':', the search with its '?' and the hash with its '#', as ada's
+/// getters give them.
+/// Safety: ada's views live until the URL changes, and are copied first.
+fn urlPart(url: borrow Url, part: UrlPart) -> Result<Vector<u8>, Failure> {
+    let raw = url.raw;
+    let view = match (part) {
+        UrlPart.Protocol => unsafe { ada_get_protocol(raw) },
+        UrlPart.Username => unsafe { ada_get_username(raw) },
+        UrlPart.Password => unsafe { ada_get_password(raw) },
+        UrlPart.Hostname => unsafe { ada_get_hostname(raw) },
+        UrlPart.Port => unsafe { ada_get_port(raw) },
+        UrlPart.Pathname => unsafe { ada_get_pathname(raw) },
+        UrlPart.Search => unsafe { ada_get_search(raw) },
+        UrlPart.Hash => unsafe { ada_get_hash(raw) },
+    };
+    return copied(view);
+}
+
+/// Whether the URL's path is opaque, a string rather than segments: a URL that is not special, has no host, and whose
+/// path does not start with '/'.
+fn opaquePath(url: borrow Url) -> Result<bool, Failure> {
+    if (url.scheme() != 1 || url.hasHostname()) { return Ok(false); }
+    let path = urlPart(url, UrlPart.Pathname)?;
+    return Ok(path.length == 0 || path[0] != 0x2f);
+}
+
+/// ada's scheme::is_special.
+fn specialScheme(scheme: Slice<u8>) -> bool =>
+    scheme == "http".bytes() || scheme == "https".bytes() || scheme == "ws".bytes() || scheme == "wss".bytes() ||
+    scheme == "ftp".bytes() || scheme == "file".bytes();
+
+/// ada's scheme::get_special_port: 0 for a scheme without one, file too.
+fn specialPort(scheme: Slice<u8>) -> u32 {
+    if (scheme == "http".bytes() || scheme == "ws".bytes()) { return 80; }
+    if (scheme == "https".bytes() || scheme == "wss".bytes()) { return 443; }
+    if (scheme == "ftp".bytes()) { return 21; }
+    return 0;
+}
+
+// ---- Bytes
+
+fn bytesFrom(view: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.withCapacity(view.length)?;
+    out.extend(view)?;
+    return Ok(out);
+}
+
+fn bytesOfText(text: StringView) -> Result<Vector<u8>, Failure> => bytesFrom(text.bytes());
+
+/// A view of an optional string.
+fn viewOf<region b>(field: borrow(b) Vector<u8>?) -> Slice<b, u8>? => match (field) {
+    Some(v) => Some(v.view()),
+    null => null,
+};
+
+fn startsWithByte(text: Slice<u8>, byte: u8) -> bool => text.length > 0 && text[0] == byte;
+
+fn endsWithByte(text: Slice<u8>, byte: u8) -> bool => text.length > 0 && text[text.length - 1] == byte;
+
+fn isDigit(byte: u8) -> bool => byte >= 0x30 && byte <= 0x39;
+
+fn isAsciiLetter(byte: u8) -> bool => (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
+
+fn isHexDigit(byte: u8) -> bool => isDigit(byte) || (byte >= 0x41 && byte <= 0x46) || (byte >= 0x61 && byte <= 0x66);
+
+fn lowered(byte: u8) -> u8 => if (byte >= 0x41 && byte <= 0x5a) byte + 0x20 else byte;
+
+/// The text without its ASCII tabs and newlines, as ada's remove_ascii_tab_or_newline.
+fn withoutTabs(text: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.withCapacity(text.length)?;
+    for (byte in text) {
+        if (byte != 0x09 && byte != 0x0a && byte != 0x0d) { out.push(byte)?; }
+    }
+    return Ok(out);
+}
+
+/// The decimal digits of `n`.
+fn decimal(out: borrow mut Vector<u8>, n: usize) -> Result<void, Failure> {
+    var digits = [0u8; 20];
+    var count: usize = 0;
+    var rest = n;
+    while (true) {
+        digits[count] = 0x30 + truncate<u8>(rest % 10);
+        count += 1;
+        rest = rest / 10;
+        if (rest == 0) { break; }
+    }
+    while (count > 0) {
+        count -= 1;
+        out.push(digits[count])?;
+    }
+    return Ok();
+}
+
+// ---- Percent-encoding, as ada's character sets
+
+/// The C0 control percent-encode set, with every byte past ASCII.
+fn inC0Set(b: u8) -> bool => b < 0x20 || b > 0x7e;
+
+fn inFragmentSet(b: u8) -> bool => inC0Set(b) || b == 0x20 || b == 0x22 || b == 0x3c || b == 0x3e || b == 0x60;
+
+fn inQuerySet(b: u8) -> bool => inC0Set(b) || b == 0x20 || b == 0x22 || b == 0x23 || b == 0x3c || b == 0x3e;
+
+fn inUserinfoSet(b: u8) -> bool =>
+    inQuerySet(b) || b == 0x3f || b == 0x60 || b == 0x7b || b == 0x7d || b == 0x2f || b == 0x3a || b == 0x3b ||
+    b == 0x3d || b == 0x40 || (b >= 0x5b && b <= 0x5e) || b == 0x7c;
+
+@derive(Equal)
+enum EncodeSet { Userinfo, Query, Fragment }
+
+/// The text with the bytes of `set` as %XX, upper-case.
+fn percentEncoded(text: Slice<u8>, set: EncodeSet) -> Result<Vector<u8>, Failure> {
+    let digits = "0123456789ABCDEF".bytes();
+    var out = Vector<u8>.withCapacity(text.length)?;
+    for (b in text) {
+        let encode = match (set) {
+            EncodeSet.Userinfo => inUserinfoSet(b),
+            EncodeSet.Query => inQuerySet(b),
+            EncodeSet.Fragment => inFragmentSet(b),
+        };
+        if (encode) {
+            out.push(0x25)?;
+            out.push(digits[(b >> 4) as usize])?;
+            out.push(digits[(b & 0xf) as usize])?;
+        } else {
+            out.push(b)?;
+        }
+    }
+    return Ok(out);
+}
+
+// ---- Canonicalizing: each gives the canonical text, or null where ada's throws a TypeError
+
+/// The canonicalizer that a component's fixed text goes through: a pattern parser's encoding callback.
+@derive(Equal)
+enum Canon { Protocol, Username, Password, Hostname, Ipv6Hostname, Port, Pathname, OpaquePathname, Search, Hash }
+
+fn canonicalize(canon: Canon, input: Slice<u8>) -> Result<Vector<u8>?, Failure> => match (canon) {
+    Canon.Protocol => canonicalProtocol(input),
+    Canon.Username => Ok(Some(percentEncoded(input, EncodeSet.Userinfo)?)),
+    Canon.Password => Ok(Some(percentEncoded(input, EncodeSet.Userinfo)?)),
+    Canon.Hostname => canonicalHostname(input),
+    Canon.Ipv6Hostname => canonicalIpv6Hostname(input),
+    Canon.Port => canonicalPort(input),
+    Canon.Pathname => canonicalPathname(input),
+    Canon.OpaquePathname => canonicalOpaquePathname(input),
+    Canon.Search => canonicalSearch(input),
+    Canon.Hash => canonicalHash(input),
+};
+
+fn schemeByte(b: u8) -> bool => isAsciiLetter(b) || isDigit(b) || b == 0x2b || b == 0x2d || b == 0x2e;
+
+/// canonicalize_protocol: a special scheme as it is, any other lower-cased once it is checked: a letter, then letters,
+/// digits, '+', '-' and '.'. A single trailing ':' goes first; nothing left after it is refused, as ada refuses it.
+fn canonicalProtocol(given: Slice<u8>) -> Result<Vector<u8>?, Failure> {
+    if (given.length == 0) { return Ok(Some(Vector<u8>.create())); }
+    let input = if (endsWithByte(given, 0x3a)) given[0..given.length - 1] else given;
+    if (specialScheme(input)) { return Ok(Some(bytesFrom(input)?)); }
+    if (input.length == 0 || !isAsciiLetter(input[0])) { return Ok(null); }
+    var out = Vector<u8>.withCapacity(input.length)?;
+    for (b in input) {
+        if (!schemeByte(b)) { return Ok(null); }
+        out.push(lowered(b))?;
+    }
+    return Ok(Some(out));
+}
+
+/// canonicalize_hostname: a hostname of lower-case letters, digits, '-' and '.' as it is; any other as the hostname
+/// setter of "https://dummy.test" makes it, through IDNA.
+/// Safety: ada reads the input for the call only, on a URL this call owns.
+fn canonicalHostname(input: Slice<u8>) -> Result<Vector<u8>?, Failure> {
+    var simple = true;
+    for (b in input) {
+        if (!((b >= 0x61 && b <= 0x7a) || isDigit(b) || b == 0x2d || b == 0x2e)) { simple = false; }
+    }
+    if (simple) { return Ok(Some(bytesFrom(input)?)); }
+    let url = Url.parse("https://dummy.test".bytes(), null);
+    if (!unsafe { ada_set_hostname(url.raw, input.ptr as *CChar, input.length) }) { return Ok(null); }
+    return Ok(Some(urlPart(borrow url, UrlPart.Hostname)?));
+}
+
+/// canonicalize_ipv6_hostname: brackets, colons and hex digits, lower-cased.
+fn canonicalIpv6Hostname(input: Slice<u8>) -> Result<Vector<u8>?, Failure> {
+    var out = Vector<u8>.withCapacity(input.length)?;
+    for (b in input) {
+        if (b != 0x5b && b != 0x5d && b != 0x3a && !isHexDigit(b)) { return Ok(null); }
+        out.push(lowered(b))?;
+    }
+    return Ok(Some(out));
+}
+
+/// The leading digits of `text`, which starts with one.
+fn leadingDigits(text: Slice<u8>) -> Slice<u8> {
+    var end: usize = 0;
+    while (end < text.length && isDigit(text[end])) { end += 1; }
+    return text[0..end];
+}
+
+/// canonicalize_port, for a pattern: the digits a port starts with, at most 65535, and with no leading zero.
+fn canonicalPort(input: Slice<u8>) -> Result<Vector<u8>?, Failure> {
+    let trimmed = withoutTabs(input)?;
+    if (trimmed.length == 0) { return Ok(Some(trimmed)); }
+    let t = trimmed.view();
+    if (!isDigit(t[0])) { return Ok(null); }
+    let digits = leadingDigits(t);
+    if (digits.length > 5 || (digits.length == 5 && order(digits, "65535".bytes()) > 0)) { return Ok(null); }
+    if (digits[0] == 0x30 && digits.length > 1) { return Ok(null); }
+    return Ok(Some(bytesFrom(digits)?));
+}
+
+/// canonicalize_port_with_protocol, for a URL: the number the port starts with, in decimal, and the empty string for
+/// the default port of a special `protocol`.
+fn canonicalPortFor(input: Slice<u8>, givenProtocol: Slice<u8>) -> Result<Vector<u8>?, Failure> {
+    if (input.length == 0) { return Ok(Some(Vector<u8>.create())); }
+    let protocol = if (givenProtocol.length == 0) "fake".bytes()
+        else if (endsWithByte(givenProtocol, 0x3a)) givenProtocol[0..givenProtocol.length - 1] else givenProtocol;
+    let trimmed = withoutTabs(input)?;
+    if (trimmed.length == 0) { return Ok(Some(trimmed)); }
+    let t = trimmed.view();
+    if (!isDigit(t[0])) { return Ok(null); }
+    var port: u32 = 0;
+    for (b in leadingDigits(t)) {
+        port = port * 10 + (b - 0x30) as u32;
+        if (port > 65535) { return Ok(null); }
+    }
+    let default_ = specialPort(protocol);
+    var out = Vector<u8>.create();
+    if (default_ != 0 && default_ == port) { return Ok(Some(out)); }
+    decimal(mut out, port as usize)?;
+    return Ok(Some(out));
+}
+
+/// canonicalize_pathname: a path of letters, digits, '/', '-', '_' and '~' as it is; any other as the path of
+/// "fake://fake-url" with it, after "/-" when it does not start with '/', which is then taken off.
+fn canonicalPathname(input: Slice<u8>) -> Result<Vector<u8>?, Failure> {
+    var simple = true;
+    for (b in input) {
+        if (!(isAsciiLetter(b) || isDigit(b) || b == 0x2f || b == 0x2d || b == 0x5f || b == 0x7e)) { simple = false; }
+    }
+    if (simple) { return Ok(Some(bytesFrom(input)?)); }
+    let leading = startsWithByte(input, 0x2f);
+    var full = bytesOfText("fake://fake-url")?;
+    if (!leading) { full.extend("/-".bytes())?; }
+    full.extend(input)?;
+    let url = Url.parse(full.view(), null);
+    if (!url.valid()) { return Ok(null); }
+    let path = urlPart(borrow url, UrlPart.Pathname)?;
+    if (leading) { return Ok(Some(path)); }
+    let p = path.view();
+    return Ok(Some(bytesFrom(if (p.length >= 2) p[2..p.length] else [])?));
+}
+
+/// canonicalize_opaque_pathname: the path of "fake:" with it.
+fn canonicalOpaquePathname(input: Slice<u8>) -> Result<Vector<u8>?, Failure> {
+    if (input.length == 0) { return Ok(Some(Vector<u8>.create())); }
+    var full = bytesOfText("fake:")?;
+    full.extend(input)?;
+    let url = Url.parse(full.view(), null);
+    if (!url.valid()) { return Ok(null); }
+    return Ok(Some(urlPart(borrow url, UrlPart.Pathname)?));
+}
+
+/// canonicalize_search and canonicalize_hash: without one leading `lead`, its tabs and newlines, and percent-encoded.
+fn canonicalQueryLike(input: Slice<u8>, lead: u8, set: EncodeSet) -> Result<Vector<u8>?, Failure> {
+    let rest = if (startsWithByte(input, lead)) input[1..input.length] else input;
+    let trimmed = withoutTabs(rest)?;
+    return Ok(Some(percentEncoded(trimmed.view(), set)?));
+}
+
+fn canonicalSearch(input: Slice<u8>) -> Result<Vector<u8>?, Failure> => canonicalQueryLike(input, 0x3f, EncodeSet.Query);
+
+fn canonicalHash(input: Slice<u8>) -> Result<Vector<u8>?, Failure> => canonicalQueryLike(input, 0x23, EncodeSet.Fragment);
+
+// ---- Names
+
+/// Whether `cp` is in the ranges of a table of first and last code points: the first range that ends at or after it
+/// starts at or before it.
+fn inIdRanges(start: bool, cp: u32) -> bool {
+    let count = if (start) ID_START.length / 2 else ID_CONTINUE.length / 2;
+    var low: usize = 0;
+    var high = count;
+    while (low < high) {
+        let mid = low + (high - low) / 2;
+        let last = if (start) ID_START[2 * mid + 1] else ID_CONTINUE[2 * mid + 1];
+        if (last < cp) { low = mid + 1; } else { high = mid; }
+    }
+    if (low == count) { return false; }
+    let first = if (start) ID_START[2 * low] else ID_CONTINUE[2 * low];
+    return cp >= first;
+}
+
+/// ada's idna::valid_name_code_point: whether `cp` may begin a name (`first`) or go on with one, as a JavaScript
+/// identifier's IdentifierStart or IdentifierPart. A code point past the last ID_Continue range goes on with a name, as in
+/// Node.
+fn validNameCodePoint(cp: u32, first: bool) -> bool {
+    let letter = (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
+    if (first && (cp == 0x24 || cp == 0x5f || letter)) { return true; }
+    if (!first && (cp == 0x24 || letter || (cp >= 0x30 && cp <= 0x39))) { return true; }
+    if (cp == 0xffffffff) { return false; }
+    if (first) { return inIdRanges(true, cp); }
+    if (cp > ID_CONTINUE[ID_CONTINUE.length - 1]) { return true; }
+    return inIdRanges(false, cp);
+}
+
+/// The first byte of `text` as ada widens a char to a code point: 0 for none, and a byte past ASCII sign-extended.
+fn firstAsCodePoint(text: Slice<u8>) -> u32 {
+    if (text.length == 0) { return 0; }
+    let b = text[0];
+    return if (b < 0x80) b as u32 else 0xffffff00 | (b as u32);
+}
+
+// ---- The tokenizer
+
+@derive(Equal)
+enum TokenKind { InvalidChar, Open, Close, Regexp, Name, Char, EscapedChar, OtherModifier, Asterisk, End }
+
+/// A token: its kind, where its code points start in the input, and its value, as a range of the input.
+struct PatternToken {
+    kind: TokenKind;
+    index: usize;
+    start: usize;
+    length: usize;
+}
+
+impl PatternToken {
+    fn value<region i>(this, input: Slice<i, u8>) -> Slice<i, u8> => input[this.start..this.start + this.length];
+}
+
+struct Tokenizer {
+    lenient: bool;
+    tokens: Vector<PatternToken>;
+    index: usize;
+    next: usize;
+    codePoint: u32;
+}
+
+impl Tokenizer {
+    /// Reads the code point at `next`, from UTF-8, which a JavaScript string's conversion always is.
+    fn nextCodePoint(borrow mut this, input: Slice<u8>) {
+        let first = input[this.next];
+        if ((first & 0x80) == 0) {
+            this.next += 1;
+            this.codePoint = first as u32;
+            return;
+        }
+        var cp: u32 = 0;
+        var count: usize = 1;
+        if ((first & 0xe0) == 0xc0) {
+            cp = (first & 0x1f) as u32;
+            count = 2;
+        } else if ((first & 0xf0) == 0xe0) {
+            cp = (first & 0x0f) as u32;
+            count = 3;
+        } else if ((first & 0xf8) == 0xf0) {
+            cp = (first & 0x07) as u32;
+            count = 4;
+        }
+        let end = if (this.next + count > input.length) input.length else this.next + count;
+        for (i in this.next + 1..end) { cp = (cp << 6) | ((input[i] & 0x3f) as u32); }
+        this.next = end;
+        this.codePoint = cp;
+    }
+
+    fn seek(borrow mut this, input: Slice<u8>, at: usize) {
+        this.next = at;
+        this.nextCodePoint(input);
+    }
+
+    fn add(borrow mut this, kind: TokenKind, nextPosition: usize, valuePosition: usize, valueLength: usize) -> Result<void, Failure> {
+        this.tokens.push(PatternToken { kind: kind, index: this.index, start: valuePosition, length: valueLength })?;
+        this.index = nextPosition;
+        return Ok();
+    }
+
+    fn addDefaultLength(borrow mut this, kind: TokenKind, nextPosition: usize, valuePosition: usize) -> Result<void, Failure> =>
+        this.add(kind, nextPosition, valuePosition, nextPosition - valuePosition);
+
+    fn addDefaults(borrow mut this, kind: TokenKind) -> Result<void, Failure> {
+        let next = this.next;
+        let index = this.index;
+        return this.addDefaultLength(kind, next, index);
+    }
+
+    /// process_tokenizing_error: false when the policy is strict, which throws; else an invalid-char token.
+    fn error(borrow mut this, nextPosition: usize, valuePosition: usize) -> Result<bool, Failure> {
+        if (!this.lenient) { return Ok(false); }
+        this.addDefaultLength(TokenKind.InvalidChar, nextPosition, valuePosition)?;
+        return Ok(true);
+    }
+}
+
+/// The tokens of a pattern string, ending with an end token; null when it does not tokenize and `lenient` is false.
+fn tokenize(input: Slice<u8>, lenient: bool) -> Result<Vector<PatternToken>?, Failure> {
+    var t = Tokenizer { lenient: lenient, tokens: Vector<PatternToken>.create(), index: 0, next: 0, codePoint: 0 };
+    while (t.index < input.length) {
+        let at = t.index;
+        t.seek(input, at);
+        let c = t.codePoint;
+        if (c == 0x2a) {
+            t.addDefaults(TokenKind.Asterisk)?;
+            continue;
+        }
+        if (c == 0x2b || c == 0x3f) {
+            t.addDefaults(TokenKind.OtherModifier)?;
+            continue;
+        }
+        if (c == 0x5c) {
+            if (t.index == input.length - 1) {
+                let (next, index) = (t.next, t.index);
+                if (!t.error(next, index)?) { return Ok(null); }
+                continue;
+            }
+            let escaped = t.next;
+            t.nextCodePoint(input);
+            let next = t.next;
+            t.addDefaultLength(TokenKind.EscapedChar, next, escaped)?;
+            continue;
+        }
+        if (c == 0x7b) {
+            t.addDefaults(TokenKind.Open)?;
+            continue;
+        }
+        if (c == 0x7d) {
+            t.addDefaults(TokenKind.Close)?;
+            continue;
+        }
+        if (c == 0x3a) {
+            var position = t.next;
+            let start = position;
+            while (position < input.length) {
+                t.seek(input, position);
+                if (!validNameCodePoint(t.codePoint, position == start)) { break; }
+                position = t.next;
+            }
+            if (position <= start) {
+                let index = t.index;
+                if (!t.error(start, index)?) { return Ok(null); }
+                continue;
+            }
+            t.addDefaultLength(TokenKind.Name, position, start)?;
+            continue;
+        }
+        if (c == 0x28) {
+            var depth: usize = 1;
+            var position = t.next;
+            let start = position;
+            var failed = false;
+            while (position < input.length) {
+                t.seek(input, position);
+                let index = t.index;
+                if (t.codePoint >= 0x80 || (position == start && t.codePoint == 0x3f)) {
+                    if (!t.error(start, index)?) { return Ok(null); }
+                    failed = true;
+                    break;
+                }
+                if (t.codePoint == 0x5c) {
+                    if (position == input.length - 1) {
+                        if (!t.error(start, index)?) { return Ok(null); }
+                        failed = true;
+                        break;
+                    }
+                    t.nextCodePoint(input);
+                    if (t.codePoint >= 0x80) {
+                        if (!t.error(start, index)?) { return Ok(null); }
+                        failed = true;
+                        break;
+                    }
+                    position = t.next;
+                    continue;
+                }
+                if (t.codePoint == 0x29) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        position = t.next;
+                        break;
+                    }
+                } else if (t.codePoint == 0x28) {
+                    depth += 1;
+                    if (position == input.length - 1) {
+                        if (!t.error(start, index)?) { return Ok(null); }
+                        failed = true;
+                        break;
+                    }
+                    let temporary = t.next;
+                    t.nextCodePoint(input);
+                    if (t.codePoint != 0x3f) {
+                        if (!t.error(start, index)?) { return Ok(null); }
+                        failed = true;
+                        break;
+                    }
+                    t.next = temporary;
+                }
+                position = t.next;
+            }
+            if (failed) { continue; }
+            if (depth != 0) {
+                let index = t.index;
+                if (!t.error(start, index)?) { return Ok(null); }
+                continue;
+            }
+            let length = position - start - 1;
+            if (length == 0) {
+                let index = t.index;
+                if (!t.error(start, index)?) { return Ok(null); }
+                continue;
+            }
+            t.add(TokenKind.Regexp, position, start, length)?;
+            continue;
+        }
+        t.addDefaults(TokenKind.Char)?;
+    }
+    let end = t.index;
+    t.addDefaultLength(TokenKind.End, end, end)?;
+    return Ok(Some(t.tokens));
+}
+
+// ---- Parts, and the pattern parser
+
+@derive(Equal)
+enum PartKind { FixedText, Regexp, SegmentWildcard, FullWildcard }
+
+@derive(Equal)
+enum Modifier { None, Optional, ZeroOrMore, OneOrMore }
+
+fn modifierText(modifier: Modifier) -> StringView<static> => match (modifier) {
+    Modifier.ZeroOrMore => "*",
+    Modifier.Optional => "?",
+    Modifier.OneOrMore => "+",
+    Modifier.None => "",
+};
+
+struct PatternPart {
+    kind: PartKind;
+    value: Vector<u8>;
+    modifier: Modifier;
+    name: Vector<u8>;
+    prefix: Vector<u8>;
+    suffix: Vector<u8>;
+}
+
+/// A component's compile options: its delimiter and prefix code points, if it has them, and ignoreCase.
+struct CompileOptions {
+    delimiter: u8?;
+    prefix: u8?;
+    ignoreCase: bool;
+}
+
+fn defaultOptions(ignoreCase: bool) -> CompileOptions => CompileOptions { delimiter: null, prefix: null, ignoreCase: ignoreCase };
+fn hostnameOptions() -> CompileOptions => CompileOptions { delimiter: Some(0x2e), prefix: null, ignoreCase: false };
+fn pathnameOptions(ignoreCase: bool) -> CompileOptions =>
+    CompileOptions { delimiter: Some(0x2f), prefix: Some(0x2f), ignoreCase: ignoreCase };
+
+/// escape_regexp_string.
+fn putRegexpEscaped(out: borrow mut Vector<u8>, text: Slice<u8>) -> Result<void, Failure> {
+    for (b in text) {
+        for (special in ".+*?^${}()[]|/\\".bytes()) {
+            if (b == special) {
+                out.push(0x5c)?;
+                break;
+            }
+        }
+        out.push(b)?;
+    }
+    return Ok();
+}
+
+/// escape_pattern_string.
+fn putPatternEscaped(out: borrow mut Vector<u8>, text: Slice<u8>) -> Result<void, Failure> {
+    for (b in text) {
+        for (special in "+*?:{}()\\".bytes()) {
+            if (b == special) {
+                out.push(0x5c)?;
+                break;
+            }
+        }
+        out.push(b)?;
+    }
+    return Ok();
+}
+
+/// generate_segment_wildcard_regexp: anything but the delimiter, lazily.
+fn segmentWildcard(options: CompileOptions) -> Result<Vector<u8>, Failure> {
+    var out = bytesOfText("[^")?;
+    if (options.delimiter is Some(d)) { putRegexpEscaped(mut out, [d][..])?; }
+    out.extend("]+?".bytes())?;
+    return Ok(out);
+}
+
+struct PatternParser {
+    tokens: Vector<PatternToken>;
+    canon: Canon;
+    segmentWildcard: Vector<u8>;
+    parts: Vector<PatternPart>;
+    pending: Vector<u8>;
+    index: usize;
+    nextNumericName: usize;
+}
+
+impl PatternParser {
+    fn tryConsume(borrow mut this, kind: TokenKind) -> PatternToken? {
+        if (this.index >= this.tokens.length) { return null; }
+        let next = this.tokens[this.index];
+        if (next.kind != kind) { return null; }
+        this.index += 1;
+        return Some(next);
+    }
+
+    fn tryConsumeModifier(borrow mut this) -> PatternToken? {
+        if (this.tryConsume(TokenKind.OtherModifier) is Some(t)) { return Some(t); }
+        return this.tryConsume(TokenKind.Asterisk);
+    }
+
+    fn tryConsumeRegexpOrWildcard(borrow mut this, name: PatternToken?) -> PatternToken? {
+        let token = this.tryConsume(TokenKind.Regexp);
+        if (name == null && token == null) { return this.tryConsume(TokenKind.Asterisk); }
+        return token;
+    }
+
+    fn consumeText(borrow mut this, input: Slice<u8>) -> Result<Vector<u8>, Failure> {
+        var out = Vector<u8>.create();
+        while (true) {
+            var token = this.tryConsume(TokenKind.Char);
+            if (token == null) { token = this.tryConsume(TokenKind.EscapedChar); }
+            match (token) {
+                Some(t) => { out.extend(t.value(input))?; }
+                null => { break; }
+            }
+        }
+        return Ok(out);
+    }
+
+    /// maybe_add_part_from_the_pending_fixed_value: false when its encoding throws.
+    fn addPending(borrow mut this) -> Result<bool, Failure> {
+        if (this.pending.length == 0) { return Ok(true); }
+        let encoded = canonicalize(this.canon, this.pending.view())? ?? { return Ok(false); };
+        this.pending.clear();
+        this.parts.push(PatternPart {
+            kind: PartKind.FixedText,
+            value: encoded,
+            modifier: Modifier.None,
+            name: Vector<u8>.create(),
+            prefix: Vector<u8>.create(),
+            suffix: Vector<u8>.create(),
+        })?;
+        return Ok(true);
+    }
+
+    /// add_part: false when it throws, for a duplicate name or an encoding that throws.
+    fn addPart(
+        borrow mut this,
+        input: Slice<u8>,
+        prefix: Slice<u8>,
+        name: PatternToken?,
+        regexpOrWildcard: PatternToken?,
+        suffix: Slice<u8>,
+        modifierToken: PatternToken?,
+    ) -> Result<bool, Failure> {
+        var modifier = Modifier.None;
+        if (modifierToken is Some(m)) {
+            let v = m.value(input);
+            if (v == "?".bytes()) { modifier = Modifier.Optional; }
+            else if (v == "*".bytes()) { modifier = Modifier.ZeroOrMore; }
+            else if (v == "+".bytes()) { modifier = Modifier.OneOrMore; }
+        }
+        if (name == null && regexpOrWildcard == null && modifier == Modifier.None) {
+            this.pending.extend(prefix)?;
+            return Ok(true);
+        }
+        if (!this.addPending()?) { return Ok(false); }
+        if (name == null && regexpOrWildcard == null) {
+            if (prefix.length == 0) { return Ok(true); }
+            let encoded = canonicalize(this.canon, prefix)? ?? { return Ok(false); };
+            this.parts.push(PatternPart {
+                kind: PartKind.FixedText,
+                value: encoded,
+                modifier: modifier,
+                name: Vector<u8>.create(),
+                prefix: Vector<u8>.create(),
+                suffix: Vector<u8>.create(),
+            })?;
+            return Ok(true);
+        }
+        var regexpValue = Vector<u8>.create();
+        match (regexpOrWildcard) {
+            null => { regexpValue.extend(this.segmentWildcard.view())?; }
+            Some(t) => {
+                if (t.kind == TokenKind.Asterisk) { regexpValue.extend(".*".bytes())?; }
+                else { regexpValue.extend(t.value(input))?; }
+            }
+        }
+        var kind = PartKind.Regexp;
+        if (regexpValue.view() == this.segmentWildcard.view()) {
+            kind = PartKind.SegmentWildcard;
+            regexpValue.clear();
+        } else if (regexpValue.view() == ".*".bytes()) {
+            kind = PartKind.FullWildcard;
+            regexpValue.clear();
+        }
+        var partName = Vector<u8>.create();
+        if (name is Some(n)) {
+            partName.extend(n.value(input))?;
+        } else if (regexpOrWildcard != null) {
+            decimal(mut partName, this.nextNumericName)?;
+            this.nextNumericName += 1;
+        }
+        for (part in this.parts.view()) {
+            if (part.name.view() == partName.view()) { return Ok(false); }
+        }
+        let encodedPrefix = canonicalize(this.canon, prefix)? ?? { return Ok(false); };
+        let encodedSuffix = canonicalize(this.canon, suffix)? ?? { return Ok(false); };
+        this.parts.push(PatternPart {
+            kind: kind,
+            value: regexpValue,
+            modifier: modifier,
+            name: partName,
+            prefix: encodedPrefix,
+            suffix: encodedSuffix,
+        })?;
+        return Ok(true);
+    }
+}
+
+/// parse_pattern_string: the parts of a component's pattern; null when it throws.
+fn parsePatternString(input: Slice<u8>, options: CompileOptions, canon: Canon) -> Result<Vector<PatternPart>?, Failure> {
+    let tokens = tokenize(input, false)? ?? { return Ok(null); };
+    var p = PatternParser {
+        tokens: tokens,
+        canon: canon,
+        segmentWildcard: segmentWildcard(options)?,
+        parts: Vector<PatternPart>.create(),
+        pending: Vector<u8>.create(),
+        index: 0,
+        nextNumericName: 0,
+    };
+    while (p.index < p.tokens.length) {
+        let charToken = p.tryConsume(TokenKind.Char);
+        var name = p.tryConsume(TokenKind.Name);
+        var regexpOrWildcard = p.tryConsumeRegexpOrWildcard(name);
+        if (name != null || regexpOrWildcard != null) {
+            var prefix: Slice<u8> = [];
+            if (charToken is Some(c)) { prefix = c.value(input); }
+            let isPrefix = match (options.prefix) {
+                Some(code) => prefix.length == 1 && prefix[0] == code,
+                null => false,
+            };
+            if (prefix.length != 0 && !isPrefix) {
+                p.pending.extend(prefix)?;
+                prefix = [];
+            }
+            if (!p.addPending()?) { return Ok(null); }
+            let modifier = p.tryConsumeModifier();
+            if (!p.addPart(input, prefix, name, regexpOrWildcard, [], modifier)?) { return Ok(null); }
+            continue;
+        }
+        var fixed = charToken;
+        if (fixed == null) { fixed = p.tryConsume(TokenKind.EscapedChar); }
+        if (fixed is Some(f)) {
+            p.pending.extend(f.value(input))?;
+            continue;
+        }
+        if (p.tryConsume(TokenKind.Open) != null) {
+            let prefix = p.consumeText(input)?;
+            name = p.tryConsume(TokenKind.Name);
+            regexpOrWildcard = p.tryConsumeRegexpOrWildcard(name);
+            let suffix = p.consumeText(input)?;
+            if (p.tryConsume(TokenKind.Close) == null) { return Ok(null); }
+            let modifier = p.tryConsumeModifier();
+            if (!p.addPart(input, prefix.view(), name, regexpOrWildcard, suffix.view(), modifier)?) { return Ok(null); }
+            continue;
+        }
+        if (!p.addPending()?) { return Ok(null); }
+        if (p.tryConsume(TokenKind.End) == null) { return Ok(null); }
+    }
+    return Ok(Some(p.parts));
+}
+
+/// generate_regular_expression_and_name_list.
+struct RegexpAndNames {
+    regexp: Vector<u8>;
+    names: Vector<Vector<u8>>;
+}
+
+fn regexpAndNames(parts: Slice<PatternPart>, options: CompileOptions) -> Result<RegexpAndNames, Failure> {
+    var out = bytesOfText("^")?;
+    var names = Vector<Vector<u8>>.create();
+    let segment = segmentWildcard(options)?;
+    for (part in parts) {
+        if (part.kind == PartKind.FixedText) {
+            if (part.modifier == Modifier.None) {
+                putRegexpEscaped(mut out, part.value.view())?;
+            } else {
+                out.extend("(?:".bytes())?;
+                putRegexpEscaped(mut out, part.value.view())?;
+                out.push(0x29)?;
+                out.extend(modifierText(part.modifier).bytes())?;
+            }
+            continue;
+        }
+        names.push(part.name.clone()?)?;
+        let value = if (part.kind == PartKind.SegmentWildcard) segment.view()
+            else if (part.kind == PartKind.FullWildcard) ".*".bytes() else part.value.view();
+        let none = part.modifier == Modifier.None || part.modifier == Modifier.Optional;
+        if (part.prefix.length == 0 && part.suffix.length == 0) {
+            if (none) {
+                out.push(0x28)?;
+                out.extend(value)?;
+                out.push(0x29)?;
+                out.extend(modifierText(part.modifier).bytes())?;
+            } else {
+                out.extend("((?:".bytes())?;
+                out.extend(value)?;
+                out.push(0x29)?;
+                out.extend(modifierText(part.modifier).bytes())?;
+                out.push(0x29)?;
+            }
+            continue;
+        }
+        if (none) {
+            out.extend("(?:".bytes())?;
+            putRegexpEscaped(mut out, part.prefix.view())?;
+            out.push(0x28)?;
+            out.extend(value)?;
+            out.push(0x29)?;
+            putRegexpEscaped(mut out, part.suffix.view())?;
+            out.push(0x29)?;
+            out.extend(modifierText(part.modifier).bytes())?;
+            continue;
+        }
+        out.extend("(?:".bytes())?;
+        putRegexpEscaped(mut out, part.prefix.view())?;
+        out.extend("((?:".bytes())?;
+        out.extend(value)?;
+        out.extend(")(?:".bytes())?;
+        putRegexpEscaped(mut out, part.suffix.view())?;
+        putRegexpEscaped(mut out, part.prefix.view())?;
+        out.extend("(?:".bytes())?;
+        out.extend(value)?;
+        out.extend("))*)".bytes())?;
+        putRegexpEscaped(mut out, part.suffix.view())?;
+        out.push(0x29)?;
+        if (part.modifier == Modifier.ZeroOrMore) { out.push(0x3f)?; }
+    }
+    out.push(0x24)?;
+    return Ok(RegexpAndNames { regexp: out, names: names });
+}
+
+/// generate_pattern_string: the pattern a component's getter gives.
+fn patternString(parts: Slice<PatternPart>, options: CompileOptions) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.create();
+    for (index in 0..parts.length) {
+        let part = borrow parts[index];
+        let hasPrevious = index > 0;
+        let hasNext = index + 1 < parts.length;
+        if (part.kind == PartKind.FixedText) {
+            if (part.modifier == Modifier.None) {
+                putPatternEscaped(mut out, part.value.view())?;
+                continue;
+            }
+            out.push(0x7b)?;
+            putPatternEscaped(mut out, part.value.view())?;
+            out.push(0x7d)?;
+            out.extend(modifierText(part.modifier).bytes())?;
+            continue;
+        }
+        let customName = part.name.length > 0 && !isDigit(part.name[0]);
+        // A prefix other than the options' prefix code point: ada compares their first bytes; for a component without
+        // a prefix code point, any prefix is another, as the standard has it.
+        let otherPrefix = part.prefix.length > 0 && match (options.prefix) {
+            Some(code) => part.prefix[0] != code,
+            null => true,
+        };
+        var needsGrouping = part.suffix.length > 0 || otherPrefix;
+        if (!needsGrouping && customName && part.kind == PartKind.SegmentWildcard && part.modifier == Modifier.None &&
+            hasNext && parts[index + 1].prefix.length == 0 && parts[index + 1].suffix.length == 0) {
+            let next = borrow parts[index + 1];
+            if (next.kind == PartKind.FixedText) {
+                if (validNameCodePoint(firstAsCodePoint(next.value.view()), false)) { needsGrouping = true; }
+            } else {
+                needsGrouping = next.name.length > 0 && isDigit(next.name[0]);
+            }
+        }
+        if (!needsGrouping && part.prefix.length == 0 && hasPrevious && options.prefix != null) {
+            let previous = borrow parts[index - 1];
+            let code = options.prefix ?? 0;
+            if (previous.kind == PartKind.FixedText && previous.value.length > 0 &&
+                previous.value[previous.value.length - 1] == code) {
+                needsGrouping = true;
+            }
+        }
+        if (needsGrouping) { out.push(0x7b)?; }
+        putPatternEscaped(mut out, part.prefix.view())?;
+        if (customName) {
+            out.push(0x3a)?;
+            out.extend(part.name.view())?;
+        }
+        if (part.kind == PartKind.Regexp) {
+            out.push(0x28)?;
+            out.extend(part.value.view())?;
+            out.push(0x29)?;
+        } else if (part.kind == PartKind.SegmentWildcard && !customName) {
+            out.push(0x28)?;
+            out.extend(segmentWildcard(options)?.view())?;
+            out.push(0x29)?;
+        } else if (part.kind == PartKind.FullWildcard) {
+            let plainPrevious = !hasPrevious || parts[index - 1].kind == PartKind.FixedText ||
+                parts[index - 1].modifier != Modifier.None;
+            if (!customName && (plainPrevious || needsGrouping || part.prefix.length > 0)) {
+                out.push(0x2a)?;
+            } else {
+                out.extend("(.*)".bytes())?;
+            }
+        }
+        if (part.kind == PartKind.SegmentWildcard && customName && part.suffix.length > 0 &&
+            validNameCodePoint(firstAsCodePoint(part.suffix.view()), false)) {
+            out.push(0x5c)?;
+        }
+        putPatternEscaped(mut out, part.suffix.view())?;
+        if (needsGrouping) { out.push(0x7d)?; }
+        out.extend(modifierText(part.modifier).bytes())?;
+    }
+    return Ok(out);
+}
+
+// ---- Regular expressions, JavaScript's
+
+/// The RegExp constructor, RegExp.prototype.exec and Object.create, kept for the env as they were when the binding
+/// was made, in an array.
+struct PatternPrimordials {}
+
+/// A new RegExp of `source`, with flags "vs", and "i" if `ignoreCase`; null when it is no regular expression, whose
+/// SyntaxError is dropped, as Node drops it for its own TypeError.
+fn newRegexp<region s>(env: Env<s>, source: Slice<u8>, ignoreCase: bool) -> Result<Reference?, Failure> {
+    let kept = kept<PatternPrimordials>(env)? ?? { return Err(Failure.Pending); };
+    let constructor = kept.at(0)?;
+    let flags = env.string(if (ignoreCase) "vsi" else "vs")?;
+    let made = constructor.construct([env.decoded(source)?, flags][..]);
+    return match (made) {
+        Ok(regexp) => Ok(Some(Reference.of(regexp)?)),
+        Err(Failure.Pending) => {
+            let _ = env.takePending()?;
+            Ok(null)
+        }
+        Err(failure) => Err(failure),
+    };
+}
+
+/// The regular expression run on `input`, as V8's RegExp::Exec runs it, which is the standard's RegExpExec: the
+/// regular expression's `exec`, as it is now, if that can be called, else RegExp.prototype.exec as it was; null for
+/// no match.
+fn execRegexp<region s>(env: Env<s>, regexp: borrow Reference, input: Slice<u8>) -> Result<Value<s>?, Failure> {
+    let receiver = regexp.value(env)?;
+    let own = receiver.get(c"exec")?;
+    let subject = env.decoded(input)?;
+    if (own.kind()? == Kind.Function) {
+        let result = own.call(receiver, [subject][..])?;
+        let kind = result.kind()?;
+        if (kind == Kind.Null) { return Ok(null); }
+        if (kind != Kind.Object && kind != Kind.Function) {
+            return Err(env.throwPlainTypeError("RegExp exec method returned something other than an Object or null"));
+        }
+        return Ok(Some(result));
+    }
+    let kept = kept<PatternPrimordials>(env)? ?? { return Err(Failure.Pending); };
+    let result = kept.at(1)?.call(receiver, [subject][..])?;
+    if (result.kind()? == Kind.Null) { return Ok(null); }
+    return Ok(Some(result));
+}
+
+/// How many entries Node reads from a result of exec: an array's length, and for any other object (which only an
+/// `exec` of a program's own gives) its `length`, as a whole number.
+fn resultLength(result: Value) -> Result<u32, Failure> {
+    if (result.isArray()?) { return result.length(); }
+    let length = result.get(c"length")?;
+    if (length.kind()? != Kind.Number) { return Ok(0); }
+    let n = length.asNumber()?;
+    if (!(n >= 1.0)) { return Ok(0); }
+    if (n >= 4294967295.0) { return Ok(0xffffffff); }
+    return Ok(truncate<u32>(n));
+}
+
+// ---- Components
+
+@derive(Equal)
+enum ComponentKind { Empty, ExactMatch, FullWildcard, Regexp }
+
+/// A compiled component: its pattern string, its regular expression (for the kind that needs one) and group names.
+struct PatternComponent {
+    pattern: Vector<u8>;
+    regexp: Reference?;
+    names: Vector<Vector<u8>>;
+    exact: Vector<u8>;
+    hasRegexpGroups: bool;
+    kind: ComponentKind;
+}
+
+/// compile a component; null when it throws.
+fn compileComponent<region s>(env: Env<s>, input: Slice<u8>, canon: Canon, options: CompileOptions) -> Result<PatternComponent?, Failure> {
+    let parts = parsePatternString(input, options, canon)? ?? { return Ok(null); };
+    var hasRegexpGroups = false;
+    for (part in parts.view()) {
+        if (part.kind == PartKind.Regexp) { hasRegexpGroups = true; }
+    }
+    var kind = ComponentKind.Regexp;
+    var exact = Vector<u8>.create();
+    if (parts.length == 0) {
+        kind = ComponentKind.Empty;
+    } else if (parts.length == 1) {
+        let part = borrow parts[0];
+        if (part.kind == PartKind.FixedText && part.modifier == Modifier.None && !options.ignoreCase) {
+            kind = ComponentKind.ExactMatch;
+            exact = part.value.clone()?;
+        } else if (part.kind == PartKind.FullWildcard && part.modifier == Modifier.None && part.prefix.length == 0 &&
+            part.suffix.length == 0) {
+            kind = ComponentKind.FullWildcard;
+        }
+    }
+    if (kind != ComponentKind.Regexp) {
+        var names = Vector<Vector<u8>>.create();
+        if (kind == ComponentKind.FullWildcard) { names.push(parts[0].name.clone()?)?; }
+        return Ok(Some(PatternComponent {
+            pattern: patternString(parts.view(), options)?,
+            regexp: null,
+            names: names,
+            exact: exact,
+            hasRegexpGroups: hasRegexpGroups,
+            kind: kind,
+        }));
+    }
+    let generated = regexpAndNames(parts.view(), options)?;
+    let pattern = patternString(parts.view(), options)?;
+    let regexp = newRegexp(env, generated.regexp.view(), options.ignoreCase)? ?? { return Ok(null); };
+    return Ok(Some(PatternComponent {
+        pattern: pattern,
+        regexp: Some(regexp),
+        names: generated.names,
+        exact: exact,
+        hasRegexpGroups: hasRegexpGroups,
+        kind: kind,
+    }));
+}
+
+impl PatternComponent {
+    /// fast_test: whether `input` matches.
+    fn matches<region s>(borrow this, env: Env<s>, input: Slice<u8>) -> Result<bool, Failure> {
+        return match (this.kind) {
+            ComponentKind.FullWildcard => Ok(true),
+            ComponentKind.ExactMatch => Ok(input == this.exact.view()),
+            ComponentKind.Empty => Ok(input.length == 0),
+            ComponentKind.Regexp => match (borrow this.regexp) {
+                Some(r) => Ok(execRegexp(env, r, input)? != null),
+                null => Ok(false),
+            },
+        };
+    }
+
+    /// fast_match: the groups' values, a missing one null; null when `input` does not match.
+    fn groupsOf<region s>(borrow this, env: Env<s>, input: Slice<u8>) -> Result<Vector<Vector<u8>?>?, Failure> {
+        var out = Vector<Vector<u8>?>.create();
+        match (this.kind) {
+            ComponentKind.FullWildcard => {
+                if (this.names.length > 0) { out.push(Some(bytesFrom(input)?))?; }
+                return Ok(Some(out));
+            }
+            ComponentKind.ExactMatch => { return Ok(if (input == this.exact.view()) Some(out) else null); }
+            ComponentKind.Empty => { return Ok(if (input.length == 0) Some(out) else null); }
+            ComponentKind.Regexp => {}
+        }
+        let r = match (borrow this.regexp) {
+            Some(r) => r,
+            null => { return Ok(null); },
+        };
+        let result = execRegexp(env, r, input)? ?? { return Ok(null); };
+        // An entry that is neither a string nor undefined, which only an `exec` of a program's own gives, is passed
+        // over, as Node passes it over, and the ones after it move up. Captures past the names are not used, so they
+        // are not read: an `exec` of a program's own may give any length.
+        let length = resultLength(result)?;
+        for (i in 1u32..length) {
+            if (out.length >= this.names.length) { break; }
+            let entry = result.at(i)?;
+            let kind = entry.kind()?;
+            if (kind == Kind.String) { out.push(Some(entry.utf8()?))?; } else if (kind == Kind.Undefined) { out.push(null)?; }
+        }
+        return Ok(Some(out));
+    }
+}
+
+/// protocol component matches a special scheme.
+fn matchesSpecialScheme<region s>(env: Env<s>, component: borrow PatternComponent) -> Result<bool, Failure> {
+    return match (component.kind) {
+        ComponentKind.Empty => Ok(false),
+        ComponentKind.ExactMatch => {
+            let e = component.exact.view();
+            Ok(e == "http".bytes() || e == "https".bytes() || e == "ws".bytes() || e == "wss".bytes() || e == "ftp".bytes())
+        }
+        ComponentKind.FullWildcard => Ok(true),
+        ComponentKind.Regexp => {
+            for (scheme in ["http", "https", "ws", "wss", "ftp"]) {
+                if (component.matches(env, scheme.bytes())?) { return Ok(true); }
+            }
+            Ok(false)
+        }
+    };
+}
+
+// ---- URLPatternInit
+
+/// A URLPatternInit: each part that is there, and the base URL.
+struct PatternInit {
+    protocol: Vector<u8>?;
+    username: Vector<u8>?;
+    password: Vector<u8>?;
+    hostname: Vector<u8>?;
+    port: Vector<u8>?;
+    pathname: Vector<u8>?;
+    search: Vector<u8>?;
+    hash: Vector<u8>?;
+    baseUrl: Vector<u8>?;
+}
+
+fn emptyInit() -> PatternInit => PatternInit {
+    protocol: null,
+    username: null,
+    password: null,
+    hostname: null,
+    port: null,
+    pathname: null,
+    search: null,
+    hash: null,
+    baseUrl: null,
+};
+
+fn copyOf(field: borrow Vector<u8>?) -> Result<Vector<u8>?, Failure> => match (field) {
+    Some(v) => Ok(Some(v.clone()?)),
+    null => Ok(null),
+};
+
+fn copyInit(init: borrow PatternInit) -> Result<PatternInit, Failure> => Ok(PatternInit {
+    protocol: copyOf(borrow init.protocol)?,
+    username: copyOf(borrow init.username)?,
+    password: copyOf(borrow init.password)?,
+    hostname: copyOf(borrow init.hostname)?,
+    port: copyOf(borrow init.port)?,
+    pathname: copyOf(borrow init.pathname)?,
+    search: copyOf(borrow init.search)?,
+    hash: copyOf(borrow init.hash)?,
+    baseUrl: copyOf(borrow init.baseUrl)?,
+});
+
+/// process a base URL string: as it is for a URL, escaped as a pattern for a pattern.
+fn processBase(input: Slice<u8>, pattern: bool) -> Result<Vector<u8>, Failure> {
+    if (!pattern) { return bytesFrom(input); }
+    var out = Vector<u8>.create();
+    putPatternEscaped(mut out, input)?;
+    return Ok(out);
+}
+
+/// is an absolute pathname.
+fn absolutePathname(input: Slice<u8>, pattern: bool) -> bool {
+    if (input.length == 0) { return false; }
+    if (input[0] == 0x2f) { return true; }
+    if (!pattern) { return false; }
+    if (input.length < 2) { return false; }
+    return input[1] == 0x2f && (input[0] == 0x5c || input[0] == 0x7b);
+}
+
+/// process a URLPatternInit, for a pattern or for a URL; for a URL, every part starts as the empty string. Null when
+/// it throws.
+fn processInit(init: borrow PatternInit, pattern: bool) -> Result<PatternInit?, Failure> {
+    var result = emptyInit();
+    if (!pattern) {
+        result.protocol = Some(Vector<u8>.create());
+        result.username = Some(Vector<u8>.create());
+        result.password = Some(Vector<u8>.create());
+        result.hostname = Some(Vector<u8>.create());
+        result.port = Some(Vector<u8>.create());
+        result.pathname = Some(Vector<u8>.create());
+        result.search = Some(Vector<u8>.create());
+        result.hash = Some(Vector<u8>.create());
+    }
+    let hasProtocol = init.protocol != null;
+    let hasUsername = init.username != null;
+    let hasPassword = init.password != null;
+    let hasHostname = init.hostname != null;
+    let hasPort = init.port != null;
+    let hasPathname = init.pathname != null;
+    let hasSearch = init.search != null;
+    let hasHash = init.hash != null;
+    var base: Url? = null;
+    if (viewOf(borrow init.baseUrl) is Some(text)) {
+        let url = Url.parse(text, null);
+        if (!url.valid()) { return Ok(null); }
+        let u = borrow url;
+        if (!hasProtocol) {
+            let protocol = urlPart(u, UrlPart.Protocol)?;
+            let p = protocol.view();
+            result.protocol = Some(processBase(if (endsWithByte(p, 0x3a)) p[0..p.length - 1] else p, pattern)?);
+        }
+        if (!pattern && !hasProtocol && !hasHostname && !hasPort && !hasUsername) {
+            result.username = Some(processBase(urlPart(u, UrlPart.Username)?.view(), pattern)?);
+        }
+        if (!pattern && !hasProtocol && !hasHostname && !hasPort && !hasUsername && !hasPassword) {
+            result.password = Some(processBase(urlPart(u, UrlPart.Password)?.view(), pattern)?);
+        }
+        if (!hasProtocol && !hasHostname) {
+            result.hostname = Some(processBase(urlPart(u, UrlPart.Hostname)?.view(), pattern)?);
+        }
+        if (!hasProtocol && !hasHostname && !hasPort) {
+            result.port = Some(urlPart(u, UrlPart.Port)?);
+        }
+        if (!hasProtocol && !hasHostname && !hasPort && !hasPathname) {
+            result.pathname = Some(processBase(urlPart(u, UrlPart.Pathname)?.view(), pattern)?);
+        }
+        if (!hasProtocol && !hasHostname && !hasPort && !hasPathname && !hasSearch) {
+            result.search = Some(processBase(urlPart(u, UrlPart.Search)?.view(), pattern)?);
+        }
+        if (!hasProtocol && !hasHostname && !hasPort && !hasPathname && !hasSearch && !hasHash) {
+            result.hash = Some(processBase(urlPart(u, UrlPart.Hash)?.view(), pattern)?);
+        }
+        base = Some(url);
+    }
+    if (viewOf(borrow init.protocol) is Some(given)) {
+        let value = if (endsWithByte(given, 0x3a)) given[0..given.length - 1] else given;
+        result.protocol = Some(if (pattern) bytesFrom(value)? else canonicalProtocol(value)? ?? { return Ok(null); });
+    }
+    if (viewOf(borrow init.username) is Some(given)) {
+        result.username = Some(if (pattern) bytesFrom(given)? else percentEncoded(given, EncodeSet.Userinfo)?);
+    }
+    if (viewOf(borrow init.password) is Some(given)) {
+        result.password = Some(if (pattern) bytesFrom(given)? else percentEncoded(given, EncodeSet.Userinfo)?);
+    }
+    if (viewOf(borrow init.hostname) is Some(given)) {
+        result.hostname = Some(if (pattern) bytesFrom(given)? else canonicalHostname(given)? ?? { return Ok(null); });
+    }
+    if (viewOf(borrow init.port) is Some(given)) {
+        if (pattern) {
+            result.port = Some(bytesFrom(given)?);
+        } else {
+            let protocol = viewOf(borrow result.protocol) ?? "fake".bytes();
+            let port = canonicalPortFor(given, protocol)? ?? { return Ok(null); };
+            result.port = Some(port);
+        }
+    }
+    if (viewOf(borrow init.pathname) is Some(given)) {
+        var pathname = bytesFrom(given)?;
+        if (borrow base is Some(b)) {
+            if (!opaquePath(b)? && !absolutePathname(pathname.view(), pattern)) {
+                let basePath = processBase(urlPart(b, UrlPart.Pathname)?.view(), pattern)?;
+                var slash: usize? = null;
+                for (i in 0..basePath.length) {
+                    if (basePath[i] == 0x2f) { slash = Some(i); }
+                }
+                if (slash is Some(at)) {
+                    var joined = bytesFrom(basePath.view()[0..at + 1])?;
+                    joined.extend(pathname.view())?;
+                    pathname = joined;
+                }
+            }
+        }
+        if (pattern) {
+            result.pathname = Some(pathname);
+        } else {
+            let protocol = viewOf(borrow result.protocol) ?? [];
+            let canonical = if (protocol.length == 0 || specialScheme(protocol)) canonicalPathname(pathname.view())?
+                else canonicalOpaquePathname(pathname.view())?;
+            result.pathname = Some(canonical ?? { return Ok(null); });
+        }
+    }
+    if (viewOf(borrow init.search) is Some(given)) {
+        let value = if (startsWithByte(given, 0x3f)) given[1..given.length] else given;
+        result.search = Some(if (pattern) bytesFrom(value)? else canonicalSearch(value)? ?? { return Ok(null); });
+    }
+    if (viewOf(borrow init.hash) is Some(given)) {
+        let value = if (startsWithByte(given, 0x23)) given[1..given.length] else given;
+        result.hash = Some(if (pattern) bytesFrom(value)? else canonicalHash(value)? ?? { return Ok(null); });
+    }
+    return Ok(Some(result));
+}
+
+// ---- The constructor string parser
+
+@derive(Equal)
+enum ParseState { Init, Protocol, Authority, Username, Password, Hostname, Port, Pathname, Search, Hash, Done }
+
+struct ConstructorParser {
+    tokens: Vector<PatternToken>;
+    result: PatternInit;
+    componentStart: usize;
+    tokenIndex: usize;
+    tokenIncrement: usize;
+    groupDepth: usize;
+    ipv6Depth: usize;
+    specialScheme: bool;
+    state: ParseState;
+}
+
+impl ConstructorParser {
+    /// get a safe token: the one at `index`, or the end token past the last.
+    fn safeToken(borrow this, index: usize) -> PatternToken =>
+        if (index < this.tokens.length) this.tokens[index] else this.tokens[this.tokens.length - 1];
+
+    fn current(borrow this) -> PatternToken => this.safeToken(this.tokenIndex);
+
+    /// is a non-special pattern char.
+    fn nonSpecialChar(borrow this, input: Slice<u8>, index: usize, value: u8) -> bool {
+        let token = this.safeToken(index);
+        if (token.length > 0 && input[token.start] != value) { return false; }
+        return token.kind == TokenKind.Char || token.kind == TokenKind.EscapedChar || token.kind == TokenKind.InvalidChar;
+    }
+
+    fn rewind(borrow mut this) {
+        this.tokenIndex = this.componentStart;
+        this.tokenIncrement = 0;
+    }
+
+    fn isHashPrefix(borrow this, input: Slice<u8>) -> bool => this.nonSpecialChar(input, this.tokenIndex, 0x23);
+
+    fn isSearchPrefix(borrow this, input: Slice<u8>) -> bool {
+        if (this.nonSpecialChar(input, this.tokenIndex, 0x3f)) { return true; }
+        let token = this.current();
+        if (token.value(input) != "?".bytes()) { return false; }
+        if (this.tokenIndex == 0) { return true; }
+        let previous = this.safeToken(this.tokenIndex - 1);
+        return !(previous.kind == TokenKind.Name || previous.kind == TokenKind.Regexp ||
+            previous.kind == TokenKind.Close || previous.kind == TokenKind.Asterisk);
+    }
+
+    /// make a component string: the input from the component's first token to the current one.
+    fn componentString(borrow this, input: Slice<u8>) -> Result<Vector<u8>, Failure> {
+        let end = this.current().index;
+        let start = this.safeToken(this.componentStart).index;
+        if (start > input.length) { return Ok(Vector<u8>.create()); }
+        return bytesFrom(if (end >= start && end <= input.length) input[start..end] else input[start..input.length]);
+    }
+
+    /// change state.
+    fn changeState(borrow mut this, input: Slice<u8>, next: ParseState, skip: usize) -> Result<void, Failure> {
+        let state = this.state;
+        if (state != ParseState.Init && state != ParseState.Authority && state != ParseState.Done) {
+            let value = this.componentString(input)?;
+            match (state) {
+                ParseState.Protocol => { this.result.protocol = Some(value); }
+                ParseState.Username => { this.result.username = Some(value); }
+                ParseState.Password => { this.result.password = Some(value); }
+                ParseState.Hostname => { this.result.hostname = Some(value); }
+                ParseState.Port => { this.result.port = Some(value); }
+                ParseState.Pathname => { this.result.pathname = Some(value); }
+                ParseState.Search => { this.result.search = Some(value); }
+                ParseState.Hash => { this.result.hash = Some(value); }
+                _ => {}
+            }
+        }
+        let early = state == ParseState.Protocol || state == ParseState.Authority || state == ParseState.Username ||
+            state == ParseState.Password;
+        if (state != ParseState.Init && next != ParseState.Done) {
+            if (early && (next == ParseState.Port || next == ParseState.Pathname || next == ParseState.Search ||
+                next == ParseState.Hash) && this.result.hostname == null) {
+                this.result.hostname = Some(Vector<u8>.create());
+            }
+        }
+        let beforePath = early || state == ParseState.Hostname || state == ParseState.Port;
+        if (beforePath && (next == ParseState.Search || next == ParseState.Hash) && this.result.pathname == null) {
+            this.result.pathname = Some(if (this.specialScheme) bytesOfText("/")? else Vector<u8>.create());
+        }
+        if ((beforePath || state == ParseState.Pathname) && next == ParseState.Hash && this.result.search == null) {
+            this.result.search = Some(Vector<u8>.create());
+        }
+        this.state = next;
+        this.tokenIndex += skip;
+        this.componentStart = this.tokenIndex;
+        this.tokenIncrement = 0;
+        return Ok();
+    }
+
+    fn rewindTo(borrow mut this, input: Slice<u8>, next: ParseState) -> Result<void, Failure> {
+        this.rewind();
+        return this.changeState(input, next, 0);
+    }
+}
+
+/// parse a constructor string: the URLPatternInit a pattern string spells; null when it throws.
+fn parseConstructorString<region s>(env: Env<s>, input: Slice<u8>) -> Result<PatternInit?, Failure> {
+    let tokens = tokenize(input, true)? ?? { return Ok(null); };
+    var p = ConstructorParser {
+        tokens: tokens,
+        result: emptyInit(),
+        componentStart: 0,
+        tokenIndex: 0,
+        tokenIncrement: 1,
+        groupDepth: 0,
+        ipv6Depth: 0,
+        specialScheme: false,
+        state: ParseState.Init,
+    };
+    while (p.tokenIndex < p.tokens.length) {
+        p.tokenIncrement = 1;
+        if (p.tokens[p.tokenIndex].kind == TokenKind.End) {
+            if (p.state == ParseState.Init) {
+                p.rewind();
+                if (p.isHashPrefix(input)) {
+                    p.changeState(input, ParseState.Hash, 1)?;
+                } else if (p.isSearchPrefix(input)) {
+                    p.changeState(input, ParseState.Search, 1)?;
+                } else {
+                    p.changeState(input, ParseState.Pathname, 0)?;
+                }
+                p.tokenIndex += p.tokenIncrement;
+                continue;
+            }
+            if (p.state == ParseState.Authority) {
+                p.rewindTo(input, ParseState.Hostname)?;
+                p.tokenIndex += p.tokenIncrement;
+                continue;
+            }
+            p.changeState(input, ParseState.Done, 0)?;
+            break;
+        }
+        if (p.current().kind == TokenKind.Open) {
+            p.groupDepth += 1;
+            p.tokenIndex += p.tokenIncrement;
+        }
+        if (p.groupDepth > 0) {
+            if (p.current().kind == TokenKind.Close) {
+                p.groupDepth -= 1;
+            } else {
+                p.tokenIndex += p.tokenIncrement;
+                continue;
+            }
+        }
+        let at = p.tokenIndex;
+        match (p.state) {
+            ParseState.Init => {
+                if (p.nonSpecialChar(input, at, 0x3a)) { p.rewindTo(input, ParseState.Protocol)?; }
+            }
+            ParseState.Protocol => {
+                if (p.nonSpecialChar(input, at, 0x3a)) {
+                    // compute protocol matches a special scheme flag
+                    let protocol = p.componentString(input)?;
+                    let component = compileComponent(env, protocol.view(), Canon.Protocol, defaultOptions(false))? ??
+                        { return Ok(null); };
+                    if (matchesSpecialScheme(env, borrow component)?) { p.specialScheme = true; }
+                    var next = ParseState.Pathname;
+                    var skip: usize = 1;
+                    if (p.nonSpecialChar(input, at + 1, 0x2f) && p.nonSpecialChar(input, at + 2, 0x2f)) {
+                        next = ParseState.Authority;
+                        skip = 3;
+                    } else if (p.specialScheme) {
+                        next = ParseState.Authority;
+                    }
+                    p.changeState(input, next, skip)?;
+                }
+            }
+            ParseState.Authority => {
+                if (p.nonSpecialChar(input, at, 0x40)) {
+                    p.rewindTo(input, ParseState.Username)?;
+                } else if (p.nonSpecialChar(input, at, 0x2f) || p.isSearchPrefix(input) || p.isHashPrefix(input)) {
+                    p.rewindTo(input, ParseState.Hostname)?;
+                }
+            }
+            ParseState.Username => {
+                if (p.nonSpecialChar(input, at, 0x3a)) {
+                    p.changeState(input, ParseState.Password, 1)?;
+                } else if (p.nonSpecialChar(input, at, 0x40)) {
+                    p.changeState(input, ParseState.Hostname, 1)?;
+                }
+            }
+            ParseState.Password => {
+                if (p.nonSpecialChar(input, at, 0x40)) { p.changeState(input, ParseState.Hostname, 1)?; }
+            }
+            ParseState.Hostname => {
+                if (p.nonSpecialChar(input, at, 0x5b)) {
+                    p.ipv6Depth += 1;
+                } else if (p.nonSpecialChar(input, at, 0x5d)) {
+                    // ada's depth is unsigned: a ']' with no '[' wraps it, and no ':' starts a port after.
+                    p.ipv6Depth = p.ipv6Depth.wrappingSub(1);
+                } else if (p.nonSpecialChar(input, at, 0x3a) && p.ipv6Depth == 0) {
+                    p.changeState(input, ParseState.Port, 1)?;
+                } else if (p.nonSpecialChar(input, at, 0x2f)) {
+                    p.changeState(input, ParseState.Pathname, 0)?;
+                } else if (p.isSearchPrefix(input)) {
+                    p.changeState(input, ParseState.Search, 1)?;
+                } else if (p.isHashPrefix(input)) {
+                    p.changeState(input, ParseState.Hash, 1)?;
+                }
+            }
+            ParseState.Port => {
+                if (p.nonSpecialChar(input, at, 0x2f)) {
+                    p.changeState(input, ParseState.Pathname, 0)?;
+                } else if (p.isSearchPrefix(input)) {
+                    p.changeState(input, ParseState.Search, 1)?;
+                } else if (p.isHashPrefix(input)) {
+                    p.changeState(input, ParseState.Hash, 1)?;
+                }
+            }
+            ParseState.Pathname => {
+                if (p.isSearchPrefix(input)) {
+                    p.changeState(input, ParseState.Search, 1)?;
+                } else if (p.isHashPrefix(input)) {
+                    p.changeState(input, ParseState.Hash, 1)?;
+                }
+            }
+            ParseState.Search => {
+                if (p.isHashPrefix(input)) { p.changeState(input, ParseState.Hash, 1)?; }
+            }
+            ParseState.Hash => {}
+            ParseState.Done => {}
+        }
+        p.tokenIndex += p.tokenIncrement;
+    }
+    if (p.result.hostname != null && p.result.port == null) { p.result.port = Some(Vector<u8>.create()); }
+    return Ok(Some(p.result));
+}
+
+// ---- URLPattern
+
+/// What a pattern is made from, or matched against: a string, or a URLPatternInit.
+enum PatternInput {
+    Text(Vector<u8>),
+    Init(PatternInit),
+}
+
+/// new URLPattern(…): its eight components, in the order of PROTOCOL to HASH.
+struct UrlPattern {
+    components: Vector<PatternComponent>;
+}
+
+
+/// parse_url_pattern: null when it throws.
+fn parseUrlPattern<region s>(env: Env<s>, input: PatternInput, base: Slice<u8>?, ignoreCase: bool) -> Result<UrlPattern?, Failure> {
+    var init = emptyInit();
+    match (input) {
+        PatternInput.Text(text) => {
+            init = parseConstructorString(env, text.view())? ?? { return Ok(null); };
+            if (base == null && init.protocol == null) { return Ok(null); }
+            if (base is Some(b)) { init.baseUrl = Some(bytesFrom(b)?); }
+        }
+        PatternInput.Init(given) => {
+            if (base != null) { return Ok(null); }
+            init = given;
+        }
+    }
+    var processed = processInit(borrow init, true)? ?? { return Ok(null); };
+    if (processed.protocol == null) { processed.protocol = Some(bytesOfText("*")?); }
+    if (processed.username == null) { processed.username = Some(bytesOfText("*")?); }
+    if (processed.password == null) { processed.password = Some(bytesOfText("*")?); }
+    if (processed.hostname == null) { processed.hostname = Some(bytesOfText("*")?); }
+    if (processed.port == null) { processed.port = Some(bytesOfText("*")?); }
+    if (processed.pathname == null) { processed.pathname = Some(bytesOfText("*")?); }
+    if (processed.search == null) { processed.search = Some(bytesOfText("*")?); }
+    if (processed.hash == null) { processed.hash = Some(bytesOfText("*")?); }
+    let protocol = viewOf(borrow processed.protocol) ?? [];
+    if (specialScheme(protocol)) {
+        var port = Vector<u8>.create();
+        decimal(mut port, specialPort(protocol) as usize)?;
+        if (viewOf(borrow processed.port) == Some(port.view())) { processed.port = Some(Vector<u8>.create()); }
+    }
+    var components = Vector<PatternComponent>.create();
+    components.push(compileComponent(env, protocol, Canon.Protocol, defaultOptions(false))? ?? { return Ok(null); })?;
+    components.push(compileComponent(env, viewOf(borrow processed.username) ?? [], Canon.Username, defaultOptions(false))? ??
+        { return Ok(null); })?;
+    components.push(compileComponent(env, viewOf(borrow processed.password) ?? [], Canon.Password, defaultOptions(false))? ??
+        { return Ok(null); })?;
+    let hostname = viewOf(borrow processed.hostname) ?? [];
+    let ipv6 = hostname.length >= 2 && (hostname[0] == 0x5b || ((hostname[0] == 0x7b || hostname[0] == 0x5c) && hostname[1] == 0x5b));
+    let hostnameComponent = if (ipv6) compileComponent(env, hostname, Canon.Ipv6Hostname, defaultOptions(false))?
+        else compileComponent(env, hostname, Canon.Hostname, hostnameOptions())?;
+    components.push(hostnameComponent ?? { return Ok(null); })?;
+    components.push(compileComponent(env, viewOf(borrow processed.port) ?? [], Canon.Port, defaultOptions(false))? ??
+        { return Ok(null); })?;
+    let pathname = viewOf(borrow processed.pathname) ?? [];
+    let pathnameComponent = if (matchesSpecialScheme(env, borrow components[PROTOCOL])?)
+        compileComponent(env, pathname, Canon.Pathname, pathnameOptions(ignoreCase))?
+        else compileComponent(env, pathname, Canon.OpaquePathname, defaultOptions(ignoreCase))?;
+    components.push(pathnameComponent ?? { return Ok(null); })?;
+    components.push(compileComponent(env, viewOf(borrow processed.search) ?? [], Canon.Search, defaultOptions(ignoreCase))? ??
+        { return Ok(null); })?;
+    components.push(compileComponent(env, viewOf(borrow processed.hash) ?? [], Canon.Hash, defaultOptions(ignoreCase))? ??
+        { return Ok(null); })?;
+    return Ok(Some(UrlPattern { components: components }));
+}
+
+/// The eight strings a URL or a URLPatternInit is matched by; null for a URLPatternInit that does not process, and
+/// for a URL (or base) that does not parse.
+/// Safety: ada reads the URL this call owns, which is live for the calls.
+fn matchedStrings(input: borrow PatternInput, base: Slice<u8>?) -> Result<Vector<Vector<u8>>?, Failure> {
+    var out = Vector<Vector<u8>>.create();
+    match (input) {
+        PatternInput.Init(init) => {
+            let applied = processInit(init, false)? ?? { return Ok(null); };
+            let fields: [Slice<u8>; 6] = [
+                viewOf(borrow applied.protocol) ?? [], viewOf(borrow applied.username) ?? [],
+                viewOf(borrow applied.password) ?? [], viewOf(borrow applied.hostname) ?? [],
+                viewOf(borrow applied.port) ?? [], viewOf(borrow applied.pathname) ?? [],
+            ];
+            for (field in fields) {
+                out.push(bytesFrom(field)?)?;
+            }
+            let search = viewOf(borrow applied.search) ?? [];
+            out.push(bytesFrom(if (startsWithByte(search, 0x3f)) search[1..search.length] else search)?)?;
+            out.push(bytesFrom(viewOf(borrow applied.hash) ?? [])?)?;
+        }
+        PatternInput.Text(text) => {
+            // With no base URL, ada parses the input against an empty URL, valid and not special, whose parts are all
+            // empty, so a relative string resolves against it. "fake://" stands for it here: its scheme is no
+            // part that is taken from it, and the rest are as empty.
+            var empty = false;
+            let url = match (base) {
+                Some(b) => {
+                    let parsedBase = Url.parse(b, null);
+                    if (!parsedBase.valid()) { return Ok(null); }
+                    Url.parse(text.view(), Some(b))
+                }
+                null => {
+                    let alone = Url.parse(text.view(), null);
+                    if (alone.valid()) {
+                        alone
+                    } else {
+                        empty = true;
+                        Url.parse(text.view(), Some("fake://".bytes()))
+                    }
+                }
+            };
+            if (!url.valid()) { return Ok(null); }
+            let u = borrow url;
+            let protocol = urlPart(u, UrlPart.Protocol)?;
+            let p = protocol.view();
+            out.push(bytesFrom(if (empty) p[0..0] else if (p.length > 0) p[0..p.length - 1] else p)?)?;
+            out.push(urlPart(u, UrlPart.Username)?)?;
+            out.push(urlPart(u, UrlPart.Password)?)?;
+            out.push(urlPart(u, UrlPart.Hostname)?)?;
+            out.push(urlPart(u, UrlPart.Port)?)?;
+            out.push(urlPart(u, UrlPart.Pathname)?)?;
+            let search = urlPart(u, UrlPart.Search)?;
+            let s = search.view();
+            out.push(bytesFrom(if (unsafe { ada_has_search(u.raw) } && startsWithByte(s, 0x3f)) s[1..s.length] else s)?)?;
+            let hash = urlPart(u, UrlPart.Hash)?;
+            let h = hash.view();
+            out.push(bytesFrom(if (unsafe { ada_has_hash(u.raw) } && startsWithByte(h, 0x23)) h[1..h.length] else h)?)?;
+        }
+    }
+    return Ok(Some(out));
+}
+
+// ---- The order of a match's groups, as libstdc++'s std::unordered_map keeps them
+
+fn shiftMix(v: u64) -> u64 => v ^ (v >> 47);
+
+/// std::hash<std::string>: libstdc++'s _Hash_bytes, a 64-bit Murmur hash, with its seed 0xc70f6907.
+fn stdHash(bytes: Slice<u8>) -> u64 {
+    let mul: u64 = (0xc6a4a793u64 << 32) + 0x5bd1e995u64;
+    let length = bytes.length;
+    let aligned = length - length % 8;
+    var hash: u64 = 0xc70f6907u64 ^ (length as u64).wrappingMul(mul);
+    var at: usize = 0;
+    while (at < aligned) {
+        let data = shiftMix(bytes.readLE<u64>(at).wrappingMul(mul)).wrappingMul(mul);
+        hash = (hash ^ data).wrappingMul(mul);
+        at += 8;
+    }
+    if (length % 8 != 0) {
+        var data: u64 = 0;
+        var n = length % 8;
+        while (n > 0) {
+            n -= 1;
+            data = (data << 8) | (bytes[aligned + n] as u64);
+        }
+        hash = (hash ^ data).wrappingMul(mul);
+    }
+    hash = shiftMix(hash).wrappingMul(mul);
+    return shiftMix(hash);
+}
+
+/// The bucket counts libstdc++ grows a hash table through, past the first few (its __prime_list, from 17).
+const BUCKET_PRIMES: [u64; 251] = [
+    17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 103, 109, 113, 127, 137, 139, 149, 157,
+    167, 179, 193, 199, 211, 227, 241, 257, 277, 293, 313, 337, 359, 383, 409, 439, 467, 503, 541, 577, 619, 661, 709,
+    761, 823, 887, 953, 1031, 1109, 1193, 1289, 1381, 1493, 1613, 1741, 1879, 2029, 2179, 2357, 2549, 2753, 2971, 3209,
+    3469, 3739, 4027, 4349, 4703, 5087, 5503, 5953, 6427, 6949, 7517, 8123, 8783, 9497, 10273, 11113, 12011, 12983,
+    14033, 15173, 16411, 17749, 19183, 20753, 22447, 24281, 26267, 28411, 30727, 33223, 35933, 38873, 42043, 45481,
+    49201, 53201, 57557, 62233, 67307, 72817, 78779, 85229, 92203, 99733, 107897, 116731, 126271, 136607, 147793,
+    159871, 172933, 187091, 202409, 218971, 236897, 256279, 277261, 299951, 324503, 351061, 379787, 410857, 444487,
+    480881, 520241, 562841, 608903, 658753, 712697, 771049, 834181, 902483, 976369, 1056323, 1142821, 1236397, 1337629,
+    1447153, 1565659, 1693859, 1832561, 1982627, 2144977, 2320627, 2510653, 2716249, 2938679, 3179303, 3439651, 3721303,
+    4026031, 4355707, 4712381, 5098259, 5515729, 5967347, 6456007, 6984629, 7556579, 8175383, 8844859, 9569143,
+    10352717, 11200489, 12117689, 13109983, 14183539, 15345007, 16601593, 17961079, 19431899, 21023161, 22744717,
+    24607243, 26622317, 28802401, 31160981, 33712729, 36473443, 39460231, 42691603, 46187573, 49969847, 54061849,
+    58488943, 63278561, 68460391, 74066549, 80131819, 86693767, 93793069, 101473717, 109783337, 118773397, 128499677,
+    139022417, 150406843, 162723577, 176048909, 190465427, 206062531, 222936881, 241193053, 260944219, 282312799,
+    305431229, 330442829, 357502601, 386778277, 418451333, 452718089, 489790921, 529899637, 573292817, 620239453,
+    671030513, 725980837, 785430967, 849749479, 919334987, 994618837, 1076067617, 1164186217, 1259520799, 1362662261,
+    1474249943, 1594975441, 1725587117, 1866894511, 2019773507, 2185171673, 2364114217, 2557710269, 2767159799,
+    2993761039, 3238918481, 3504151727, 3791104843, 4101556399, 4294967291, 6442450933,
+];
+
+/// The bucket count of a new std::unordered_map after reserve(n).
+fn bucketCount(n: usize) -> u64 {
+    let wanted = if (n < 1) 1 else n;
+    let small: [u64; 14] = [2, 2, 2, 3, 5, 5, 7, 7, 11, 11, 11, 11, 13, 13];
+    if (wanted < 14) { return small[wanted]; }
+    for (prime in BUCKET_PRIMES) {
+        if (prime >= wanted as u64) { return prime; }
+    }
+    return BUCKET_PRIMES[BUCKET_PRIMES.length - 1];
+}
+
+/// The first `count` names in the order a std::unordered_map that was reserved for them, and had them emplaced one by
+/// one, iterates them: a name goes first in its bucket's run when the bucket has some, else first of all.
+fn groupOrder(names: Slice<Vector<u8>>, count: usize) -> Result<Vector<usize>, Failure> {
+    let buckets = bucketCount(count);
+    var order = Vector<usize>.withCapacity(count)?;
+    var bucketOf = Vector<u64>.withCapacity(count)?;
+    for (i in 0..count) {
+        let bucket = stdHash(names[i].view()) % buckets;
+        var at: usize = 0;
+        for (j in 0..order.length) {
+            if (bucketOf[j] == bucket) {
+                at = j;
+                break;
+            }
+        }
+        order.insert(at, i)?;
+        bucketOf.insert(at, bucket)?;
+    }
+    return Ok(order);
+}
+
+// ---- JavaScript values
+
+/// An own data property, writable, enumerable and configurable, as a V8 dictionary template or Object::New makes it:
+/// defined, not set, so no setter on a prototype sees it.
+fn putData(object: Value, name: CStr, value: Value) -> Result<void, Failure> => object.define(name, value, true, true, true);
+
+fn textOrUndefined<region s>(env: Env<s>, field: Slice<u8>?) -> Result<Value<s>, Failure> => match (field) {
+    Some(v) => env.decoded(v),
+    null => env.undefined(),
+};
+
+/// URLPatternInit::ToJsObject: each of the nine keys, undefined where the init has none.
+fn initObject<region s>(env: Env<s>, init: borrow PatternInit) -> Result<Value<s>, Failure> {
+    let object = env.object()?;
+    putData(object, c"protocol", textOrUndefined(env, viewOf(borrow init.protocol))?)?;
+    putData(object, c"username", textOrUndefined(env, viewOf(borrow init.username))?)?;
+    putData(object, c"password", textOrUndefined(env, viewOf(borrow init.password))?)?;
+    putData(object, c"hostname", textOrUndefined(env, viewOf(borrow init.hostname))?)?;
+    putData(object, c"port", textOrUndefined(env, viewOf(borrow init.port))?)?;
+    putData(object, c"pathname", textOrUndefined(env, viewOf(borrow init.pathname))?)?;
+    putData(object, c"search", textOrUndefined(env, viewOf(borrow init.search))?)?;
+    putData(object, c"hash", textOrUndefined(env, viewOf(borrow init.hash))?)?;
+    putData(object, c"baseURL", textOrUndefined(env, viewOf(borrow init.baseUrl))?)?;
+    return Ok(object);
+}
+
+/// create a component match result: { input, groups }, the groups' prototype a new empty object, as Node makes it.
+fn componentResult<region s>(
+    env: Env<s>,
+    component: borrow PatternComponent,
+    input: Slice<u8>,
+    groups: borrow Vector<Vector<u8>?>,
+) -> Result<Value<s>, Failure> {
+    let kept = kept<PatternPrimordials>(env)? ?? { return Err(Failure.Pending); };
+    let create = kept.at(2)?;
+    let undefined = env.undefined()?;
+    let groupsObject = create.call(undefined, [env.object()?][..])?;
+    // Each name takes the capture at its place; captures past the names are not used.
+    let count = if (groups.length < component.names.length) groups.length else component.names.length;
+    for (i in groupOrder(component.names.view(), count)?.view()) {
+        let value = match (borrow groups[i]) {
+            Some(v) => env.decoded(v.view())?,
+            null => undefined,
+        };
+        groupsObject.defineKey(env.decoded(component.names[i].view())?, value, true, true, true)?;
+    }
+    let result = env.object()?;
+    putData(result, c"input", env.decoded(input)?)?;
+    putData(result, c"groups", groupsObject)?;
+    return Ok(result);
+}
+
+/// The value of a string property of an object, or null for one that is no string, as Node's FromJsObject takes it.
+fn stringProperty(object: Value, name: CStr) -> Result<Vector<u8>?, Failure> {
+    let value = object.get(name)?;
+    if (value.kind()? != Kind.String) { return Ok(null); }
+    return Ok(Some(value.utf8()?));
+}
+
+/// URLPatternInit::FromJsObject: the nine keys in order, what throws thrown.
+fn initFrom(object: Value) -> Result<PatternInit, Failure> => Ok(PatternInit {
+    protocol: stringProperty(object, c"protocol")?,
+    username: stringProperty(object, c"username")?,
+    password: stringProperty(object, c"password")?,
+    hostname: stringProperty(object, c"hostname")?,
+    port: stringProperty(object, c"port")?,
+    pathname: stringProperty(object, c"pathname")?,
+    search: stringProperty(object, c"search")?,
+    hash: stringProperty(object, c"hash")?,
+    baseUrl: stringProperty(object, c"baseURL")?,
+});
+
+/// Whether V8 calls it an object: functions are.
+fn objectValue(value: Value) -> Result<bool, Failure> {
+    let kind = value.kind()?;
+    return Ok(kind == Kind.Object || kind == Kind.Function);
+}
+
+/// URLPatternOptions::FromJsObject: ignoreCase, which must be a boolean.
+fn ignoreCaseOf(env: Env, options: Value) -> Result<bool, Failure> {
+    let value = options.get(c"ignoreCase")?;
+    if (value.kind()? != Kind.Boolean) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.ignoreCase must be a boolean"));
+    }
+    return value.asBool();
+}
+
+impl Class for UrlPattern {
+    fn name() -> CStr<static> => c"URLPattern";
+
+    /// new URLPattern(), (input), (input, baseURL), (input, options) or (input, baseURL, options).
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        var input = PatternInput.Init(emptyInit());
+        var base: Vector<u8>? = null;
+        var ignoreCase = false;
+        if (call.count() > 0) {
+            let first = call.argument(0);
+            if (first.kind()? == Kind.String) {
+                input = PatternInput.Text(first.utf8()?);
+            } else if (objectValue(first)?) {
+                input = PatternInput.Init(initFrom(first)?);
+            } else {
+                return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Input must be an object or a string"));
+            }
+        }
+        if (call.count() > 1) {
+            let second = call.argument(1);
+            var options = false;
+            if (second.kind()? == Kind.String) {
+                base = Some(second.utf8()?);
+            } else if (objectValue(second)?) {
+                ignoreCase = ignoreCaseOf(env, second)?;
+                options = true;
+            } else {
+                return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "second argument must be a string or object"));
+            }
+            if (call.count() > 2) {
+                let third = call.argument(2);
+                if (!objectValue(third)?) {
+                    return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options must be an object"));
+                }
+                if (options) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "baseURL must be a string")); }
+                ignoreCase = ignoreCaseOf(env, third)?;
+            }
+        }
+        let pattern = parseUrlPattern(env, input, viewOf(borrow base), ignoreCase)? ??
+            { return Err(env.throwTypeError("ERR_INVALID_URL_PATTERN", "Failed to construct URLPattern")); };
+        return Native.attach(call.receiver(), pattern);
+    }
+}
+
+impl Methods for UrlPattern {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+/// exec's and test's arguments: the input (an empty URLPatternInit when there is none) and the base URL.
+struct MatchArguments {
+    input: PatternInput;
+    base: Vector<u8>?;
+}
+
+fn matchArguments(call: Call) -> Result<MatchArguments, Failure> {
+    let env = call.env();
+    var input = PatternInput.Init(emptyInit());
+    if (call.count() > 0) {
+        let first = call.argument(0);
+        if (first.kind()? == Kind.String) {
+            input = PatternInput.Text(first.utf8()?);
+        } else if (objectValue(first)?) {
+            input = PatternInput.Init(initFrom(first)?);
+        } else {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "URLPattern input needs to be a string or an object"));
+        }
+    }
+    var base: Vector<u8>? = null;
+    if (call.count() > 1) {
+        let second = call.argument(1);
+        if (second.kind()? != Kind.String) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "baseURL must be a string"));
+        }
+        base = Some(second.utf8()?);
+    }
+    return Ok(MatchArguments { input: input, base: base });
+}
+
+/// exec(input, baseURL): the URLPatternResult, a null-prototype object, or null for no match.
+fn patternExec(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let pattern = Native.of<UrlPattern>(call.receiver())?;
+    let arguments = matchArguments(call)?;
+    let base = viewOf(borrow arguments.base);
+    let isInit = match (borrow arguments.input) {
+        PatternInput.Init(_) => true,
+        PatternInput.Text(_) => false,
+    };
+    if (isInit && base != null) {
+        return Err(env.throwTypeError("ERR_OPERATION_FAILED", "Failed to exec URLPattern"));
+    }
+    let strings = matchedStrings(borrow arguments.input, base)? ?? { return env.null_(); };
+    var groups = Vector<Vector<Vector<u8>?>>.create();
+    for (i in PROTOCOL..HASH + 1) {
+        let matched = pattern.components[i].groupsOf(env, strings[i].view())? ?? { return env.null_(); };
+        groups.push(matched)?;
+    }
+    let kept = kept<PatternPrimordials>(env)? ?? { return Err(Failure.Pending); };
+    let result = kept.at(2)?.call(env.undefined()?, [env.null_()?][..])?;
+    let inputs = env.array(0)?;
+    match (borrow arguments.input) {
+        PatternInput.Init(init) => { inputs.defineKey(env.string("0")?, initObject(env, init)?, true, true, true)?; }
+        PatternInput.Text(text) => {
+            inputs.defineKey(env.string("0")?, env.decoded(text.view())?, true, true, true)?;
+            if (base is Some(b)) { inputs.defineKey(env.string("1")?, env.decoded(b)?, true, true, true)?; }
+        }
+    }
+    putData(result, c"inputs", inputs)?;
+    let names = [c"protocol", c"username", c"password", c"hostname", c"port", c"pathname", c"search", c"hash"];
+    for (i in PROTOCOL..HASH + 1) {
+        putData(result, names[i], componentResult(env, borrow pattern.components[i], strings[i].view(), borrow groups[i])?)?;
+    }
+    return Ok(result);
+}
+
+/// test(input, baseURL): whether it matches.
+fn patternTest(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let pattern = Native.of<UrlPattern>(call.receiver())?;
+    let arguments = matchArguments(call)?;
+    let base = viewOf(borrow arguments.base);
+    let isInit = match (borrow arguments.input) {
+        PatternInput.Init(_) => true,
+        PatternInput.Text(_) => false,
+    };
+    if (isInit && base != null) {
+        return Err(env.throwTypeError("ERR_OPERATION_FAILED", "Failed to test URLPattern"));
+    }
+    let strings = matchedStrings(borrow arguments.input, base)? ?? { return env.boolean(false); };
+    for (i in PROTOCOL..HASH + 1) {
+        if (!pattern.components[i].matches(env, strings[i].view())?) { return env.boolean(false); }
+    }
+    return env.boolean(true);
+}
+
+fn componentGetter(call: Call, index: usize) -> Result<Value, Failure> {
+    let pattern = Native.of<UrlPattern>(call.receiver())?;
+    return call.env().decoded(pattern.components[index].pattern.view());
+}
+
+fn patternProtocol(call: Call) -> Result<Value, Failure> => componentGetter(call, PROTOCOL);
+fn patternUsername(call: Call) -> Result<Value, Failure> => componentGetter(call, USERNAME);
+fn patternPassword(call: Call) -> Result<Value, Failure> => componentGetter(call, PASSWORD);
+fn patternHostname(call: Call) -> Result<Value, Failure> => componentGetter(call, HOSTNAME);
+fn patternPort(call: Call) -> Result<Value, Failure> => componentGetter(call, PORT);
+fn patternPathname(call: Call) -> Result<Value, Failure> => componentGetter(call, PATHNAME);
+fn patternSearch(call: Call) -> Result<Value, Failure> => componentGetter(call, SEARCH);
+fn patternHash(call: Call) -> Result<Value, Failure> => componentGetter(call, HASH);
+
+/// hasRegExpGroups: whether a component has a part with a regular expression of its own.
+fn patternHasRegExpGroups(call: Call) -> Result<Value, Failure> {
+    let pattern = Native.of<UrlPattern>(call.receiver())?;
+    var any = false;
+    for (component in pattern.components.view()) {
+        if (component.hasRegexpGroups) { any = true; }
+    }
+    return call.env().boolean(any);
+}
+
+struct UrlPatternGetters {}
+
+impl Methods for UrlPatternGetters {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"protocol", call: patternProtocol },
+        1 => Method { name: c"username", call: patternUsername },
+        2 => Method { name: c"password", call: patternPassword },
+        3 => Method { name: c"hostname", call: patternHostname },
+        4 => Method { name: c"port", call: patternPort },
+        5 => Method { name: c"pathname", call: patternPathname },
+        6 => Method { name: c"search", call: patternSearch },
+        7 => Method { name: c"hash", call: patternHash },
+        8 => Method { name: c"hasRegExpGroups", call: patternHasRegExpGroups },
+        _ => null,
+    };
+}
+
+struct UrlPatternMethods {}
+
+impl Methods for UrlPatternMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"exec", call: patternExec },
+        1 => Method { name: c"test", call: patternTest },
+        _ => null,
+    };
+}
+
+/// The binding: { URLPattern }, whose prototype has the getters, then exec and test, then its constructor, in Node's
+/// order. The primordials it runs on are kept first.
+fn urlPatternBinding(env: Env) -> Result<Value, Failure> {
+    let global = env.global()?;
+    let regexp = global.get(c"RegExp")?;
+    let primordials = env.array(3)?;
+    primordials.setAt(0, regexp)?;
+    primordials.setAt(1, regexp.get(c"prototype")?.get(c"exec")?)?;
+    primordials.setAt(2, global.get(c"Object")?.get(c"create")?)?;
+    keep<PatternPrimordials>(primordials)?;
+    let class_ = defineClass<UrlPattern>(env)?;
+    let prototype = class_.get(c"prototype")?;
+    prototype.getters<UrlPatternGetters>(false)?;
+    prototype.methods<UrlPatternMethods>()?;
+    let constructor = prototype.get(c"constructor")?;
+    prototype.remove(c"constructor")?;
+    prototype.define(c"constructor", constructor, true, false, true)?;
+    let binding = env.object()?;
+    binding.set(c"URLPattern", class_)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallUrlPatternBinding")
+unsafe fn installUrlPattern(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, urlPatternBinding) as *mut napi_value__;

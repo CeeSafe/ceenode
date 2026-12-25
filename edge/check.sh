@@ -29,6 +29,7 @@ same process_wrap "$N" process-wrap-dump.js
 same zlib "$N" zlib-dump.js
 same icu "$N" icu-dump.js
 same http_parser "$N" http-parser-dump.js
+same url_pattern "$N" url-pattern-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -53,6 +54,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/zlib-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/icu-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/http-parser-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/url-pattern-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -120,11 +122,11 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
     | grep -vE 'test-zlib-crc32-fast-api$'
   ls test/pummel | sed -nE 's/^(test-fs-watch.*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
-# The encoding, URL and compression web-platform tests run each file in a vm context in a Worker. Edge.js's C++ frees memory it never
+# The encoding, URL, compression and URLPattern web-platform tests run each file in a vm context in a Worker. Edge.js's C++ frees memory it never
 # allocated as a Worker's contexts are torn down (DestroyContextifyScriptInstance, a double free), on both builds, and
 # test-url dies of it in about half its runs. So these run on their own: a failure counts, and only a death by a signal
 # is tried again, up to six times in all.
-for t in wpt/test-encoding wpt/test-url wpt/test-compression; do
+for t in wpt/test-encoding wpt/test-url wpt/test-compression wpt/test-urlpattern; do
   for try in 1 2 3 4 5 6; do
     "$S" "test/$t.js" > /tmp/wpt.txt 2>&1; r=$?
     [ $r -lt 128 ] && break

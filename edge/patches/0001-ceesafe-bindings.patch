@@ -25,10 +25,10 @@ index 58d164cc..cbf4b41c 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..fc54b82b 100644
+index d6364884..fa09ea22 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,35 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,36 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -50,6 +50,7 @@ index d6364884..fc54b82b 100644
 +    "${EDGE_ROOT}/src/edge_spawn_sync.cc"
 +    "${EDGE_ROOT}/src/edge_process_wrap.cc"
 +    "${EDGE_ROOT}/src/edge_http_parser.cc"
++    "${EDGE_ROOT}/src/edge_url_pattern.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
@@ -608,18 +609,20 @@ index 99668153..ab359bb1 100644
 -
 -}  // namespace edge_url
 diff --git a/src/edge_url.h b/src/edge_url.h
-index bf94d2ee..6e7c62e4 100644
+index bf94d2ee..2f03d709 100644
 --- a/src/edge_url.h
 +++ b/src/edge_url.h
-@@ -6,7 +6,7 @@
+@@ -6,8 +6,8 @@
  
  #include "node_api.h"
  
 -napi_value EdgeInstallUrlBinding(napi_env env);
+-napi_value EdgeInstallUrlPatternBinding(napi_env env);
 +extern "C" napi_value EdgeInstallUrlBinding(napi_env env);  // or CeeSafe's
- napi_value EdgeInstallUrlPatternBinding(napi_env env);
++extern "C" napi_value EdgeInstallUrlPatternBinding(napi_env env);  // or CeeSafe's
  
  namespace edge_url {
+ 
 diff --git a/src/edge_url_path.cc b/src/edge_url_path.cc
 new file mode 100644
 index 00000000..21cdd1ee
@@ -696,6 +699,18 @@ index 00000000..21cdd1ee
 +}
 +
 +}  // namespace edge_url
+diff --git a/src/edge_url_pattern.h b/src/edge_url_pattern.h
+index ab3b88e4..d8b2e927 100644
+--- a/src/edge_url_pattern.h
++++ b/src/edge_url_pattern.h
+@@ -3,6 +3,6 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallUrlPatternBinding(napi_env env);
++extern "C" napi_value EdgeInstallUrlPatternBinding(napi_env env);  // or CeeSafe's
+ 
+ #endif  // EDGE_URL_PATTERN_H_
 diff --git a/src/edge_util.h b/src/edge_util.h
 index bf6ed0a6..e787815e 100644
 --- a/src/edge_util.h
