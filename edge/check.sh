@@ -22,6 +22,7 @@ same url "$N" url-dump.js
 same uv "$N" uv-dump.js
 same spawn_sync "$N" spawn-sync-dump.js
 same constants "$N" constants-dump.js
+same config "$N" config-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -39,6 +40,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/uv-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/spawn-sync-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/constants-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/config-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -54,7 +56,10 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # on both builds, for an error path from Edge.js's C++ fs. Of the child_process tests, test-child-process-ipc-next-tick
 # fails on both builds, a race in Edge.js's C++ IPC. The constants binding's are those that read it and those of fs, zlib,
 # crypto and tls that use its values; test-trace-events-api (Edge.js has no trace events) and test-zlib-unused-weak (a
-# zlib handle that is never collected, in Edge.js's C++ zlib) fail on both builds.
+# zlib handle that is never collected, in Edge.js's C++ zlib) fail on both builds. The config binding's are those that
+# read its flags or the default locale; seven of those fail on both builds, for what is not in it: Edge.js's own --help
+# text, its want of --icu-data-dir, Intl.v8BreakIterator, process.versions' and time zone names from its small ICU,
+# and trace events.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -65,9 +70,11 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(uv-|err-name-deprecation|errors-systemerror|util-getsystemerror|process-binding-util).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(child-process|.*spawnsync|.*execsync|.*execfilesync|.*spawn-sync).*)\.(js|mjs)$/parallel\/\1/Ip'
   ls test/parallel | sed -nE 's/^(test-(binding-constants|constants|fs-utils-get-dirents|process-binding-internalbinding-allowlist|trace-events-api|trace-events-dynamic-enable|zlib|fs-(copyfile|access|open|readdir-types)|crypto-(constants|rsa|ecdh|padding|dh|publicDecrypt|secure)|tls-(secure-context|options|min-max|set-ciphers|cipher|securepair|getprotocol|ecdh|honorcipherorder|cli-min|cli-max|client-getephemeral)|https-agent-secure|dlopen|process-dlopen).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(navigator|process-features|inspector-has-inspector-false|intl|icu-|process-config|bootstrap-modules|repl-preview-without-inspector|coverage-with-inspector-disabled|tz-version|trace-events-api-worker-disabled).*)\.(js|mjs)$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-whatwg-encoding-custom-(fatal-streaming|textdecoder|textdecoder-fatal|textdecoder-utf16-surrogates)$' \
   | grep -vE 'test-whatwg-url-canparse$|test-child-process-ipc-next-tick$|test-trace-events-api$|test-zlib-unused-weak$' \
+  | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
 { ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process).*)\.js$/sequential\/\1/p'

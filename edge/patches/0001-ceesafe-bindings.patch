@@ -23,10 +23,10 @@ index 58d164cc..10cd416f 100644
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..100aaa20 100644
+index d6364884..d96cd1a9 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,28 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,29 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -49,6 +49,7 @@ index d6364884..100aaa20 100644
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_config.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_constants.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
@@ -462,7 +463,7 @@ index 00000000..21cdd1ee
 +
 +}  // namespace edge_url
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..07c9b2c2 100644
+index 2f0cb465..d35c4b8b 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
 @@ -8,14 +8,14 @@ namespace internal_binding {
@@ -470,10 +471,11 @@ index 2f0cb465..07c9b2c2 100644
  napi_value InitAsyncWrap(napi_env env);
  napi_value InitBlob(napi_env env);
 -napi_value InitBlockList(napi_env env);
-+extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe's
- napi_value InitConfig(napi_env env);
+-napi_value InitConfig(napi_env env);
 -napi_value InitConstants(napi_env env);
 -napi_value InitCredentials(napi_env env);
++extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe's
++extern "C" napi_value InitConfig(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitConstants(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitCredentials(napi_env env);  // or CeeSafe's
  napi_value InitCrypto(napi_env env);

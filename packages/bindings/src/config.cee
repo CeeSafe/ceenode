@@ -1,0 +1,88 @@
+import napi;
+
+// internalBinding('config'): what Node's node_config.cc says of how it was built, said of Edge.js as it is built, in
+// Node's order: read-only, then getDefaultLocale.
+
+// Edge.js's own ICU (CMakeLists.txt builds it with U_DISABLE_RENAMING), whose default locale is the one V8's reads:
+// both take it from the environment as the process starts.
+extern "C" {
+    fn uloc_getDefault() -> *CChar;
+    fn uloc_toLanguageTag(locale: *CChar, tag: *mut CChar, capacity: i32, strict: bool, error: *mut i32) -> i32;
+}
+
+@header("stdint.h")
+extern "C" {
+    @cvalue("8 * sizeof(intptr_t)")
+    const POINTER_BITS: i32;
+}
+
+/// The longest tag read: ICU's locale names are at most 157 bytes, and a tag is not much longer.
+const TAG_CAPACITY: usize = 512;
+
+/// Whether the C string at `p` is `text`.
+/// Safety: `p` points to bytes that end in a zero byte.
+unsafe fn isCName(p: *CChar, text: StringView) -> bool {
+    let bytes = p as *u8;
+    let want = text.bytes();
+    for (i in 0..want.length) {
+        if (bytes.add(i).read() != want[i]) { return false; }
+    }
+    return bytes.add(want.length).read() == 0;
+}
+
+/// V8's default locale, which Node's getDefaultLocale returns: ICU's default as a BCP 47 tag, with ICU's names for
+/// the C locale as "en-US" and "und" when there is no tag, as V8's Intl::DefaultLocale makes it.
+/// Safety: ICU returns its default as a C string that lives as long as the process, and writes at most `capacity` bytes
+/// of the tag, whose length it returns.
+fn defaultLocale(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let name = unsafe { uloc_getDefault() };
+    if (name.isNull()) { return env.string("und"); }
+    if (unsafe { isCName(name, "en_US_POSIX") || isCName(name, "c") }) { return env.string("en-US"); }
+    var tag: [u8; TAG_CAPACITY] = [0; TAG_CAPACITY];
+    var error: i32 = 0;
+    let length = unsafe {
+        uloc_toLanguageTag(name, borrow mut tag[0] as *mut u8 as *mut CChar, truncate<i32>(TAG_CAPACITY), false, borrow mut error as *mut i32)
+    };
+    // A positive error is a failure; a negative one a warning, of which "not terminated" means the tag did not fit.
+    if (error > 0 || length <= 0 || truncate<usize>(length) >= TAG_CAPACITY) { return env.string("und"); }
+    return env.decoded(tag[0..truncate<usize>(length)]);
+}
+
+struct ConfigMethods {}
+
+impl Methods for ConfigMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getDefaultLocale", call: defaultLocale },
+        _ => null,
+    };
+}
+
+/// The binding. Edge.js is a release build of OpenSSL 3 (the constants binding checks its headers), with Intl from a
+/// small ICU (CMakeLists.txt's EDGE_HAS_SMALL_ICU, which Node lists when it has one), trace events and NODE_OPTIONS, and
+/// with no inspector. fipsMode is true, as Node 24 always has it.
+/// Safety: uloc_getDefault takes nothing and returns a string ICU keeps; its result is not read here.
+fn config(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.setReadOnly(c"isDebugBuild", env.boolean(false)?)?;
+    binding.setReadOnly(c"openSSLIsBoringSSL", env.boolean(false)?)?;
+    binding.setReadOnly(c"hasOpenSSL", env.boolean(true)?)?;
+    binding.setReadOnly(c"fipsMode", env.boolean(true)?)?;
+    binding.setReadOnly(c"hasIntl", env.boolean(true)?)?;
+    binding.setReadOnly(c"hasSmallICU", env.boolean(true)?)?;
+    binding.setReadOnly(c"hasTracing", env.boolean(true)?)?;
+    binding.setReadOnly(c"hasNodeOptions", env.boolean(true)?)?;
+    binding.setReadOnly(c"hasInspector", env.boolean(false)?)?;
+    binding.setReadOnly(c"noBrowserGlobals", env.boolean(false)?)?;
+    binding.setReadOnly(c"bits", env.int32(POINTER_BITS)?)?;
+    binding.methods<ConfigMethods>()?;
+    // ICU fixes its default the first time it is asked; asking now, as the process starts, makes it the environment's
+    // then, as V8's is, and not what a program later sets.
+    unsafe { uloc_getDefault(); }
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitConfig")
+unsafe fn installConfig(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, config) as *mut napi_value__;
