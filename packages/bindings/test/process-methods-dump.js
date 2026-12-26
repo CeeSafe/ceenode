@@ -2,7 +2,8 @@
 // What internalBinding('process_methods') does, printed so that two builds can be compared line by line: its exports;
 // the clocks; the working directory and the mask; the usage numbers, by their shape; signals for this process and
 // for others; _rawDebug, abort, causeSegfault, reallyExit and execve in child processes; loadEnvFile over fixed
-// files and seeded random ones, in the process, in workers and with process.env replaced; and process's own methods
+// files and seeded random ones, in the process, in workers and with process.env replaced; util.parseEnv() and
+// --env-file over the same files, which the same parser reads; and process's own methods
 // over the binding. Random files print a line for each batch, and each file with VERBOSE=1.
 // Run with --expose-internals. It leaves out what Node answers by stopping the process (arguments of the wrong
 // kinds), which the misuse test has.
@@ -385,6 +386,51 @@ async function envFiles() {
   out('in a worker with its own', await inWorker({ env: { PM_OTHER: '1' } }), 'the process has', process.env.PM_WORKER ?? 'unset');
 }
 
+// The same parser reads util.parseEnv()'s text and the files of --env-file, as the process starts.
+function parsers() {
+  out('-- parseEnv and --env-file');
+  const util = require('util');
+  fixed.forEach((content, i) => {
+    const got = Object.entries(util.parseEnv(content));
+    out('parseEnv', i, content.length > 200 ? hash(JSON.stringify(got)) : got);
+  });
+  for (let round = 0; round < 8; round++) {
+    const lines = [];
+    for (let i = 0; i < 150; i++) {
+      const content = randomFile().toString();
+      lines.push(`${JSON.stringify(content)} ${JSON.stringify(Object.entries(util.parseEnv(content)))}`);
+    }
+    if (verbose) lines.forEach((line, i) => out('parseEnv random', round, i, line));
+    else out('parseEnv random', round, lines.length, hash(lines.join('\n')));
+  }
+  show('parseEnv keys in order', () => Object.keys(util.parseEnv('b=1\nB=2\na=3\n_=4\nA=5\nZ=6\nAA=7')).join());
+  show('parseEnv of a number', () => util.parseEnv(5));
+  show('parseEnv of nothing', () => util.parseEnv());
+
+  const print = 'console.log(JSON.stringify(Object.keys(process.env).sort().map((k) => [k, process.env[k]])))';
+  const started = (label, flags, env = process.env) => {
+    const r = spawnSync(process.execPath, ['--no-warnings', ...flags, '-e', print], { encoding: 'utf8', env });
+    let pairs = r.stdout.trim();
+    try { pairs = JSON.parse(pairs).filter(([k]) => !(k in process.env)); } catch {}
+    out('--env-file', label, r.status, r.signal, typeof pairs === 'string' || pairs.length < 20 ? pairs : hash(JSON.stringify(pairs)));
+  };
+  const file = (name, content) => {
+    const at = path.join(tmp, name);
+    fs.writeFileSync(at, content);
+    return at;
+  };
+  fixed.forEach((content, i) => {
+    if (i % 5 === 0 || content.includes('"') || content.includes('#')) started(`file ${i}`, [`--env-file=${file('start.env', content)}`]);
+  });
+  for (let i = 0; i < 16; i++) started(`random ${i}`, [`--env-file=${file('start.env', randomFile())}`]);
+  const first = file('first.env', 'PM_A=first\nPM_B=first\n');
+  const second = file('second.env', 'PM_B=second\nPM_C="second # kept"\nPM_D=d#cut\n');
+  started('two files', [`--env-file=${first}`, `--env-file=${second}`]);
+  started('the flag apart', ['--env-file', second]);
+  started('one that may be missing', [`--env-file-if-exists=${path.join(tmp, 'none.env')}`, `--env-file=${first}`]);
+  started('what the environment has stays', [`--env-file=${first}`], { ...process.env, PM_A: 'mine' });
+}
+
 async function workers() {
   out('-- workers');
   const answer = await new Promise((resolve, reject) => {
@@ -465,6 +511,7 @@ function publicMethods() {
   await signals();
   children();
   await envFiles();
+  parsers();
   await workers();
   publicMethods();
   fs.rmSync(tmp, { recursive: true, force: true });

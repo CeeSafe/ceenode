@@ -7,6 +7,7 @@ import napi;
 // and sets what the environment does not have yet in the environment itself, not through process.env. _kill runs the
 // exit hooks first when the signal is for this process and no JavaScript listens for it, and execve before it
 // replaces the process.
+// Edge.js's C++ has the same parser by a C name, for `--env-file` and util.parseEnv().
 // Seven are still Edge.js's C++, which holds what they read: _getActiveRequests, _getActiveHandles,
 // getActiveResourcesInfo, dlopen, reallyExit, patchProcessObject and setEmitWarningSync. _debugEnd does nothing, as
 // Node's without its inspector. Node's permission model is not here.
@@ -661,6 +662,27 @@ fn keyOrder(store: borrow Vector<EnvPair>) -> Result<Vector<usize>, Failure> {
 fn keyLess(a: Slice<u8>, b: Slice<u8>) -> bool {
     let shared = if (a.length < b.length) a.length else b.length;
     return orderOf(compareBytes(a, b, shared), a.length, b.length) < 0;
+}
+
+/// The parser for Edge.js's C++, which reads the files of `--env-file` as it starts and the text of util.parseEnv():
+/// `sink` is given each variable, in the order of the keys' bytes. False when memory ran out, and nothing was given.
+/// Safety: `content` is `length` live bytes, or `length` is 0; `sink` takes `data`, and a key and a value as bytes and
+/// their counts, which live for the call.
+@export("EdgeDotenvParse")
+unsafe fn dotenvParse(content: *u8, length: usize, sink: extern "C" fn(*mut void, *u8, usize, *u8, usize),
+        data: *mut void) -> bool {
+    let input = if (length == 0) "".bytes() else Slice.fromRaw(content, length);
+    var store = Vector<EnvPair>.create();
+    if (parseDotenv(input, mut store) is Err(_)) { return false; }
+    let order = match (keyOrder(store)) {
+        Ok(places) => places,
+        Err(_) => { return false; }
+    };
+    for (i in 0..order.length) {
+        let pair = borrow store[order[i]];
+        sink(data, pair.key.view().ptr, pair.key.length, pair.value.view().ptr, pair.value.length);
+    }
+    return true;
 }
 
 /// What reading a file of variables came to: Node's ParseResult.

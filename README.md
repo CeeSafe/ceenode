@@ -47,8 +47,9 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `test-binding-constants`, two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), and four
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
-`.response`), and two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), so 311, and a
-few more or fewer as races are lost or won (311 in the last run, with `process_methods`). The tests that differ from run
+`.response`), two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), and
+`test-dotenv`, so 310, and a
+few more or fewer as races are lost or won (309 in the last run, with `process_methods`). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -258,8 +259,10 @@ Known gaps:
   and sets what the environment lacks, through Edge.js's store, so a worker with its own environment gets its own.
   `umask` is taken under a lock, as reading it sets it for a moment. `_debugEnd` does nothing, as Edge.js has no
   inspector. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws. Not
-  here: Node's permission model, which Edge.js does not have, and `--env-file`, which Edge.js's C++ reads as it
-  starts with a parser of its own, so `test-dotenv` fails on both builds.
+  here: Node's permission model, which Edge.js does not have. Edge.js's C++ had two more parsers of such files, for
+  `--env-file` as the process starts and for `util.parseEnv()`; the patch gives both this one, by a C name, so
+  `test-dotenv` passes, which the C++ build fails (its `--env-file` kept `a#b` whole, where Node cuts it at the `#`).
+  What `--env-file` says of a file that is missing is still Edge.js's own.
 - Edge.js's N-API ran a context's callbacks in the caller's async context frame. The patch runs them, as Node's
   `napi_make_callback` and async work do, in the frame of the time `napi_async_init` made the context, so
   `AsyncLocalStorage`'s store reaches a callback from the event loop (`async-hooks/test-async-local-storage-dgram`

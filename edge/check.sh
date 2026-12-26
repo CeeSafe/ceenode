@@ -115,9 +115,8 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # builds, as its child dies in Edge.js's C++ as a vm context is torn down (see the web-platform tests below).
 # The process_methods binding's are process's, with the usage of memory and of the processor, the files of variables
 # and the tests that abort. Of them, test-process-hrtime and -hrtime-bigint need V8's --allow-natives-syntax;
-# test-process-load-env-file and -execve-permission-fail need Node's permission model; test-dotenv, -node-options and
-# -edge-cases are of --env-file, which Edge.js's C++ reads with a parser of its own; and test-process-versions lists
-# what Node is built of. All fail on both builds.
+# test-process-load-env-file, -execve-permission-fail, test-dotenv-node-options and -edge-cases need Node's
+# permission model; and test-process-versions lists what Node is built of. All fail on both builds.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -155,7 +154,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-messageport-hasref$|test-structuredClone-(domexception|global)$|test-worker-message-port-(jstransferable-nested-untransferable|transfer-native)$' \
   | grep -vE 'test-fs-readdir-ucs2$|test-blob-file-backed$' \
   | grep -vE 'test-buffer-write-fast$|test-buffer-constructor-node-modules-paths$' \
-  | grep -vE 'test-process-(hrtime|hrtime-bigint|load-env-file|execve-permission-fail|versions)$|test-dotenv(-node-options|-edge-cases)?$' \
+  | grep -vE 'test-process-(hrtime|hrtime-bigint|load-env-file|execve-permission-fail|versions)$|test-dotenv-(node-options|edge-cases)$' \
   | grep -vE 'test-http-agent-domain-reused-gc$|test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1

@@ -11,7 +11,8 @@ let failed = false;
 for (const [name, args] of Object.entries(calls)) {
   const run = (n) => { for (let i = 0; i < n; i++) b[name](...args); };
   const settled = () => { global.gc(); global.gc(); return process.memoryUsage.rss(); };
-  const n = name === 'getCPUs' ? 1000 : 10000;
+  // getCPUs is slow, and at a thousand calls a few pages of the heap's own coming and going read as a leak.
+  const n = name === 'getCPUs' ? 4000 : 10000;
   run(n);
   const before = settled(), start = process.hrtime.bigint();
   run(n);

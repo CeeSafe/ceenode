@@ -874,6 +874,78 @@ sub("src/edge_process.cc", """    UpdateHrtimeBuffer(env, false);
     }
     if (napi_create_reference(env, binding, 1, &state.binding_ref) != napi_ok || state.binding_ref == nullptr) {
 """)
+# The files of --env-file and the text of util.parseEnv() are read by CeeSafe's port of Node's parser, when it is
+# linked, in place of the two parsers Edge.js's C++ has for them: the first was not Node's.
+sub("src/edge_option_helpers.h", """namespace edge_options {
+
+namespace fs = std::filesystem;
+""", """// CeeSafe's port of Node's Dotenv::ParseContent, when it is linked: each variable is given to `sink`.
+extern "C" __attribute__((weak)) bool EdgeDotenvParse(const char* content, size_t length,
+    void (*sink)(void* data, const char* key, size_t key_length, const char* value, size_t value_length), void* data);
+
+namespace edge_options {
+
+namespace fs = std::filesystem;
+""")
+sub("src/edge_option_helpers.h", """inline ParsedDotenvResult ParseDotenvContent(const std::string& content) {
+  ParsedDotenvResult result;
+  size_t index = 0;
+""", """inline ParsedDotenvResult ParseDotenvContent(const std::string& content) {
+  ParsedDotenvResult result;
+  if (&EdgeDotenvParse != nullptr) {
+    result.ok = EdgeDotenvParse(content.data(), content.size(),
+        [](void* data, const char* key, size_t key_length, const char* value, size_t value_length) {
+          static_cast<std::unordered_map<std::string, std::string>*>(data)->insert_or_assign(
+              std::string(key, key_length), std::string(value, value_length));
+        }, &result.values);
+    if (!result.ok) result.error = "out of memory";
+    return result;
+  }
+  size_t index = 0;
+""")
+sub("src/edge_util.cc", """std::map<std::string, std::string> ParseDotenvContent(const std::string& input) {
+  std::map<std::string, std::string> store;
+""", """std::map<std::string, std::string> ParseDotenvContent(const std::string& input) {
+  std::map<std::string, std::string> store;
+  if (&EdgeDotenvParse != nullptr) {
+    EdgeDotenvParse(input.data(), input.size(),
+        [](void* data, const char* key, size_t key_length, const char* value, size_t value_length) {
+          static_cast<std::map<std::string, std::string>*>(data)->insert_or_assign(
+              std::string(key, key_length), std::string(value, value_length));
+        }, &store);
+    return store;
+  }
+""")
+sub("src/edge_util.cc", """#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
+namespace {
+
+constexpr int32_t kPromisePending = 0;
+""", """#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
+extern "C" __attribute__((weak)) bool EdgeDotenvParse(const char* content, size_t length,
+    void (*sink)(void* data, const char* key, size_t key_length, const char* value, size_t value_length), void* data);
+
+namespace {
+
+constexpr int32_t kPromisePending = 0;
+""")
+
+# util.parseEnv() gives a key with a zero byte in it whole, as Node does.
+sub("src/edge_util.cc", """    if (napi_create_string_utf8(env, value.c_str(), value.size(), &value_v) == napi_ok && value_v != nullptr) {
+      napi_set_named_property(env, out, key.c_str(), value_v);
+    }
+""", """    napi_value key_v = nullptr;
+    if (napi_create_string_utf8(env, value.c_str(), value.size(), &value_v) == napi_ok && value_v != nullptr &&
+        napi_create_string_utf8(env, key.c_str(), key.size(), &key_v) == napi_ok && key_v != nullptr) {
+      napi_set_property(env, out, key_v, value_v);
+    }
+""")
+
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
 
