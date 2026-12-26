@@ -32,6 +32,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `blob` (`Blob`, `File`, `fs.openAsBlob()`, `URL.createObjectURL()` and `revokeObjectURL()`, `buffer.resolveObjectURL()`) | `binding_blob.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `buffer` (`Buffer`'s strings, searches, comparisons, fills, copies and swaps, `atob()`, `btoa()`, `isUtf8()`, `isAscii()`) | `edge_buffer.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `process_methods` (`process.cwd()`, `chdir()`, `umask()`, `hrtime()`, `uptime()`, `kill()`, `abort()`, `execve()`, `cpuUsage()`, `memoryUsage()`, `resourceUsage()`, `loadEnvFile()`) | most of the binding in `edge_process.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `tty_wrap` (`tty.ReadStream`, `tty.WriteStream`, `tty.isatty()`, and `process.stdin`, `stdout` and `stderr` on a terminal) | `edge_tty_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -48,8 +49,8 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), and
-`test-dotenv`, so 310, and a
-few more or fewer as races are lost or won (309 in the last run, with `process_methods`). The tests that differ from run
+`test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), so 309, and a
+few more or fewer as races are lost or won (308 in the last run, with `tty_wrap`). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -242,6 +243,26 @@ Known gaps:
   Edge.js's C++ `Cipher.update()` Node's refusal of data that long, which `test-crypto-cipheriv-decipheriv` expects. Where Node stops the process on misuse (arguments of the
   wrong kinds, counts or values) it throws. Not here: V8's fast calls, so `test-buffer-write-fast`, which needs
   `--allow-natives-syntax`, fails on both builds.
+- `tty_wrap` follows Node's tty_wrap.cc, stream_wrap.cc, stream_base.cc and handle_wrap.cc for what a TTY is to
+  JavaScript: `TTY.prototype` has `getWindowSize` and `setRawMode`, over `LibuvStreamWrap.prototype` with a stream's
+  methods and getters (`writeQueueSize` enumerable; `fd`, `bytesRead`, `bytesWritten`, `_externalStream` and `onread`
+  not), over `HandleWrap.prototype` (`close`, `hasRef`, `ref`, `unref`), over `AsyncWrap.prototype`. Edge.js's C++ had
+  one flat prototype, and properties on each handle; of the test's 180 lines of output it differs from Node on 77. The
+  class and the libuv handle are CeeSafe's. The reading, the writing, the requests and the async ids are still
+  Edge.js's stream base, in C++, which a TTY shares with pipes and sockets: the patch gives it a small C interface,
+  where a stream holds the base and the handle's memory, and the object holds the stream until it is collected.
+  `fd` is libuv's own descriptor, not the one given. Raw mode is libuv's `UV_TTY_MODE_RAW_VT`, as Node's, and
+  `setRawMode` and `setBlocking` take `true` and nothing else for yes. A handle answers by its state as Node's does:
+  while it closes, with libuv's errors; in its close callback, with `UV_EINVAL` or libuv's; after it, with nothing,
+  -1 for its async id and `UV_EBADF` for the window's size. A descriptor that is no terminal makes an object whose
+  error is on the context (`errno`, `code`, `message`, `syscall`), which the async hooks are told of and whose methods
+  answer `UV_EINVAL`. `asyncReset(resource)` keeps the resource on the handle under `resource_symbol` and tells the
+  hooks of it, and `close(callback)` keeps the callback under `handle_onclose`. Two of the base's answers are made
+  Node's in the patch: a TTY is `TTYWrap` among the active resources, and a write of nothing is done at once, with no
+  request. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws. Not Node's: a handle has
+  Edge.js's two async id symbols as properties of its own; the three prototypes under `TTY.prototype` are this
+  binding's, not ones that every kind of handle shares; and Edge.js leaves the process's own three streams out of
+  `process.getActiveResourcesInfo()`. The tests run themselves again in a pseudo-terminal, which `script` makes.
 - `process_methods` follows Node's node_process_methods.cc, and node_dotenv.cc for `loadEnvFile`: Node's functions
   under Node's names in Node's order, each with a `length` of 0 and none a constructor. Seven are still Edge.js's C++,
   taken from the object it builds: `_getActiveRequests`, `_getActiveHandles` and `getActiveResourcesInfo` (its lists

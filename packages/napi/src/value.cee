@@ -748,6 +748,28 @@ public struct Value<region s> {
         return Ok();
     }
 
+    /// Defines the property that B's function at `get` names as an accessor: that function its getter, and B's at
+    /// `set` its setter, when one is given. The functions have no name, as a V8 template's have not.
+    /// Safety: as methods.
+    public fn accessor<B: Methods>(this, get: usize, set: usize?, enumerable: bool, configurable: bool) -> Result<void, Failure> {
+        let env = this.env();
+        let getter = B.method(get) ?? { return Err(Failure.Refused(napi_invalid_arg)); };
+        let object = env.global()?.get(c"Object")?;
+        let descriptor = env.object()?;
+        var raw = 0 as *mut napi_value__;
+        check(unsafe { napi_create_function(this.scope.env, c"".ptr(), 0, arrive<B>, get as *mut void, borrow mut raw as *mut *mut napi_value__) })?;
+        descriptor.set(c"get", Value { scope: this.scope, raw: raw })?;
+        if (set is Some(index)) {
+            var setter = 0 as *mut napi_value__;
+            check(unsafe { napi_create_function(this.scope.env, c"".ptr(), 0, arrive<B>, index as *mut void, borrow mut setter as *mut *mut napi_value__) })?;
+            descriptor.set(c"set", Value { scope: this.scope, raw: setter })?;
+        }
+        descriptor.set(c"enumerable", env.boolean(enumerable)?)?;
+        descriptor.set(c"configurable", env.boolean(configurable)?)?;
+        object.get(c"defineProperty")?.call(object, [this, env.string(getter.name.view())?, descriptor][..])?;
+        return Ok();
+    }
+
     /// Writes `bytes` at the start of a Buffer or a Uint8Array; refused, with nothing written, when they do not fit.
     /// Safety: as bytes, and `bytes` is not the same memory: a borrow of that can only come from `memory`.
     public fn write(this, bytes: Slice<u8>) -> Result<void, Failure> {
