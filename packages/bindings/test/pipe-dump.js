@@ -57,7 +57,9 @@ let activeAtFirst = [];
 const activeNow = () => process.getActiveResourcesInfo().filter((name) => /Pipe|Connect/.test(name)).sort();
 const active = () => {
   const names = activeNow();
-  for (const name of activeAtFirst) names.splice(names.indexOf(name), 1);
+  for (const name of activeAtFirst) {
+    if (names.includes(name)) names.splice(names.indexOf(name), 1);
+  }
   return names;
 };
 

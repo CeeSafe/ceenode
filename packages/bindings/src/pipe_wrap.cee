@@ -84,7 +84,7 @@ fn pipeConnect(call: Call) -> Result<Value, Failure> {
     let name = pipeName(text)?;
     if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
     let start = PipeStart { handle: pipeHandle(own), name: name.view()[0..name.length - 1] };
-    return streamConnect(env, own, call.receiver(), request, "PIPECONNECTWRAP", c"ConnectWrap", borrow start);
+    return streamConnect(env, own, call.receiver(), request, "PIPECONNECTWRAP", c"ConnectWrap", false, borrow start);
 }
 
 /// Pipe.prototype's methods, in Node's order.

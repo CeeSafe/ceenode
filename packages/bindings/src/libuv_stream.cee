@@ -1,6 +1,6 @@
 import napi;
 
-// What the handles that are libuv streams share, for tty_wrap and pipe_wrap: Node's LibuvStreamWrap, HandleWrap and
+// What the handles that are libuv streams share, for tty_wrap, pipe_wrap and tcp_wrap: Node's LibuvStreamWrap, HandleWrap and
 // AsyncWrap prototypes, one of each for an env, as stream_wrap.cc, stream_base.cc, handle_wrap.cc and async_wrap.cc make
 // them, with a server's connections and a connection's request as connection_wrap.cc has them.
 // The reading, the writing and the requests of a stream are still Edge.js's stream base, in C++, which this reaches by
@@ -23,6 +23,10 @@ extern "C" {
     fn EdgeCeeStreamState(stream: *mut void) -> i32;
     fn EdgeCeeStreamBase(stream: *mut void) -> *mut void;
     fn EdgeCeeStreamClose(stream: *mut void, callback: *mut void);
+    /// Closes an open TCP handle with a reset of its connection: libuv's result, and 0 for a handle that is not open.
+    /// `callback`, if it is a function, runs once libuv is done. A handle that libuv would not reset is closed as by
+    /// EdgeCeeStreamClose, with no callback.
+    fn EdgeCeeStreamReset(stream: *mut void, callback: *mut void) -> i32;
     fn EdgeCeeStreamReadStart(stream: *mut void) -> i32;
     fn EdgeCeeStreamReadStop(stream: *mut void) -> i32;
     /// `send`, when not null, is a handle's object to send with the bytes, which only a pipe made for IPC does.
@@ -55,6 +59,8 @@ const STREAM_TTY: i32 = 0;
 const STREAM_PIPE: i32 = 1;
 const STREAM_PIPE_SERVER: i32 = 2;
 const STREAM_PIPE_IPC: i32 = 3;
+const STREAM_TCP: i32 = 4;
+const STREAM_TCP_SERVER: i32 = 5;
 
 const STREAM_UNMADE: i32 = 0;
 const STREAM_OPEN: i32 = 1;
@@ -546,12 +552,14 @@ fn streamOfKind(value: Value, first: i32, last: i32) -> Result<*mut void, Failur
 
 // A server's connections, as Node's ConnectionWrap::OnConnection.
 
-/// The classes that a server's connections are made of, kept for the env: Pipe.
+/// The classes that a server's connections are made of, kept for the env: Pipe and TCP.
 struct PipeClassKey {}
+struct TcpClassKey {}
 
 /// The class of the connections of a server of this kind, or null.
 fn connectionClass<region s>(env: Env<s>, kind: i32) -> Result<Value<s>?, Failure> {
     if (kind == STREAM_PIPE || kind == STREAM_PIPE_SERVER || kind == STREAM_PIPE_IPC) { return kept<PipeClassKey>(env); }
+    if (kind == STREAM_TCP || kind == STREAM_TCP_SERVER) { return kept<TcpClassKey>(env); }
     return Ok(null);
 }
 
@@ -605,13 +613,18 @@ fn streamConnection(server: *mut uv_stream_s, status: i32) {
     unsafe { Host.of(env).enter(borrow Arrival { stream: stream, server: server, status: status }); }
 }
 
-/// listen(backlog): libuv's result; connections go to onconnection.
-/// Safety: the handle is made, and live while the stream is not gone; libuv refuses one that is closing.
+/// A pipe's listen(backlog): libuv's result; connections go to onconnection.
 fn streamListen(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_PIPE, STREAM_PIPE_IPC)?;
     if (streamGone(own)) { return env.undefined(); }
-    let backlog = call.argument(0).toInt32()?;
+    return streamListenOn(env, own, call.argument(0).toInt32()?);
+}
+
+/// Makes a server of a handle that is not gone: libuv's result, and UV_EINVAL for one that is not open or is being
+/// connected.
+/// Safety: the handle is made, and live while the stream is not gone.
+fn streamListenOn<region s>(env: Env<s>, own: borrow LibuvStream, backlog: i32) -> Result<Value<s>, Failure> {
     if (streamState(own) != STREAM_OPEN || own.connecting.get()) { return env.int32(UV_EINVAL as i32); }
     let error = unsafe { uv_listen(streamHandle(own), backlog, streamConnection) };
     if (error == 0) { own.listening.set(true); }
@@ -635,10 +648,11 @@ struct Connecting {
 
 /// Makes `request` a request of the kind `name` (an async_hooks type), and gives its box to `start`, which hands
 /// libuv the request and `streamConnected`. What `start` answers is the method's answer: when it is not 0 the request
-/// is none again, as Node's, which the hooks have seen made and destroyed.
+/// is none again, as Node's, which the hooks have seen made and destroyed. With `triggered` the handle's async
+/// resource is the request's trigger, as Node's TCP has it and its pipe has not.
 /// Safety: libuv has the box's request from `start` to `streamConnected`, which frees the box; when `start` fails it
-/// is freed here. The registered name is a constant. libuv keeps one request for a handle, and none for a server:
-/// UV_EALREADY and UV_EINVAL for those, which never reach it.
+/// is freed here. The registered name is a constant. libuv keeps one request for a handle, and says so for a TCP
+/// handle; for a pipe it is not asked, nor for a pipe that is a server, which takes none: UV_EALREADY and UV_EINVAL.
 fn streamConnect<region s, S: Start>(
     env: Env<s>,
     own: borrow LibuvStream,
@@ -646,14 +660,19 @@ fn streamConnect<region s, S: Start>(
     request: Value<s>,
     name: StringView,
     listed: CStr,
+    triggered: bool,
     start: borrow S,
 ) -> Result<Value<s>, Failure> {
     let state = Native.find<ConnectState>(request)? ?? {
         return Err(streamMisuse(env, "The \"req\" argument must be a connection's request"));
     };
-    if (own.listening.get()) { return env.int32(UV_EINVAL as i32); }
-    if (own.connecting.get()) { return env.int32(UV_EALREADY as i32); }
-    let context = AsyncContext.of(request, name)?;
+    let pipe = own.kind >= STREAM_PIPE && own.kind <= STREAM_PIPE_IPC;
+    if (pipe && own.listening.get()) { return env.int32(UV_EINVAL as i32); }
+    if (pipe && own.connecting.get()) { return env.int32(UV_EALREADY as i32); }
+    let before = if (triggered) unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), EdgeCeeStreamAsyncId(own.stream)) } else 0.0;
+    let made = AsyncContext.of(request, name);
+    if (triggered) { let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) }; }
+    let context = made?;
     let id = unsafe { EdgeNapiAsyncContextId(context.pointer()) };
     let raw = Box.intoRaw(Box.create(Connecting {
         host: env.host(),

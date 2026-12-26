@@ -34,6 +34,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `process_methods` (`process.cwd()`, `chdir()`, `umask()`, `hrtime()`, `uptime()`, `kill()`, `abort()`, `execve()`, `cpuUsage()`, `memoryUsage()`, `resourceUsage()`, `loadEnvFile()`) | most of the binding in `edge_process.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `tty_wrap` (`tty.ReadStream`, `tty.WriteStream`, `tty.isatty()`, and `process.stdin`, `stdout` and `stderr` on a terminal) | `edge_tty_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `pipe_wrap` (`net`'s sockets and servers on a path, a child process's `stdio` pipes and its IPC channel with the handles sent over it, and `process.stdin`, `stdout` and `stderr` on a pipe) | `edge_pipe_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `tcp_wrap` (`net`'s sockets and servers on an address and a port, under `http`, `https`, `http2`, `tls` and `cluster`) | `edge_tcp_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -51,7 +52,7 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), and
 `test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), so 309, and a
-few more or fewer as races are lost or won (307 in the last run, with `pipe_wrap`). The tests that differ from run
+few more or fewer as races are lost or won (309 in the last run, with `tcp_wrap`). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -262,11 +263,11 @@ Known gaps:
   Node's in the patch: a TTY is `TTYWrap` among the active resources, and a write of nothing is done at once, with no
   request. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws. Not Node's: a handle has
   Edge.js's two async id symbols as properties of its own; the three prototypes under `TTY.prototype` are shared
-  with `Pipe` and not yet with the handles that are still C++; and Edge.js leaves the process's own three streams out
+  with `Pipe` and `TCP`; and Edge.js leaves the process's own three streams out
   of `process.getActiveResourcesInfo()`. The tests run themselves again in a pseudo-terminal, which `script` makes.
 - `pipe_wrap` follows Node's pipe_wrap.cc and connection_wrap.cc: `Pipe.prototype` has `bind`, `listen`, `connect`,
   `open` and `fchmod`, over the same `LibuvStreamWrap.prototype`, `HandleWrap.prototype` and `AsyncWrap.prototype`
-  objects that `TTY.prototype` is over, which are made once for an env, whichever of the two bindings is loaded first;
+  objects that `TTY.prototype` is over, which are made once for an env, whichever of the bindings is loaded first;
   `PipeConnectWrap.prototype` is over that `AsyncWrap.prototype`, and `constants` cannot be written. Edge.js's C++
   had one flat prototype, with which the test cannot run to its end. A `PipeConnectWrap` is an async resource
   (`PIPECONNECTWRAP`, a `ConnectWrap` among the active requests) from `connect()` until its `oncomplete` has run with
@@ -286,6 +287,28 @@ Known gaps:
   throws; `connect` on a server and a second `connect` while one waits, which libuv has no place for, answer
   `UV_EINVAL` and `UV_EALREADY`. Not Node's: Edge.js's two async id symbols on a handle and a request, and the
   process's own streams left out of the active resources, as for a TTY.
+- `tcp_wrap` follows Node's tcp_wrap.cc and connection_wrap.cc: `TCP.prototype` has `open`, `bind`, `listen`,
+  `connect`, `bind6`, `connect6`, `getsockname`, `getpeername`, `setNoDelay`, `setKeepAlive` and `reset`, over the
+  three prototypes that `TTY.prototype` and `Pipe.prototype` are over; `TCPConnectWrap.prototype` is over that
+  `AsyncWrap.prototype`, and `constants` cannot be written. A handle has `reading` (false), `onconnection` (null) and
+  the owner symbol (null) from the start, as Node's template gives them. Edge.js's C++ had one flat prototype, with
+  which the test cannot run to its end; it set `reading` itself, and answered a second `readStart()` with 0, where
+  Node's handle and this one answer `UV_EALREADY` and leave `reading` to net. A `TCPConnectWrap` is an async resource (`TCPCONNECTWRAP`, a
+  `ConnectWrap` among the active requests) that its handle triggers, from `connect()` until its `oncomplete` has
+  run; an address that is none of the family's is `UV_EINVAL` with no request made, and a second request while one
+  waits is libuv's `UV_EALREADY`, which the hooks see made and destroyed, as on Node. The address is read as Node
+  reads it: `String(value)` up to its first zero byte, the port's low 16 bits, the flags when they are a uint32 and
+  `UV_TCP_IPV6ONLY` for IPv6 alone. A handle answers by its state as Node's does: closing and in its close callback,
+  `UV_EINVAL` for `bind`, `listen` and `connect`, `UV_EBADF` for `open` and the names, libuv's 0 for the options and
+  0 for `reset`; after it, `UV_EBADF` for everything. A handle made where no async resource runs is triggered by 0,
+  as Node's, where Edge.js's stream base said 1; and a close callback stays on the object under `handle_onclose`
+  once it has run. Edge.js's TLS, in C++, read the socket under it by the handle's own `readStart()` and `readStop()`,
+  as its HTTP/2 did; for these handles the patch takes it through the stream base. Where Node stops the process on
+  misuse (arguments of the wrong kinds, counts or values) it throws. Not Node's: a `reset()` that libuv refuses, of a
+  handle with no socket or one that is shutting down, answers libuv's error as Node's does and then closes the
+  handle, with no callback; `connect` on a handle that
+  is closing answers `UV_EINVAL` without asking libuv; and Edge.js's two async id symbols are on a handle and a
+  request, as for a pipe.
 - `process_methods` follows Node's node_process_methods.cc, and node_dotenv.cc for `loadEnvFile`: Node's functions
   under Node's names in Node's order, each with a `length` of 0 and none a constructor. Seven are still Edge.js's C++,
   taken from the object it builds: `_getActiveRequests`, `_getActiveHandles` and `getActiveResourcesInfo` (its lists

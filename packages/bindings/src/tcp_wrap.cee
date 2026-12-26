@@ -1,0 +1,294 @@
+import napi;
+
+// `internalBinding('tcp_wrap')`: the TCP handle under net's sockets and servers, with TCPConnectWrap and the
+// constants. It follows Node's tcp_wrap.cc and connection_wrap.cc: TCP.prototype has open, bind, listen, connect,
+// bind6, connect6, getsockname, getpeername, setNoDelay, setKeepAlive and reset, over the prototypes that every stream
+// shares, which libuv_stream.cee makes; a TCPConnectWrap is an object that connect() makes a request of
+// (TCPCONNECTWRAP), which the handle triggers, until its oncomplete has run with the status, the handle, itself, and
+// whether the socket can be read and written. A handle has `reading`, `onconnection` and the owner symbol from the
+// start, as Node's template gives them.
+// Once a handle has closed and its close callback has run, Node's wrap is gone and every method here answers
+// UV_EBADF; until then libuv is asked, which answers for a handle that is closing.
+// Edge.js's C++ finds a handle's stream, and the class, through the C functions at the end.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+/// Node's TCPWrap::SocketType, as the constants give it.
+const TCP_SOCKET: i32 = 0;
+const TCP_SERVER: i32 = 1;
+
+/// async_wrap's Providers.TCPCONNECTWRAP.
+const PROVIDER_TCPCONNECTWRAP: i32 = 39;
+
+/// The handle of a TCP stream.
+/// Safety: the handle's memory is the stream's, and holds a TCP handle from the constructor on.
+fn tcpHandle(own: borrow LibuvStream) -> *mut uv_tcp_s => streamHandle(own) as *mut uv_tcp_s;
+
+/// A descriptor as Node's C++ makes one of V8's IntegerValue: the whole number, of which the low 32 bits count.
+fn tcpDescriptor(number: f64) -> i32 {
+    if (number != number) { return 0; }
+    return match (checkedTruncate<i64>(number)) {
+        Some(whole) => truncate<i32>(whole),
+        null => if (number < 0.0) 0 else -1,
+    };
+}
+
+/// open(fd): the handle takes the socket; libuv's result.
+/// Safety: the handle is live while the stream is open.
+fn tcpOpen(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
+    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    let fd = tcpDescriptor(call.argument(0).toNumber()?);
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF as i32); }
+    return env.int32(unsafe { uv_tcp_open(tcpHandle(own), fd) });
+}
+
+/// bind(ip, port, flags) and bind6: libuv's result. The flags count when they are a uint32, and UV_TCP_IPV6ONLY
+/// only for IPv6.
+/// Safety: the handle is live while the stream is open; the text ends in a zero byte, and libuv copies the address.
+fn tcpBindWith<region s>(call: Call<s>, family: i32) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
+    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    let text = jsCString(call.argument(0))?;
+    let port = call.argument(1).toInt32()?;
+    var flags: u32 = 0;
+    if (call.count() >= 3 && uint32Valued(call.argument(2))?) {
+        flags = call.argument(2).asUint32()?;
+        if (family == AF_INET) { flags = flags & ~(UV_TCP_IPV6ONLY as u32); }
+    }
+    var storage: sockaddr_storage;
+    var error = unsafe { addressFor(family, text.view().ptr as *CChar, truncate<u32>(port), borrow mut storage as *mut sockaddr_storage) };
+    if (error == 0) {
+        if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
+        error = unsafe { uv_tcp_bind(tcpHandle(own), borrow storage as *sockaddr_storage as *sockaddr, flags) };
+    }
+    return env.int32(error);
+}
+
+fn tcpBind(call: Call) -> Result<Value, Failure> => tcpBindWith(call, AF_INET);
+
+fn tcpBind6(call: Call) -> Result<Value, Failure> => tcpBindWith(call, AF_INET6);
+
+/// listen(backlog): libuv's result; connections go to onconnection.
+fn tcpListen(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
+    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    return streamListenOn(env, own, call.argument(0).toInt32()?);
+}
+
+/// What starts a TCP connection.
+struct TcpStart {
+    handle: *mut uv_tcp_s;
+    address: *sockaddr;
+}
+
+impl Start for TcpStart {
+    /// Safety: the handle is an open TCP handle's and the request is the box's; libuv copies the address, which is
+    /// live for the call.
+    fn start(borrow this, request: *mut uv_connect_s) -> i32 => unsafe {
+        uv_tcp_connect(request, this.handle, this.address, streamConnected)
+    };
+}
+
+/// connect(req, ip, port) and connect6: libuv's result; req.oncomplete runs when the socket is connected or cannot be.
+/// An address that is none of the family's is its error, with no request made.
+/// Safety: the text ends in a zero byte; the address is this call's, which `start` uses within it.
+fn tcpConnectWith<region s>(call: Call<s>, family: i32) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
+    if (!uint32Valued(call.argument(2))?) { return Err(streamMisuse(env, "The \"port\" argument must be an unsigned 32-bit integer")); }
+    let port = call.argument(2).asUint32()?;
+    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    let request = call.argument(0);
+    if (request.kind()? != Kind.Object) { return Err(streamMisuse(env, "The \"req\" argument must be an object")); }
+    let text = call.argument(1);
+    if (text.kind()? != Kind.String) { return Err(streamMisuse(env, "The \"ip\" argument must be of type string")); }
+    let ip = jsCString(text)?;
+    var storage: sockaddr_storage;
+    let error = unsafe { addressFor(family, ip.view().ptr as *CChar, port, borrow mut storage as *mut sockaddr_storage) };
+    if (error != 0) { return env.int32(error); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
+    let start = TcpStart { handle: tcpHandle(own), address: borrow storage as *sockaddr_storage as *sockaddr };
+    return streamConnect(env, own, call.receiver(), request, "TCPCONNECTWRAP", c"ConnectWrap", true, borrow start);
+}
+
+fn tcpConnect(call: Call) -> Result<Value, Failure> => tcpConnectWith(call, AF_INET);
+
+fn tcpConnect6(call: Call) -> Result<Value, Failure> => tcpConnectWith(call, AF_INET6);
+
+/// getsockname(out) and getpeername(out): the address set on `out` as `address`, `family` and `port`; libuv's error,
+/// or 0.
+/// Safety: the handle is live while the stream is open; libuv writes at most the storage's size, and the family it
+/// writes says the kind.
+fn tcpNameWith<region s>(call: Call<s>, peer: bool) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
+    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    let out = call.argument(0);
+    if (!objectLike(out)?) { return Err(streamMisuse(env, "The \"out\" argument must be an object")); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF as i32); }
+    var storage: sockaddr_storage;
+    var size = STORAGE_SIZE;
+    let place = borrow mut storage as *mut sockaddr_storage as *mut sockaddr;
+    let handle = tcpHandle(own) as *uv_tcp_s;
+    let error = if (peer) unsafe { uv_tcp_getpeername(handle, place, borrow mut size as *mut i32) }
+        else unsafe { uv_tcp_getsockname(handle, place, borrow mut size as *mut i32) };
+    if (error == 0) { let _ = unsafe { addressInfo(env, place as *sockaddr, Some(out)) }?; }
+    return env.int32(error);
+}
+
+fn tcpSockName(call: Call) -> Result<Value, Failure> => tcpNameWith(call, false);
+
+fn tcpPeerName(call: Call) -> Result<Value, Failure> => tcpNameWith(call, true);
+
+/// setNoDelay(flag): no waiting to fill a segment, for `true`; libuv's result.
+/// Safety: the handle's memory is a TCP handle's until its close callback has run; libuv keeps the flag of one that
+/// has no socket.
+fn tcpSetNoDelay(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
+    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    let enable = if (streamTrue(call.argument(0))?) 1 else 0;
+    return env.int32(unsafe { uv_tcp_nodelay(tcpHandle(own), enable) });
+}
+
+/// setKeepAlive(enable, delay): probes of an idle connection after `delay` seconds, a number; libuv's result.
+/// Safety: as setNoDelay.
+fn tcpSetKeepAlive(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
+    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    let enable = call.argument(0).toInt32()?;
+    let given = call.argument(1);
+    let delay = if (given.kind()? == Kind.Number) given.asUint32()? else 0;
+    return env.int32(unsafe { uv_tcp_keepalive(tcpHandle(own), enable, delay) });
+}
+
+/// reset(callback): closes the handle with a reset of its connection; libuv's result, and 0 for a handle that is not
+/// open. The callback runs with the object as `this` once libuv is done; a handle that libuv would not reset is closed
+/// all the same, with no callback.
+/// Safety: the stream is live while its object is; the callback is a value of the call.
+fn tcpReset(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
+    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    return env.int32(unsafe { EdgeCeeStreamReset(own.stream, call.argument(0).handle()) });
+}
+
+/// TCP.prototype's methods, in Node's order.
+struct TcpClass {}
+
+impl Methods for TcpClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"open", call: tcpOpen },
+        1 => Method { name: c"bind", call: tcpBind },
+        2 => Method { name: c"listen", call: tcpListen },
+        3 => Method { name: c"connect", call: tcpConnect },
+        4 => Method { name: c"bind6", call: tcpBind6 },
+        5 => Method { name: c"connect6", call: tcpConnect6 },
+        6 => Method { name: c"getsockname", call: tcpSockName },
+        7 => Method { name: c"getpeername", call: tcpPeerName },
+        8 => Method { name: c"setNoDelay", call: tcpSetNoDelay },
+        9 => Method { name: c"setKeepAlive", call: tcpSetKeepAlive },
+        10 => Method { name: c"reset", call: tcpReset },
+        _ => null,
+    };
+}
+
+impl Class for TcpClass {
+    fn name() -> CStr<static> => c"TCP";
+
+    /// new TCP(type): a socket or a server.
+    /// Safety: the stream is this call's until it is attached to the object, which then owns it; libuv makes the
+    /// handle in the stream's zeroed memory, on the env's loop, after everything that can fail.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        if (!int32Valued(call.argument(0))?) { return Err(streamMisuse(env, "The \"type\" argument must be a 32-bit integer")); }
+        let type_ = call.argument(0).asInt32()?;
+        let kind = if (type_ == TCP_SOCKET) STREAM_TCP else if (type_ == TCP_SERVER) STREAM_TCP_SERVER else -1;
+        if (kind < 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"type\" argument must be SOCKET or SERVER")); }
+        let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+        let owner = perIsolate(env)?.get(c"owner_symbol")?;
+        let stream = unsafe { EdgeCeeStreamNew(env.raw(), kind) };
+        if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
+        let object = call.receiver();
+        if (Native.attach(object, LibuvStream { stream: stream, kind: kind, listening: Cell.create(false), connecting: Cell.create(false) }) is Err(failure)) { return Err(failure); }
+        object.set(c"reading", env.boolean(false)?)?;
+        object.set(c"onconnection", env.null_()?)?;
+        object.setProperty(owner, env.null_()?)?;
+        if (!unsafe { EdgeCeeStreamAttach(stream, object.handle()) }) {
+            return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
+        }
+        let error = unsafe { uv_tcp_init(loop_, EdgeCeeStreamHandle(stream) as *mut uv_tcp_s) };
+        unsafe { EdgeCeeStreamMade(stream, error == 0); }
+        if (error != 0) { return Err(env.throw_(uvException(env, error, "uv_tcp_init", null, null)?)); }
+        return Ok();
+    }
+}
+
+/// TCPConnectWrap: an object for connect() to make a request of, with no methods of its own.
+struct TcpConnectClass {}
+
+impl Methods for TcpConnectClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for TcpConnectClass {
+    fn name() -> CStr<static> => c"TCPConnectWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), ConnectState { current: Cell.create(-1.0), provider: PROVIDER_TCPCONNECTWRAP });
+}
+
+fn tcpWrap(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let tcp = classOf<TcpClass>(env)?;
+    streamInherit(env, tcp)?;
+    keep<TcpClassKey>(tcp)?;
+    let connectWrap = classOf<TcpConnectClass>(env)?;
+    requestInherit(env, connectWrap)?;
+    binding.set(c"TCP", tcp)?;
+    binding.set(c"TCPConnectWrap", connectWrap)?;
+    let constants = env.object()?;
+    constants.define(c"SOCKET", env.int32(TCP_SOCKET)?, false, true, false)?;
+    constants.define(c"SERVER", env.int32(TCP_SERVER)?, false, true, false)?;
+    constants.define(c"UV_TCP_IPV6ONLY", env.uint32(UV_TCP_IPV6ONLY as u32)?, false, true, false)?;
+    constants.define(c"UV_TCP_REUSEPORT", env.uint32(UV_TCP_REUSEPORT as u32)?, false, true, false)?;
+    binding.set(c"constants", constants)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallTcpWrapBinding")
+unsafe fn installTcpWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, tcpWrap) as *mut napi_value__;
+
+/// The TCP class, for Edge.js's C++ to make the handle that a pipe for IPC is sent; undefined before the binding is
+/// made.
+fn tcpClassOf(env: Env) -> Result<Value, Failure> {
+    return Ok(kept<TcpClassKey>(env)? ?? { return env.undefined(); });
+}
+
+/// Safety: as installTcpWrap; Edge.js's stream base calls this in a handle scope.
+@export("EdgeGetTcpWrapConstructor")
+unsafe fn tcpConstructor(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, tcpClassOf) as *mut napi_value__;
+
+/// The stream of a TCP handle that is open, for Edge.js's C++; null for any other value.
+fn tcpStreamIn(value: Value) -> Result<*mut void, Failure> => streamOfKind(value, STREAM_TCP, STREAM_TCP_SERVER);
+
+/// Safety: `inspect`'s; Edge.js's C++ calls this with its env and a value of it, in a handle scope.
+@export("EdgeTcpWrapGetStreamBase")
+unsafe fn tcpStreamBase(env: *mut napi_env__, value: *mut napi_value__) -> *mut void {
+    let stream = inspect(env as *mut void, value as *mut void, tcpStreamIn);
+    return if (stream.isNull()) stream else EdgeCeeStreamBase(stream);
+}
+
+/// Safety: as tcpStreamBase.
+@export("EdgeTcpWrapGetStream")
+unsafe fn tcpStream(env: *mut napi_env__, value: *mut napi_value__) -> *mut uv_stream_s {
+    let stream = inspect(env as *mut void, value as *mut void, tcpStreamIn);
+    return if (stream.isNull()) 0 as *mut uv_stream_s else EdgeCeeStreamHandle(stream);
+}

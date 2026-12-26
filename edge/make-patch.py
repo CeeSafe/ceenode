@@ -786,7 +786,8 @@ extern "C" void EdgeStreamUnconsume(void* token) {
   if (consumer->depth == 0) delete consumer;
 }
 """, encoding="utf8")
-# tty_wrap and pipe_wrap: the TTY and Pipe classes are CeeSafe's, with Node's prototypes, over Edge.js's stream base.
+# tty_wrap, pipe_wrap and tcp_wrap: the TTY, Pipe and TCP classes are CeeSafe's, with Node's prototypes, over Edge.js's
+# stream base.
 # A stream made here has the base and the handle's memory; CeeSafe makes the handle in it, and holds the stream until
 # its object is collected. What a pipe made for IPC is sent, a handle with a message, is accepted here, as Node's
 # LibuvStreamWrap accepts it, into an object of the handle's class.
@@ -845,6 +846,14 @@ sub(H2, """  (void)CallNamedIntMethod(env, argv[0], "readStart", 0, nullptr, &ig
 # Three of the base's own answers are made Node's: among the active resources a TTY is "TTYWrap" and a pipe that is a
 # server "PipeWrap", as every pipe; and a write of nothing is done at once, with no request.
 # And a handle that has closed lets go of its onread and its read buffer, as Node's wrap is gone by then.
+# A handle's close callback stays the object's once it has run, under the symbol, as Node leaves it.
+sub("src/edge_stream_base.cc", """      base->env, base->async_id, self, self, callback, 0, nullptr, &ignored, kEdgeMakeCallbackNone);
+  napi_value undefined = EdgeStreamBaseUndefined(base->env);
+  SetPropertyIfPresent(base->env, self, symbol, undefined);
+}
+""", """      base->env, base->async_id, self, self, callback, 0, nullptr, &ignored, kEdgeMakeCallbackNone);
+}
+""")
 sub("src/edge_stream_base.cc", """  MaybeCallHandleOnClose(base);
 
   if (!base->destroy_notified) {
@@ -962,7 +971,11 @@ napi_value CeeSafeStreamAcceptPending(EdgeStreamBase* base) {
   napi_value zero = EdgeStreamBaseMakeInt32(env, 0);
   if (pending == UV_TCP) {
     napi_value constructor = EdgeGetTcpWrapConstructor(env);
-    if (constructor == nullptr || napi_new_instance(env, constructor, 1, &zero, &object) != napi_ok || object == nullptr) {
+    napi_valuetype type = napi_undefined;
+    if (constructor == nullptr || napi_typeof(env, constructor, &type) != napi_ok || type != napi_function) {
+      return EdgeStreamBaseUndefined(env);
+    }
+    if (napi_new_instance(env, constructor, 1, &zero, &object) != napi_ok || object == nullptr) {
       return EdgeStreamBaseUndefined(env);
     }
     target = EdgeTcpWrapGetStream(env, object);
@@ -1055,16 +1068,19 @@ void CeeSafeStreamOnRead(uv_stream_t* handle, ssize_t nread, const uv_buf_t* buf
 
 }  // namespace
 
-// Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC. Its
-// handle's memory is zeroed, for CeeSafe to make the handle in.
+// Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC, 4 a TCP
+// socket, 5 a TCP server. Its handle's memory is zeroed, for CeeSafe to make the handle in.
 extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
-  if (env == nullptr || kind < 0 || kind > 3) return nullptr;
+  if (env == nullptr || kind < 0 || kind > 5) return nullptr;
   auto* stream = new (std::nothrow) CeeSafeStream();
   if (stream == nullptr) return nullptr;
   std::memset(&stream->uv, 0, sizeof(stream->uv));
   stream->kind = kind;
-  const int32_t provider =
-      kind == 0 ? kEdgeProviderTtyWrap : kind == 2 ? kEdgeProviderPipeServerWrap : kEdgeProviderPipeWrap;
+  const int32_t provider = kind == 0 ? kEdgeProviderTtyWrap
+      : kind == 2 ? kEdgeProviderPipeServerWrap
+      : kind == 4 ? kEdgeProviderTcpWrap
+      : kind == 5 ? kEdgeProviderTcpServerWrap
+      : kEdgeProviderPipeWrap;
   EdgeStreamBaseInit(&stream->base, env, kind == 3 ? &kCeeSafeIpcOps : &kCeeSafeStreamOps, provider);
   return stream;
 }
@@ -1118,17 +1134,17 @@ extern "C" bool EdgeCeeStreamAttach(void* stream, napi_value wrapper) {
 extern "C" void EdgeCeeStreamMade(void* stream, bool made) {
   auto* self = CeeSafeStreamOf(stream);
   if (self == nullptr || self->base.wrapper_ref == nullptr || self->initialized) return;
+  // The trigger is Node's: the default one where a scope has set it, or else what runs, which may be nothing (0).
+  napi_value wrapper = EdgeStreamBaseGetWrapper(&self->base);
+  if (wrapper != nullptr && self->base.async_id > 0) {
+    EdgeAsyncWrapEmitInit(self->base.env, self->base.async_id, self->base.provider_type,
+                          EdgeAsyncWrapDefaultTriggerAsyncId(self->base.env), wrapper);
+    self->base.async_init_emitted = true;
+  }
   if (made) {
     self->initialized = true;
     self->uv.handle.data = self;
     EdgeStreamBaseSetWrapperRef(&self->base, self->base.wrapper_ref);
-    return;
-  }
-  napi_value wrapper = EdgeStreamBaseGetWrapper(&self->base);
-  if (wrapper != nullptr && self->base.async_id > 0) {
-    EdgeAsyncWrapEmitInit(self->base.env, self->base.async_id, self->base.provider_type,
-                          EdgeAsyncWrapExecutionAsyncId(self->base.env), wrapper);
-    self->base.async_init_emitted = true;
   }
 }
 
@@ -1169,6 +1185,23 @@ extern "C" void EdgeCeeStreamClose(void* stream, napi_value callback) {
   self->reading = false;
   self->base.closing = true;
   uv_close(&self->uv.handle, CeeSafeStreamAfterClose);
+}
+
+// Closes an open TCP handle with a reset of its connection: libuv's result, and 0 for a handle that is not open, as
+// Node's reset(). `callback`, if it is a function, runs once libuv is done. A handle that libuv would not reset (one
+// with no socket, or shutting down) is closed all the same, with no callback.
+extern "C" int32_t EdgeCeeStreamReset(void* stream, napi_value callback) {
+  auto* self = CeeSafeStreamOf(stream);
+  if (EdgeCeeStreamState(stream) != 1) return 0;
+  const int rc = uv_tcp_close_reset(&self->uv.tcp, CeeSafeStreamAfterClose);
+  if (rc == 0) EdgeStreamBaseSetCloseCallback(&self->base, callback);
+  self->reading = false;
+  self->base.closing = true;
+  if (rc != 0) {
+    (void)uv_read_stop(&self->uv.stream);
+    uv_close(&self->uv.handle, CeeSafeStreamAfterClose);
+  }
+  return rc;
 }
 
 // JavaScript's readStart(): libuv's answer, as Node's, but for a stream that reads already because Edge.js's C++
@@ -1286,7 +1319,7 @@ extern "C" void EdgeCeeStreamAsyncReset(void* stream, napi_value resource) {
   }
   if (resource == nullptr) resource = self;
   if (base->async_id > 0 && resource != nullptr) {
-    EdgeAsyncWrapEmitInit(env, base->async_id, base->provider_type, EdgeAsyncWrapExecutionAsyncId(env), resource);
+    EdgeAsyncWrapEmitInit(env, base->async_id, base->provider_type, EdgeAsyncWrapDefaultTriggerAsyncId(env), resource);
     base->async_init_emitted = true;
   }
 }
@@ -1300,6 +1333,31 @@ bool EdgePipeWrapRemoveStreamListener(uv_stream_t* stream, EdgeStreamListener* l
 extern "C" napi_value EdgeGetPipeWrapConstructor(napi_env env);
 extern "C" uv_stream_t* EdgePipeWrapGetStream(napi_env env, napi_value value);
 extern "C" EdgeStreamBase* EdgePipeWrapGetStreamBase(napi_env env, napi_value value);
+""")
+sub("src/edge_tcp_wrap.h", """napi_value EdgeInstallTcpWrapBinding(napi_env env);
+napi_value EdgeGetTcpWrapConstructor(napi_env env);
+uv_stream_t* EdgeTcpWrapGetStream(napi_env env, napi_value value);
+EdgeStreamBase* EdgeTcpWrapGetStreamBase(napi_env env, napi_value value);
+bool EdgeTcpWrapPushStreamListener(uv_stream_t* stream, EdgeStreamListener* listener);
+bool EdgeTcpWrapRemoveStreamListener(uv_stream_t* stream, EdgeStreamListener* listener);
+""", """extern "C" napi_value EdgeInstallTcpWrapBinding(napi_env env);  // C, for CeeSafe
+extern "C" napi_value EdgeGetTcpWrapConstructor(napi_env env);
+extern "C" uv_stream_t* EdgeTcpWrapGetStream(napi_env env, napi_value value);
+extern "C" EdgeStreamBase* EdgeTcpWrapGetStreamBase(napi_env env, napi_value value);
+""")
+# Edge.js's TLS reads the stream under it by the handle's own readStart() and readStop(), called by name, as its
+# HTTP/2 did: for a handle whose class is CeeSafe's it goes through the stream base, as Node's TLSWrap reads the
+# stream under it, and JavaScript's own readStart() of that handle is then its first.
+TLS = "src/edge_tls_wrap.cc"
+sub(TLS, """  int32_t rc = CallParentMethodInt(wrap, "readStart", 0, nullptr, nullptr);
+""", """  int32_t rc = EdgeCeeStreamBaseReading(wrap->parent_stream_base) >= 0
+      ? EdgeStreamBaseReadStart(wrap->parent_stream_base)
+      : CallParentMethodInt(wrap, "readStart", 0, nullptr, nullptr);
+""")
+sub(TLS, """  int32_t rc = CallParentMethodInt(wrap, "readStop", 0, nullptr, nullptr);
+""", """  int32_t rc = EdgeCeeStreamBaseReading(wrap->parent_stream_base) >= 0
+      ? EdgeStreamBaseReadStop(wrap->parent_stream_base)
+      : CallParentMethodInt(wrap, "readStop", 0, nullptr, nullptr);
 """)
 sub("src/edge_tty_wrap.h", """napi_value EdgeInstallTtyWrapBinding(napi_env env);
 uv_stream_t* EdgeTtyWrapGetStream(napi_env env, napi_value value);
@@ -1489,6 +1547,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_buffer.cc"
     "${EDGE_ROOT}/src/edge_tty_wrap.cc"
     "${EDGE_ROOT}/src/edge_pipe_wrap.cc"
+    "${EDGE_ROOT}/src/edge_tcp_wrap.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
