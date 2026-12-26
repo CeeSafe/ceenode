@@ -1,0 +1,958 @@
+import napi;
+
+// `internalBinding('buffer')`: what is under Buffer's strings, searches, comparisons, fills, copies and swaps, with
+// atob() and btoa(). It follows Node's node_buffer.cc and string_bytes.cc, and the libraries they call (nbytes for hex,
+// base64 and searches, simdutf for atob's rules and UTF-8's), not Edge.js's C++: the functions are Node's, in Node's
+// order, the seven that V8 calls by a fast path nameless as Node's are. A string is read as its UTF-16 units, as
+// Node reads it: Latin-1 and ASCII keep each unit's low byte, UTF-8 writes whole characters only and a lone
+// surrogate as U+FFFD, hex stops at the first pair that is not hex, and base64 takes both alphabets and passes over
+// what is in neither, as far as the first `=`. Every index is checked against the memory as it is when it is used,
+// after the last argument that could run JavaScript was read, so a view that shrinks or is detached meanwhile gives
+// an error, not its old memory. createUnsafeArrayBuffer gives zeroed memory, where Node's leaves it as it was.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+extern "C" {
+    /// Edge.js's N-API: an ArrayBuffer over new memory of its own, zeroed if asked, and a failure where there is none
+    /// to have, where napi_create_arraybuffer would stop the process.
+    fn unofficial_napi_create_uninitialized_arraybuffer(env: *mut void, length: usize, zeroFill: bool, result: *mut *mut void) -> i32;
+}
+
+/// node.h's encodings.
+const BUF_ASCII: i32 = 0;
+const BUF_UTF8: i32 = 1;
+const BUF_BASE64: i32 = 2;
+const BUF_UCS2: i32 = 3;
+const BUF_LATIN1: i32 = 4;
+const BUF_HEX: i32 = 5;
+const BUF_BUFFER: i32 = 6;
+const BUF_BASE64URL: i32 = 7;
+
+/// The most a string write takes: StringBytes' keep_buflen_in_range.
+const WRITE_MAX: usize = 0x7fffffff;
+
+/// v8::Uint8Array::kMaxByteLength.
+const BUFFER_MAX: f64 = 9007199254740991.0;
+
+fn notBuffer(env: Env) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", "argument must be a buffer");
+
+fn notString(env: Env) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", "argument must be a string");
+
+fn indexOutOfRange(env: Env) -> Failure => env.throwRangeError("ERR_OUT_OF_RANGE", "Index out of range");
+
+fn wrongArguments(env: Env) -> Failure =>
+    env.throwTypeError("ERR_INVALID_ARG_TYPE", "The arguments are not of the types this takes");
+
+fn least(a: usize, b: usize) -> usize => if (a < b) a else b;
+
+/// A view's bytes: what Node's Buffer::HasInstance takes, a typed array of any kind or a DataView.
+/// Safety: as Value.memory: the caller uses the bytes only while no JavaScript can run, and reads its other arguments
+/// first.
+unsafe fn viewBytes<region s>(value: Value<s>) -> Result<SliceMut<s, u8>, Failure> {
+    let bytes = value.viewMemory()? ?? { return Err(notBuffer(value.env())); };
+    return Ok(bytes);
+}
+
+/// Safety: only the length is read.
+fn lengthOfView(value: Value) -> Result<usize, Failure> {
+    let bytes = unsafe { viewBytes(value)? };
+    return Ok(bytes.length);
+}
+
+/// Node's ParseArrayIndex: `fallback` for undefined, else the value as an integer, as V8's IntegerValue makes one,
+/// which runs its valueOf; a negative one is out of range.
+fn arrayIndex(env: Env, value: Value, fallback: usize) -> Result<usize, Failure> {
+    if (value.kind()? == Kind.Undefined) { return Ok(fallback); }
+    let n = value.toNumber()?;
+    if (n != n) { return Ok(0); }
+    if (n <= -1.0) { return Err(indexOutOfRange(env)); }
+    if (n < 1.0) { return Ok(0); }
+    if (n >= 9.0e18) { return Ok(0x7fffffffffffffff); }
+    return Ok(truncate<usize>(n));
+}
+
+/// Whether the ranges share memory.
+fn overlapping(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let x = a.ptr as usize;
+    let y = b.ptr as usize;
+    return x < y + b.length && y < x + a.length;
+}
+
+/// Copies `from` over `to`, of the same length, as memmove does where they share memory.
+fn moveBytes(to: SliceMut<u8>, from: Slice<u8>) -> Result<void, Failure> {
+    if (from.length == 0) { return Ok(); }
+    if (!overlapping(to, from)) {
+        to.copyFrom(from);
+        return Ok();
+    }
+    var held = Vector<u8>.create();
+    held.extend(from)?;
+    to.copyFrom(held.view());
+    return Ok();
+}
+
+// Bytes to strings.
+
+/// StringBytes::Encode: the string that the bytes are in `encoding`, one of the string decoder's.
+fn sliceText<region s>(env: Env<s>, encoding: u8, bytes: Slice<u8>) -> Result<Value<s>, Failure> {
+    if (encoding != UTF8) { return text(env, encoding, bytes); }
+    if (asciiFrom(bytes, 0) == bytes.length) { return text(env, LATIN1, bytes); }
+    if (bytes.length <= MAX_LENGTH) { return env.decoded(bytes); }
+    match (env.decoded(bytes)) {
+        Ok(made) => { return Ok(made); }
+        Err(Failure.Pending) => {
+            let _ = env.clearPending();
+        }
+        Err(_) => {}
+    }
+    return Err(env.throwError("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters"));
+}
+
+/// Node's StringSlice: (buffer, start, end), the string of the bytes between. An empty buffer gives "" before the
+/// indices are read.
+/// Safety: the bytes are borrowed after the indices are read, and no JavaScript runs while they are.
+fn bufferSlice(call: Call, encoding: u8) -> Result<Value, Failure> {
+    let env = call.env();
+    let view = call.argument(0);
+    if (!view.isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let length = lengthOfView(view)?;
+    if (length == 0) { return env.latin1("".bytes()); }
+    let start = arrayIndex(env, call.argument(1), 0)?;
+    var end = arrayIndex(env, call.argument(2), length)?;
+    if (end < start) { end = start; }
+    if (end > length) { return Err(indexOutOfRange(env)); }
+    let bytes = unsafe { viewBytes(view)? };
+    if (end > bytes.length) { return Err(indexOutOfRange(env)); }
+    return sliceText(env, encoding, bytes[start..end]);
+}
+
+fn asciiSlice(call: Call) -> Result<Value, Failure> => bufferSlice(call, ASCII);
+fn base64Slice(call: Call) -> Result<Value, Failure> => bufferSlice(call, BASE64);
+fn base64urlSlice(call: Call) -> Result<Value, Failure> => bufferSlice(call, BASE64URL);
+fn latin1Slice(call: Call) -> Result<Value, Failure> => bufferSlice(call, LATIN1);
+fn hexSlice(call: Call) -> Result<Value, Failure> => bufferSlice(call, HEX);
+fn ucs2Slice(call: Call) -> Result<Value, Failure> => bufferSlice(call, UTF16LE);
+fn utf8Slice(call: Call) -> Result<Value, Failure> => bufferSlice(call, UTF8);
+
+// Strings to bytes.
+
+/// nbytes' unhex_table: a hex digit's value, or 255.
+fn unhex(c: u8) -> u32 {
+    if (c >= 48 && c <= 57) { return (c as u32) - 48; }
+    if (c >= 65 && c <= 70) { return (c as u32) - 55; }
+    if (c >= 97 && c <= 102) { return (c as u32) - 87; }
+    return 255;
+}
+
+/// nbytes' HexDecode: a byte for each pair of digits, until the room or the pairs end, or one is not hex. A unit
+/// counts for its low byte, as Node's does.
+fn hexDecode(dst: SliceMut<u8>, src: Slice<u16>) -> usize {
+    var i: usize = 0;
+    while (i < dst.length && i * 2 + 1 < src.length) {
+        let a = unhex(truncate<u8>(src[i * 2]));
+        let b = unhex(truncate<u8>(src[i * 2 + 1]));
+        if (a > 15 || b > 15) { return i; }
+        dst[i] = truncate<u8>((a << 4) | b);
+        i += 1;
+    }
+    return i;
+}
+
+/// nbytes' unbase64_table: a digit's value in either alphabet, or 255.
+fn unbase64(c: u8) -> u32 {
+    if (c >= 65 && c <= 90) { return (c as u32) - 65; }
+    if (c >= 97 && c <= 122) { return (c as u32) - 71; }
+    if (c >= 48 && c <= 57) { return (c as u32) + 4; }
+    if (c == 43 || c == 45) { return 62; }
+    if (c == 47 || c == 95) { return 63; }
+    return 255;
+}
+
+/// nbytes' Base64DecodedSize: at least the bytes the text decodes to.
+fn base64DecodedSize(src: Slice<u16>) -> usize {
+    var size = src.length;
+    if (size < 2) { return 0; }
+    if (src[size - 1] == 61) {
+        size -= 1;
+        if (src[size - 1] == 61) { size -= 1; }
+    }
+    return if (size > 1) size / 4 * 3 + (size % 4 + 1) / 2 else 0;
+}
+
+/// Where a group's decoding left off, and whether there is more to decode.
+struct Group {
+    i: usize;
+    k: usize;
+    more: bool;
+}
+
+/// nbytes' Base64DecodeGroupSlow: one group of four digits from `i`, passing over what is no digit, into at most
+/// three bytes at `k`; it stops at a `=`, at the text's end and at the room's.
+fn base64Group(dst: SliceMut<u8>, src: Slice<u16>, from: usize, to: usize) -> Group {
+    var i = from;
+    var k = to;
+    var hi: u32 = 0;
+    var lo: u32 = 0;
+    for (step in 0usize..4) {
+        while (true) {
+            let c = truncate<u8>(src[i]);
+            lo = unbase64(c);
+            i += 1;
+            if (lo < 64) { break; }
+            if (c == 61 || i >= src.length) { return Group { i: i, k: k, more: false }; }
+        }
+        if (step == 1) {
+            dst[k] = truncate<u8>(((hi & 0x3f) << 2) | ((lo & 0x30) >> 4));
+            k += 1;
+        } else if (step == 2) {
+            dst[k] = truncate<u8>(((hi & 0x0f) << 4) | ((lo & 0x3c) >> 2));
+            k += 1;
+        } else if (step == 3) {
+            dst[k] = truncate<u8>(((hi & 0x03) << 6) | (lo & 0x3f));
+            k += 1;
+        }
+        if (i >= src.length || k >= dst.length) { return Group { i: i, k: k, more: false }; }
+        hi = lo;
+    }
+    return Group { i: i, k: k, more: true };
+}
+
+/// nbytes' Base64Decode, which Node falls back to, and which gives what simdutf's decoder gives where that one
+/// takes the text: as many bytes as the room has.
+fn base64Decode(dst: SliceMut<u8>, src: Slice<u16>) -> usize {
+    let available = least(dst.length, base64DecodedSize(src));
+    let maxK = available / 3 * 3;
+    var maxI = src.length / 4 * 4;
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < maxI && k < maxK) {
+        let a = unbase64(truncate<u8>(src[i]));
+        let b = unbase64(truncate<u8>(src[i + 1]));
+        let c = unbase64(truncate<u8>(src[i + 2]));
+        let d = unbase64(truncate<u8>(src[i + 3]));
+        if (((a | b | c | d) & 0x80) != 0) {
+            let group = base64Group(dst, src, i, k);
+            i = group.i;
+            k = group.k;
+            if (!group.more) { return k; }
+            maxI = i + (src.length - i) / 4 * 4;
+        } else {
+            dst[k] = truncate<u8>((a << 2) | (b >> 4));
+            dst[k + 1] = truncate<u8>(((b & 0x0f) << 4) | (c >> 2));
+            dst[k + 2] = truncate<u8>(((c & 0x03) << 6) | d);
+            i += 4;
+            k += 3;
+        }
+    }
+    if (i < src.length && k < dst.length) {
+        let group = base64Group(dst, src, i, k);
+        k = group.k;
+    }
+    return k;
+}
+
+/// StringBytes::Write: the string into the room, in `encoding`; how many bytes.
+fn writeString(env: Env, room: SliceMut<u8>, value: Value, encoding: i32) -> Result<usize, Failure> {
+    let limit = least(room.length, WRITE_MAX);
+    let held = value.asUtf16()?;
+    let units = held.view();
+    if (encoding == BUF_ASCII || encoding == BUF_LATIN1) {
+        let n = least(limit, units.length);
+        for (i in 0..n) { room[i] = truncate<u8>(units[i]); }
+        return Ok(n);
+    }
+    if (encoding == BUF_UTF8 || encoding == BUF_BUFFER) { return Ok(encodeUnits(units, mut room[0..limit]).written); }
+    if (encoding == BUF_UCS2) {
+        let n = least(limit / 2, units.length);
+        for (i in 0..n) {
+            room[i * 2] = truncate<u8>(units[i]);
+            room[i * 2 + 1] = truncate<u8>(units[i] >> 8);
+        }
+        return Ok(n * 2);
+    }
+    if (encoding == BUF_BASE64 || encoding == BUF_BASE64URL) { return Ok(base64Decode(mut room[0..limit], units)); }
+    if (encoding == BUF_HEX) { return Ok(hexDecode(mut room[0..limit], units)); }
+    return Err(env.throwTypeError("ERR_UNKNOWN_ENCODING", "Unknown encoding"));
+}
+
+/// Node's StringWrite and SlowWriteString: (buffer, string, offset, length), how many bytes were written.
+/// Safety: the bytes are borrowed after the indices are read, and no JavaScript runs while they are.
+fn bufferWrite(call: Call, encoding: i32) -> Result<Value, Failure> {
+    let env = call.env();
+    let view = call.argument(0);
+    if (!view.isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let value = call.argument(1);
+    if (value.kind()? != Kind.String) { return Err(notString(env)); }
+    let length = lengthOfView(view)?;
+    let offset = arrayIndex(env, call.argument(2), 0)?;
+    if (offset > length) {
+        return Err(env.throwRangeError("ERR_BUFFER_OUT_OF_BOUNDS", "\"offset\" is outside of buffer bounds"));
+    }
+    let most = least(length - offset, arrayIndex(env, call.argument(3), length - offset)?);
+    if (most == 0) { return env.uint32(0); }
+    let bytes = unsafe { viewBytes(view)? };
+    if (offset + most > bytes.length) {
+        return Err(env.throwRangeError("ERR_BUFFER_OUT_OF_BOUNDS", "\"offset\" is outside of buffer bounds"));
+    }
+    let written = writeString(env, mut bytes[offset..(offset + most)], value, encoding)?;
+    return env.uint32(truncate<u32>(written));
+}
+
+fn base64Write(call: Call) -> Result<Value, Failure> => bufferWrite(call, BUF_BASE64);
+fn base64urlWrite(call: Call) -> Result<Value, Failure> => bufferWrite(call, BUF_BASE64URL);
+fn hexWrite(call: Call) -> Result<Value, Failure> => bufferWrite(call, BUF_HEX);
+fn ucs2Write(call: Call) -> Result<Value, Failure> => bufferWrite(call, BUF_UCS2);
+fn asciiWriteStatic(call: Call) -> Result<Value, Failure> => bufferWrite(call, BUF_ASCII);
+fn latin1WriteStatic(call: Call) -> Result<Value, Failure> => bufferWrite(call, BUF_LATIN1);
+fn utf8WriteStatic(call: Call) -> Result<Value, Failure> => bufferWrite(call, BUF_UTF8);
+
+/// byteLengthUtf8(string): the bytes its UTF-8 has.
+fn byteLengthUtf8(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let value = call.argument(0);
+    if (value.kind()? != Kind.String) { return Err(notString(env)); }
+    return env.uint32(truncate<u32>(value.utf8Length()?));
+}
+
+/// Whether the names are the same, but for the case of ASCII letters.
+fn sameName(name: Slice<u8>, known: StringView) -> bool {
+    let other = known.bytes();
+    if (name.length != other.length) { return false; }
+    for (i in 0..name.length) {
+        let c = if (name[i] >= 65 && name[i] <= 90) name[i] + 32 else name[i];
+        if (c != other[i]) { return false; }
+    }
+    return true;
+}
+
+/// Node's ParseEncoding: the encoding a string names, whatever its case; `fallback` for another, or for no string.
+fn parseEncoding(value: Value, fallback: i32) -> Result<i32, Failure> {
+    if (value.kind()? != Kind.String) { return Ok(fallback); }
+    let held = value.utf8()?;
+    var name = held.view();
+    for (i in 0..name.length) {
+        if (name[i] == 0) {
+            name = name[0..i];
+            break;
+        }
+    }
+    if (sameName(name, "utf8") || sameName(name, "utf-8")) { return Ok(BUF_UTF8); }
+    if (sameName(name, "ucs2") || sameName(name, "ucs-2") || sameName(name, "utf16le") || sameName(name, "utf-16le")) {
+        return Ok(BUF_UCS2);
+    }
+    if (sameName(name, "latin1") || sameName(name, "binary")) { return Ok(BUF_LATIN1); }
+    if (sameName(name, "buffer")) { return Ok(BUF_BUFFER); }
+    if (sameName(name, "base64")) { return Ok(BUF_BASE64); }
+    if (sameName(name, "base64url")) { return Ok(BUF_BASE64URL); }
+    if (sameName(name, "ascii")) { return Ok(BUF_ASCII); }
+    if (sameName(name, "hex")) { return Ok(BUF_HEX); }
+    return Ok(fallback);
+}
+
+// Copies and fills.
+
+/// copy(source, target, targetStart, sourceStart, count): the bytes moved, as memmove moves them; the count.
+/// Safety: no JavaScript runs after the arguments are read.
+fn bufferCopy(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let source = call.argument(0);
+    let target = call.argument(1);
+    if (!source.isArrayBufferView()? || !target.isArrayBufferView()?) { return Err(notBuffer(env)); }
+    if (!uint32Valued(call.argument(2))? || !uint32Valued(call.argument(3))? || !uint32Valued(call.argument(4))?) {
+        return Err(wrongArguments(env));
+    }
+    let targetStart = call.argument(2).asUint32()? as usize;
+    let sourceStart = call.argument(3).asUint32()? as usize;
+    let count = call.argument(4).asUint32()? as usize;
+    let from = unsafe { viewBytes(source)? };
+    let to = unsafe { viewBytes(target)? };
+    if (sourceStart > from.length || count > from.length - sourceStart || targetStart > to.length || count > to.length - targetStart) {
+        return Err(indexOutOfRange(env));
+    }
+    moveBytes(mut to[targetStart..(targetStart + count)], from[sourceStart..(sourceStart + count)])?;
+    return env.uint32(truncate<u32>(count));
+}
+
+/// copyArrayBuffer(destination, destinationOffset, source, sourceOffset, count), between ArrayBuffers and
+/// SharedArrayBuffers.
+/// Safety: no JavaScript runs after the arguments are read.
+fn copyArrayBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let destination = call.argument(0);
+    let source = call.argument(2);
+    if (destination.isArrayBufferView()? || source.isArrayBufferView()?) { return Err(wrongArguments(env)); }
+    if (!uint32Valued(call.argument(1))? || !uint32Valued(call.argument(3))? || !uint32Valued(call.argument(4))?) {
+        return Err(wrongArguments(env));
+    }
+    let to = unsafe { destination.anyContents()? } ?? { return Err(wrongArguments(env)); };
+    let from = unsafe { source.anyContents()? } ?? { return Err(wrongArguments(env)); };
+    let toStart = call.argument(1).asUint32()? as usize;
+    let fromStart = call.argument(3).asUint32()? as usize;
+    let count = call.argument(4).asUint32()? as usize;
+    if (toStart > to.length || count > to.length - toStart || fromStart > from.length || count > from.length - fromStart) {
+        return Err(indexOutOfRange(env));
+    }
+    moveBytes(mut to[toStart..(toStart + count)], from[fromStart..(fromStart + count)])?;
+    return env.undefined();
+}
+
+/// fill(buffer, value, start, end, encoding): the range filled with a view's bytes, a number's low byte or a
+/// string's bytes, again and again; -2 for a range that is not in the buffer, -1 for a value of no bytes.
+/// Safety: the bytes are borrowed after the last argument that can run JavaScript is read, and none runs while they are.
+fn bufferFill(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let target = call.argument(0);
+    if (!target.isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let length = lengthOfView(target)?;
+    let start = arrayIndex(env, call.argument(2), 0)?;
+    let end = arrayIndex(env, call.argument(3), 0)?;
+    if (start > end || end > length) { return env.int32(-2); }
+    let size = end - start;
+    let value = call.argument(1);
+    let isView = value.isArrayBufferView()?;
+    if (!isView && value.kind()? != Kind.String) {
+        let byte = truncate<u8>(truncate<u32>(value.toInt32()?));
+        let all = unsafe { viewBytes(target)? };
+        if (end > all.length) { return env.int32(-2); }
+        for (i in start..end) { all[i] = byte; }
+        return env.undefined();
+    }
+    let all = unsafe { viewBytes(target)? };
+    if (end > all.length) { return env.int32(-2); }
+    var given: usize = 0;
+    if (isView) {
+        let pattern = unsafe { viewBytes(value)? };
+        given = pattern.length;
+        let n = least(given, size);
+        moveBytes(mut all[start..(start + n)], pattern[0..n])?;
+    } else {
+        let encoding = parseEncoding(call.argument(4), BUF_UTF8)?;
+        if (encoding == BUF_UTF8) {
+            let bytes = value.utf8()?;
+            given = bytes.length;
+            let n = least(given, size);
+            if (n > 0) { all[start..(start + n)].copyFrom(bytes.view()[0..n]); }
+        } else if (encoding == BUF_UCS2) {
+            let units = value.asUtf16()?;
+            given = units.length * 2;
+            let n = least(given, size);
+            for (i in 0..n) {
+                let unit = units[i / 2];
+                all[start + i] = if (i % 2 == 0) truncate<u8>(unit) else truncate<u8>(unit >> 8);
+            }
+        } else {
+            given = writeString(env, mut all[start..end], value, encoding)?;
+        }
+    }
+    if (given >= size) { return env.undefined(); }
+    if (given == 0) { return env.int32(-1); }
+    for (i in given..size) { all[start + i] = all[start + i - given]; }
+    return env.undefined();
+}
+
+// Comparisons and searches.
+
+/// memcmp over the first `n` bytes, as -1, 0 or 1.
+fn compareBytes(a: Slice<u8>, b: Slice<u8>, n: usize) -> i32 {
+    for (i in 0..n) {
+        if (a[i] != b[i]) { return if (a[i] < b[i]) -1 else 1; }
+    }
+    return 0;
+}
+
+/// Node's normalizeCompareVal: the longer is the greater of two that are the same as far as they were compared.
+fn orderOf(compared: i32, a: usize, b: usize) -> i32 {
+    if (compared != 0) { return compared; }
+    return if (a > b) 1 else if (a < b) -1 else 0;
+}
+
+/// compare(a, b): -1, 0 or 1.
+/// Safety: no JavaScript runs after the arguments are read.
+fn bufferCompare(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!call.argument(0).isArrayBufferView()? || !call.argument(1).isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let a = unsafe { viewBytes(call.argument(0))? };
+    let b = unsafe { viewBytes(call.argument(1))? };
+    return env.int32(orderOf(compareBytes(a, b, least(a.length, b.length)), a.length, b.length));
+}
+
+/// compareOffset(source, target, targetStart, sourceStart, targetEnd, sourceEnd): the ranges compared.
+/// Safety: the bytes are borrowed after the indices are read, and no JavaScript runs while they are.
+fn compareOffset(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let source = call.argument(0);
+    let target = call.argument(1);
+    if (!source.isArrayBufferView()? || !target.isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let sourceLength = lengthOfView(source)?;
+    let targetLength = lengthOfView(target)?;
+    let targetStart = arrayIndex(env, call.argument(2), 0)?;
+    let sourceStart = arrayIndex(env, call.argument(3), 0)?;
+    let targetEnd = arrayIndex(env, call.argument(4), targetLength)?;
+    let sourceEnd = arrayIndex(env, call.argument(5), sourceLength)?;
+    if (sourceStart > sourceLength) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The value of \"sourceStart\" is out of range."));
+    }
+    if (targetStart > targetLength) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The value of \"targetStart\" is out of range."));
+    }
+    if (sourceStart > sourceEnd || targetStart > targetEnd) { return Err(indexOutOfRange(env)); }
+    let a = unsafe { viewBytes(source)? };
+    let b = unsafe { viewBytes(target)? };
+    if (sourceStart > a.length || targetStart > b.length) { return Err(indexOutOfRange(env)); }
+    var n = least(sourceEnd - sourceStart, targetEnd - targetStart);
+    n = least(n, least(a.length - sourceStart, b.length - targetStart));
+    let compared = compareBytes(a[sourceStart..(sourceStart + n)], b[targetStart..(targetStart + n)], n);
+    return env.int32(orderOf(compared, sourceEnd - sourceStart, targetEnd - targetStart));
+}
+
+/// Node's IndexOfOffset: where a search starts, in the buffer; -1 for none to make.
+fn indexOffset(length: usize, offset: i64, needle: usize, forward: bool) -> i64 {
+    let size = truncate<i64>(length);
+    let wanted = truncate<i64>(needle);
+    if (offset < 0) {
+        if (offset + size >= 0) { return size + offset; }
+        if (forward || wanted == 0) { return 0; }
+        return -1;
+    }
+    if (wanted <= size && offset <= size - wanted) { return offset; }
+    if (wanted == 0) { return size; }
+    if (forward) { return -1; }
+    return size - 1;
+}
+
+/// A number as V8's Integer::Value gives it where Node's tests run: cut to an integer, and the least one there is
+/// for a number that is none or is past an int64, which makes a search start as far back as it can.
+fn offsetOf(value: Value) -> Result<i64, Failure> {
+    let n = value.asNumber()?;
+    if (n != n || n >= 9223372036854775808.0 || n < -9223372036854775808.0) { return Ok(-9223372036854775807 - 1); }
+    return Ok(truncate<i64>(n));
+}
+
+/// nbytes' SearchString, over units of `unit` bytes: the first place from `start`, or the last up to it, where the
+/// needle is; the haystack's length in units where it is nowhere.
+fn searchUnits(hay: Slice<u8>, needle: Slice<u8>, start: usize, forward: bool, unit: usize) -> usize {
+    let count = hay.length / unit;
+    let wanted = needle.length / unit;
+    if (count < wanted || wanted == 0) { return count; }
+    let last = count - wanted;
+    let bytes = wanted * unit;
+    let first = needle[0];
+    if (forward) {
+        var at = start;
+        while (at <= last) {
+            let p = at * unit;
+            if (hay[p] == first && hay[p..(p + bytes)] == needle[0..bytes]) { return at; }
+            at += 1;
+        }
+        return count;
+    }
+    var at = least(start, last);
+    while (true) {
+        let p = at * unit;
+        if (hay[p] == first && hay[p..(p + bytes)] == needle[0..bytes]) { return at; }
+        if (at == 0) { break; }
+        at -= 1;
+    }
+    return count;
+}
+
+/// What Node's searches return for a place, or for the haystack's length, which is nowhere.
+fn foundAt<region s>(env: Env<s>, result: usize, length: usize) -> Result<Value<s>, Failure> {
+    if (result == length) { return env.int32(-1); }
+    return env.int32(truncate<i32>(result));
+}
+
+/// indexOfString(buffer, string, offset, encoding, forward): where the string's bytes are in the buffer, or -1.
+/// Safety: no JavaScript runs after the arguments are read.
+fn indexOfString(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let value = call.argument(1);
+    if (value.kind()? != Kind.String || call.argument(2).kind()? != Kind.Number || !int32Valued(call.argument(3))?
+        || call.argument(4).kind()? != Kind.Boolean) {
+        return Err(wrongArguments(env));
+    }
+    if (!call.argument(0).isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let encoding = call.argument(3).asInt32()?;
+    let wantedOffset = offsetOf(call.argument(2))?;
+    let forward = call.argument(4).asBool()?;
+    let held = value.asUtf16()?;
+    let units = held.view();
+    let all = unsafe { viewBytes(call.argument(0))? };
+    let length = if (encoding == BUF_UCS2) all.length / 2 * 2 else all.length;
+    let hay = all[0..length];
+    var needle = Vector<u8>.create();
+    var size: usize = 0;
+    if (encoding == BUF_UTF8 || encoding == BUF_BUFFER) {
+        needle = value.utf8()?;
+        size = needle.length;
+    } else if (encoding == BUF_UCS2) {
+        size = units.length * 2;
+        needle.reserve(size)?;
+        for (unit in units) {
+            needle.push(truncate<u8>(unit))?;
+            needle.push(truncate<u8>(unit >> 8))?;
+        }
+    } else if (encoding == BUF_LATIN1 || encoding == BUF_ASCII) {
+        size = units.length;
+        if (encoding == BUF_LATIN1) {
+            needle.reserve(size)?;
+            for (unit in units) { needle.push(truncate<u8>(unit))?; }
+        }
+    } else if (encoding == BUF_BASE64 || encoding == BUF_BASE64URL) {
+        size = base64DecodedSize(units);
+    } else if (encoding == BUF_HEX) {
+        size = units.length / 2;
+    } else {
+        return Err(wrongArguments(env));
+    }
+    let from = indexOffset(length, wantedOffset, size, forward);
+    if (size == 0) { return env.number(round<f64>(from)); }
+    if (length == 0 || from <= -1) { return env.int32(-1); }
+    let offset = truncate<usize>(from);
+    if (offset >= length || (forward && size + offset > length) || size > length) { return env.int32(-1); }
+    var result = length;
+    if (encoding == BUF_UCS2) {
+        if (length < 2) { return env.int32(-1); }
+        result = searchUnits(hay, needle.view(), offset / 2, forward, 2) * 2;
+    } else if (encoding == BUF_UTF8 || encoding == BUF_LATIN1) {
+        result = searchUnits(hay, needle.view(), offset, forward, 1);
+    }
+    return foundAt(env, result, length);
+}
+
+/// indexOfBuffer(buffer, needle, offset, encoding, forward): where the needle's bytes are in the buffer, or -1; with
+/// UCS-2, where its units are among the buffer's.
+/// Safety: no JavaScript runs after the arguments are read; both views are only read.
+fn indexOfBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let kind = call.argument(1).kind()?;
+    if ((kind != Kind.Object && kind != Kind.Function) || call.argument(2).kind()? != Kind.Number
+        || !int32Valued(call.argument(3))? || call.argument(4).kind()? != Kind.Boolean) {
+        return Err(wrongArguments(env));
+    }
+    if (!call.argument(0).isArrayBufferView()? || !call.argument(1).isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let encoding = call.argument(3).asInt32()?;
+    let wantedOffset = offsetOf(call.argument(2))?;
+    let forward = call.argument(4).asBool()?;
+    let hay = unsafe { viewBytes(call.argument(0))? };
+    let needle = unsafe { viewBytes(call.argument(1))? };
+    let length = hay.length;
+    let size = needle.length;
+    let from = indexOffset(length, wantedOffset, size, forward);
+    if (size == 0) { return env.number(round<f64>(from)); }
+    if (length == 0 || from <= -1) { return env.int32(-1); }
+    let offset = truncate<usize>(from);
+    if (offset >= length || (forward && size + offset > length) || size > length) { return env.int32(-1); }
+    if (encoding == BUF_UCS2) {
+        if (length < 2 || size < 2) { return env.int32(-1); }
+        return foundAt(env, searchUnits(hay[0..(length / 2 * 2)], needle[0..(size / 2 * 2)], offset / 2, forward, 2) * 2, length);
+    }
+    return foundAt(env, searchUnits(hay, needle, offset, forward, 1), length);
+}
+
+/// indexOfNumber(buffer, byte, offset, forward): where the byte is, or -1.
+/// Safety: no JavaScript runs after the arguments are read.
+fn indexOfNumber(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!uint32Valued(call.argument(1))? || call.argument(2).kind()? != Kind.Number || call.argument(3).kind()? != Kind.Boolean) {
+        return Err(wrongArguments(env));
+    }
+    if (!call.argument(0).isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let wanted = truncate<u8>(call.argument(1).asUint32()?);
+    let wantedOffset = offsetOf(call.argument(2))?;
+    let forward = call.argument(3).asBool()?;
+    let hay = unsafe { viewBytes(call.argument(0))? };
+    let from = indexOffset(hay.length, wantedOffset, 1, forward);
+    if (from <= -1 || hay.length == 0) { return env.int32(-1); }
+    let offset = truncate<usize>(from);
+    if (offset >= hay.length) { return env.int32(-1); }
+    if (forward) {
+        for (i in offset..hay.length) {
+            if (hay[i] == wanted) { return env.int32(truncate<i32>(i)); }
+        }
+        return env.int32(-1);
+    }
+    var i = offset;
+    while (true) {
+        if (hay[i] == wanted) { return env.int32(truncate<i32>(i)); }
+        if (i == 0) { break; }
+        i -= 1;
+    }
+    return env.int32(-1);
+}
+
+// Swaps and checks.
+
+/// swap16, swap32 and swap64: each `size` bytes turned around, in place; the buffer.
+/// Safety: no JavaScript runs while the bytes are borrowed.
+fn bufferSwap(call: Call, size: usize) -> Result<Value, Failure> {
+    let env = call.env();
+    let view = call.argument(0);
+    if (!view.isArrayBufferView()?) { return Err(notBuffer(env)); }
+    let bytes = unsafe { viewBytes(view)? };
+    if (bytes.length % size != 0) {
+        return Err(env.throwRangeError("ERR_INVALID_BUFFER_SIZE", "Buffer size must be a multiple of the swap's size"));
+    }
+    var at: usize = 0;
+    while (at < bytes.length) {
+        for (i in 0..(size / 2)) {
+            let a = bytes[at + i];
+            bytes[at + i] = bytes[at + size - 1 - i];
+            bytes[at + size - 1 - i] = a;
+        }
+        at += size;
+    }
+    return Ok(view);
+}
+
+fn swap16(call: Call) -> Result<Value, Failure> => bufferSwap(call, 2);
+fn swap32(call: Call) -> Result<Value, Failure> => bufferSwap(call, 4);
+fn swap64(call: Call) -> Result<Value, Failure> => bufferSwap(call, 8);
+
+/// Whether the bytes are UTF-8, as simdutf validates it: no overlong forms, no surrogates, nothing past U+10FFFF.
+fn validUtf8(bytes: Slice<u8>) -> bool {
+    var i = asciiFrom(bytes, 0);
+    while (i < bytes.length) {
+        let lead = leadOf(bytes[i]);
+        if (lead.size == 0 || i + lead.size > bytes.length) { return false; }
+        if (bytes[i + 1] < lead.low || bytes[i + 1] > lead.high) { return false; }
+        for (j in 2..lead.size) {
+            if (bytes[i + j] < 0x80 || bytes[i + j] > 0xbf) { return false; }
+        }
+        i = asciiFrom(bytes, i + lead.size);
+    }
+    return true;
+}
+
+/// The one argument of isUtf8 and isAscii: the bytes of a typed array, a SharedArrayBuffer, or an ArrayBuffer that is
+/// not detached (a view of one that is has none, as in Node).
+/// Safety: no JavaScript runs while the bytes are borrowed.
+fn checkedBytes<region s>(call: Call<s>) -> Result<SliceMut<s, u8>, Failure> {
+    let env = call.env();
+    if (call.count() != 1) { return Err(wrongArguments(env)); }
+    let value = call.argument(0);
+    let kind = value.kind()?;
+    if (kind != Kind.Object || value.isDataView()?) { return Err(wrongArguments(env)); }
+    if (value.detached()?) { return Err(env.throwError("ERR_INVALID_STATE", "Cannot validate on a detached buffer")); }
+    let bytes = unsafe { value.anyContents()? } ?? { return Err(wrongArguments(env)); };
+    return Ok(bytes);
+}
+
+fn isUtf8(call: Call) -> Result<Value, Failure> {
+    let bytes = checkedBytes(call)?;
+    return call.env().boolean(validUtf8(bytes));
+}
+
+fn isAscii(call: Call) -> Result<Value, Failure> {
+    let bytes = checkedBytes(call)?;
+    return call.env().boolean(asciiFrom(bytes, 0) == bytes.length);
+}
+
+// atob and btoa.
+
+/// btoa(string): its base64, each unit a byte; -1 for a unit past U+00FF.
+fn bufferBtoa(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 1) { return Err(wrongArguments(env)); }
+    let value = call.argument(0);
+    if (value.kind()? != Kind.String) { return Err(notString(env)); }
+    let units = value.asUtf16()?;
+    var bytes = Vector<u8>.withCapacity(units.length)?;
+    for (unit in units.view()) {
+        if (unit > 0xff) { return env.int32(-1); }
+        bytes.push(truncate<u8>(unit))?;
+    }
+    var out = Vector<u8>.withCapacity((bytes.length + 2) / 3 * 4)?;
+    base64(bytes.view(), false, mut out)?;
+    return env.latin1(out.view());
+}
+
+/// simdutf's to_base64_value: a digit's value, 64 for the white space that is passed over, 255 for any other.
+fn atobValue(unit: u16) -> u32 {
+    if (unit > 0xff) { return 255; }
+    let c = truncate<u8>(unit);
+    if (c == 32 || c == 9 || c == 10 || c == 13 || c == 12) { return 64; }
+    if (c == 45 || c == 95) { return 255; }
+    return unbase64(c);
+}
+
+fn atobSpace(unit: u16) -> bool => unit == 32 || unit == 9 || unit == 10 || unit == 13 || unit == 12;
+
+/// simdutf's base64_to_binary, as atob calls it: the WHATWG's forgiving base64. 0 and the bytes, -1 for one digit
+/// left over, -2 for a character that is no digit or padding that is out of place.
+fn atobDecode(src: Slice<u16>, out: borrow mut Vector<u8>) -> Result<i32, AllocError> {
+    var length = src.length;
+    while (length > 0 && atobSpace(src[length - 1])) { length -= 1; }
+    var padding: usize = 0;
+    if (length > 0 && src[length - 1] == 61) {
+        length -= 1;
+        padding = 1;
+        while (length > 0 && atobSpace(src[length - 1])) { length -= 1; }
+        if (length > 0 && src[length - 1] == 61) {
+            length -= 1;
+            padding = 2;
+        }
+    }
+    if (length == 0) { return Ok(if (padding > 0) -2 else 0); }
+    var i: usize = 0;
+    while (true) {
+        var digits: usize = 0;
+        var triple: u32 = 0;
+        while (digits < 4 && i < length) {
+            let code = atobValue(src[i]);
+            if (code <= 63) {
+                triple = (triple << 6) | code;
+                digits += 1;
+            } else if (code > 64) {
+                return Ok(-2);
+            }
+            i += 1;
+        }
+        if (digits == 4) {
+            out.push(truncate<u8>(triple >> 16))?;
+            out.push(truncate<u8>(triple >> 8))?;
+            out.push(truncate<u8>(triple))?;
+            continue;
+        }
+        if (digits == 1) { return Ok(-1); }
+        if (digits == 2) {
+            out.push(truncate<u8>(triple >> 4))?;
+        } else if (digits == 3) {
+            out.push(truncate<u8>(triple >> 10))?;
+            out.push(truncate<u8>(triple >> 2))?;
+        }
+        break;
+    }
+    if (padding > 0 && (out.length % 3 == 0 || out.length % 3 + 1 + padding != 4)) { return Ok(-2); }
+    return Ok(0);
+}
+
+/// atob(string): the string whose units are the bytes its base64 decodes to; -1 or -2 where it is not base64.
+fn bufferAtob(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 1) { return Err(wrongArguments(env)); }
+    let value = call.argument(0);
+    if (value.kind()? != Kind.String) { return Err(notString(env)); }
+    let units = value.asUtf16()?;
+    var out = Vector<u8>.create();
+    let status = atobDecode(units.view(), mut out)?;
+    if (status != 0) { return env.int32(status); }
+    return env.latin1(out.view());
+}
+
+// Memory, and Buffer's prototype.
+
+/// createUnsafeArrayBuffer(size): an ArrayBuffer of that size, zeroed.
+/// Safety: Edge.js's N-API writes one handle of this scope, or fails.
+fn createUnsafeArrayBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 1 || call.argument(0).kind()? != Kind.Number) {
+        return Err(env.throwPlainRangeError("Invalid array buffer length"));
+    }
+    let n = call.argument(0).asNumber()?;
+    if (n != n || n < 0.0) { return Err(env.throwPlainRangeError("Invalid array buffer length")); }
+    if (n > BUFFER_MAX) { return Err(env.throwPlainRangeError("Array buffer allocation failed")); }
+    var raw = 0 as *mut void;
+    let status = unsafe { unofficial_napi_create_uninitialized_arraybuffer(env.raw() as *mut void, truncate<usize>(n), true, borrow mut raw as *mut *mut void) };
+    if (status != 0 || raw.isNull()) { return Err(env.throwPlainRangeError("Array buffer allocation failed")); }
+    return Ok(unsafe { env.adopt(raw) });
+}
+
+struct BufferPrototypeKey {}
+
+/// setBufferPrototype(prototype): Buffer.prototype, which the runtime gives the Uint8Arrays it makes Buffers of.
+fn setBufferPrototype(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let prototype = call.argument(0);
+    let kind = prototype.kind()?;
+    if (kind != Kind.Object && kind != Kind.Function) { return Err(wrongArguments(env)); }
+    keep<BufferPrototypeKey>(prototype)?;
+    return env.undefined();
+}
+
+fn keptPrototype(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let prototype = kept<BufferPrototypeKey>(env)? ?? { return Err(Failure.Pending); };
+    return Ok(prototype);
+}
+
+/// The env's Buffer.prototype, for Edge.js's N-API and its C++, in the caller's handle scope; null before bootstrap
+/// sets it and after the env's cleanup. No JavaScript runs.
+/// Safety: `enterWith`'s; the caller has a handle scope of the env open.
+@export("EdgeGetBufferPrototype")
+unsafe fn getBufferPrototype(env: *mut napi_env__) -> *mut napi_value__ {
+    if (env.isNull()) { return 0 as *mut napi_value__; }
+    return enterWith(env as *mut void, 0 as *mut void, keptPrototype) as *mut napi_value__;
+}
+
+/// The binding's functions, in Node's order, under Node's names: none for those V8 calls by a fast path.
+struct BufferFunctions {}
+
+impl Methods for BufferFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"atob", call: bufferAtob },
+        1 => Method { name: c"btoa", call: bufferBtoa },
+        2 => Method { name: c"setBufferPrototype", call: setBufferPrototype },
+        3 => Method { name: c"", call: byteLengthUtf8 },
+        4 => Method { name: c"", call: bufferCopy },
+        5 => Method { name: c"", call: bufferCompare },
+        6 => Method { name: c"compareOffset", call: compareOffset },
+        7 => Method { name: c"fill", call: bufferFill },
+        8 => Method { name: c"indexOfBuffer", call: indexOfBuffer },
+        9 => Method { name: c"", call: indexOfNumber },
+        10 => Method { name: c"indexOfString", call: indexOfString },
+        11 => Method { name: c"copyArrayBuffer", call: copyArrayBuffer },
+        12 => Method { name: c"createUnsafeArrayBuffer", call: createUnsafeArrayBuffer },
+        13 => Method { name: c"swap16", call: swap16 },
+        14 => Method { name: c"swap32", call: swap32 },
+        15 => Method { name: c"swap64", call: swap64 },
+        16 => Method { name: c"isUtf8", call: isUtf8 },
+        17 => Method { name: c"isAscii", call: isAscii },
+        18 => Method { name: c"asciiSlice", call: asciiSlice },
+        19 => Method { name: c"base64Slice", call: base64Slice },
+        20 => Method { name: c"base64urlSlice", call: base64urlSlice },
+        21 => Method { name: c"latin1Slice", call: latin1Slice },
+        22 => Method { name: c"hexSlice", call: hexSlice },
+        23 => Method { name: c"ucs2Slice", call: ucs2Slice },
+        24 => Method { name: c"utf8Slice", call: utf8Slice },
+        25 => Method { name: c"base64Write", call: base64Write },
+        26 => Method { name: c"base64urlWrite", call: base64urlWrite },
+        27 => Method { name: c"hexWrite", call: hexWrite },
+        28 => Method { name: c"ucs2Write", call: ucs2Write },
+        29 => Method { name: c"", call: asciiWriteStatic },
+        30 => Method { name: c"", call: latin1WriteStatic },
+        31 => Method { name: c"", call: utf8WriteStatic },
+        _ => null,
+    };
+}
+
+/// The property each function is under.
+fn bufferProperty(index: usize) -> CStr<static> => match (index) {
+    3 => c"byteLengthUtf8",
+    4 => c"copy",
+    5 => c"compare",
+    9 => c"indexOfNumber",
+    29 => c"asciiWriteStatic",
+    30 => c"latin1WriteStatic",
+    31 => c"utf8WriteStatic",
+    _ => match (BufferFunctions.method(index)) {
+        Some(method) => method.name,
+        null => c"",
+    },
+};
+
+fn bufferBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    var index: usize = 0;
+    while (index < 18) {
+        let _ = binding.methodAs<BufferFunctions>(index, bufferProperty(index))?;
+        index += 1;
+    }
+    binding.set(c"kMaxLength", env.number(BUFFER_MAX)?)?;
+    binding.set(c"kStringMaxLength", env.int32(536870888)?)?;
+    while (binding.methodAs<BufferFunctions>(index, bufferProperty(index))?) { index += 1; }
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallBufferBinding")
+unsafe fn installBuffer(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, bufferBinding) as *mut napi_value__;

@@ -46,6 +46,11 @@ sub("src/edge_url.h", "napi_value EdgeInstallUrlBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallUrlBinding(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_url.h", "napi_value EdgeInstallUrlPatternBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallUrlPatternBinding(napi_env env);  // or CeeSafe\'s\n')
+# buffer: the binding, and Buffer.prototype for Edge.js's N-API and C++, by C names.
+sub("src/edge_buffer.h", "napi_value EdgeInstallBufferBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallBufferBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_buffer.h", "napi_value EdgeGetBufferPrototype(napi_env env);\n",
+    'extern "C" napi_value EdgeGetBufferPrototype(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_url_pattern.h", "napi_value EdgeInstallUrlPatternBinding(napi_env env);\n",
     'extern "C" napi_value EdgeInstallUrlPatternBinding(napi_env env);  // or CeeSafe\'s\n')
 # The module loader's pathToFileURL is not the binding's: it moves to a file of its own, which both builds compile, and
@@ -210,6 +215,39 @@ sub("src/internal_binding/binding_initializers.h", "napi_value InitBlob(napi_env
 # Edge.js's C++ reader gives none, and its JavaScript stops at an empty queue.
 sub("lib/internal/blob.js", "            if (c.desiredSize <= 0) {", "            if (c.desiredSize < 0) {")
 # blob: structured clone finds a blob's handle, and takes its bytes, through CeeSafe's C functions when they are linked.
+# Cipher.update(): Node's refusal of data that, with a block, is past an int. The C++ buffer binding could not make a
+# buffer that long, which is how Edge.js passed Node's test of it; CeeSafe's makes one, as Node does.
+sub("src/internal_binding/binding_crypto.cc", """napi_value CipherBaseUpdate(napi_env env, napi_callback_info info) {
+""", """// Node's CipherBase::Update: whether the data, with a block, is past an int; then an error is pending.
+static bool CipherUpdateTooLong(napi_env env, CipherBaseWrap* wrap, size_t size) {
+  int block = 1;
+  if (wrap->aead_ctx != nullptr) {
+    block = EVP_CIPHER_CTX_block_size(wrap->aead_ctx);
+  } else if (const EVP_CIPHER* cipher = EVP_get_cipherbyname(wrap->algorithm.c_str())) {
+    block = EVP_CIPHER_block_size(cipher);
+  }
+  if (block < 1) block = 1;
+  if (size <= static_cast<size_t>(INT_MAX) - static_cast<size_t>(block)) return false;
+  napi_throw_error(env, nullptr, "Trying to add data in unsupported state");
+  return true;
+}
+
+napi_value CipherBaseUpdate(napi_env env, napi_callback_info info) {
+""")
+sub("src/internal_binding/binding_crypto.cc", """    if (argc < 1 || argv[0] == nullptr) return BytesToBuffer(env, {});
+    std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
+""", """    if (argc < 1 || argv[0] == nullptr) return BytesToBuffer(env, {});
+    std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
+    if (CipherUpdateTooLong(env, wrap, bytes.size())) return nullptr;
+""")
+sub("src/internal_binding/binding_crypto.cc", """  if (argc >= 1 && argv[0] != nullptr) {
+    std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
+    if (wrap->ccm_mode) {
+""", """  if (argc >= 1 && argv[0] != nullptr) {
+    std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
+    if (CipherUpdateTooLong(env, wrap, bytes.size())) return nullptr;
+    if (wrap->ccm_mode) {
+""")
 sub("src/internal_binding/binding_messaging.cc", """bool IsBlobHandleValue(napi_env env, napi_value value) {
   if (!IsObjectLike(env, value)) return false;
 """, """extern "C" __attribute__((weak)) bool EdgeBlobIsHandle(napi_env env, napi_value value);
@@ -764,6 +802,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_url_pattern.cc"
     "${EDGE_ROOT}/src/edge_cares_wrap.cc"
     "${EDGE_ROOT}/src/edge_udp_wrap.cc"
+    "${EDGE_ROOT}/src/edge_buffer.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"

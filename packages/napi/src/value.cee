@@ -81,6 +81,14 @@ public struct Value<region s> {
         return Ok(view);
     }
 
+    /// Whether this is a DataView.
+    /// Safety: as kind.
+    public fn isDataView(this) -> Result<bool, Failure> {
+        var view = false;
+        check(unsafe { napi_is_dataview(this.scope.env, this.raw, borrow mut view as *mut bool) })?;
+        return Ok(view);
+    }
+
     /// Safety: as kind.
     public fn asNumber(this) -> Result<f64, Failure> {
         var out: f64 = 0.0;
@@ -150,6 +158,24 @@ public struct Value<region s> {
         ) })?;
         unsafe { bytes.setLength(written); }
         return Ok(bytes);
+    }
+
+    /// How many bytes a string's UTF-8 has, as V8 counts them, a lone surrogate as U+FFFD's three.
+    /// Safety: as kind; with no buffer N-API only writes the length.
+    public fn utf8Length(this) -> Result<usize, Failure> {
+        var length: usize = 0;
+        check(unsafe { napi_get_value_string_utf8(this.scope.env, this.raw, 0 as *mut CChar, 0, borrow mut length as *mut usize) })?;
+        return Ok(length);
+    }
+
+    /// Whether this is an ArrayBuffer that was detached; false for any other value.
+    /// Safety: as kind.
+    public fn detached(this) -> Result<bool, Failure> {
+        var yes = false;
+        check(unsafe { napi_is_arraybuffer(this.scope.env, this.raw, borrow mut yes as *mut bool) })?;
+        if (!yes) { return Ok(false); }
+        check(unsafe { napi_is_detached_arraybuffer(this.scope.env, this.raw, borrow mut yes as *mut bool) })?;
+        return Ok(yes);
     }
 
     /// A string's UTF-16 units, as they are: lone surrogates stay.
@@ -638,6 +664,24 @@ public struct Value<region s> {
             let _ = napi_get_and_clear_last_exception(env, borrow mut ignored as *mut *mut napi_value__);
         }
         return Ok(null);
+    }
+
+    /// Sets B's function `index` on this object as `property`, whatever its own name, which may be none (""), as
+    /// V8 leaves a function with a fast path; false past B's last.
+    /// Safety: as methods.
+    public fn methodAs<B: Methods>(this, index: usize, property: CStr) -> Result<bool, Failure> {
+        let method = B.method(index) ?? { return Ok(false); };
+        var raw = 0 as *mut napi_value__;
+        check(unsafe { napi_create_function(
+            this.scope.env,
+            method.name.ptr(),
+            method.name.length(),
+            arrive<B>,
+            index as *mut void,
+            borrow mut raw as *mut *mut napi_value__,
+        ) })?;
+        this.set(property, Value { scope: this.scope, raw: raw })?;
+        return Ok(true);
     }
 
     /// Sets each of B's functions on this object.

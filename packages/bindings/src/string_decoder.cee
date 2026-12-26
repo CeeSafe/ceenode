@@ -6,14 +6,14 @@ import napi;
 // What is kept lives in a Buffer that belongs to lib/string_decoder.js, which JavaScript can write anything to. So it is
 // copied, and checked, before it is used.
 
-/// The numbers of the encodings, their places in `encodings`: Edge.js's own, which its other bindings are given as well.
+/// The numbers of the encodings, their places in `encodings`: node.h's, which lib gives the buffer binding as well.
 const ASCII: u8 = 0;
 const UTF8: u8 = 1;
 const BASE64: u8 = 2;
-const BASE64URL: u8 = 3;
-const UTF16LE: u8 = 4;
+const UTF16LE: u8 = 3;
+const LATIN1: u8 = 4;
 const HEX: u8 = 5;
-const LATIN1: u8 = 7;
+const BASE64URL: u8 = 7;
 
 /// Where the state's parts are in the Buffer; the kept bytes are at 0.
 const KEPT_END: usize = 4;
@@ -34,7 +34,7 @@ struct State {
 
     fn load(value: Value) -> Result<State, Failure> {
         let bytes = value.bytes()?;
-        if (bytes.length < SIZE || bytes[ENCODING] > LATIN1) { return Err(invalid(value.env())); }
+        if (bytes.length < SIZE || bytes[ENCODING] > BASE64URL) { return Err(invalid(value.env())); }
         var state = State {
             kept: [0u8; 4],
             missing: bytes[MISSING] as usize,
@@ -231,7 +231,7 @@ fn stringDecoder(env: Env) -> Result<Value, Failure> {
     binding.set(c"kEncodingField", env.uint32(truncate<u32>(ENCODING))?)?;
     binding.set(c"kNumFields", env.uint32(truncate<u32>(SIZE))?)?;
     binding.set(c"kSize", env.uint32(truncate<u32>(SIZE))?)?;
-    let names = ["ascii", "utf8", "base64", "base64url", "utf16le", "hex", "buffer", "latin1"];
+    let names = ["ascii", "utf8", "base64", "utf16le", "latin1", "hex", "buffer", "base64url"];
     let encodings = env.array(names.length)?;
     for (i in 0..names.length) { encodings.setAt(truncate<u32>(i), env.string(names[i])?)?; }
     binding.set(c"encodings", encodings)?;

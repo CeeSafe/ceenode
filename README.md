@@ -30,6 +30,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `cares_wrap` (`dns`: `lookup()` and `lookupService()`, and the c-ares queries behind `dns.Resolver`, `resolve*()` and `reverse()`, callbacks and promises) | `edge_cares_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `udp_wrap` (`dgram`: UDP sockets, their sends and messages, multicast and buffer sizes, and `cluster`'s over them) | `edge_udp_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `blob` (`Blob`, `File`, `fs.openAsBlob()`, `URL.createObjectURL()` and `revokeObjectURL()`, `buffer.resolveObjectURL()`) | `binding_blob.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `buffer` (`Buffer`'s strings, searches, comparisons, fills, copies and swaps, `atob()`, `btoa()`, `isUtf8()`, `isAscii()`) | `edge_buffer.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -46,7 +47,7 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), and two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), so 311, and a
-few more or fewer as races are lost or won (309 in the last run, with `blob`). The tests that differ from run
+few more or fewer as races are lost or won (308 in the last run, with `buffer`). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -225,6 +226,20 @@ Known gaps:
   counts or values, a callback that is a constructor, a second `pull` while a read waits) it throws. Not here: the
   `FILEHANDLE` and `FILEHANDLEREADWRAP` async resources of Node's file reads, and the permission model, which Edge.js
   does not have.
+- `buffer` follows Node's node_buffer.cc and string_bytes.cc, and the libraries under them (nbytes for hex, base64
+  and searches, simdutf for `atob()`'s rules and UTF-8's): Node's functions in Node's order, the seven that V8 calls by
+  a fast path nameless as Node's are, and none of Edge.js's own. A string is read as its UTF-16 units: Latin-1 and
+  ASCII keep each unit's low byte, UTF-8 writes whole characters only and a lone surrogate as U+FFFD, hex stops at the
+  first pair that is not hex, and base64 takes both alphabets and passes over what is in neither, as far as the first
+  `=`. The numbers of the encodings are node.h's now, in `string_decoder`'s `encodings` too, which lib gives both
+  bindings; Edge.js's C++ had its own. Every index is checked against the memory as it is when it is used, after the
+  last argument that can run JavaScript is read, and bytes that share memory with their target are moved as `memmove`
+  moves them. `createUnsafeArrayBuffer` gives zeroed memory, where Node's leaves it as it was, and a size that cannot
+  be had is a `RangeError`. A buffer of 2 GiB can be made, as in Node, which Edge.js's C++ could not: three of pummel's
+  large-buffer tests pass that it fails, `test-fs-write-buffer-large` runs where it is skipped, and the patch gives
+  Edge.js's C++ `Cipher.update()` Node's refusal of data that long, which `test-crypto-cipheriv-decipheriv` expects. Where Node stops the process on misuse (arguments of the
+  wrong kinds, counts or values) it throws. Not here: V8's fast calls, so `test-buffer-write-fast`, which needs
+  `--allow-natives-syntax`, fails on both builds.
 - Edge.js's N-API ran a context's callbacks in the caller's async context frame. The patch runs them, as Node's
   `napi_make_callback` and async work do, in the frame of the time `napi_async_init` made the context, so
   `AsyncLocalStorage`'s store reaches a callback from the event loop (`async-hooks/test-async-local-storage-dgram`

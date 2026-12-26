@@ -38,10 +38,10 @@ index ac9f331d..46abb4f7 100644
                if (this.pendingPulls.length !== 0) {
                  // A case of waiting pull finished (= not yet canceled)
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..4eabf9ac 100644
+index d6364884..ec4e5f05 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,39 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,40 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -66,6 +66,7 @@ index d6364884..4eabf9ac 100644
 +    "${EDGE_ROOT}/src/edge_url_pattern.cc"
 +    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
 +    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
++    "${EDGE_ROOT}/src/edge_buffer.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
@@ -178,6 +179,25 @@ index b2a3eca8..7ee3e2ec 100644
  const char* EdgeAsyncWrapProviderName(int32_t provider_type);
  void EdgeAsyncWrapEmitInitString(napi_env env,
                                  int64_t async_id,
+diff --git a/src/edge_buffer.h b/src/edge_buffer.h
+index 0f7c66e3..128b3f47 100644
+--- a/src/edge_buffer.h
++++ b/src/edge_buffer.h
+@@ -2,12 +2,12 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallBufferBinding(napi_env env);
++extern "C" napi_value EdgeInstallBufferBinding(napi_env env);  // or CeeSafe's
+ 
+ // The env's Buffer.prototype, which bootstrap hands to the buffer binding's
+ // setBufferPrototype, or nullptr before that and after the env's cleanup.
+ // Reading it runs no JS.
+-napi_value EdgeGetBufferPrototype(napi_env env);
++extern "C" napi_value EdgeGetBufferPrototype(napi_env env);  // or CeeSafe's
+ 
+ // Makes `bytes`, a Uint8Array, a Buffer in place by giving it the env's
+ // Buffer.prototype, as Node's Buffer::New does; returns `bytes`. Before
 diff --git a/src/edge_cares_wrap.h b/src/edge_cares_wrap.h
 index e9a6aa8a..cf7bfdaf 100644
 --- a/src/edge_cares_wrap.h
@@ -865,6 +885,47 @@ index bf6ed0a6..e787815e 100644
  napi_status EdgeGetOwnNonIndexProperties(napi_env env,
                                           napi_value value,
                                           uint32_t filter_bits,
+diff --git a/src/internal_binding/binding_crypto.cc b/src/internal_binding/binding_crypto.cc
+index 005b5431..8504ba89 100644
+--- a/src/internal_binding/binding_crypto.cc
++++ b/src/internal_binding/binding_crypto.cc
+@@ -2770,6 +2770,20 @@ napi_value CipherBaseCtor(napi_env env, napi_callback_info info) {
+   return this_arg;
+ }
+ 
++// Node's CipherBase::Update: whether the data, with a block, is past an int; then an error is pending.
++static bool CipherUpdateTooLong(napi_env env, CipherBaseWrap* wrap, size_t size) {
++  int block = 1;
++  if (wrap->aead_ctx != nullptr) {
++    block = EVP_CIPHER_CTX_block_size(wrap->aead_ctx);
++  } else if (const EVP_CIPHER* cipher = EVP_get_cipherbyname(wrap->algorithm.c_str())) {
++    block = EVP_CIPHER_block_size(cipher);
++  }
++  if (block < 1) block = 1;
++  if (size <= static_cast<size_t>(INT_MAX) - static_cast<size_t>(block)) return false;
++  napi_throw_error(env, nullptr, "Trying to add data in unsupported state");
++  return true;
++}
++
+ napi_value CipherBaseUpdate(napi_env env, napi_callback_info info) {
+   size_t argc = 2;
+   napi_value argv[2] = {nullptr, nullptr};
+@@ -2781,6 +2795,7 @@ napi_value CipherBaseUpdate(napi_env env, napi_callback_info info) {
+   if (wrap->aead_mode && wrap->aead_ctx != nullptr) {
+     if (argc < 1 || argv[0] == nullptr) return BytesToBuffer(env, {});
+     std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
++    if (CipherUpdateTooLong(env, wrap, bytes.size())) return nullptr;
+     if (wrap->ccm_mode) {
+       const size_t next_size = wrap->input.size() + bytes.size();
+       if (next_size > static_cast<size_t>(wrap->max_message_size) ||
+@@ -2813,6 +2828,7 @@ napi_value CipherBaseUpdate(napi_env env, napi_callback_info info) {
+   }
+   if (argc >= 1 && argv[0] != nullptr) {
+     std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
++    if (CipherUpdateTooLong(env, wrap, bytes.size())) return nullptr;
+     if (wrap->ccm_mode) {
+       const size_t next_size = wrap->input.size() + bytes.size();
+       if (next_size > static_cast<size_t>(wrap->max_message_size) ||
 diff --git a/src/internal_binding/binding_fs.cc b/src/internal_binding/binding_fs.cc
 index 8de9dae0..18ff386c 100644
 --- a/src/internal_binding/binding_fs.cc

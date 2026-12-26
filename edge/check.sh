@@ -33,6 +33,7 @@ same url_pattern "$N" url-pattern-dump.js
 same cares_wrap "$N" cares-dump.js
 same udp_wrap "$N" udp-dump.js
 same blob "$N" blob-dump.js
+same buffer "$N" buffer-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -61,6 +62,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/cares-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/udp-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/blob-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/buffer-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -105,6 +107,10 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # zlib, streams, workers, QUIC and the permission model), with the large slice of pummel and the web-platform tests
 # (below);
 # test-blob-file-backed fails on both builds, as Edge.js's C++ messaging clones a file's blob that Node's refuses to.
+# The buffer binding's are Buffer's, atob()'s and btoa()'s, and the string encodings', with the large buffers of pummel
+# and test-crypto-cipheriv-decipheriv, whose update() of 2 GiB the C++ build never came to, having no buffer that long.
+# test-buffer-write-fast needs V8's --allow-natives-syntax; test-buffer-constructor-node-modules-paths fails on both
+# builds, as its child dies in Edge.js's C++ as a vm context is torn down (see the web-platform tests below).
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -131,6 +137,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(blob|file|url-revokeobjecturl|url-createobjecturl|buffer-resolveobjecturl).*)\.(js|mjs)$/parallel\/\1/p'
   grep -rlE "new (Blob|File)\(|\.blob\(\)|openAsBlob|resolveObjectURL|createObjectURL" test/parallel test/es-module test/async-hooks \
     | sed -nE 's#^test/([a-z-]+)/(test-[^/]*)\.(js|mjs)$#\1/\2#p'
+  ls test/parallel | sed -nE 's/^(test-(buffer|btoa-atob|stringbytes|crypto-cipheriv-decipheriv).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
@@ -138,12 +145,13 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
   | grep -vE 'test-messageport-hasref$|test-structuredClone-(domexception|global)$|test-worker-message-port-(jstransferable-nested-untransferable|transfer-native)$' \
   | grep -vE 'test-fs-readdir-ucs2$|test-blob-file-backed$' \
+  | grep -vE 'test-buffer-write-fast$|test-buffer-constructor-node-modules-paths$' \
   | grep -vE 'test-http-agent-domain-reused-gc$|test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
-{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process|fs-opendir|zlib|https?-|dgram).*)\.js$/sequential\/\1/p' \
+{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process|fs-opendir|zlib|https?-|dgram|buffer).*)\.js$/sequential\/\1/p' \
     | grep -vE 'test-zlib-crc32-fast-api$'
-  ls test/pummel | sed -nE 's/^(test-(fs-watch|blob).*)\.js$/pummel\/\1/p'
+  ls test/pummel | sed -nE 's/^(test-(fs-watch|blob|buffer|string-decoder).*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
 # The encoding, URL, compression, URLPattern, Blob and File web-platform tests run each file in a vm context in a Worker. Edge.js's C++ frees memory it never
 # allocated as a Worker's contexts are torn down (DestroyContextifyScriptInstance, a double free), on both builds, and
