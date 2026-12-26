@@ -1,0 +1,823 @@
+import napi;
+
+// `internalBinding('process_methods')`: what is under process.cwd(), chdir(), umask(), hrtime(), uptime(), kill(),
+// memoryUsage(), cpuUsage(), resourceUsage(), execve() and loadEnvFile(). It follows Node's node_process_methods.cc
+// and node_dotenv.cc, not Edge.js's C++: the functions are Node's, in Node's order. An error is Node's: libuv's, with
+// its code, errno and syscall, or the system's for _debugProcess. loadEnvFile reads the file as Node's parser does,
+// and sets what the environment does not have yet in the environment itself, not through process.env. _kill runs the
+// exit hooks first when the signal is for this process and no JavaScript listens for it, and execve before it
+// replaces the process.
+// Seven are still Edge.js's C++, which holds what they read: _getActiveRequests, _getActiveHandles,
+// getActiveResourcesInfo, dlopen, reallyExit, patchProcessObject and setEmitWarningSync. _debugEnd does nothing, as
+// Node's without its inspector. Node's permission model is not here.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+@header("fcntl.h", "signal.h", "stdlib.h", "sys/stat.h", "unistd.h")
+extern "C" {
+    fn abort();
+    fn raise(signum: i32) -> i32;
+    fn umask(mask: u32) -> u32;
+    fn write(fd: i32, bytes: *void, count: usize) -> isize;
+    fn execve(path: *CChar, arguments: **mut CChar, environment: **mut CChar) -> i32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+    const F_GETFD: i32;
+    const F_SETFD: i32;
+    const FD_CLOEXEC: i32;
+}
+
+/// Edge.js's unofficial_napi_heap_statistics, version 1: V8's numbers for its heap, each valid where its bit is set.
+@repr(C)
+struct HeapStatistics {
+    size: u32;
+    version: u32;
+    validFields: u64;
+    totalHeapSize: u64;
+    totalHeapSizeExecutable: u64;
+    totalPhysicalSize: u64;
+    totalAvailableSize: u64;
+    usedHeapSize: u64;
+    heapSizeLimit: u64;
+    doesZapGarbage: u64;
+    mallocedMemory: u64;
+    peakMallocedMemory: u64;
+    nativeContexts: u64;
+    detachedContexts: u64;
+    totalGlobalHandlesSize: u64;
+    usedGlobalHandlesSize: u64;
+    externalMemory: u64;
+    arrayBufferMemory: u64;
+}
+
+const HEAP_TOTAL: u64 = 1;
+const HEAP_USED: u64 = 16;
+const HEAP_EXTERNAL: u64 = 8192;
+const HEAP_ARRAY_BUFFERS: u64 = 16384;
+
+extern "C" {
+    fn unofficial_napi_get_heap_statistics(env: *mut void, stats: *mut HeapStatistics) -> i32;
+    /// Whether the env is the process's own, not a worker's.
+    fn EdgeProcessOwnsState(env: *mut void) -> bool;
+    /// Whether the env's environment has the variable: the process's, or a worker's own.
+    fn EdgeProcessEnvHas(env: *mut void, key: *CChar) -> bool;
+    fn EdgeProcessEnvSet(env: *mut void, key: *CChar, value: *CChar);
+    /// Runs the env's exit hooks, once.
+    fn EdgeProcessRunAtExit(env: *mut void);
+    /// uv_hrtime() when the process started.
+    fn EdgeProcessStartTime() -> u64;
+}
+
+const NANOS_PER_SEC: u64 = 1000000000;
+
+fn badCall(env: Env, message: StringView) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", message);
+
+/// The bytes up to the first zero byte, and a zero byte: the C string Node's Utf8Value gives.
+fn zeroEnded(bytes: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.withCapacity(bytes.length + 1)?;
+    for (byte in bytes) {
+        if (byte == 0) { break; }
+        out.push(byte)?;
+    }
+    out.push(0)?;
+    return Ok(out);
+}
+
+/// A C string without its zero byte.
+fn unended(text: borrow Vector<u8>) -> Slice<u8> => text.view()[0..text.length - 1];
+
+/// Throws Node's UVException for a libuv error with no path.
+fn uvFailure(env: Env, code: i32, syscall: StringView) -> Failure => match (uvException(env, code, syscall, null, null)) {
+    Ok(error) => env.throw_(error),
+    Err(e) => e,
+};
+
+// Stopping.
+
+/// abort(). Node's cannot be called with `new`, as none of its binding's functions can; a test asks that of this one.
+/// Safety: abort() takes nothing and does not return.
+fn processAbort(call: Call) -> Result<Value, Failure> {
+    if (call.constructing()) { return Err(call.env().throwPlainTypeError("process.abort is not a constructor")); }
+    unsafe { abort(); }
+    return call.env().undefined();
+}
+
+/// causeSegfault(), for Node's tests: the process dies of SIGSEGV.
+/// Safety: raise() sends this thread the signal, and abort() does not return.
+fn causeSegfault(call: Call) -> Result<Value, Failure> {
+    unsafe {
+        let _ = raise(SIGSEGV);
+        abort();
+    }
+    return call.env().undefined();
+}
+
+// The working directory and the mask.
+
+/// The working directory; null when libuv cannot say.
+/// Safety: libuv writes at most `length` bytes, and leaves in it how many without the zero byte.
+fn workingDirectory(into: borrow mut Vector<u8>) -> Result<i32, Failure> {
+    var buffer = [0u8; 4096]; // PATH_MAX
+    var length = buffer.length;
+    let error = unsafe { uv_cwd(borrow mut buffer[0] as *mut u8 as *mut CChar, borrow mut length as *mut usize) };
+    if (error == 0) { into.extend(buffer[0..length])?; }
+    return Ok(error);
+}
+
+/// cwd().
+fn cwd(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var directory = Vector<u8>.create();
+    let error = workingDirectory(mut directory)?;
+    if (error != 0) {
+        var message = Vector<u8>.create();
+        message.extend("process.cwd failed with error ".bytes())?;
+        message.extend(uvText(error, true)?.view())?;
+        if (error == UV_ENOENT as i32) {
+            message.extend(", the current working directory was likely removed without changing the working directory".bytes())?;
+        }
+        return Err(env.throw_(uvException(env, error, "uv_cwd", Some(message.view()), null)?));
+    }
+    return env.decoded(directory.view());
+}
+
+/// chdir(directory). The error names the directory it stayed in as its path, and the one asked for as its dest.
+/// Safety: the path ends with a zero byte and lives for the call.
+fn chdir(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!unsafe { EdgeProcessOwnsState(env.raw()) }) {
+        return Err(env.throwTypeError("ERR_WORKER_UNSUPPORTED_OPERATION", "process.chdir() is not supported in workers"));
+    }
+    if (call.count() != 1 || call.argument(0).kind()? != Kind.String) {
+        return Err(badCall(env, "The \"directory\" argument must be of type string"));
+    }
+    let path = zeroEnded(call.argument(0).utf8()?.view())?;
+    let error = unsafe { uv_chdir(path.view().ptr as *CChar) };
+    if (error == 0) { return env.undefined(); }
+    var stayed = Vector<u8>.create();
+    let _ = workingDirectory(mut stayed)?;
+    let name = uvText(error, false)?;
+    var text = Vector<u8>.create();
+    text.extend(name.view())?;
+    text.extend(": ".bytes())?;
+    text.extend(uvText(error, true)?.view())?;
+    text.extend(", chdir '".bytes())?;
+    text.extend(stayed.view())?;
+    text.extend("' -> '".bytes())?;
+    text.extend(unended(path))?;
+    text.extend("'".bytes())?;
+    let thrown = env.errorWith(env.decoded(text.view())?)?;
+    thrown.set(c"errno", env.int32(error)?)?;
+    thrown.set(c"code", env.decoded(name.view())?)?;
+    thrown.set(c"syscall", env.string("chdir")?)?;
+    thrown.set(c"path", env.decoded(stayed.view())?)?;
+    thrown.set(c"dest", env.decoded(unended(path))?)?;
+    return Err(env.throw_(thrown));
+}
+
+/// The mask is the process's, and reading it sets it for a moment: one thread at a time.
+static UMASK_LOCK: Mutex<u32> = Mutex<u32>.constant(0);
+
+/// umask(mask): the old mask; undefined only reads it.
+/// Safety: umask() takes a number and gives one.
+fn umaskCall(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = call.argument(0);
+    let reads = given.kind()? == Kind.Undefined;
+    if (call.count() != 1 || !(reads || uint32Valued(given)?)) {
+        return Err(badCall(env, "The \"mask\" argument must be undefined or an unsigned integer"));
+    }
+    var guard = UMASK_LOCK.lock();
+    var old: u32 = 0;
+    if (reads) {
+        old = unsafe { umask(0) };
+        let _ = unsafe { umask(old) };
+    } else {
+        old = unsafe { umask(given.asUint32()?) };
+    }
+    return env.uint32(old);
+}
+
+// Usage.
+
+/// The numbers of the Float64Array a caller gives for an answer, which must have exactly `count`. They are the first
+/// of the array's buffer, as Node's are, wherever in it the array starts.
+/// Safety: the buffer's bytes are live while no JavaScript runs, which none does before the caller has written them;
+/// a buffer's memory is aligned for numbers, and has at least `count` of them, which is checked.
+fn answerFields<region s>(env: Env<s>, array: Value<s>, count: usize) -> Result<SliceMut<s, f64>, Failure> {
+    let length = array.float64ArrayLength()? ?? { return Err(badCall(env, "The argument must be a Float64Array")); };
+    if (length != count) { return Err(badCall(env, "The Float64Array has the wrong length")); }
+    let buffer = array.viewBuffer()? ?? { return Err(badCall(env, "The argument must be a Float64Array")); };
+    let bytes = unsafe { buffer.anyContents()? } ?? { return Err(badCall(env, "The argument must be a Float64Array")); };
+    if (bytes.length < count * 8) { return Err(badCall(env, "The Float64Array has the wrong length")); }
+    return Ok(unsafe { SliceMut.fromRaw(bytes.ptr as *mut f64, count) });
+}
+
+/// A time in microseconds.
+fn micros(time: borrow uv_timeval_t) -> f64 => 1000000.0 * round<f64>(time.tv_sec as i64) + round<f64>(time.tv_usec as i64);
+
+/// cpuUsage(array) and threadCpuUsage(array): the user and system time in microseconds, of the process or of this
+/// thread.
+/// Safety: `rusage` is a live C local that libuv fills.
+fn cpuTimes(call: Call, ofThread: bool) -> Result<Value, Failure> {
+    let env = call.env();
+    var rusage: uv_rusage_t;
+    let error = unsafe { if (ofThread) uv_getrusage_thread(borrow mut rusage as *mut uv_rusage_t)
+        else uv_getrusage(borrow mut rusage as *mut uv_rusage_t) };
+    if (error != 0) { return Err(uvFailure(env, error, if (ofThread) "uv_getrusage_thread" else "uv_getrusage")); }
+    let fields = answerFields(env, call.argument(0), 2)?;
+    fields[0] = micros(rusage.ru_utime);
+    fields[1] = micros(rusage.ru_stime);
+    return env.undefined();
+}
+
+fn cpuUsage(call: Call) -> Result<Value, Failure> => cpuTimes(call, false);
+
+fn threadCpuUsage(call: Call) -> Result<Value, Failure> => cpuTimes(call, true);
+
+/// resourceUsage(array): getrusage()'s sixteen numbers.
+/// Safety: as cpuTimes.
+fn resourceUsage(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var rusage: uv_rusage_t;
+    let error = unsafe { uv_getrusage(borrow mut rusage as *mut uv_rusage_t) };
+    if (error != 0) { return Err(uvFailure(env, error, "uv_getrusage")); }
+    let fields = answerFields(env, call.argument(0), 16)?;
+    fields[0] = micros(rusage.ru_utime);
+    fields[1] = micros(rusage.ru_stime);
+    fields[2] = round<f64>(rusage.ru_maxrss);
+    fields[3] = round<f64>(rusage.ru_ixrss);
+    fields[4] = round<f64>(rusage.ru_idrss);
+    fields[5] = round<f64>(rusage.ru_isrss);
+    fields[6] = round<f64>(rusage.ru_minflt);
+    fields[7] = round<f64>(rusage.ru_majflt);
+    fields[8] = round<f64>(rusage.ru_nswap);
+    fields[9] = round<f64>(rusage.ru_inblock);
+    fields[10] = round<f64>(rusage.ru_oublock);
+    fields[11] = round<f64>(rusage.ru_msgsnd);
+    fields[12] = round<f64>(rusage.ru_msgrcv);
+    fields[13] = round<f64>(rusage.ru_nsignals);
+    fields[14] = round<f64>(rusage.ru_nvcsw);
+    fields[15] = round<f64>(rusage.ru_nivcsw);
+    return env.undefined();
+}
+
+/// The memory the process has in use.
+/// Safety: libuv writes one number.
+fn residentSet(env: Env) -> Result<f64, Failure> {
+    var size: usize = 0;
+    let error = unsafe { uv_resident_set_memory(borrow mut size as *mut usize) };
+    if (error != 0) { return Err(uvFailure(env, error, "uv_resident_set_memory")); }
+    return Ok(round<f64>(size));
+}
+
+/// rss().
+fn rss(call: Call) -> Result<Value, Failure> => call.env().number(residentSet(call.env())?);
+
+/// One of V8's numbers, zero where it did not give it.
+fn heapField(stats: borrow HeapStatistics, bit: u64, value: u64) -> f64 =>
+    if ((stats.validFields & bit) != 0) round<f64>(value) else 0.0;
+
+/// memoryUsage(array): rss, heapTotal, heapUsed, external and arrayBuffers. The array is taken before V8 is asked:
+/// taking a small array's buffer for the first time gives it memory of its own, which Node's count has in it too.
+/// Safety: `stats` is a live local of the size and version it says, which Edge.js fills, running no JavaScript.
+fn memoryUsage(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let resident = residentSet(env)?;
+    let fields = answerFields(env, call.argument(0), 5)?;
+    var stats = HeapStatistics {
+        size: 136, version: 1, validFields: 0, totalHeapSize: 0, totalHeapSizeExecutable: 0, totalPhysicalSize: 0,
+        totalAvailableSize: 0, usedHeapSize: 0, heapSizeLimit: 0, doesZapGarbage: 0, mallocedMemory: 0,
+        peakMallocedMemory: 0, nativeContexts: 0, detachedContexts: 0, totalGlobalHandlesSize: 0,
+        usedGlobalHandlesSize: 0, externalMemory: 0, arrayBufferMemory: 0,
+    };
+    if (unsafe { unofficial_napi_get_heap_statistics(env.raw(), borrow mut stats as *mut HeapStatistics) } != 0) {
+        return Err(env.throwError("ERR_OPERATION_FAILED", "Operation failed: the heap's statistics are not to be had"));
+    }
+    fields[0] = resident;
+    fields[1] = heapField(stats, HEAP_TOTAL, stats.totalHeapSize);
+    fields[2] = heapField(stats, HEAP_USED, stats.usedHeapSize);
+    fields[3] = heapField(stats, HEAP_EXTERNAL, stats.externalMemory);
+    fields[4] = heapField(stats, HEAP_ARRAY_BUFFERS, stats.arrayBufferMemory);
+    return env.undefined();
+}
+
+/// Safety: it takes nothing and gives a number.
+fn constrainedMemory(call: Call) -> Result<Value, Failure> =>
+    call.env().number(round<f64>(unsafe { uv_get_constrained_memory() }));
+
+/// Safety: as constrainedMemory.
+fn availableMemory(call: Call) -> Result<Value, Failure> =>
+    call.env().number(round<f64>(unsafe { uv_get_available_memory() }));
+
+// Time.
+
+/// The Uint32Array of three that hrtime() and hrtimeBigInt() answer in: the binding's hrtimeBuffer.
+struct HrtimeKey {}
+
+/// hrtime(): the seconds' high and low halves, and the nanoseconds left over.
+/// Safety: uv_hrtime() takes nothing and gives a number.
+fn hrtimeCall(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let buffer = kept<HrtimeKey>(env)? ?? { return env.undefined(); };
+    let now = unsafe { uv_hrtime() };
+    let seconds = now / NANOS_PER_SEC;
+    let _ = buffer.setUint32(0, truncate<u32>(seconds >> 32))?;
+    let _ = buffer.setUint32(1, truncate<u32>(seconds & 0xffffffff))?;
+    let _ = buffer.setUint32(2, truncate<u32>(now % NANOS_PER_SEC))?;
+    return env.undefined();
+}
+
+/// hrtimeBigInt(): the nanoseconds as one 64-bit number over the first two elements, which lib/ reads through a
+/// BigUint64Array.
+/// Safety: as hrtime.
+fn hrtimeBigInt(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let buffer = kept<HrtimeKey>(env)? ?? { return env.undefined(); };
+    let now = unsafe { uv_hrtime() };
+    let low = truncate<u32>(now & 0xffffffff);
+    let high = truncate<u32>(now >> 32);
+    let highFirst = isBigEndian();
+    let _ = buffer.setUint32(0, if (highFirst) high else low)?;
+    let _ = buffer.setUint32(1, if (highFirst) low else high)?;
+    return env.undefined();
+}
+
+/// uptime(): the seconds since the process started. The loop's clock is brought up to date, as Node does.
+/// Safety: the loop is the env's, on its thread.
+fn uptime(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    unsafe { uv_update_time(env.host().eventLoop()? as *mut uv_loop_s); }
+    let elapsed = unsafe { uv_hrtime() - EdgeProcessStartTime() };
+    return env.number(round<f64>(elapsed) / 1000000000.0);
+}
+
+// Signals.
+
+/// _kill(pid, signal): 0, or libuv's error; an argument that is not given is 0, as in Node. A signal for this process
+/// that no JavaScript listens for most likely ends it, so the exit hooks run first.
+/// Safety: the calls take numbers; the env is live.
+fn killCall(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let pid = call.argument(0).toInt32()?;
+    let signal = call.argument(1).toInt32()?;
+    let own = unsafe { uv_os_getpid() };
+    if (signal > 0 && (pid == 0 || pid == -1 || pid == own || pid == -own) && !signalHandled(signal)) {
+        unsafe { EdgeProcessRunAtExit(env.raw()); }
+    }
+    return env.int32(unsafe { uv_kill(pid, signal) });
+}
+
+/// _debugProcess(pid): SIGUSR1 for the process, which starts a Node's inspector.
+/// Safety: uv_kill takes numbers.
+fn debugProcess(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() < 1) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "Invalid number of arguments.")); }
+    if (call.argument(0).kind()? != Kind.Number) { return Err(badCall(env, "The \"pid\" argument must be of type number")); }
+    let given = call.argument(0).asNumber()?;
+    if (given != given || given >= 9223372036854775808.0 || given < -9223372036854775808.0) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"pid\" argument is out of range"));
+    }
+    let pid = truncate<i32>(truncate<i64>(given));
+    let error = unsafe { uv_kill(pid, SIGUSR1) };
+    if (error != 0) { return Err(errnoFailure(env, -error, "kill")); }
+    return env.undefined();
+}
+
+/// _debugEnd(): Node's stops its inspector, which is not here.
+fn debugEnd(call: Call) -> Result<Value, Failure> => call.env().undefined();
+
+// Output.
+
+/// Writes all of `bytes` to the standard error, whatever is in the way of JavaScript's own streams.
+/// Safety: write() reads at most `count` bytes of a live slice.
+fn toStderr(bytes: Slice<u8>) {
+    var done: usize = 0;
+    var tries = 0;
+    while (done < bytes.length && tries < 1000) {
+        let rest = bytes[done..bytes.length];
+        let wrote = unsafe { write(2, rest.ptr as *void, rest.length) };
+        if (wrote > 0) { done += truncate<usize>(wrote); } else { tries += 1; }
+    }
+}
+
+/// _rawDebug(message): the message and a line end, straight to the standard error.
+fn rawDebug(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 1 || call.argument(0).kind()? != Kind.String) {
+        return Err(badCall(env, "must be called with a single string"));
+    }
+    var line = call.argument(0).utf8()?;
+    line.push(0x0a)?;
+    toStderr(line.view());
+    return env.undefined();
+}
+
+// A new program.
+
+/// The strings of an array as C strings, each `String(element)`, or empty where that throws; then a null pointer.
+fn execStrings(env: Env, list: Value, what: StringView) -> Result<StringList, Failure> {
+    let count = list.length()?;
+    var strings = StringList { texts: Vector<Vector<u8>>.create(), pointers: Vector<*mut CChar>.create() };
+    var i: u32 = 0;
+    while (i < count) {
+        let item = match (list.at(i)) {
+            Ok(value) => value,
+            Err(_) => {
+                env.clearPending()?;
+                return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", what));
+            }
+        };
+        match (item.toText()) {
+            Ok(text) => { strings.texts.push(zeroEnded(text.view().bytes())?)?; }
+            Err(_) => {
+                env.clearPending()?;
+                strings.texts.push(zeroEnded("".bytes())?)?;
+            }
+        }
+        i += 1;
+    }
+    for (text in strings.texts.view()) { strings.pointers.push(text.view().ptr as *mut CChar)?; }
+    strings.pointers.push(0 as *mut CChar)?;
+    return Ok(strings);
+}
+
+/// Lets a new program have the standard stream, which libuv would close for it.
+/// Safety: fcntl() with these commands takes and gives flags.
+fn persistStream(fd: i32) -> bool {
+    let flags = unsafe { fcntl(fd, F_GETFD, 0) };
+    if (flags < 0) { return false; }
+    let kept = truncate<i32>(truncate<u32>(flags) & ~truncate<u32>(FD_CLOEXEC));
+    return unsafe { fcntl(fd, F_SETFD, kept) } >= 0;
+}
+
+/// The lines of a new Error's stack after its first: where JavaScript is.
+fn stackLines(env: Env) -> Result<Vector<u8>, Failure> {
+    let stack = env.error("")?.get(c"stack")?;
+    var lines = Vector<u8>.create();
+    if (stack.kind()? != Kind.String) { return Ok(lines); }
+    let text = stack.utf8()?;
+    let bytes = text.view();
+    var at: usize = 0;
+    while (at < bytes.length && bytes[at] != 0x0a) { at += 1; }
+    if (at < bytes.length) { lines.extend(bytes[at + 1..bytes.length])?; }
+    return Ok(lines);
+}
+
+/// execve(file, argv, envp): this process becomes the program. It returns only when it throws: once the exit hooks
+/// have run there is no going on, so a program that cannot be run ends the process, with what failed and where.
+/// Safety: the strings end with zero bytes and the lists with null pointers, and all live until execve() returns,
+/// which it does only if it fails; abort() does not return.
+fn execveCall(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.argument(0).kind()? != Kind.String || !call.argument(1).isArray()? || !call.argument(2).isArray()?) {
+        return Err(badCall(env, "process.execve takes a string and two arrays"));
+    }
+    let file = zeroEnded(call.argument(0).utf8()?.view())?;
+    let arguments = execStrings(env, call.argument(1), "Failed to deserialize argument.")?;
+    let environment = execStrings(env, call.argument(2), "Failed to deserialize environment variable.")?;
+    if (!persistStream(0) || !persistStream(1) || !persistStream(2)) { return Err(errnoFailure(env, errno(), "fcntl")); }
+    let where_ = match (stackLines(env)) {
+        Ok(lines) => lines,
+        Err(_) => Vector<u8>.create(),
+    };
+    unsafe { EdgeProcessRunAtExit(env.raw()); }
+    let _ = unsafe { execve(file.view().ptr as *CChar, arguments.pointers.view().ptr, environment.pointers.view().ptr) };
+    let failed = errno();
+    toStderr("process.execve failed with error code ".bytes());
+    toStderr(errnoName(failed).bytes());
+    toStderr("\n".bytes());
+    toStderr(where_.view());
+    toStderr("\n".bytes());
+    unsafe { abort(); }
+    return env.undefined();
+}
+
+// A file of variables.
+
+/// One variable a file sets.
+struct EnvPair {
+    key: Vector<u8>;
+    value: Vector<u8>;
+}
+
+/// `bytes` without the spaces, tabs and line ends at its ends: Node's trim_spaces.
+fn trimSpaces(bytes: Slice<u8>) -> Slice<u8> {
+    var from: usize = 0;
+    var to = bytes.length;
+    while (from < to && (bytes[from] == 0x20 || bytes[from] == 0x09 || bytes[from] == 0x0a)) { from += 1; }
+    while (to > from && (bytes[to - 1] == 0x20 || bytes[to - 1] == 0x09 || bytes[to - 1] == 0x0a)) { to -= 1; }
+    return bytes[from..to];
+}
+
+/// Where `byte` first is in `bytes` at or after `from`; null when it is not.
+fn firstOf(bytes: Slice<u8>, byte: u8, from: usize) -> usize? {
+    var at = from;
+    while (at < bytes.length) {
+        if (bytes[at] == byte) { return Some(at); }
+        at += 1;
+    }
+    return null;
+}
+
+/// `bytes` from `from` on.
+fn after(bytes: Slice<u8>, from: usize) -> Slice<u8> => bytes[from..bytes.length];
+
+/// Sets `key` to `value`, in place of what it was.
+fn assign(store: borrow mut Vector<EnvPair>, key: Slice<u8>, value: Slice<u8>) -> Result<void, Failure> {
+    var copy = Vector<u8>.create();
+    copy.extend(value)?;
+    for (i in 0..store.length) {
+        if (store[i].key.view() == key) {
+            store[i].value = copy;
+            return Ok();
+        }
+    }
+    var name = Vector<u8>.create();
+    name.extend(key)?;
+    store.push(EnvPair { key: name, value: copy })?;
+    return Ok();
+}
+
+/// A double-quoted value with each backslash and n made a line end, as Node's does.
+fn expandNewlines(value: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.create();
+    var at: usize = 0;
+    while (at < value.length) {
+        if (value[at] == 0x5c && at + 1 < value.length && value[at + 1] == 0x6e) {
+            out.push(0x0a)?;
+            at += 2;
+        } else {
+            out.push(value[at])?;
+            at += 1;
+        }
+    }
+    return Ok(out);
+}
+
+/// Node's Dotenv::ParseContent, step for step: `KEY=value` lines, `#` comments, an `export ` before a key, and values
+/// in single quotes, double quotes or backticks, which may span lines.
+fn parseDotenv(input: Slice<u8>, store: borrow mut Vector<EnvPair>) -> Result<void, Failure> {
+    var lines = Vector<u8>.withCapacity(input.length)?;
+    for (byte in input) {
+        if (byte != 0x0d) { lines.push(byte)?; }
+    }
+    var content = trimSpaces(lines.view());
+    while (content.length > 0) {
+        // An empty line or a comment.
+        if (content[0] == 0x0a || content[0] == 0x23) {
+            match (firstOf(content, 0x0a, 0)) {
+                Some(newline) => { content = after(content, newline + 1); }
+                null => { content = after(content, content.length); }
+            }
+            continue;
+        }
+        // The key, up to the equals sign: a line without one is passed over.
+        var split: usize = 0;
+        while (split < content.length && content[split] != 0x3d && content[split] != 0x0a) { split += 1; }
+        if (split == content.length) { break; }
+        if (content[split] == 0x0a) {
+            content = trimSpaces(after(content, split + 1));
+            continue;
+        }
+        var key = trimSpaces(content[0..split]);
+        content = after(content, split + 1);
+        if (content.length == 0 || content[0] == 0x0a) {
+            assign(store, key, "".bytes())?;
+            continue;
+        }
+        content = trimSpaces(content);
+        if (key.length == 0) { continue; }
+        if (key.length >= 7 && key[0..7] == "export ".bytes()) { key = trimSpaces(after(key, 7)); }
+        if (content.length == 0) {
+            assign(store, key, "".bytes())?;
+            break;
+        }
+        let quote = content[0];
+        if (quote == 0x22) {
+            if (firstOf(content, quote, 1) is Some(closing)) {
+                let expanded = expandNewlines(content[1..closing])?;
+                assign(store, key, expanded.view())?;
+                match (firstOf(content, 0x0a, closing + 1)) {
+                    Some(newline) => { content = after(content, newline + 1); }
+                    null => { content = after(content, content.length); }
+                }
+                continue;
+            }
+        }
+        if (quote == 0x27 || quote == 0x22 || quote == 0x60) {
+            match (firstOf(content, quote, 1)) {
+                null => {
+                    // No closing quote: the rest of the line is the value, its quote with it.
+                    match (firstOf(content, 0x0a, 0)) {
+                        Some(newline) => {
+                            assign(store, key, content[0..newline])?;
+                            content = after(content, newline + 1);
+                        }
+                        null => {
+                            assign(store, key, content)?;
+                            break;
+                        }
+                    }
+                }
+                Some(closing) => {
+                    assign(store, key, content[1..closing])?;
+                    match (firstOf(content, 0x0a, closing + 1)) {
+                        Some(newline) => { content = after(content, newline + 1); }
+                        null => { content = after(content, content.length); }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            // A plain value, up to a comment or the line's end.
+            let end = match (firstOf(content, 0x0a, 0)) {
+                Some(newline) => newline,
+                null => content.length,
+            };
+            var value = content[0..end];
+            if (firstOf(value, 0x23, 0) is Some(hash)) { value = value[0..hash]; }
+            assign(store, key, trimSpaces(value))?;
+            content = after(content, if (end < content.length) end + 1 else end);
+        }
+        content = trimSpaces(content);
+    }
+    return Ok();
+}
+
+/// The store's places in the order of its keys' bytes: the order Node's map gives them in.
+fn keyOrder(store: borrow Vector<EnvPair>) -> Result<Vector<usize>, Failure> {
+    var order = Vector<usize>.withCapacity(store.length)?;
+    for (i in 0..store.length) {
+        order.push(i)?;
+        var at = i;
+        while (at > 0 && keyLess(store[i].key.view(), store[order[at - 1]].key.view())) {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        order[at] = i;
+    }
+    return Ok(order);
+}
+
+fn keyLess(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let shared = if (a.length < b.length) a.length else b.length;
+    return orderOf(compareBytes(a, b, shared), a.length, b.length) < 0;
+}
+
+/// What reading a file of variables came to: Node's ParseResult.
+@derive(Equal)
+enum EnvFile {
+    Valid,
+    NotOpened,
+    NotRead,
+}
+
+/// Reads the file at `path` into `into`.
+/// Safety: `fs` is a C local that libuv fills for each call; the path ends with a zero byte; a read writes at most
+/// the buffer's length.
+fn readEnvFile(path: borrow Vector<u8>, into: borrow mut Vector<u8>) -> Result<EnvFile, Failure> {
+    let none = 0 as *mut uv_loop_s;
+    let sync = 0 as extern "C" fn(*mut uv_fs_s);
+    var fs: uv_fs_s;
+    let fd = unsafe { uv_fs_open(none, borrow mut fs as *mut uv_fs_s, path.view().ptr as *CChar, 0, 438, sync) };
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    if (fd < 0) { return Ok(EnvFile.NotOpened); }
+    var buffer = [0u8; 8192];
+    var result = EnvFile.Valid;
+    while (true) {
+        var room = UvBuf { base: borrow mut buffer[0] as *mut u8 as *mut CChar, len: buffer.length };
+        let read = unsafe { uv_fs_read(none, borrow mut fs as *mut uv_fs_s, fd, borrow room as *UvBuf as *uv_buf_t, 1, -1, sync) };
+        unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+        if (read < 0) {
+            result = EnvFile.NotRead;
+            break;
+        }
+        if (read == 0) { break; }
+        if (into.extend(buffer[0..truncate<usize>(read)]) is Err(e)) {
+            closeFile(fd);
+            return Err(Failure.OutOfMemory(e));
+        }
+    }
+    closeFile(fd);
+    return Ok(result);
+}
+
+/// loadEnvFile(path): the variables of the file, `.env` without a path, for the environment, where it does not have
+/// them yet. A name or a value passes through a string, as Node's do, so bytes that are not UTF-8 become U+FFFD.
+/// Safety: a view's bytes are copied before anything else runs; the C strings end with zero bytes and live for the
+/// calls they are given to.
+fn loadEnvFile(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var path = Vector<u8>.create();
+    if (call.count() == 1) {
+        let given = call.argument(0);
+        if (given.kind()? == Kind.String) {
+            path = zeroEnded(given.utf8()?.view())?;
+        } else {
+            let bytes = unsafe { given.viewMemory()? } ?? [];
+            path = zeroEnded(bytes)?;
+        }
+    } else {
+        path = zeroEnded(".env".bytes())?;
+    }
+    var content = Vector<u8>.create();
+    match (readEnvFile(path, mut content)?) {
+        EnvFile.Valid => {}
+        EnvFile.NotOpened => {
+            return Err(env.throw_(uvException(env, UV_ENOENT as i32, "open", null, Some(unended(path)))?));
+        }
+        EnvFile.NotRead => {
+            var message = Vector<u8>.create();
+            message.extend("Contents of '".bytes())?;
+            message.extend(unended(path))?;
+            message.extend("' should be a valid string.".bytes())?;
+            let text = env.decoded(message.view())?.asString()?;
+            return Err(badCall(env, text.view()));
+        }
+    }
+    var store = Vector<EnvPair>.create();
+    parseDotenv(content.view(), mut store)?;
+    let order = keyOrder(store)?;
+    for (i in 0..order.length) {
+        let pair = borrow store[order[i]];
+        let name = zeroEnded(pair.key.view())?;
+        if (unsafe { EdgeProcessEnvHas(env.raw(), name.view().ptr as *CChar) }) { continue; }
+        let key = zeroEnded(env.decoded(pair.key.view())?.utf8()?.view())?;
+        let value = zeroEnded(env.decoded(pair.value.view())?.utf8()?.view())?;
+        unsafe { EdgeProcessEnvSet(env.raw(), key.view().ptr as *CChar, value.view().ptr as *CChar); }
+    }
+    return env.undefined();
+}
+
+// The binding.
+
+/// The functions that are here, in Node's order.
+struct ProcessMethods {}
+
+impl Methods for ProcessMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"hrtime", call: hrtimeCall },
+        1 => Method { name: c"hrtimeBigInt", call: hrtimeBigInt },
+        2 => Method { name: c"_debugProcess", call: debugProcess },
+        3 => Method { name: c"abort", call: processAbort },
+        4 => Method { name: c"causeSegfault", call: causeSegfault },
+        5 => Method { name: c"chdir", call: chdir },
+        6 => Method { name: c"umask", call: umaskCall },
+        7 => Method { name: c"memoryUsage", call: memoryUsage },
+        8 => Method { name: c"constrainedMemory", call: constrainedMemory },
+        9 => Method { name: c"availableMemory", call: availableMemory },
+        10 => Method { name: c"rss", call: rss },
+        11 => Method { name: c"cpuUsage", call: cpuUsage },
+        12 => Method { name: c"threadCpuUsage", call: threadCpuUsage },
+        13 => Method { name: c"resourceUsage", call: resourceUsage },
+        14 => Method { name: c"_debugEnd", call: debugEnd },
+        18 => Method { name: c"_kill", call: killCall },
+        19 => Method { name: c"_rawDebug", call: rawDebug },
+        20 => Method { name: c"cwd", call: cwd },
+        23 => Method { name: c"execve", call: execveCall },
+        24 => Method { name: c"uptime", call: uptime },
+        26 => Method { name: c"loadEnvFile", call: loadEnvFile },
+        _ => null,
+    };
+}
+
+/// The property each of the binding's functions is under, in Node's order; null past the last.
+fn processProperty(index: usize) -> CStr<static>? => match (index) {
+    15 => c"_getActiveRequests",
+    16 => c"_getActiveHandles",
+    17 => c"getActiveResourcesInfo",
+    21 => c"dlopen",
+    22 => c"reallyExit",
+    25 => c"patchProcessObject",
+    27 => c"setEmitWarningSync",
+    _ => match (ProcessMethods.method(index)) {
+        Some(method) => method.name,
+        null => null,
+    },
+};
+
+/// Edge.js's own binding object, which is kept: when it goes, Edge.js lets go of what its functions hold.
+struct ProcessRestKey {}
+
+/// The binding: the functions here, those of `rest`, which is Edge.js's own, where they are not, and hrtimeBuffer.
+/// Safety: `rest` is a value of the env, live in the caller's handle scope.
+fn processMethods(env: Env, rest: *mut void) -> Result<Value, Failure> {
+    let others = unsafe { env.adopt(rest) };
+    keep<ProcessRestKey>(others)?;
+    let binding = env.object()?;
+    var index: usize = 0;
+    while (processProperty(index) is Some(name)) {
+        if (!binding.methodAs<ProcessMethods>(index, name)?) { binding.set(name, others.get(name)?)?; }
+        index += 1;
+    }
+    binding.get(c"abort")?.set(c"prototype", env.undefined()?)?;
+    let buffer = env.typedArray(Typed.Uint32, env.arrayBuffer(12)?, 0, 3)?;
+    keep<HrtimeKey>(buffer)?;
+    binding.set(c"hrtimeBuffer", buffer)?;
+    return Ok(binding);
+}
+
+/// Safety: `enterWith`'s; Edge.js calls this as it makes the process object, with its env and an object that has
+/// the functions it keeps.
+@export("EdgeProcessMethodsBinding")
+unsafe fn installProcessMethods(env: *mut napi_env__, rest: *mut napi_value__) -> *mut napi_value__ =>
+    enterWith(env as *mut void, rest as *mut void, processMethods) as *mut napi_value__;

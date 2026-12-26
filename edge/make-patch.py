@@ -785,6 +785,95 @@ extern "C" void EdgeStreamUnconsume(void* token) {
   if (consumer->depth == 0) delete consumer;
 }
 """, encoding="utf8")
+# process_methods: CeeSafe makes the binding when it is linked, out of its own functions and the seven of Edge.js's that
+# it is given here, and reaches the env's environment, exit hooks and start time by C names. The env's process.env is
+# kept, for a worker's own environment is set through it.
+sub("src/edge_process.cc", """  napi_ref emit_warning_sync_ref = nullptr;
+  bool emit_env_nonstring_warning = true;
+""", """  napi_ref emit_warning_sync_ref = nullptr;
+  napi_ref env_object_ref = nullptr;
+  bool emit_env_nonstring_warning = true;
+""")
+sub("src/edge_process.cc", """    DeleteRefIfPresent(env, &emit_warning_sync_ref);
+  }
+
+  napi_env env = nullptr;
+  napi_ref binding_ref = nullptr;
+""", """    DeleteRefIfPresent(env, &emit_warning_sync_ref);
+    DeleteRefIfPresent(env, &env_object_ref);
+  }
+
+  napi_env env = nullptr;
+  napi_ref binding_ref = nullptr;
+""")
+sub("src/edge_process.cc", """napi_status EdgeInstallProcessObject(napi_env env,
+                                      const std::string& current_script_path,
+                                      const std::vector<std::string>& exec_argv,
+                                      const std::vector<std::string>& script_argv,
+                                      const std::string& process_title) {
+  if (env == nullptr) return napi_invalid_arg;
+""", """// CeeSafe's process_methods, when it is linked: the binding, made of its functions and those of `rest` that it has not.
+extern "C" __attribute__((weak)) napi_value EdgeProcessMethodsBinding(napi_env env, napi_value rest);
+
+extern "C" bool EdgeProcessOwnsState(napi_env env) {
+  return EdgeWorkerEnvOwnsProcessState(env);
+}
+
+extern "C" bool EdgeProcessEnvHas(napi_env env, const char* key) {
+  std::string value;
+  return key != nullptr && GetProcessEnvValue(env, key, &value);
+}
+
+// Sets a variable in the env's environment: the process's, or a worker's own, which its process.env object holds.
+extern "C" void EdgeProcessEnvSet(napi_env env, const char* key, const char* value) {
+  if (key == nullptr || value == nullptr || key[0] == '\\0') return;
+  if (ProcessEnvUsesSharedStore(env)) {
+    ProcessEnvSetVariable(key, value);
+    MaybeNotifyDateTimeConfigurationChange(env, key);
+    return;
+  }
+  ProcessMethodsBindingState* state = GetProcessMethodsState(env);
+  napi_value env_object = nullptr;
+  napi_value text = nullptr;
+  if (state == nullptr || state->env_object_ref == nullptr ||
+      napi_get_reference_value(env, state->env_object_ref, &env_object) != napi_ok || env_object == nullptr ||
+      napi_create_string_utf8(env, value, NAPI_AUTO_LENGTH, &text) != napi_ok || text == nullptr) {
+    return;
+  }
+  napi_set_named_property(env, env_object, key, text);
+}
+
+extern "C" void EdgeProcessRunAtExit(napi_env env) {
+  EdgeEnvironmentRunAtExitCallbacks(env);
+}
+
+extern "C" uint64_t EdgeProcessStartTime() {
+  return g_process_start_time_ns;
+}
+
+napi_status EdgeInstallProcessObject(napi_env env,
+                                      const std::string& current_script_path,
+                                      const std::vector<std::string>& exec_argv,
+                                      const std::vector<std::string>& script_argv,
+                                      const std::string& process_title) {
+  if (env == nullptr) return napi_invalid_arg;
+""")
+sub("src/edge_process.cc", """    DeleteRefIfPresent(env, &state.emit_warning_sync_ref);
+    napi_value binding = nullptr;
+""", """    DeleteRefIfPresent(env, &state.emit_warning_sync_ref);
+    DeleteRefIfPresent(env, &state.env_object_ref);
+    napi_create_reference(env, env_obj, 1, &state.env_object_ref);
+    napi_value binding = nullptr;
+""")
+sub("src/edge_process.cc", """    UpdateHrtimeBuffer(env, false);
+    if (napi_create_reference(env, binding, 1, &state.binding_ref) != napi_ok || state.binding_ref == nullptr) {
+""", """    UpdateHrtimeBuffer(env, false);
+    if (&EdgeProcessMethodsBinding != nullptr) {
+      binding = EdgeProcessMethodsBinding(env, binding);
+      if (binding == nullptr) return napi_generic_failure;
+    }
+    if (napi_create_reference(env, binding, 1, &state.binding_ref) != napi_ok || state.binding_ref == nullptr) {
+""")
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
 

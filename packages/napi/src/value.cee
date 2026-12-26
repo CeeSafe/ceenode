@@ -489,6 +489,20 @@ public struct Value<region s> {
         return Ok(Some(length));
     }
 
+    /// A Float64Array's length in elements; null for any other value, as V8's IsFloat64Array.
+    /// Safety: as kind.
+    public fn float64ArrayLength(this) -> Result<usize?, Failure> {
+        var isView = false;
+        check(unsafe { napi_is_typedarray(this.scope.env, this.raw, borrow mut isView as *mut bool) })?;
+        if (!isView) { return Ok(null); }
+        var actual = napi_int8_array;
+        var length: usize = 0;
+        check(unsafe { napi_get_typedarray_info(this.scope.env, this.raw, borrow mut actual as *mut napi_typedarray_type,
+            borrow mut length as *mut usize, 0 as *mut *mut void, 0 as *mut *mut napi_value__, 0 as *mut usize) })?;
+        if (actual != napi_float64_array) { return Ok(null); }
+        return Ok(Some(length));
+    }
+
     /// Element `index` of a Uint32Array; null when it has none.
     /// Safety: as setFloat64.
     public fn getUint32(this, index: usize) -> Result<u32?, Failure> {

@@ -31,6 +31,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `udp_wrap` (`dgram`: UDP sockets, their sends and messages, multicast and buffer sizes, and `cluster`'s over them) | `edge_udp_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `blob` (`Blob`, `File`, `fs.openAsBlob()`, `URL.createObjectURL()` and `revokeObjectURL()`, `buffer.resolveObjectURL()`) | `binding_blob.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `buffer` (`Buffer`'s strings, searches, comparisons, fills, copies and swaps, `atob()`, `btoa()`, `isUtf8()`, `isAscii()`) | `edge_buffer.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `process_methods` (`process.cwd()`, `chdir()`, `umask()`, `hrtime()`, `uptime()`, `kill()`, `abort()`, `execve()`, `cpuUsage()`, `memoryUsage()`, `resourceUsage()`, `loadEnvFile()`) | most of the binding in `edge_process.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -47,7 +48,7 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), and two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), so 311, and a
-few more or fewer as races are lost or won (308 in the last run, with `buffer`). The tests that differ from run
+few more or fewer as races are lost or won (311 in the last run, with `process_methods`). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -240,6 +241,25 @@ Known gaps:
   Edge.js's C++ `Cipher.update()` Node's refusal of data that long, which `test-crypto-cipheriv-decipheriv` expects. Where Node stops the process on misuse (arguments of the
   wrong kinds, counts or values) it throws. Not here: V8's fast calls, so `test-buffer-write-fast`, which needs
   `--allow-natives-syntax`, fails on both builds.
+- `process_methods` follows Node's node_process_methods.cc, and node_dotenv.cc for `loadEnvFile`: Node's functions
+  under Node's names in Node's order, each with a `length` of 0 and none a constructor. Seven are still Edge.js's C++,
+  taken from the object it builds: `_getActiveRequests`, `_getActiveHandles` and `getActiveResourcesInfo` (its lists
+  of handles and requests), `dlopen`, `reallyExit`, `patchProcessObject` and `setEmitWarningSync`. The errors are
+  Node's: `chdir`'s names the directory it was in, quoted, and the one it was sent to; `_debugProcess`'s is
+  `ESRCH, No such process` with errno 3; `loadEnvFile` reports a file it cannot open as `ENOENT` whatever the reason,
+  and one it cannot read (a directory) as `ERR_INVALID_ARG_TYPE`. `_kill` reads its arguments as Node does (one not
+  given is 0, one that cannot be a number throws) and gives libuv's result, and runs the exit hooks first when the
+  signal is for this process and nothing listens for it, which `signal_wrap` counts. The usage functions fill a
+  `Float64Array` of their own length from the start of its buffer, as Node's do, wherever in the buffer the array
+  begins. `execve` turns each argument and variable into a string as Node does (one whose `toString` throws, or a
+  symbol, is empty), and when the system refuses it prints Node's line and the stack and aborts. `loadEnvFile` is
+  Node's parser, step for step, over the file's bytes: quotes of three kinds, `\n` in double quotes, comments,
+  `export`, and keys in byte order; it takes a path as a string or as bytes, and `.env` for anything but one argument,
+  and sets what the environment lacks, through Edge.js's store, so a worker with its own environment gets its own.
+  `umask` is taken under a lock, as reading it sets it for a moment. `_debugEnd` does nothing, as Edge.js has no
+  inspector. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws. Not
+  here: Node's permission model, which Edge.js does not have, and `--env-file`, which Edge.js's C++ reads as it
+  starts with a parser of its own, so `test-dotenv` fails on both builds.
 - Edge.js's N-API ran a context's callbacks in the caller's async context frame. The patch runs them, as Node's
   `napi_make_callback` and async work do, in the frame of the time `napi_async_init` made the context, so
   `AsyncLocalStorage`'s store reaches a callback from the event loop (`async-hooks/test-async-local-storage-dgram`
