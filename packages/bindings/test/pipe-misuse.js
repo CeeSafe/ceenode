@@ -138,10 +138,14 @@ async function calls() {
   }
   assert.throws(() => TTY.prototype.getWindowSize.call(other, []), badType);
   assert.throws(() => TTY.prototype.setRawMode.call(other, true), badType);
-  for (const receiver of [undefined, null, 1, {}, AsyncWrap.prototype, new WriteWrap(), Object.create(new PipeConnectWrap())]) {
+  for (const receiver of [undefined, null, 1, {}, AsyncWrap.prototype, Object.create(new WriteWrap()), Object.create(new PipeConnectWrap())]) {
     for (const method of ['getAsyncId', 'getProviderType']) assert.throws(() => AsyncWrap.prototype[method].call(receiver), badType);
     assert.throws(() => AsyncWrap.prototype.asyncReset.call(receiver, {}), badType);
   }
+  // A write's request has them, and is none until a write waits.
+  assert.strictEqual(AsyncWrap.prototype.getAsyncId.call(new WriteWrap()), -1);
+  assert.strictEqual(AsyncWrap.prototype.getProviderType.call(new WriteWrap()), 0);
+  assert.strictEqual(AsyncWrap.prototype.asyncReset.call(new WriteWrap(), {}), undefined);
   // A request's asyncReset, with and without an object; a request has none of a handle's methods.
   const idle = new PipeConnectWrap();
   for (const bad of [undefined, null, 1, 'x']) assert.throws(() => idle.asyncReset(bad), badType);
@@ -414,10 +418,9 @@ async function ipc() {
   for (const none of [{}, [], new PipeConnectWrap(), new WriteWrap(), shut, closing, unmade, Pipe.prototype, new Proxy(channel, {}), Object.create(channel), () => {}]) {
     for (const method of ['writeUtf8String', 'writeAsciiString', 'writeLatin1String', 'writeUcs2String']) {
       const req = request();
-      const answer = typeof none === 'function' ? 0 : -22;
-      assert.strictEqual(channel[method](req, method === 'writeUcs2String' ? '' : line, none), answer, `${method} with ${none.constructor?.name}`);
+      assert.strictEqual(channel[method](req, method === 'writeUcs2String' ? '' : line, none), -22, `${method} with ${none.constructor?.name}`);
     }
-    if (typeof none !== 'function') assert.strictEqual(channel.writeBuffer(request(), Buffer.from(line), none), -22);
+    assert.strictEqual(channel.writeBuffer(request(), Buffer.from(line), none), -22);
   }
   // Values that are no objects are no handles to send: the write is a plain one.
   for (const plain of [undefined, null, 5, 'handle', true]) assert.strictEqual(channel.writeUtf8String(request(), line, plain), 0);

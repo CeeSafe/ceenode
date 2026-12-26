@@ -3,9 +3,9 @@ import napi;
 // What the handles that are libuv streams share, for tty_wrap, pipe_wrap and tcp_wrap: Node's LibuvStreamWrap, HandleWrap and
 // AsyncWrap prototypes, one of each for an env, as stream_wrap.cc, stream_base.cc, handle_wrap.cc and async_wrap.cc make
 // them, with a server's connections and a connection's request as connection_wrap.cc has them.
-// The reading, the writing and the requests of a stream are still Edge.js's stream base, in C++, which this reaches by
-// C names: a stream made there holds the base and the handle's memory, the handle is made here, and the object holds
-// the stream until it is collected.
+// The writing is stream_write.cee's and the requests stream_wrap.cee's. The reading, the closing and the listeners of a
+// stream are still Edge.js's stream base, in C++, which this reaches by C names: a stream made there holds the base
+// and the handle's memory, the handle is made here, and the object holds the stream until it is collected.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 
 extern "C" {
@@ -29,11 +29,6 @@ extern "C" {
     fn EdgeCeeStreamReset(stream: *mut void, callback: *mut void) -> i32;
     fn EdgeCeeStreamReadStart(stream: *mut void) -> i32;
     fn EdgeCeeStreamReadStop(stream: *mut void) -> i32;
-    /// `send`, when not null, is a handle's object to send with the bytes, which only a pipe made for IPC does.
-    fn EdgeCeeStreamWriteBuffer(stream: *mut void, request: *mut void, payload: *mut void, send: *mut void) -> *mut void;
-    fn EdgeCeeStreamWriteString(stream: *mut void, request: *mut void, text: *mut void, encoding: *CChar, send: *mut void) -> *mut void;
-    fn EdgeCeeStreamWritev(stream: *mut void, request: *mut void, chunks: *mut void, allBuffers: bool) -> *mut void;
-    fn EdgeCeeStreamShutdown(stream: *mut void, request: *mut void) -> *mut void;
     fn EdgeCeeStreamUseUserBuffer(stream: *mut void, buffer: *mut void) -> *mut void;
     fn EdgeCeeStreamSetOnRead(stream: *mut void, callback: *mut void);
     fn EdgeCeeStreamBytesRead(stream: *mut void) -> f64;
@@ -200,7 +195,7 @@ fn streamReadStop(call: Call) -> Result<Value, Failure> {
 /// The request object a write or a shutdown is given first.
 fn streamRequest<region s>(call: Call<s>) -> Result<Value<s>, Failure> {
     let request = call.argument(0);
-    if (request.kind()? != Kind.Object) { return Err(streamMisuse(call.env(), "The \"req\" argument must be an object")); }
+    if (!objectLike(request)?) { return Err(streamMisuse(call.env(), "The \"req\" argument must be an object")); }
     return Ok(request);
 }
 
@@ -211,18 +206,8 @@ fn streamAnswer<region s>(env: Env<s>, raw: *mut void) -> Result<Value<s>, Failu
     return Ok(unsafe { env.adopt(raw) });
 }
 
-/// shutdown(req): the writing side closes once what is queued is written; req.oncomplete runs then.
-/// Safety: the stream is alive, and the request a value of the call.
-fn streamShutdown(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
-    return streamAnswer(env, unsafe { EdgeCeeStreamShutdown(own.stream, request.handle()) });
-}
-
 /// useUserBuffer(buffer): what is read goes into the buffer.
-/// Safety: as shutdownStream.
+/// Safety: the stream is alive, and the buffer a value of the call.
 fn streamUseUserBuffer(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamIn(call)?;
@@ -231,60 +216,6 @@ fn streamUseUserBuffer(call: Call) -> Result<Value, Failure> {
     if (!buffer.isUint8Array()?) { return Err(streamMisuse(env, "The \"buffer\" argument must be a Uint8Array")); }
     return streamAnswer(env, unsafe { EdgeCeeStreamUseUserBuffer(own.stream, buffer.handle()) });
 }
-
-/// writev(req, chunks, allBuffers): the chunks, which are buffers, or strings each followed by its encoding.
-/// Safety: as shutdownStream.
-fn streamWritev(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
-    let chunks = call.argument(1);
-    if (!chunks.isArray()?) { return Err(streamMisuse(env, "The \"chunks\" argument must be an array")); }
-    let allBuffers = streamTrue(call.argument(2))?;
-    return streamAnswer(env, unsafe { EdgeCeeStreamWritev(own.stream, request.handle(), chunks.handle(), allBuffers) });
-}
-
-/// The handle to send with a write, its third argument when that is an object and the stream a pipe made for IPC;
-/// null otherwise.
-/// Safety: the value is the call's, and used within it.
-fn streamSent(call: Call, own: borrow LibuvStream) -> Result<*mut void, Failure> {
-    let sent = call.argument(2);
-    if (own.kind != STREAM_PIPE_IPC || sent.kind()? != Kind.Object) { return Ok(0 as *mut void); }
-    return Ok(unsafe { sent.handle() });
-}
-
-/// writeBuffer(req, buffer, handle).
-/// Safety: as shutdownStream.
-fn streamWriteBuffer(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
-    let payload = call.argument(1);
-    if (!payload.isUint8Array()?) { return Err(streamMisuse(env, "Second argument must be a buffer")); }
-    return streamAnswer(env, unsafe { EdgeCeeStreamWriteBuffer(own.stream, request.handle(), payload.handle(), streamSent(call, own)?) });
-}
-
-/// write<Encoding>String(req, string, handle).
-/// Safety: as shutdownStream; the encoding's name is a constant C string.
-fn streamWriteString<region s>(call: Call<s>, encoding: CStr) -> Result<Value<s>, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
-    let text = call.argument(1);
-    if (text.kind()? != Kind.String) { return Err(streamMisuse(env, "The \"string\" argument must be of type string")); }
-    return streamAnswer(env, unsafe { EdgeCeeStreamWriteString(own.stream, request.handle(), text.handle(), encoding.ptr(), streamSent(call, own)?) });
-}
-
-fn streamWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"ascii");
-
-fn streamWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"utf8");
-
-fn streamWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"ucs2");
-
-fn streamWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"latin1");
 
 /// The env's private symbol for a handle's onread, kept under this.
 struct StreamOnReadKey {}
@@ -355,13 +286,15 @@ struct ConnectState {
     provider: i32;
 }
 
-/// getAsyncId(): the handle's async id, or the request's; -1 once the handle has closed or while there is no request.
+/// getAsyncId(): the handle's async id, or the request's (a connection's, a write's, a shutdown's); -1 once the handle
+/// has closed or while there is no request.
 /// Safety: the stream is live while its object is.
 fn streamAsyncId(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     if (Native.find<LibuvStream>(call.receiver())? is Some(own)) {
         return env.number(if (streamGone(own)) -1.0 else unsafe { EdgeCeeStreamAsyncId(own.stream) });
     }
+    if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.number(req.id.get()); }
     return env.number(Native.of<ConnectState>(call.receiver())?.current.get());
 }
 
@@ -373,6 +306,7 @@ fn streamProvider(call: Call) -> Result<Value, Failure> {
     if (Native.find<LibuvStream>(call.receiver())? is Some(own)) {
         return env.int32(if (streamGone(own)) 0 else unsafe { EdgeCeeStreamProvider(own.stream) });
     }
+    if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.int32(req.provider.get()); }
     let state = Native.of<ConnectState>(call.receiver())?;
     return env.int32(if (state.current.get() < 0.0) 0 else state.provider);
 }
@@ -383,7 +317,7 @@ fn streamProvider(call: Call) -> Result<Value, Failure> {
 fn streamAsyncReset(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let found = Native.find<LibuvStream>(call.receiver())?;
-    if (found is null) { let _ = Native.of<ConnectState>(call.receiver())?; }
+    if (found is null && Native.find<StreamReq>(call.receiver())? is null) { let _ = Native.of<ConnectState>(call.receiver())?; }
     if (!objectLike(call.argument(0))?) { return Err(streamMisuse(env, "The \"resource\" argument must be an object")); }
     if (found is Some(own)) {
         if (!streamGone(own)) { unsafe { EdgeCeeStreamAsyncReset(own.stream, call.argument(0).handle()); } }

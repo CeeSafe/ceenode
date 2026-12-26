@@ -1,0 +1,285 @@
+import napi;
+
+// internalBinding('stream_wrap'): WriteWrap and ShutdownWrap, the objects that a stream's write and shutdown make
+// their requests of, and streamBaseState, the four numbers a stream leaves for lib/ after each read and write, as
+// Node's stream_wrap.cc and stream_base.cc have them.
+//
+// An object of either class is a request only while one runs, as Node's is: from the write that could not finish at
+// once, or the shutdown, to its oncomplete. For that long it is an async resource (WRITEWRAP, SHUTDOWNWRAP) that the
+// stream triggered, and is kept alive; before and after, getAsyncId() answers -1 and getProviderType() 0. Their
+// prototypes are over AsyncWrap.prototype, the one a stream's and a connection's request share.
+//
+// Edge.js's C++ streams (TLS, HTTP/2, a stream in JavaScript, a file's, a pipe between two) make their requests
+// through the functions exported here. The array is the env's own and its memory V8's: its address is asked for each
+// time and never kept, so an array that JavaScript has detached is written by nobody.
+
+const PROVIDER_SHUTDOWNWRAP: i32 = 35;
+const PROVIDER_WRITEWRAP: i32 = 52;
+
+/// streamBaseState's indices.
+const STATE_READ_BYTES_OR_ERROR: u32 = 0;
+const STATE_ARRAY_BUFFER_OFFSET: u32 = 1;
+const STATE_BYTES_WRITTEN: u32 = 2;
+const STATE_LAST_WRITE_WAS_ASYNC: u32 = 3;
+const STATE_FIELDS: usize = 4;
+
+/// What a WriteWrap or a ShutdownWrap owns: the async resource of the request it is now, its id and provider, and its
+/// own object, held so that a request that runs is not collected. None of them between requests.
+struct StreamReq {
+    context: RefCell<AsyncContext?>;
+    id: Cell<f64>;
+    provider: Cell<i32>;
+    held: RefCell<Reference?>;
+}
+
+impl StreamReq {
+    fn idle() -> StreamReq => StreamReq {
+        context: RefCell<AsyncContext?>.create(null),
+        id: Cell.create(-1.0),
+        provider: Cell.create(0),
+        held: RefCell<Reference?>.create(null),
+    };
+}
+
+/// Whether the object is a request that runs.
+fn streamReqActive(req: borrow StreamReq) -> bool => req.id.get() >= 0.0;
+
+/// Makes the object a request of `provider` that the async resource `trigger` made (the stream's; what runs now when
+/// it is not an id). One that still ran ends first, as its hooks see.
+/// Safety: the env is the object's, live in this call; the default trigger is put back before anything else runs.
+fn streamReqStart(object: Value, req: borrow StreamReq, provider: i32, trigger: f64) -> Result<void, Failure> {
+    let env = object.env();
+    streamReqEnd(req);
+    let name = if (provider == PROVIDER_SHUTDOWNWRAP) "SHUTDOWNWRAP" else "WRITEWRAP";
+    let held = Reference.of(object)?;
+    let before = if (trigger > 0.0) unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), trigger) } else 0.0;
+    let made = AsyncContext.of(object, name);
+    if (trigger > 0.0) { let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) }; }
+    let context = made?;
+    req.id.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+    req.provider.set(provider);
+    let _ = req.context.replace(Some(context));
+    let _ = req.held.replace(Some(held));
+    return Ok();
+}
+
+/// The request is over: its async resource is destroyed, and the object is no request and is held no more.
+fn streamReqEnd(req: borrow StreamReq) {
+    req.id.set(-1.0);
+    req.provider.set(0);
+    let _ = req.context.replace(null);
+    let _ = req.held.replace(null);
+}
+
+/// WriteWrap: an object for a write to make a request of, with no methods of its own.
+struct WriteWrapClass {}
+
+impl Methods for WriteWrapClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for WriteWrapClass {
+    fn name() -> CStr<static> => c"WriteWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> => Native.attach(call.receiver(), StreamReq.idle());
+}
+
+/// ShutdownWrap: as WriteWrap, for a shutdown; an object has oncomplete, callback and handle from the start, null,
+/// as Node's template gives them.
+struct ShutdownWrapClass {}
+
+impl Methods for ShutdownWrapClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for ShutdownWrapClass {
+    fn name() -> CStr<static> => c"ShutdownWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let object = call.receiver();
+        Native.attach(object, StreamReq.idle())?;
+        object.set(c"oncomplete", env.null_()?)?;
+        object.set(c"callback", env.null_()?)?;
+        object.set(c"handle", env.null_()?)?;
+        return Ok();
+    }
+}
+
+/// The env's binding, its WriteWrap class and its streamBaseState, kept under these.
+struct StreamWrapBindingKey {}
+struct WriteWrapKey {}
+struct StreamStateKey {}
+
+/// The binding, made once for an env: lib/ and Edge.js's C++ have the one array.
+fn streamWrap(env: Env) -> Result<Value, Failure> {
+    if (kept<StreamWrapBindingKey>(env)? is Some(made)) { return Ok(made); }
+    let binding = env.object()?;
+    let shutdownWrap = classOf<ShutdownWrapClass>(env)?;
+    requestInherit(env, shutdownWrap)?;
+    let writeWrap = classOf<WriteWrapClass>(env)?;
+    requestInherit(env, writeWrap)?;
+    keep<WriteWrapKey>(writeWrap)?;
+    binding.set(c"ShutdownWrap", shutdownWrap)?;
+    binding.set(c"WriteWrap", writeWrap)?;
+    binding.define(c"kReadBytesOrError", env.uint32(STATE_READ_BYTES_OR_ERROR)?, false, true, false)?;
+    binding.define(c"kArrayBufferOffset", env.uint32(STATE_ARRAY_BUFFER_OFFSET)?, false, true, false)?;
+    binding.define(c"kBytesWritten", env.uint32(STATE_BYTES_WRITTEN)?, false, true, false)?;
+    binding.define(c"kLastWriteWasAsync", env.uint32(STATE_LAST_WRITE_WAS_ASYNC)?, false, true, false)?;
+    let state = env.typedArray(Typed.Int32, env.arrayBuffer(STATE_FIELDS * 4)?, 0, STATE_FIELDS)?;
+    keep<StreamStateKey>(state)?;
+    binding.set(c"streamBaseState", state)?;
+    keep<StreamWrapBindingKey>(binding)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallStreamWrapBinding")
+unsafe fn installStreamWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, streamWrap) as *mut napi_value__;
+
+/// Where the env's streamBaseState keeps its four numbers now; null when the binding is not made, or the array has
+/// none to keep.
+/// Safety: the address is of the array's own memory, of STATE_FIELDS numbers, as V8 has it at this moment.
+fn streamStateIn(env: Env) -> Result<*mut i32, Failure> {
+    let array = kept<StreamStateKey>(env)? ?? { return Ok(0 as *mut i32); };
+    let bytes = unsafe { array.contents()? } ?? { return Ok(0 as *mut i32); };
+    if (bytes.length < STATE_FIELDS * 4) { return Ok(0 as *mut i32); }
+    return Ok(bytes.ptr as *mut i32);
+}
+
+/// Sets one of streamBaseState's numbers; nothing where there is no array.
+/// Safety: the address is streamStateIn's, written at once, while no JavaScript runs; `index` is one of the four.
+fn streamStateSet(env: Env, index: u32, value: i32) -> Result<void, Failure> {
+    let fields = streamStateIn(env)?;
+    if (fields.isNull() || index as usize >= STATE_FIELDS) { return Ok(); }
+    unsafe { fields.add(index as usize).write(value); }
+    return Ok();
+}
+
+/// For a function of Edge.js's C++ that asks about the env with no value of its own.
+struct StateAsked { found: Cell<*mut i32>; }
+
+impl Entry for StateAsked {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        match (streamStateIn(env)) {
+            Ok(fields) => { this.found.set(fields); }
+            Err(_) => { let _ = env.clearPending(); }
+        }
+        return Ok();
+    }
+}
+
+/// streamBaseState's numbers, for Edge.js's C++ streams to write what a read or a write did; null when there are
+/// none. The caller writes them at once and does not keep the address.
+/// Safety: the env is live and this its thread; the entry opens a handle scope of its own and leaves no exception.
+@export("EdgeGetStreamBaseState")
+unsafe fn streamStateFields(env: *mut napi_env__) -> *mut i32 {
+    let asked = StateAsked { found: Cell.create(0 as *mut i32) };
+    let _ = Host.of(env as *mut void).reenter(borrow asked);
+    return asked.found.get();
+}
+
+/// A new WriteWrap, for a write that Edge.js's C++ makes itself, as Node's from its template.
+fn streamReqMade(env: Env) -> Result<Value, Failure> {
+    if (kept<WriteWrapKey>(env)? is null) { let _ = streamWrap(env)?; }
+    let class_ = kept<WriteWrapKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No WriteWrap class")); };
+    return class_.construct([]);
+}
+
+/// Safety: as installStreamWrap; Edge.js's C++ calls this in a handle scope.
+@export("EdgeCreateStreamReqObject")
+unsafe fn streamReqObject(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, streamReqMade) as *mut napi_value__;
+
+/// What Edge.js's C++ asks or tells about the request that one of its values is: `what` says which. A value that is
+/// neither class's object is no request: it has no id and no provider, and is told nothing.
+struct ReqAsked {
+    value: *mut void;
+    what: i32;
+    provider: i32;
+    trigger: f64;
+    id: Cell<f64>;
+    answer: Cell<i32>;
+}
+
+const REQ_READ: i32 = 0;
+const REQ_START: i32 = 1;
+const REQ_END: i32 = 2;
+
+impl Entry for ReqAsked {
+    /// Safety: the value is the caller's, live in its handle scope, which is open around this one.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = unsafe { env.adopt(this.value) };
+        if (object.kind()? != Kind.Object) { return Ok(); }
+        let req = Native.find<StreamReq>(object)? ?? { return Ok(); };
+        if (this.what == REQ_START) { streamReqStart(object, req, this.provider, this.trigger)?; }
+        if (this.what == REQ_END) { streamReqEnd(req); }
+        this.id.set(req.id.get());
+        this.answer.set(req.provider.get());
+        return Ok();
+    }
+}
+
+/// Runs one question. What fails is cleared, as the caller looks for no exception; one that was pending before stays.
+/// Safety: the env is live and this its thread; `value` is null or a napi_value live in the caller's handle scope.
+unsafe fn streamReqAsk(env: *mut napi_env__, asked: borrow ReqAsked) {
+    if (asked.value.isNull()) { return; }
+    let host = Host.of(env as *mut void);
+    let unwinding = host.unwinding();
+    if (host.reenter(asked) is Err(_)) {
+        if (!unwinding) { let _ = host.reenter(borrow ReqCleared {}); }
+    }
+}
+
+struct ReqCleared {}
+
+impl Entry for ReqCleared {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let _ = env.clearPending();
+        return Ok();
+    }
+}
+
+fn streamReqQuestion(value: *mut void, what: i32, provider: i32, trigger: f64) -> ReqAsked => ReqAsked {
+    value: value,
+    what: what,
+    provider: provider,
+    trigger: trigger,
+    id: Cell.create(-1.0),
+    answer: Cell.create(0),
+};
+
+/// The async id of the request an object is; -1 for one that is none, and for any other value.
+/// Safety: streamReqAsk's.
+@export("EdgeStreamReqGetAsyncId")
+unsafe fn streamReqAsyncId(env: *mut napi_env__, value: *mut napi_value__) -> i64 {
+    let asked = streamReqQuestion(value as *mut void, REQ_READ, 0, 0.0);
+    streamReqAsk(env, borrow asked);
+    return checkedTruncate<i64>(asked.id.get()) ?? -1;
+}
+
+/// The provider of the request an object is; 0, Providers.NONE, otherwise.
+/// Safety: streamReqAsk's.
+@export("EdgeStreamReqGetProviderType")
+unsafe fn streamReqProvider(env: *mut napi_env__, value: *mut napi_value__) -> i32 {
+    let asked = streamReqQuestion(value as *mut void, REQ_READ, 0, 0.0);
+    streamReqAsk(env, borrow asked);
+    return asked.answer.get();
+}
+
+/// A stream of Edge.js's C++ begins a request with the object: a write that waits, or a shutdown.
+/// Safety: streamReqAsk's.
+@export("EdgeStreamReqActivate")
+unsafe fn streamReqActivate(env: *mut napi_env__, value: *mut napi_value__, provider: i32, trigger: i64) {
+    let asked = streamReqQuestion(value as *mut void, REQ_START, provider, round<f64>(trigger));
+    streamReqAsk(env, borrow asked);
+}
+
+/// The request an object was is over: its callback has run, or there is none to run.
+/// Safety: streamReqAsk's.
+@export("EdgeStreamReqMarkDone")
+unsafe fn streamReqMarkDone(env: *mut napi_env__, value: *mut napi_value__) {
+    let asked = streamReqQuestion(value as *mut void, REQ_END, 0, 0.0);
+    streamReqAsk(env, borrow asked);
+}

@@ -136,6 +136,11 @@ function calls() {
     for (const g of getters) assert.throws(() => Object.getOwnPropertyDescriptor(LibuvStreamWrap.prototype, g).get.call(receiver), badType, g);
     assert.throws(() => Object.getOwnPropertyDescriptor(LibuvStreamWrap.prototype, 'onread').set.call(receiver, () => {}), badType);
     for (const m of ['close', 'hasRef', 'ref', 'unref']) assert.throws(() => HandleWrap.prototype[m].call(receiver, () => {}), badType, m);
+    // A write's request is an async resource of its own, though no handle.
+    if (receiver instanceof WriteWrap) {
+      assert.deepStrictEqual([receiver.getAsyncId(), receiver.getProviderType(), receiver.asyncReset({})], [-1, 0, undefined]);
+      continue;
+    }
     for (const m of ['getAsyncId', 'getProviderType', 'asyncReset']) assert.throws(() => AsyncWrap.prototype[m].call(receiver, {}), badType, m);
   }
   // And another handle's methods on a TTY.
@@ -291,14 +296,20 @@ async function callbacks() {
   req.oncomplete = (status) => { done.push(status); if (done.length === 1) writer.close(); };
   const much = Buffer.alloc(1 << 20, 'x');
   assert.strictEqual(writer.writeBuffer(req, much), 0);
-  writer.writeBuffer(req, much);
-  writer.writev(req, [much, much], true);
-  writer.writeLatin1String(req, 'x'.repeat(1 << 16));
+  // A request that has not finished is none for another write that must wait: that throws, and nothing else does.
+  const again = (object, call) => {
+    const active = object.getAsyncId() > 0;
+    try { return call(); } catch (e) { assert(active && e instanceof TypeError, `${e}`); }
+  };
+  again(req, () => writer.writeBuffer(req, much));
+  again(req, () => writer.writev(req, [much, much], true));
+  again(req, () => writer.writeLatin1String(req, 'x'.repeat(1 << 16)));
   const shut = new ShutdownWrap();
-  shut.oncomplete = () => { writer.close(); writer.shutdown(shut); };
+  // In its callback a request has not finished yet.
+  shut.oncomplete = () => { writer.close(); again(shut, () => writer.shutdown(shut)); };
   writer.shutdown(shut);
-  writer.shutdown(shut);
-  writer.writeUtf8String(req, 'x');
+  again(shut, () => writer.shutdown(shut));
+  again(req, () => writer.writeUtf8String(req, 'x'));
   for (let i = 0; i < 3000 && writer.getAsyncId() !== -1; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   fs.writeSync(1, '\n');
   assert.strictEqual(writer.getAsyncId(), -1, `the writer closed, after ${done}`);

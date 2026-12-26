@@ -888,27 +888,41 @@ sub("src/edge_stream_base.cc", """    case kEdgeProviderTlsWrap:
     case kEdgeProviderTtyWrap:
       return "TTYWrap";
 """)
-sub("src/edge_stream_base.cc", """  uv_buf_t write_buf{};
-  uv_buf_t* write_bufs = &write_buf;
-  size_t write_count = 1;
-
-  if (send_handle == nullptr && len > 0 && data != nullptr) {
-""", """  uv_buf_t write_buf{};
-  uv_buf_t* write_bufs = &write_buf;
-  size_t write_count = 1;
-
-  if (send_handle == nullptr && len == 0 && stream != nullptr && uv_is_closing(reinterpret_cast<uv_handle_t*>(stream)) == 0) {
-    SetStreamState(base->env, kEdgeBytesWritten, 0);
-    SetStreamState(base->env, kEdgeLastWriteWasAsync, 0);
-    return EdgeStreamBaseMakeInt32(base->env, 0);
+# What a tick throws when it runs after an immediate, or a timer, is left pending for the loop to give to the process
+# once libuv's step is over. The loop did so after the steps that do not wait, and not after the ones that do: the
+# next step then began with the exception pending, and the first callback of it, a read's, ended at once with that
+# exception and with nothing done, so what was read was lost.
+sub("src/edge_runtime.cc", """          (void)RunUvOnceWithDeadline(loop, remaining_ms);
+""", """          (void)RunUvOnceWithDeadline(loop, remaining_ms);
+          async_status = HandlePendingExceptionAfterLoopStep(env, error_out);
+          if (async_status >= 0) {
+            return async_status;
+          }
+""")
+sub("src/edge_runtime.cc", """        (void)RunUvOnceWithDeadline(loop, 1);
+""", """        (void)RunUvOnceWithDeadline(loop, 1);
+        async_status = HandlePendingExceptionAfterLoopStep(env, error_out);
+        if (async_status >= 0) {
+          return async_status;
+        }
+""")
+# A request's `error` is set when there is a message for it, as Node's, and is not made undefined otherwise.
+sub("src/edge_stream_base.cc", """  napi_value undefined = nullptr;
+  if (napi_get_undefined(env, &undefined) == napi_ok && undefined != nullptr) {
+    napi_set_named_property(env, req_obj, "error", undefined);
   }
-  if (send_handle == nullptr && len > 0 && data != nullptr) {
+}
+""", """}
 """)
 p = root / "src/edge_stream_base.cc"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + r"""
 
 #include "edge_udp_wrap.h"
 #include "unofficial_napi.h"
+
+// CeeSafe's writeBuffer, for a write that Edge.js's C++ makes to one of these streams.
+extern "C" int32_t EdgeCeeStreamWriteDirect(napi_env env, napi_value handle, napi_value req, napi_value payload,
+                                            bool* waits);
 
 namespace {
 
@@ -1023,6 +1037,14 @@ int CeeSafeStreamOpReadStop(EdgeStreamBase* base) {
   return uv_read_stop(&self->uv.stream);
 }
 
+// A write that Edge.js's C++ makes to a stream under it (TLS, HTTP/2, a pipe from another stream): CeeSafe's, as the
+// handle's own writeBuffer.
+int CeeSafeStreamOpWriteBuffer(EdgeStreamBase* base, napi_value req_obj, napi_value payload, bool* async_out) {
+  if (async_out != nullptr) *async_out = false;
+  if (base == nullptr || base->env == nullptr) return UV_EBADF;
+  return EdgeCeeStreamWriteDirect(base->env, EdgeStreamBaseGetWrapper(base), req_obj, payload, async_out);
+}
+
 const EdgeStreamBaseOps kCeeSafeStreamOps = {
     CeeSafeStreamGetHandle,
     CeeSafeStreamGetStream,
@@ -1032,7 +1054,7 @@ const EdgeStreamBaseOps kCeeSafeStreamOps = {
     CeeSafeStreamOpReadStart,
     CeeSafeStreamOpReadStop,
     nullptr,
-    nullptr,
+    CeeSafeStreamOpWriteBuffer,
 };
 
 const EdgeStreamBaseOps kCeeSafeIpcOps = {
@@ -1044,7 +1066,7 @@ const EdgeStreamBaseOps kCeeSafeIpcOps = {
     CeeSafeStreamOpReadStart,
     CeeSafeStreamOpReadStop,
     nullptr,
-    nullptr,
+    CeeSafeStreamOpWriteBuffer,
 };
 
 // The libuv handle of a handle's object, to send over a pipe made for IPC; null when the object is no open handle.
@@ -1231,44 +1253,22 @@ extern "C" int32_t EdgeCeeStreamReadStop(void* stream) {
   return uv_read_stop(&self->uv.stream);
 }
 
-// A write with a handle to send, over a pipe made for IPC: the request keeps the handle's object, as Node's does.
-// False with an answer in `refused` when the object is no open handle, or the request cannot take it.
-static bool CeeSafeStreamSend(EdgeStreamBase* base, napi_value req, napi_value send, uv_stream_t** handle,
-                              napi_value* refused) {
-  *handle = nullptr;
-  *refused = nullptr;
-  if (send == nullptr || base == nullptr || base->env == nullptr) return true;
-  *handle = CeeSafeStreamSendHandle(base->env, send);
-  if (*handle == nullptr) {
-    *refused = EdgeStreamBaseMakeInt32(base->env, UV_EINVAL);
-    return false;
-  }
-  return napi_set_named_property(base->env, req, "handle", send) == napi_ok;
+// The writing is CeeSafe's. It counts the bytes a stream is given, tells the base when libuv is done with a request,
+// so that the stream's listeners hear of it, and asks for the libuv handle of an object to send.
+extern "C" void EdgeCeeStreamWrote(void* stream, size_t bytes) {
+  if (stream != nullptr) CeeSafeStreamOf(stream)->base.bytes_written += bytes;
 }
 
-extern "C" napi_value EdgeCeeStreamWriteBuffer(void* stream, napi_value req, napi_value payload, napi_value send) {
-  EdgeStreamBase* base = EdgeCeeStreamBase(stream);
-  uv_stream_t* handle = nullptr;
-  napi_value refused = nullptr;
-  if (!CeeSafeStreamSend(base, req, send, &handle, &refused)) return refused;
-  return EdgeLibuvStreamWriteBuffer(base, req, payload, handle, handle != nullptr ? send : nullptr);
+extern "C" void EdgeCeeStreamAfterWrite(void* stream, napi_value req, int32_t status) {
+  EdgeStreamBaseEmitAfterWrite(EdgeCeeStreamBase(stream), req, status);
 }
 
-extern "C" napi_value EdgeCeeStreamWriteString(void* stream, napi_value req, napi_value text, const char* encoding,
-                                               napi_value send) {
-  EdgeStreamBase* base = EdgeCeeStreamBase(stream);
-  uv_stream_t* handle = nullptr;
-  napi_value refused = nullptr;
-  if (!CeeSafeStreamSend(base, req, send, &handle, &refused)) return refused;
-  return EdgeLibuvStreamWriteString(base, req, text, encoding, handle, handle != nullptr ? send : nullptr);
+extern "C" void EdgeCeeStreamAfterShutdown(void* stream, napi_value req, int32_t status) {
+  EdgeStreamBaseEmitAfterShutdown(EdgeCeeStreamBase(stream), req, status);
 }
 
-extern "C" napi_value EdgeCeeStreamWritev(void* stream, napi_value req, napi_value chunks, bool all_buffers) {
-  return EdgeLibuvStreamWriteV(EdgeCeeStreamBase(stream), req, chunks, all_buffers, nullptr, nullptr);
-}
-
-extern "C" napi_value EdgeCeeStreamShutdown(void* stream, napi_value req) {
-  return EdgeLibuvStreamShutdown(EdgeCeeStreamBase(stream), req);
+extern "C" uv_stream_t* EdgeCeeStreamSendHandle(napi_env env, napi_value value) {
+  return env != nullptr && value != nullptr ? CeeSafeStreamSendHandle(env, value) : nullptr;
 }
 
 extern "C" napi_value EdgeCeeStreamUseUserBuffer(void* stream, napi_value buffer) {
@@ -1344,6 +1344,34 @@ bool EdgeTcpWrapRemoveStreamListener(uv_stream_t* stream, EdgeStreamListener* li
 extern "C" napi_value EdgeGetTcpWrapConstructor(napi_env env);
 extern "C" uv_stream_t* EdgeTcpWrapGetStream(napi_env env, napi_value value);
 extern "C" EdgeStreamBase* EdgeTcpWrapGetStreamBase(napi_env env, napi_value value);
+""")
+# stream_wrap: the write and shutdown requests and streamBaseState are CeeSafe's; Edge.js's C++ streams go on making
+# their requests through these, which get C names.
+sub("src/edge_stream_wrap.h", """napi_value EdgeInstallStreamWrapBinding(napi_env env);
+int32_t* EdgeGetStreamBaseState(napi_env env);
+napi_value EdgeCreateStreamReqObject(napi_env env);
+
+int64_t EdgeStreamReqGetAsyncId(napi_env env, napi_value req_obj);
+int32_t EdgeStreamReqGetProviderType(napi_env env, napi_value req_obj);
+void EdgeStreamReqActivate(napi_env env,
+                          napi_value req_obj,
+                          int32_t provider_type,
+                          int64_t trigger_async_id);
+void EdgeStreamReqMarkDone(napi_env env, napi_value req_obj);
+""", """extern "C" {  // C, for CeeSafe
+napi_value EdgeInstallStreamWrapBinding(napi_env env);
+// The numbers as they are now: written at once, and the address not kept.
+int32_t* EdgeGetStreamBaseState(napi_env env);
+napi_value EdgeCreateStreamReqObject(napi_env env);
+
+int64_t EdgeStreamReqGetAsyncId(napi_env env, napi_value req_obj);
+int32_t EdgeStreamReqGetProviderType(napi_env env, napi_value req_obj);
+void EdgeStreamReqActivate(napi_env env,
+                          napi_value req_obj,
+                          int32_t provider_type,
+                          int64_t trigger_async_id);
+void EdgeStreamReqMarkDone(napi_env env, napi_value req_obj);
+}
 """)
 # Edge.js's TLS reads the stream under it by the handle's own readStart() and readStop(), called by name, as its
 # HTTP/2 did: for a handle whose class is CeeSafe's it goes through the stream base, as Node's TLSWrap reads the
@@ -1548,6 +1576,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_tty_wrap.cc"
     "${EDGE_ROOT}/src/edge_pipe_wrap.cc"
     "${EDGE_ROOT}/src/edge_tcp_wrap.cc"
+    "${EDGE_ROOT}/src/edge_stream_wrap.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"

@@ -203,6 +203,15 @@ public struct Value<region s> {
         return this.env().made(status, raw)?.asString();
     }
 
+    /// `String(this)` as a value, a string as it is: lone surrogates stay. What a getter or toString throws is the
+    /// failure.
+    /// Safety: as kind; N-API writes one handle.
+    public fn toStringValue(this) -> Result<Value<s>, Failure> {
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_coerce_to_string(this.scope.env, this.raw, borrow mut raw as *mut *mut napi_value__) };
+        return this.env().made(status, raw);
+    }
+
     /// Whether this is the string `text`.
     public fn isText(this, text: StringView) -> Result<bool, Failure> {
         if (this.kind()? != Kind.String) { return Ok(false); }
