@@ -1,94 +1,11 @@
 import napi;
 
 // `internalBinding('tty_wrap')`: the TTY handle under tty.ReadStream and tty.WriteStream, and isTTY. It follows Node's
-// tty_wrap.cc, stream_wrap.cc, stream_base.cc and handle_wrap.cc for what a TTY is to JavaScript: TTY.prototype has
-// getWindowSize and setRawMode, over LibuvStreamWrap's prototype with a stream's methods and getters, over
-// HandleWrap's with close, hasRef, ref and unref, over AsyncWrap's; an object has no properties of its own but the two
-// async id symbols Edge.js's async hooks set. Raw mode is libuv's UV_TTY_MODE_RAW_VT, as Node's.
-// The reading, the writing and the requests are still Edge.js's stream base, in C++, which this reaches by C names: a
-// stream made there holds the base and the handle's memory, the handle is made here, and the object holds the stream
-// until it is collected. Edge.js's C++ finds a TTY's stream through the two C functions at the end.
+// tty_wrap.cc: TTY.prototype has getWindowSize and setRawMode, over the prototypes that every stream shares, which
+// libuv_stream.cee makes; an object has no properties of its own but the two async id symbols Edge.js's async hooks
+// set. Raw mode is libuv's UV_TTY_MODE_RAW_VT, as Node's.
+// Edge.js's C++ finds a TTY's stream through the two C functions at the end.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
-
-extern "C" {
-    /// A stream for a handle of the kind (0: a TTY), with zeroed memory for the handle; null when there is no memory.
-    fn EdgeCeeStreamNew(env: *mut void, kind: i32) -> *mut void;
-    fn EdgeCeeStreamHandle(stream: *mut void) -> *mut uv_stream_s;
-    /// Gives the stream its object, before its handle is made; false when there is no memory.
-    fn EdgeCeeStreamAttach(stream: *mut void, wrapper: *mut void) -> bool;
-    /// The handle was made in the stream's memory, or could not be.
-    fn EdgeCeeStreamMade(stream: *mut void, made: bool);
-    /// The object is gone: the stream goes now, or once its handle has closed.
-    fn EdgeCeeStreamFinalize(stream: *mut void);
-    /// 0: the handle was not made; 1: open; 2: closing; 3: closed, with its close callback running; 4: gone.
-    fn EdgeCeeStreamState(stream: *mut void) -> i32;
-    fn EdgeCeeStreamBase(stream: *mut void) -> *mut void;
-    fn EdgeCeeStreamClose(stream: *mut void, callback: *mut void);
-    fn EdgeCeeStreamReadStart(stream: *mut void) -> i32;
-    fn EdgeCeeStreamReadStop(stream: *mut void) -> i32;
-    fn EdgeCeeStreamWriteBuffer(stream: *mut void, request: *mut void, payload: *mut void) -> *mut void;
-    fn EdgeCeeStreamWriteString(stream: *mut void, request: *mut void, text: *mut void, encoding: *CChar) -> *mut void;
-    fn EdgeCeeStreamWritev(stream: *mut void, request: *mut void, chunks: *mut void, allBuffers: bool) -> *mut void;
-    fn EdgeCeeStreamShutdown(stream: *mut void, request: *mut void) -> *mut void;
-    fn EdgeCeeStreamUseUserBuffer(stream: *mut void, buffer: *mut void) -> *mut void;
-    fn EdgeCeeStreamGetOnRead(stream: *mut void) -> *mut void;
-    fn EdgeCeeStreamSetOnRead(stream: *mut void, callback: *mut void);
-    fn EdgeCeeStreamBytesRead(stream: *mut void) -> f64;
-    fn EdgeCeeStreamBytesWritten(stream: *mut void) -> f64;
-    fn EdgeCeeStreamExternal(stream: *mut void) -> *mut void;
-    fn EdgeCeeStreamAsyncId(stream: *mut void) -> f64;
-    fn EdgeCeeStreamProvider(stream: *mut void) -> i32;
-    fn EdgeCeeStreamAsyncReset(stream: *mut void, resource: *mut void);
-}
-
-const STREAM_UNMADE: i32 = 0;
-const STREAM_OPEN: i32 = 1;
-const STREAM_CLOSING: i32 = 2;
-const STREAM_CLOSED: i32 = 3;
-const STREAM_GONE: i32 = 4;
-
-/// What a stream handle's object owns: Edge.js's stream, from the constructor until the object is collected.
-struct LibuvStream {
-    stream: *mut void;
-
-    /// Safety: the stream is the one the constructor made, and nothing here uses it after this.
-    drop {
-        unsafe { EdgeCeeStreamFinalize(this.stream); }
-    }
-}
-
-/// The stream that the call is on; V8's TypeError for any other receiver, as Node's signature gives.
-fn streamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => Native.of<LibuvStream>(call.receiver());
-
-/// Safety: the stream is live while its object is.
-fn streamState(own: borrow LibuvStream) -> i32 => unsafe { EdgeCeeStreamState(own.stream) };
-
-/// Node deletes its wrap when the handle has closed and its close callback has run: after that most of a handle's
-/// methods do nothing. In the callback the wrap is still there, and not alive.
-fn streamGone(own: borrow LibuvStream) -> bool => streamState(own) == STREAM_GONE;
-
-/// Made and not closed, as Node's HandleWrap::IsAlive: closing counts.
-fn streamAlive(own: borrow LibuvStream) -> bool => streamState(own) == STREAM_OPEN || streamState(own) == STREAM_CLOSING;
-
-/// The handle was made and its memory is still a handle's, open or closed: until its close callback has run. Node's
-/// TTY methods ask libuv in all that time, and libuv answers for a closed handle with an error.
-fn streamKept(own: borrow LibuvStream) -> bool => streamState(own) != STREAM_UNMADE && streamState(own) != STREAM_GONE;
-
-/// Safety: the handle's memory is the stream's, and holds a handle while the stream is alive.
-fn streamHandle(own: borrow LibuvStream) -> *mut uv_stream_s => unsafe { EdgeCeeStreamHandle(own.stream) };
-
-fn streamTrue(value: Value) -> Result<bool, Failure> => Ok(value.kind()? == Kind.Boolean && value.asBool()?);
-
-fn streamMisuse(env: Env, message: StringView) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", message);
-
-/// What a method of the stream base gives without a live handle: undefined once the wrap is gone, UV_EINVAL when the
-/// handle was never made or has closed.
-fn streamUnusable<region s>(env: Env<s>, own: borrow LibuvStream) -> Result<Value<s>?, Failure> {
-    let state = streamState(own);
-    if (state == STREAM_GONE) { return Ok(Some(env.undefined()?)); }
-    if (state == STREAM_UNMADE || state == STREAM_CLOSED) { return Ok(Some(env.int32(UV_EINVAL as i32)?)); }
-    return Ok(null);
-}
 
 // TTY's own.
 
@@ -106,7 +23,7 @@ fn isTty(call: Call) -> Result<Value, Failure> {
 /// writes two numbers.
 fn ttyWindowSize(call: Call) -> Result<Value, Failure> {
     let env = call.env();
-    let own = streamIn(call)?;
+    let own = streamAmong(call, STREAM_TTY, STREAM_TTY)?;
     if (streamGone(own)) { return env.int32(UV_EBADF as i32); }
     let size = call.argument(0);
     if (!size.isArray()?) { return Err(streamMisuse(env, "The \"size\" argument must be an array")); }
@@ -125,246 +42,11 @@ fn ttyWindowSize(call: Call) -> Result<Value, Failure> {
 /// Safety: as getWindowSize.
 fn ttySetRawMode(call: Call) -> Result<Value, Failure> {
     let env = call.env();
-    let own = streamIn(call)?;
+    let own = streamAmong(call, STREAM_TTY, STREAM_TTY)?;
     if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
     let mode = if (streamTrue(call.argument(0))?) UV_TTY_MODE_RAW_VT else UV_TTY_MODE_NORMAL;
     return env.int32(unsafe { uv_tty_set_mode(streamHandle(own) as *mut uv_tty_s, mode) });
 }
-
-// LibuvStreamWrap's, with the stream base's.
-
-/// writeQueueSize: the bytes libuv has still to write.
-/// Safety: the handle is live while the stream is alive.
-fn streamWriteQueueSize(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamGone(own)) { return env.undefined(); }
-    if (!streamAlive(own)) { return env.uint32(0); }
-    return env.number(round<f64>(unsafe { uv_stream_get_write_queue_size(streamHandle(own) as *uv_stream_s) }));
-}
-
-/// setBlocking(flag): blocking writes for `true`.
-/// Safety: as writeQueueSize.
-fn streamSetBlocking(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamGone(own)) { return env.undefined(); }
-    if (call.count() < 1) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "The \"enable\" argument must be specified")); }
-    if (!streamAlive(own)) { return env.int32(UV_EINVAL as i32); }
-    let enable = if (streamTrue(call.argument(0))?) 1 else 0;
-    return env.int32(unsafe { uv_stream_set_blocking(streamHandle(own), enable) });
-}
-
-/// fd: the handle's descriptor; UV_EINVAL when there is no handle.
-/// Safety: as writeQueueSize.
-fn streamFd(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (!streamAlive(own)) { return env.int32(UV_EINVAL as i32); }
-    var fd: i32 = -1;
-    if (unsafe { uv_fileno(streamHandle(own) as *uv_handle_s, borrow mut fd as *mut i32) } != 0) { fd = -1; }
-    return env.int32(fd);
-}
-
-/// _externalStream: the stream base, for Edge.js's C++ that reads from it or writes to it.
-/// Safety: the stream is live while its object is; Edge.js gives a value of the env.
-fn streamExternal(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamGone(own)) { return env.undefined(); }
-    return Ok(unsafe { env.adopt(EdgeCeeStreamExternal(own.stream)) });
-}
-
-/// Safety: the stream is live while its object is.
-fn streamBytesRead(call: Call) -> Result<Value, Failure> {
-    let own = streamIn(call)?;
-    return call.env().number(if (streamGone(own)) 0.0 else unsafe { EdgeCeeStreamBytesRead(own.stream) });
-}
-
-/// Safety: as bytesRead.
-fn streamBytesWritten(call: Call) -> Result<Value, Failure> {
-    let own = streamIn(call)?;
-    return call.env().number(if (streamGone(own)) 0.0 else unsafe { EdgeCeeStreamBytesWritten(own.stream) });
-}
-
-/// readStart(): libuv's result; what is read goes to onread.
-/// Safety: the stream is open or closing; libuv refuses a closing handle.
-fn streamReadStart(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    return env.int32(unsafe { EdgeCeeStreamReadStart(own.stream) });
-}
-
-/// Safety: as readStart.
-fn streamReadStop(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    return env.int32(unsafe { EdgeCeeStreamReadStop(own.stream) });
-}
-
-/// The request object a write or a shutdown is given first.
-fn streamRequest<region s>(call: Call<s>) -> Result<Value<s>, Failure> {
-    let request = call.argument(0);
-    if (request.kind()? != Kind.Object) { return Err(streamMisuse(call.env(), "The \"req\" argument must be an object")); }
-    return Ok(request);
-}
-
-/// What Edge.js's stream base answered: its value, or the exception it left.
-/// Safety: a value Edge.js gives is one of the env, live in this call's scope.
-fn streamAnswer<region s>(env: Env<s>, raw: *mut void) -> Result<Value<s>, Failure> {
-    if (raw.isNull()) { return Err(Failure.Pending); }
-    return Ok(unsafe { env.adopt(raw) });
-}
-
-/// shutdown(req): the writing side closes once what is queued is written; req.oncomplete runs then.
-/// Safety: the stream is alive, and the request a value of the call.
-fn streamShutdown(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
-    return streamAnswer(env, unsafe { EdgeCeeStreamShutdown(own.stream, request.handle()) });
-}
-
-/// useUserBuffer(buffer): what is read goes into the buffer.
-/// Safety: as shutdownStream.
-fn streamUseUserBuffer(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let buffer = call.argument(0);
-    if (!buffer.isUint8Array()?) { return Err(streamMisuse(env, "The \"buffer\" argument must be a Uint8Array")); }
-    return streamAnswer(env, unsafe { EdgeCeeStreamUseUserBuffer(own.stream, buffer.handle()) });
-}
-
-/// writev(req, chunks, allBuffers): the chunks, which are buffers, or strings each followed by its encoding.
-/// Safety: as shutdownStream.
-fn streamWritev(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
-    let chunks = call.argument(1);
-    if (!chunks.isArray()?) { return Err(streamMisuse(env, "The \"chunks\" argument must be an array")); }
-    let allBuffers = streamTrue(call.argument(2))?;
-    return streamAnswer(env, unsafe { EdgeCeeStreamWritev(own.stream, request.handle(), chunks.handle(), allBuffers) });
-}
-
-/// writeBuffer(req, buffer).
-/// Safety: as shutdownStream.
-fn streamWriteBuffer(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
-    let payload = call.argument(1);
-    if (!payload.isUint8Array()?) { return Err(streamMisuse(env, "Second argument must be a buffer")); }
-    return streamAnswer(env, unsafe { EdgeCeeStreamWriteBuffer(own.stream, request.handle(), payload.handle()) });
-}
-
-/// write<Encoding>String(req, string).
-/// Safety: as shutdownStream; the encoding's name is a constant C string.
-fn streamWriteString<region s>(call: Call<s>, encoding: CStr) -> Result<Value<s>, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
-    let text = call.argument(1);
-    if (text.kind()? != Kind.String) { return Err(streamMisuse(env, "The \"string\" argument must be of type string")); }
-    return streamAnswer(env, unsafe { EdgeCeeStreamWriteString(own.stream, request.handle(), text.handle(), encoding.ptr()) });
-}
-
-fn streamWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"ascii");
-
-fn streamWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"utf8");
-
-fn streamWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"ucs2");
-
-fn streamWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"latin1");
-
-/// onread: the function that is given what is read.
-/// Safety: the stream is live while its object is.
-fn streamGetOnRead(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    let raw = unsafe { EdgeCeeStreamGetOnRead(own.stream) };
-    if (raw.isNull()) { return env.undefined(); }
-    return Ok(unsafe { env.adopt(raw) });
-}
-
-/// onread = function.
-/// Safety: as getOnRead.
-fn streamSetOnRead(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    let callback = call.argument(0);
-    if (callback.kind()? != Kind.Function) { return Err(streamMisuse(env, "onread must be a function")); }
-    unsafe { EdgeCeeStreamSetOnRead(own.stream, callback.handle()); }
-    return env.undefined();
-}
-
-// HandleWrap's.
-
-/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts.
-/// Safety: the stream is live while its object is; Edge.js closes only an open handle.
-fn streamClose(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    unsafe { EdgeCeeStreamClose(own.stream, call.argument(0).handle()); }
-    return env.undefined();
-}
-
-/// hasRef(): libuv's ref, while the handle is made and not closed; undefined once the wrap is gone.
-/// Safety: the handle is live while the stream is alive.
-fn streamHasRef(call: Call) -> Result<Value, Failure> {
-    let own = streamIn(call)?;
-    if (streamGone(own)) { return call.env().undefined(); }
-    return call.env().boolean(streamAlive(own) && unsafe { uv_has_ref(streamHandle(own) as *uv_handle_s) } != 0);
-}
-
-/// Safety: libuv allows ref and unref on a closing handle; one that has closed is not touched.
-fn streamRef(call: Call) -> Result<Value, Failure> {
-    let own = streamIn(call)?;
-    if (streamAlive(own)) { unsafe { uv_ref(streamHandle(own) as *mut uv_handle_s); } }
-    return call.env().undefined();
-}
-
-/// Safety: as refStream.
-fn streamUnref(call: Call) -> Result<Value, Failure> {
-    let own = streamIn(call)?;
-    if (streamAlive(own)) { unsafe { uv_unref(streamHandle(own) as *mut uv_handle_s); } }
-    return call.env().undefined();
-}
-
-// AsyncWrap's.
-
-/// getAsyncId(): the handle's async id; -1 once it has closed.
-/// Safety: the stream is live while its object is.
-fn streamAsyncId(call: Call) -> Result<Value, Failure> {
-    let own = streamIn(call)?;
-    return call.env().number(if (streamGone(own)) -1.0 else unsafe { EdgeCeeStreamAsyncId(own.stream) });
-}
-
-/// getProviderType(): async_wrap's Providers number; 0, Providers.NONE, once the handle has closed.
-/// Safety: as streamAsyncId.
-fn streamProvider(call: Call) -> Result<Value, Failure> {
-    let own = streamIn(call)?;
-    return call.env().int32(if (streamGone(own)) 0 else unsafe { EdgeCeeStreamProvider(own.stream) });
-}
-
-/// asyncReset(resource): the handle's async resource ends and a new one begins, which is `resource` to the hooks.
-/// Safety: as streamAsyncId.
-fn streamAsyncReset(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (!objectLike(call.argument(0))?) { return Err(streamMisuse(env, "The \"resource\" argument must be an object")); }
-    if (!streamGone(own)) { unsafe { EdgeCeeStreamAsyncReset(own.stream, call.argument(0).handle()); } }
-    return env.undefined();
-}
-
-// The classes.
 
 /// TTY.prototype's methods, in Node's order.
 struct TtyClass {}
@@ -389,10 +71,10 @@ impl Class for TtyClass {
         let fd = call.argument(0).toInt32()?;
         if (fd < 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"fd\" argument must not be negative")); }
         let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
-        let stream = unsafe { EdgeCeeStreamNew(env.raw(), 0) };
+        let stream = unsafe { EdgeCeeStreamNew(env.raw(), STREAM_TTY) };
         if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
         let object = call.receiver();
-        if (Native.attach(object, LibuvStream { stream: stream }) is Err(failure)) { return Err(failure); }
+        if (Native.attach(object, LibuvStream { stream: stream, kind: STREAM_TTY, listening: Cell.create(false), connecting: Cell.create(false) }) is Err(failure)) { return Err(failure); }
         if (!unsafe { EdgeCeeStreamAttach(stream, object.handle()) }) {
             return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
         }
@@ -401,93 +83,6 @@ impl Class for TtyClass {
         if (error != 0) { collectUvError(env, call.argument(1), error, "uv_tty_init")?; }
         return Ok();
     }
-}
-
-/// LibuvStreamWrap, under TTY.prototype: the class, whose prototype streamWrapPrototype fills in Node's order.
-struct StreamWrapShell {}
-
-impl Methods for StreamWrapShell {
-    fn method(index: usize) -> Method<static>? => null;
-}
-
-impl Class for StreamWrapShell {
-    fn name() -> CStr<static> => c"LibuvStreamWrap";
-
-    /// Node's has no constructor of its own: `new` makes a plain object.
-    fn construct(call: Call) -> Result<void, Failure> => Ok();
-}
-
-/// LibuvStreamWrap.prototype's methods. Its getters are in StreamGetters.
-struct StreamWrapClass {}
-
-impl Methods for StreamWrapClass {
-    fn method(index: usize) -> Method<static>? => match (index) {
-        0 => Method { name: c"setBlocking", call: streamSetBlocking },
-        1 => Method { name: c"readStart", call: streamReadStart },
-        2 => Method { name: c"readStop", call: streamReadStop },
-        3 => Method { name: c"shutdown", call: streamShutdown },
-        4 => Method { name: c"useUserBuffer", call: streamUseUserBuffer },
-        5 => Method { name: c"writev", call: streamWritev },
-        6 => Method { name: c"writeBuffer", call: streamWriteBuffer },
-        7 => Method { name: c"writeAsciiString", call: streamWriteAscii },
-        8 => Method { name: c"writeUtf8String", call: streamWriteUtf8 },
-        9 => Method { name: c"writeUcs2String", call: streamWriteUcs2 },
-        10 => Method { name: c"writeLatin1String", call: streamWriteLatin1 },
-        _ => null,
-    };
-}
-
-/// LibuvStreamWrap.prototype's accessors: each getter under its property's name, and onread's setter last.
-struct StreamGetters {}
-
-impl Methods for StreamGetters {
-    fn method(index: usize) -> Method<static>? => match (index) {
-        0 => Method { name: c"writeQueueSize", call: streamWriteQueueSize },
-        1 => Method { name: c"fd", call: streamFd },
-        2 => Method { name: c"_externalStream", call: streamExternal },
-        3 => Method { name: c"bytesRead", call: streamBytesRead },
-        4 => Method { name: c"bytesWritten", call: streamBytesWritten },
-        5 => Method { name: c"onread", call: streamGetOnRead },
-        6 => Method { name: c"onread", call: streamSetOnRead },
-        _ => null,
-    };
-}
-
-/// HandleWrap: close, hasRef, ref and unref, under LibuvStreamWrap.prototype.
-struct StreamHandleWrap {}
-
-impl Methods for StreamHandleWrap {
-    fn method(index: usize) -> Method<static>? => match (index) {
-        0 => Method { name: c"close", call: streamClose },
-        1 => Method { name: c"hasRef", call: streamHasRef },
-        2 => Method { name: c"ref", call: streamRef },
-        3 => Method { name: c"unref", call: streamUnref },
-        _ => null,
-    };
-}
-
-impl Class for StreamHandleWrap {
-    fn name() -> CStr<static> => c"HandleWrap";
-
-    fn construct(call: Call) -> Result<void, Failure> => Ok();
-}
-
-/// AsyncWrap: getAsyncId, asyncReset and getProviderType, under HandleWrap.prototype.
-struct StreamAsyncWrap {}
-
-impl Methods for StreamAsyncWrap {
-    fn method(index: usize) -> Method<static>? => match (index) {
-        0 => Method { name: c"getAsyncId", call: streamAsyncId },
-        1 => Method { name: c"asyncReset", call: streamAsyncReset },
-        2 => Method { name: c"getProviderType", call: streamProvider },
-        _ => null,
-    };
-}
-
-impl Class for StreamAsyncWrap {
-    fn name() -> CStr<static> => c"AsyncWrap";
-
-    fn construct(call: Call) -> Result<void, Failure> => Ok();
 }
 
 /// The binding's own function.
@@ -500,38 +95,10 @@ impl Methods for TtyBinding {
     };
 }
 
-/// LibuvStreamWrap.prototype as Node's template makes it: writeQueueSize, setBlocking, the stream base's getters and
-/// methods, isStreamBase, onread, and the constructor last.
-fn streamWrapPrototype<region s>(env: Env<s>, handleWrap: Value<s>) -> Result<Value<s>, Failure> {
-    let class_ = defineClass<StreamWrapShell>(env)?;
-    let prototype = class_.get(c"prototype")?;
-    let _ = prototype.remove(c"constructor")?;
-    prototype.accessor<StreamGetters>(0, null, true, false)?;
-    let _ = prototype.methodAs<StreamWrapClass>(0, c"setBlocking")?;
-    for (getter in 1..5) { prototype.accessor<StreamGetters>(getter, null, false, false)?; }
-    var index: usize = 1;
-    while (StreamWrapClass.method(index) is Some(method)) {
-        let _ = prototype.methodAs<StreamWrapClass>(index, method.name)?;
-        index += 1;
-    }
-    prototype.set(c"isStreamBase", env.boolean(true)?)?;
-    prototype.accessor<StreamGetters>(5, Some(6), false, false)?;
-    prototype.define(c"constructor", class_, true, false, true)?;
-    let object = env.global()?.get(c"Object")?;
-    let _ = object.get(c"setPrototypeOf")?.call(object, [prototype, handleWrap][..])?;
-    return Ok(prototype);
-}
-
 fn ttyWrap(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
-    let object = env.global()?.get(c"Object")?;
-    let setPrototypeOf = object.get(c"setPrototypeOf")?;
-    let asyncWrap = classOf<StreamAsyncWrap>(env)?.get(c"prototype")?;
-    let handleWrap = classOf<StreamHandleWrap>(env)?.get(c"prototype")?;
-    let _ = setPrototypeOf.call(object, [handleWrap, asyncWrap][..])?;
-    let streamWrap = streamWrapPrototype(env, handleWrap)?;
     let tty = classOf<TtyClass>(env)?;
-    let _ = setPrototypeOf.call(object, [tty.get(c"prototype")?, streamWrap][..])?;
+    streamInherit(env, tty)?;
     binding.methods<TtyBinding>()?;
     binding.set(c"TTY", tty)?;
     return Ok(binding);
@@ -543,11 +110,7 @@ unsafe fn installTtyWrap(env: *mut napi_env__) -> *mut napi_value__ =>
     enter(env as *mut void, ttyWrap) as *mut napi_value__;
 
 /// The stream of a TTY that is open, for Edge.js's C++; null for any other value.
-fn ttyStreamIn(value: Value) -> Result<*mut void, Failure> {
-    let own = Native.find<LibuvStream>(value)? ?? { return Ok(0 as *mut void); };
-    if (streamState(own) != STREAM_OPEN) { return Ok(0 as *mut void); }
-    return Ok(own.stream);
-}
+fn ttyStreamIn(value: Value) -> Result<*mut void, Failure> => streamOfKind(value, STREAM_TTY, STREAM_TTY);
 
 /// Safety: `inspect`'s; Edge.js's C++ calls this with its env and a value of it, in a handle scope.
 @export("EdgeTtyWrapGetStreamBase")

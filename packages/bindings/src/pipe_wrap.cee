@@ -1,0 +1,195 @@
+import napi;
+
+// `internalBinding('pipe_wrap')`: the Pipe handle under net's sockets and servers on a path, child processes' stdio
+// and the IPC channel, with PipeConnectWrap and the constants. It follows Node's pipe_wrap.cc and connection_wrap.cc:
+// Pipe.prototype has bind, listen, connect, open and fchmod, over the prototypes that every stream shares, which
+// libuv_stream.cee makes; a PipeConnectWrap is an object that connect() makes a request of (PIPECONNECTWRAP) until
+// its oncomplete has run with the status, the handle, itself, and whether the pipe can be read and written.
+// A pipe made for IPC sends a handle with a write, and what it is sent arrives as its pendingHandle.
+// Edge.js's C++ finds a pipe's stream, and the class, through the C functions at the end.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+/// Node's PipeWrap::SocketType, as the constants give it.
+const PIPE_SOCKET: i32 = 0;
+const PIPE_SERVER: i32 = 1;
+const PIPE_IPC: i32 = 2;
+
+/// async_wrap's Providers.PIPECONNECTWRAP.
+const PROVIDER_PIPECONNECTWRAP: i32 = 23;
+
+/// The handle of a pipe's stream.
+/// Safety: the handle's memory is the stream's, and holds a pipe from the constructor on.
+fn pipeHandle(own: borrow LibuvStream) -> *mut uv_pipe_s => streamHandle(own) as *mut uv_pipe_s;
+
+/// A name as Node's Utf8Value reads it: `String(value)` in UTF-8, with a zero byte after it that is not counted.
+fn pipeName(value: Value) -> Result<Vector<u8>, Failure> => jsCString(value);
+
+/// bind(name): libuv's result.
+/// Safety: the handle is live while the stream is open; libuv copies the name.
+fn pipeBind(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_PIPE, STREAM_PIPE_IPC)?;
+    if (streamGone(own)) { return env.undefined(); }
+    let name = pipeName(call.argument(0))?;
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
+    return env.int32(unsafe { uv_pipe_bind2(pipeHandle(own), name.view().ptr as *CChar, name.length - 1, truncate<u32>(UV_PIPE_NO_TRUNCATE)) });
+}
+
+/// open(fd): the pipe takes the descriptor; libuv's result.
+/// Safety: as pipeBind.
+fn pipeOpen(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_PIPE, STREAM_PIPE_IPC)?;
+    if (streamGone(own)) { return env.undefined(); }
+    let fd = call.argument(0).toInt32()?;
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF as i32); }
+    return env.int32(unsafe { uv_pipe_open(pipeHandle(own), fd) });
+}
+
+/// fchmod(mode): who else may read (UV_READABLE) and write (UV_WRITABLE) the pipe's path; libuv's result.
+/// Safety: as pipeBind.
+fn pipeFchmod(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_PIPE, STREAM_PIPE_IPC)?;
+    if (streamGone(own)) { return env.undefined(); }
+    if (!int32Valued(call.argument(0))?) { return Err(streamMisuse(env, "The \"mode\" argument must be a 32-bit integer")); }
+    let mode = call.argument(0).asInt32()?;
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF as i32); }
+    return env.int32(unsafe { uv_pipe_chmod(pipeHandle(own), mode) });
+}
+
+/// What starts a pipe's connection.
+struct PipeStart<region n> {
+    handle: *mut uv_pipe_s;
+    name: Slice<n, u8>;
+}
+
+impl<region n> Start for PipeStart<n> {
+    /// Safety: the handle is an open pipe's and the request is the box's; libuv copies the name, which has a zero
+    /// byte after it.
+    fn start(borrow this, request: *mut uv_connect_s) -> i32 => unsafe {
+        uv_pipe_connect2(request, this.handle, this.name.ptr as *CChar, this.name.length, truncate<u32>(UV_PIPE_NO_TRUNCATE), streamConnected)
+    };
+}
+
+/// connect(req, name): libuv's result; req.oncomplete runs when the pipe is connected or cannot be.
+fn pipeConnect(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_PIPE, STREAM_PIPE_IPC)?;
+    if (streamGone(own)) { return env.undefined(); }
+    let request = call.argument(0);
+    if (request.kind()? != Kind.Object) { return Err(streamMisuse(env, "The \"req\" argument must be an object")); }
+    let text = call.argument(1);
+    if (text.kind()? != Kind.String) { return Err(streamMisuse(env, "The \"name\" argument must be of type string")); }
+    let name = pipeName(text)?;
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
+    let start = PipeStart { handle: pipeHandle(own), name: name.view()[0..name.length - 1] };
+    return streamConnect(env, own, call.receiver(), request, "PIPECONNECTWRAP", c"ConnectWrap", borrow start);
+}
+
+/// Pipe.prototype's methods, in Node's order.
+struct PipeClass {}
+
+impl Methods for PipeClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"bind", call: pipeBind },
+        1 => Method { name: c"listen", call: streamListen },
+        2 => Method { name: c"connect", call: pipeConnect },
+        3 => Method { name: c"open", call: pipeOpen },
+        4 => Method { name: c"fchmod", call: pipeFchmod },
+        _ => null,
+    };
+}
+
+impl Class for PipeClass {
+    fn name() -> CStr<static> => c"Pipe";
+
+    /// new Pipe(type): a socket, a server, or a pipe for IPC, which sends and receives handles.
+    /// Safety: the stream is this call's until it is attached to the object, which then owns it; libuv makes the
+    /// handle in the stream's zeroed memory, on the env's loop, after everything that can fail.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        if (!int32Valued(call.argument(0))?) { return Err(streamMisuse(env, "The \"type\" argument must be a 32-bit integer")); }
+        let type_ = call.argument(0).asInt32()?;
+        let kind = if (type_ == PIPE_SOCKET) STREAM_PIPE else if (type_ == PIPE_SERVER) STREAM_PIPE_SERVER else if (type_ == PIPE_IPC) STREAM_PIPE_IPC else -1;
+        if (kind < 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"type\" argument must be SOCKET, SERVER or IPC")); }
+        let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+        let stream = unsafe { EdgeCeeStreamNew(env.raw(), kind) };
+        if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
+        let object = call.receiver();
+        if (Native.attach(object, LibuvStream { stream: stream, kind: kind, listening: Cell.create(false), connecting: Cell.create(false) }) is Err(failure)) { return Err(failure); }
+        if (!unsafe { EdgeCeeStreamAttach(stream, object.handle()) }) {
+            return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
+        }
+        let error = unsafe { uv_pipe_init(loop_, EdgeCeeStreamHandle(stream) as *mut uv_pipe_s, if (kind == STREAM_PIPE_IPC) 1 else 0) };
+        unsafe { EdgeCeeStreamMade(stream, error == 0); }
+        if (error != 0) { return Err(env.throw_(uvException(env, error, "uv_pipe_init", null, null)?)); }
+        return Ok();
+    }
+}
+
+/// PipeConnectWrap: an object for connect() to make a request of, with no methods of its own.
+struct PipeConnectClass {}
+
+impl Methods for PipeConnectClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for PipeConnectClass {
+    fn name() -> CStr<static> => c"PipeConnectWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), ConnectState { current: Cell.create(-1.0), provider: PROVIDER_PIPECONNECTWRAP });
+}
+
+fn pipeWrap(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let pipe = classOf<PipeClass>(env)?;
+    streamInherit(env, pipe)?;
+    keep<PipeClassKey>(pipe)?;
+    let connectWrap = classOf<PipeConnectClass>(env)?;
+    requestInherit(env, connectWrap)?;
+    binding.set(c"Pipe", pipe)?;
+    binding.set(c"PipeConnectWrap", connectWrap)?;
+    let constants = env.object()?;
+    constants.define(c"SOCKET", env.int32(PIPE_SOCKET)?, false, true, false)?;
+    constants.define(c"SERVER", env.int32(PIPE_SERVER)?, false, true, false)?;
+    constants.define(c"IPC", env.int32(PIPE_IPC)?, false, true, false)?;
+    constants.define(c"UV_READABLE", env.uint32(UV_READABLE as u32)?, false, true, false)?;
+    constants.define(c"UV_WRITABLE", env.uint32(UV_WRITABLE as u32)?, false, true, false)?;
+    binding.set(c"constants", constants)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallPipeWrapBinding")
+unsafe fn installPipeWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, pipeWrap) as *mut napi_value__;
+
+/// The Pipe class, for Edge.js's C++ to make the handle that a pipe for IPC is sent; undefined before the binding is
+/// made.
+fn pipeClassOf(env: Env) -> Result<Value, Failure> {
+    return Ok(kept<PipeClassKey>(env)? ?? { return env.undefined(); });
+}
+
+/// Safety: as installPipeWrap; Edge.js's stream base calls this in a handle scope.
+@export("EdgeGetPipeWrapConstructor")
+unsafe fn pipeConstructor(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, pipeClassOf) as *mut napi_value__;
+
+/// The stream of a pipe that is open, for Edge.js's C++; null for any other value.
+fn pipeStreamIn(value: Value) -> Result<*mut void, Failure> => streamOfKind(value, STREAM_PIPE, STREAM_PIPE_IPC);
+
+/// Safety: `inspect`'s; Edge.js's C++ calls this with its env and a value of it, in a handle scope.
+@export("EdgePipeWrapGetStreamBase")
+unsafe fn pipeStreamBase(env: *mut napi_env__, value: *mut napi_value__) -> *mut void {
+    let stream = inspect(env as *mut void, value as *mut void, pipeStreamIn);
+    return if (stream.isNull()) stream else EdgeCeeStreamBase(stream);
+}
+
+/// Safety: as pipeStreamBase.
+@export("EdgePipeWrapGetStream")
+unsafe fn pipeStream(env: *mut napi_env__, value: *mut napi_value__) -> *mut uv_stream_s {
+    let stream = inspect(env as *mut void, value as *mut void, pipeStreamIn);
+    return if (stream.isNull()) 0 as *mut uv_stream_s else EdgeCeeStreamHandle(stream);
+}

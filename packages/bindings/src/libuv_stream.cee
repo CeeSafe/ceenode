@@ -1,0 +1,757 @@
+import napi;
+
+// What the handles that are libuv streams share, for tty_wrap and pipe_wrap: Node's LibuvStreamWrap, HandleWrap and
+// AsyncWrap prototypes, one of each for an env, as stream_wrap.cc, stream_base.cc, handle_wrap.cc and async_wrap.cc make
+// them, with a server's connections and a connection's request as connection_wrap.cc has them.
+// The reading, the writing and the requests of a stream are still Edge.js's stream base, in C++, which this reaches by
+// C names: a stream made there holds the base and the handle's memory, the handle is made here, and the object holds
+// the stream until it is collected.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+extern "C" {
+    /// A stream for a handle of the kind (STREAM_TTY and the others), with zeroed memory for the handle; null when
+    /// there is no memory.
+    fn EdgeCeeStreamNew(env: *mut void, kind: i32) -> *mut void;
+    fn EdgeCeeStreamHandle(stream: *mut void) -> *mut uv_stream_s;
+    /// Gives the stream its object, before its handle is made; false when there is no memory.
+    fn EdgeCeeStreamAttach(stream: *mut void, wrapper: *mut void) -> bool;
+    /// The handle was made in the stream's memory, or could not be.
+    fn EdgeCeeStreamMade(stream: *mut void, made: bool);
+    /// The object is gone: the stream goes now, or once its handle has closed.
+    fn EdgeCeeStreamFinalize(stream: *mut void);
+    /// 0: the handle was not made; 1: open; 2: closing; 3: closed, with its close callback running; 4: gone.
+    fn EdgeCeeStreamState(stream: *mut void) -> i32;
+    fn EdgeCeeStreamBase(stream: *mut void) -> *mut void;
+    fn EdgeCeeStreamClose(stream: *mut void, callback: *mut void);
+    fn EdgeCeeStreamReadStart(stream: *mut void) -> i32;
+    fn EdgeCeeStreamReadStop(stream: *mut void) -> i32;
+    /// `send`, when not null, is a handle's object to send with the bytes, which only a pipe made for IPC does.
+    fn EdgeCeeStreamWriteBuffer(stream: *mut void, request: *mut void, payload: *mut void, send: *mut void) -> *mut void;
+    fn EdgeCeeStreamWriteString(stream: *mut void, request: *mut void, text: *mut void, encoding: *CChar, send: *mut void) -> *mut void;
+    fn EdgeCeeStreamWritev(stream: *mut void, request: *mut void, chunks: *mut void, allBuffers: bool) -> *mut void;
+    fn EdgeCeeStreamShutdown(stream: *mut void, request: *mut void) -> *mut void;
+    fn EdgeCeeStreamUseUserBuffer(stream: *mut void, buffer: *mut void) -> *mut void;
+    fn EdgeCeeStreamSetOnRead(stream: *mut void, callback: *mut void);
+    fn EdgeCeeStreamBytesRead(stream: *mut void) -> f64;
+    fn EdgeCeeStreamBytesWritten(stream: *mut void) -> f64;
+    fn EdgeCeeStreamExternal(stream: *mut void) -> *mut void;
+    fn EdgeCeeStreamAsyncId(stream: *mut void) -> f64;
+    fn EdgeCeeStreamProvider(stream: *mut void) -> i32;
+    fn EdgeCeeStreamAsyncReset(stream: *mut void, resource: *mut void);
+    /// The stream's env, and its object, null once that is collected.
+    fn EdgeCeeStreamEnv(stream: *mut void) -> *mut void;
+    fn EdgeCeeStreamWrapper(stream: *mut void) -> *mut void;
+    /// Calls the function on the stream's object in the handle's async context; an exception goes to the process, as
+    /// from any callback of the loop.
+    fn EdgeCeeStreamMakeCallback(stream: *mut void, callback: *mut void, count: usize, arguments: *mut *mut void);
+    /// A new private symbol: a property under it is the object's own, and hidden from every script.
+    fn EdgeCeePrivateSymbol(env: *mut void, description: *CChar) -> *mut void;
+    /// The env is being torn down: no JavaScript runs any more.
+    fn EdgeCeeEnvCleanupStarted(env: *mut void) -> bool;
+}
+
+/// The kinds of stream, as EdgeCeeStreamNew takes them.
+const STREAM_TTY: i32 = 0;
+const STREAM_PIPE: i32 = 1;
+const STREAM_PIPE_SERVER: i32 = 2;
+const STREAM_PIPE_IPC: i32 = 3;
+
+const STREAM_UNMADE: i32 = 0;
+const STREAM_OPEN: i32 = 1;
+const STREAM_CLOSING: i32 = 2;
+const STREAM_CLOSED: i32 = 3;
+const STREAM_GONE: i32 = 4;
+
+/// What a stream handle's object owns: Edge.js's stream, from the constructor until the object is collected.
+struct LibuvStream {
+    stream: *mut void;
+    kind: i32;
+    /// The handle is a server: libuv takes no connection request for one.
+    listening: Cell<bool>;
+    /// A connection request is with libuv, which keeps one for a handle.
+    connecting: Cell<bool>;
+
+    /// Safety: the stream is the one the constructor made, and nothing here uses it after this.
+    drop {
+        unsafe { EdgeCeeStreamFinalize(this.stream); }
+    }
+}
+
+/// The stream that the call is on; V8's TypeError for any other receiver, as Node's signature gives.
+fn streamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => Native.of<LibuvStream>(call.receiver());
+
+/// The stream that the call is on when its handle is of one of the kinds from `first` to `last`: a method of one
+/// class's prototype refuses a handle of another class, as Node's signature does.
+fn streamAmong<region s>(call: Call<s>, first: i32, last: i32) -> Result<borrow(s) LibuvStream, Failure> {
+    let own = streamIn(call)?;
+    if (own.kind < first || own.kind > last) { return Err(call.env().throwPlainTypeError("Illegal invocation")); }
+    return Ok(own);
+}
+
+/// Safety: the stream is live while its object is.
+fn streamState(own: borrow LibuvStream) -> i32 => unsafe { EdgeCeeStreamState(own.stream) };
+
+/// Node deletes its wrap when the handle has closed and its close callback has run: after that most of a handle's
+/// methods do nothing. In the callback the wrap is still there, and not alive.
+fn streamGone(own: borrow LibuvStream) -> bool => streamState(own) == STREAM_GONE;
+
+/// Made and not closed, as Node's HandleWrap::IsAlive: closing counts.
+fn streamAlive(own: borrow LibuvStream) -> bool => streamState(own) == STREAM_OPEN || streamState(own) == STREAM_CLOSING;
+
+/// The handle was made and its memory is still a handle's, open or closed: until its close callback has run. Node's
+/// TTY methods ask libuv in all that time, and libuv answers for a closed handle with an error.
+fn streamKept(own: borrow LibuvStream) -> bool => streamState(own) != STREAM_UNMADE && streamState(own) != STREAM_GONE;
+
+/// Safety: the handle's memory is the stream's, and holds a handle while the stream is alive.
+fn streamHandle(own: borrow LibuvStream) -> *mut uv_stream_s => unsafe { EdgeCeeStreamHandle(own.stream) };
+
+fn streamTrue(value: Value) -> Result<bool, Failure> => Ok(value.kind()? == Kind.Boolean && value.asBool()?);
+
+fn streamMisuse(env: Env, message: StringView) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", message);
+
+/// What a method of the stream base gives without a live handle: undefined once the wrap is gone, UV_EINVAL when the
+/// handle was never made or has closed.
+fn streamUnusable<region s>(env: Env<s>, own: borrow LibuvStream) -> Result<Value<s>?, Failure> {
+    let state = streamState(own);
+    if (state == STREAM_GONE) { return Ok(Some(env.undefined()?)); }
+    if (state == STREAM_UNMADE || state == STREAM_CLOSED) { return Ok(Some(env.int32(UV_EINVAL as i32)?)); }
+    return Ok(null);
+}
+
+// LibuvStreamWrap's, with the stream base's.
+
+/// writeQueueSize: the bytes libuv has still to write.
+/// Safety: the handle is live while the stream is alive.
+fn streamWriteQueueSize(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamGone(own)) { return env.undefined(); }
+    if (!streamAlive(own)) { return env.uint32(0); }
+    return env.number(round<f64>(unsafe { uv_stream_get_write_queue_size(streamHandle(own) as *uv_stream_s) }));
+}
+
+/// setBlocking(flag): blocking writes for `true`.
+/// Safety: as writeQueueSize.
+fn streamSetBlocking(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamGone(own)) { return env.undefined(); }
+    if (call.count() < 1) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "The \"enable\" argument must be specified")); }
+    if (!streamAlive(own)) { return env.int32(UV_EINVAL as i32); }
+    let enable = if (streamTrue(call.argument(0))?) 1 else 0;
+    return env.int32(unsafe { uv_stream_set_blocking(streamHandle(own), enable) });
+}
+
+/// fd: the handle's descriptor; UV_EINVAL when there is no handle.
+/// Safety: as writeQueueSize.
+fn streamFd(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (!streamAlive(own)) { return env.int32(UV_EINVAL as i32); }
+    var fd: i32 = -1;
+    if (unsafe { uv_fileno(streamHandle(own) as *uv_handle_s, borrow mut fd as *mut i32) } != 0) { fd = -1; }
+    return env.int32(fd);
+}
+
+/// _externalStream: the stream base, for Edge.js's C++ that reads from it or writes to it.
+/// Safety: the stream is live while its object is; Edge.js gives a value of the env.
+fn streamExternal(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamGone(own)) { return env.undefined(); }
+    return Ok(unsafe { env.adopt(EdgeCeeStreamExternal(own.stream)) });
+}
+
+/// Safety: the stream is live while its object is.
+fn streamBytesRead(call: Call) -> Result<Value, Failure> {
+    let own = streamIn(call)?;
+    return call.env().number(if (streamGone(own)) 0.0 else unsafe { EdgeCeeStreamBytesRead(own.stream) });
+}
+
+/// Safety: as bytesRead.
+fn streamBytesWritten(call: Call) -> Result<Value, Failure> {
+    let own = streamIn(call)?;
+    return call.env().number(if (streamGone(own)) 0.0 else unsafe { EdgeCeeStreamBytesWritten(own.stream) });
+}
+
+/// readStart(): libuv's result; what is read goes to onread.
+/// Safety: the stream is open or closing; libuv refuses a closing handle.
+fn streamReadStart(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    return env.int32(unsafe { EdgeCeeStreamReadStart(own.stream) });
+}
+
+/// Safety: as readStart.
+fn streamReadStop(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    return env.int32(unsafe { EdgeCeeStreamReadStop(own.stream) });
+}
+
+/// The request object a write or a shutdown is given first.
+fn streamRequest<region s>(call: Call<s>) -> Result<Value<s>, Failure> {
+    let request = call.argument(0);
+    if (request.kind()? != Kind.Object) { return Err(streamMisuse(call.env(), "The \"req\" argument must be an object")); }
+    return Ok(request);
+}
+
+/// What Edge.js's stream base answered: its value, or the exception it left.
+/// Safety: a value Edge.js gives is one of the env, live in this call's scope.
+fn streamAnswer<region s>(env: Env<s>, raw: *mut void) -> Result<Value<s>, Failure> {
+    if (raw.isNull()) { return Err(Failure.Pending); }
+    return Ok(unsafe { env.adopt(raw) });
+}
+
+/// shutdown(req): the writing side closes once what is queued is written; req.oncomplete runs then.
+/// Safety: the stream is alive, and the request a value of the call.
+fn streamShutdown(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    let request = streamRequest(call)?;
+    return streamAnswer(env, unsafe { EdgeCeeStreamShutdown(own.stream, request.handle()) });
+}
+
+/// useUserBuffer(buffer): what is read goes into the buffer.
+/// Safety: as shutdownStream.
+fn streamUseUserBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    let buffer = call.argument(0);
+    if (!buffer.isUint8Array()?) { return Err(streamMisuse(env, "The \"buffer\" argument must be a Uint8Array")); }
+    return streamAnswer(env, unsafe { EdgeCeeStreamUseUserBuffer(own.stream, buffer.handle()) });
+}
+
+/// writev(req, chunks, allBuffers): the chunks, which are buffers, or strings each followed by its encoding.
+/// Safety: as shutdownStream.
+fn streamWritev(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    let request = streamRequest(call)?;
+    let chunks = call.argument(1);
+    if (!chunks.isArray()?) { return Err(streamMisuse(env, "The \"chunks\" argument must be an array")); }
+    let allBuffers = streamTrue(call.argument(2))?;
+    return streamAnswer(env, unsafe { EdgeCeeStreamWritev(own.stream, request.handle(), chunks.handle(), allBuffers) });
+}
+
+/// The handle to send with a write, its third argument when that is an object and the stream a pipe made for IPC;
+/// null otherwise.
+/// Safety: the value is the call's, and used within it.
+fn streamSent(call: Call, own: borrow LibuvStream) -> Result<*mut void, Failure> {
+    let sent = call.argument(2);
+    if (own.kind != STREAM_PIPE_IPC || sent.kind()? != Kind.Object) { return Ok(0 as *mut void); }
+    return Ok(unsafe { sent.handle() });
+}
+
+/// writeBuffer(req, buffer, handle).
+/// Safety: as shutdownStream.
+fn streamWriteBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    let request = streamRequest(call)?;
+    let payload = call.argument(1);
+    if (!payload.isUint8Array()?) { return Err(streamMisuse(env, "Second argument must be a buffer")); }
+    return streamAnswer(env, unsafe { EdgeCeeStreamWriteBuffer(own.stream, request.handle(), payload.handle(), streamSent(call, own)?) });
+}
+
+/// write<Encoding>String(req, string, handle).
+/// Safety: as shutdownStream; the encoding's name is a constant C string.
+fn streamWriteString<region s>(call: Call<s>, encoding: CStr) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    let request = streamRequest(call)?;
+    let text = call.argument(1);
+    if (text.kind()? != Kind.String) { return Err(streamMisuse(env, "The \"string\" argument must be of type string")); }
+    return streamAnswer(env, unsafe { EdgeCeeStreamWriteString(own.stream, request.handle(), text.handle(), encoding.ptr(), streamSent(call, own)?) });
+}
+
+fn streamWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"ascii");
+
+fn streamWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"utf8");
+
+fn streamWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"ucs2");
+
+fn streamWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, c"latin1");
+
+/// The env's private symbol for a handle's onread, kept under this.
+struct StreamOnReadKey {}
+
+fn streamOnReadSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    return Ok(kept<StreamOnReadKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The stream classes are not made")); });
+}
+
+/// onread: the function that is given what is read. It is the object's, as Node keeps it in a field of the object:
+/// there before the handle is made and after it has gone, and no reason for a closed handle to stay.
+fn streamGetOnRead(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _ = streamIn(call)?;
+    return call.receiver().property(streamOnReadSymbol(env)?);
+}
+
+/// onread = function. Edge.js's stream base has it too while there is a handle, to call.
+/// Safety: the stream is live while its object is.
+fn streamSetOnRead(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    let callback = call.argument(0);
+    if (callback.kind()? != Kind.Function) { return Err(streamMisuse(env, "onread must be a function")); }
+    call.receiver().setProperty(streamOnReadSymbol(env)?, callback)?;
+    if (!streamGone(own)) { unsafe { EdgeCeeStreamSetOnRead(own.stream, callback.handle()); } }
+    return env.undefined();
+}
+
+// HandleWrap's.
+
+/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts.
+/// Safety: the stream is live while its object is; Edge.js closes only an open handle.
+fn streamClose(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamIn(call)?;
+    unsafe { EdgeCeeStreamClose(own.stream, call.argument(0).handle()); }
+    return env.undefined();
+}
+
+/// hasRef(): libuv's ref, while the handle is made and not closed; undefined once the wrap is gone.
+/// Safety: the handle is live while the stream is alive.
+fn streamHasRef(call: Call) -> Result<Value, Failure> {
+    let own = streamIn(call)?;
+    if (streamGone(own)) { return call.env().undefined(); }
+    return call.env().boolean(streamAlive(own) && unsafe { uv_has_ref(streamHandle(own) as *uv_handle_s) } != 0);
+}
+
+/// Safety: libuv allows ref and unref on a closing handle; one that has closed is not touched.
+fn streamRef(call: Call) -> Result<Value, Failure> {
+    let own = streamIn(call)?;
+    if (streamAlive(own)) { unsafe { uv_ref(streamHandle(own) as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as refStream.
+fn streamUnref(call: Call) -> Result<Value, Failure> {
+    let own = streamIn(call)?;
+    if (streamAlive(own)) { unsafe { uv_unref(streamHandle(own) as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+// AsyncWrap's, for a handle and for a connection's request.
+
+/// What the object of a connection's request owns (a PipeConnectWrap): the async id of its request while one runs, as
+/// Node's is a request from connect() until its callback has run; -1 otherwise.
+struct ConnectState {
+    current: Cell<f64>;
+    provider: i32;
+}
+
+/// getAsyncId(): the handle's async id, or the request's; -1 once the handle has closed or while there is no request.
+/// Safety: the stream is live while its object is.
+fn streamAsyncId(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (Native.find<LibuvStream>(call.receiver())? is Some(own)) {
+        return env.number(if (streamGone(own)) -1.0 else unsafe { EdgeCeeStreamAsyncId(own.stream) });
+    }
+    return env.number(Native.of<ConnectState>(call.receiver())?.current.get());
+}
+
+/// getProviderType(): async_wrap's Providers number; 0, Providers.NONE, once the handle has closed or while there is
+/// no request.
+/// Safety: as streamAsyncId.
+fn streamProvider(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (Native.find<LibuvStream>(call.receiver())? is Some(own)) {
+        return env.int32(if (streamGone(own)) 0 else unsafe { EdgeCeeStreamProvider(own.stream) });
+    }
+    let state = Native.of<ConnectState>(call.receiver())?;
+    return env.int32(if (state.current.get() < 0.0) 0 else state.provider);
+}
+
+/// asyncReset(resource): the handle's async resource ends and a new one begins, which is `resource` to the hooks.
+/// Nothing for a request.
+/// Safety: as streamAsyncId.
+fn streamAsyncReset(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let found = Native.find<LibuvStream>(call.receiver())?;
+    if (found is null) { let _ = Native.of<ConnectState>(call.receiver())?; }
+    if (!objectLike(call.argument(0))?) { return Err(streamMisuse(env, "The \"resource\" argument must be an object")); }
+    if (found is Some(own)) {
+        if (!streamGone(own)) { unsafe { EdgeCeeStreamAsyncReset(own.stream, call.argument(0).handle()); } }
+    }
+    return env.undefined();
+}
+
+// The classes.
+
+/// LibuvStreamWrap, under every stream's prototype: the class, whose prototype streamWrapPrototype fills in Node's
+/// order.
+struct StreamWrapShell {}
+
+impl Methods for StreamWrapShell {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for StreamWrapShell {
+    fn name() -> CStr<static> => c"LibuvStreamWrap";
+
+    /// Node's has no constructor of its own: `new` makes a plain object.
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// LibuvStreamWrap.prototype's methods. Its getters are in StreamGetters.
+struct StreamWrapClass {}
+
+impl Methods for StreamWrapClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setBlocking", call: streamSetBlocking },
+        1 => Method { name: c"readStart", call: streamReadStart },
+        2 => Method { name: c"readStop", call: streamReadStop },
+        3 => Method { name: c"shutdown", call: streamShutdown },
+        4 => Method { name: c"useUserBuffer", call: streamUseUserBuffer },
+        5 => Method { name: c"writev", call: streamWritev },
+        6 => Method { name: c"writeBuffer", call: streamWriteBuffer },
+        7 => Method { name: c"writeAsciiString", call: streamWriteAscii },
+        8 => Method { name: c"writeUtf8String", call: streamWriteUtf8 },
+        9 => Method { name: c"writeUcs2String", call: streamWriteUcs2 },
+        10 => Method { name: c"writeLatin1String", call: streamWriteLatin1 },
+        _ => null,
+    };
+}
+
+/// LibuvStreamWrap.prototype's accessors: each getter under its property's name, and onread's setter last.
+struct StreamGetters {}
+
+impl Methods for StreamGetters {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"writeQueueSize", call: streamWriteQueueSize },
+        1 => Method { name: c"fd", call: streamFd },
+        2 => Method { name: c"_externalStream", call: streamExternal },
+        3 => Method { name: c"bytesRead", call: streamBytesRead },
+        4 => Method { name: c"bytesWritten", call: streamBytesWritten },
+        5 => Method { name: c"onread", call: streamGetOnRead },
+        6 => Method { name: c"onread", call: streamSetOnRead },
+        _ => null,
+    };
+}
+
+/// HandleWrap: close, hasRef, ref and unref, under LibuvStreamWrap.prototype.
+struct StreamHandleWrap {}
+
+impl Methods for StreamHandleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: streamClose },
+        1 => Method { name: c"hasRef", call: streamHasRef },
+        2 => Method { name: c"ref", call: streamRef },
+        3 => Method { name: c"unref", call: streamUnref },
+        _ => null,
+    };
+}
+
+impl Class for StreamHandleWrap {
+    fn name() -> CStr<static> => c"HandleWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// AsyncWrap: getAsyncId, asyncReset and getProviderType, under HandleWrap.prototype and a request's.
+struct StreamAsyncWrap {}
+
+impl Methods for StreamAsyncWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getAsyncId", call: streamAsyncId },
+        1 => Method { name: c"asyncReset", call: streamAsyncReset },
+        2 => Method { name: c"getProviderType", call: streamProvider },
+        _ => null,
+    };
+}
+
+impl Class for StreamAsyncWrap {
+    fn name() -> CStr<static> => c"AsyncWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// LibuvStreamWrap.prototype as Node's template makes it: writeQueueSize, setBlocking, the stream base's getters and
+/// methods, isStreamBase, onread, and the constructor last.
+fn streamWrapPrototype<region s>(env: Env<s>, handleWrap: Value<s>) -> Result<Value<s>, Failure> {
+    let class_ = defineClass<StreamWrapShell>(env)?;
+    let prototype = class_.get(c"prototype")?;
+    let _ = prototype.remove(c"constructor")?;
+    prototype.accessor<StreamGetters>(0, null, true, false)?;
+    let _ = prototype.methodAs<StreamWrapClass>(0, c"setBlocking")?;
+    for (getter in 1..5) { prototype.accessor<StreamGetters>(getter, null, false, false)?; }
+    var index: usize = 1;
+    while (StreamWrapClass.method(index) is Some(method)) {
+        let _ = prototype.methodAs<StreamWrapClass>(index, method.name)?;
+        index += 1;
+    }
+    prototype.set(c"isStreamBase", env.boolean(true)?)?;
+    prototype.accessor<StreamGetters>(5, Some(6), false, false)?;
+    prototype.define(c"constructor", class_, true, false, true)?;
+    let object = env.global()?.get(c"Object")?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [prototype, handleWrap][..])?;
+    return Ok(prototype);
+}
+
+/// The env's LibuvStreamWrap and AsyncWrap classes, kept under these.
+struct StreamWrapKey {}
+struct StreamAsyncKey {}
+
+/// Makes the three classes for the env, once, each prototype under the one before, and the private symbol.
+/// Safety: the description is a constant C string, and the symbol a value of the env's, in the call's scope.
+fn streamClasses(env: Env) -> Result<void, Failure> {
+    if (kept<StreamWrapKey>(env)? is Some(_)) { return Ok(); }
+    let object = env.global()?.get(c"Object")?;
+    let asyncWrap = classOf<StreamAsyncWrap>(env)?;
+    let handleWrap = classOf<StreamHandleWrap>(env)?.get(c"prototype")?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [handleWrap, asyncWrap.get(c"prototype")?][..])?;
+    let streamWrap = streamWrapPrototype(env, handleWrap)?;
+    keep<StreamAsyncKey>(asyncWrap)?;
+    let symbol = unsafe { EdgeCeePrivateSymbol(env.raw(), c"ceesafe:onread".ptr()) };
+    if (symbol.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No private symbol")); }
+    keep<StreamOnReadKey>(unsafe { env.adopt(symbol) })?;
+    keep<StreamWrapKey>(streamWrap.get(c"constructor")?)?;
+    return Ok();
+}
+
+/// Puts LibuvStreamWrap.prototype under a stream class's prototype, as Node's template inherits it.
+fn streamInherit<region s>(env: Env<s>, class_: Value<s>) -> Result<void, Failure> {
+    streamClasses(env)?;
+    let streamWrap = kept<StreamWrapKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The stream classes are not made")); };
+    let object = env.global()?.get(c"Object")?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, streamWrap.get(c"prototype")?][..])?;
+    return Ok();
+}
+
+/// Puts AsyncWrap.prototype under a request class's prototype.
+fn requestInherit<region s>(env: Env<s>, class_: Value<s>) -> Result<void, Failure> {
+    streamClasses(env)?;
+    let asyncWrap = kept<StreamAsyncKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The stream classes are not made")); };
+    let object = env.global()?.get(c"Object")?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, asyncWrap.get(c"prototype")?][..])?;
+    return Ok();
+}
+
+/// The stream of a handle's object when it is open and of one of the kinds from `first` to `last`, for Edge.js's C++;
+/// null for any other value.
+fn streamOfKind(value: Value, first: i32, last: i32) -> Result<*mut void, Failure> {
+    let own = Native.find<LibuvStream>(value)? ?? { return Ok(0 as *mut void); };
+    if (own.kind < first || own.kind > last || streamState(own) != STREAM_OPEN) { return Ok(0 as *mut void); }
+    return Ok(own.stream);
+}
+
+// A server's connections, as Node's ConnectionWrap::OnConnection.
+
+/// The classes that a server's connections are made of, kept for the env: Pipe.
+struct PipeClassKey {}
+
+/// The class of the connections of a server of this kind, or null.
+fn connectionClass<region s>(env: Env<s>, kind: i32) -> Result<Value<s>?, Failure> {
+    if (kind == STREAM_PIPE || kind == STREAM_PIPE_SERVER || kind == STREAM_PIPE_IPC) { return kept<PipeClassKey>(env); }
+    return Ok(null);
+}
+
+/// A connection has come to a server, or failed to.
+struct Arrival {
+    stream: *mut void;
+    server: *mut uv_stream_s;
+    status: i32;
+}
+
+impl Entry for Arrival {
+    /// onconnection(status, handle): a new handle of the server's class, which has accepted the connection and which
+    /// the server's async resource triggers, or undefined with libuv's error. Nothing when the connection cannot be accepted, as Node; its handle is closed.
+    /// Safety: the stream is the server's, live while its handle is open, and libuv calls with that handle; the new
+    /// object's handle is made and open.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let raw = unsafe { EdgeCeeStreamWrapper(this.stream) };
+        if (raw.isNull()) { return Ok(); }
+        let object = unsafe { env.adopt(raw) };
+        var client = env.undefined()?;
+        if (this.status == 0) {
+            let own = Native.find<LibuvStream>(object)? ?? { return Ok(); };
+            let class_ = connectionClass(env, own.kind)? ?? { return Ok(); };
+            let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), EdgeCeeStreamAsyncId(this.stream)) };
+            let constructed = class_.construct([env.int32(0)?][..]);
+            let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+            let made = constructed?;
+            let accepted = Native.find<LibuvStream>(made)? ?? { return Ok(); };
+            if (unsafe { uv_accept(this.server, streamHandle(accepted)) } != 0) {
+                unsafe { EdgeCeeStreamClose(accepted.stream, 0 as *mut void); }
+                return Ok();
+            }
+            client = made;
+        }
+        let callback = object.get(c"onconnection")?;
+        if (callback.kind()? != Kind.Function) { return Ok(); }
+        var arguments = [unsafe { env.int32(this.status)?.handle() }, unsafe { client.handle() }];
+        unsafe { EdgeCeeStreamMakeCallback(this.stream, callback.handle(), 2, borrow mut arguments[0] as *mut *mut void); }
+        return Ok();
+    }
+}
+
+/// libuv's callback for a server.
+/// Safety: libuv calls this on the loop's thread with the server's handle, whose data is its stream while it is open.
+@callback
+fn streamConnection(server: *mut uv_stream_s, status: i32) {
+    let stream = unsafe { uv_handle_get_data(server as *uv_handle_s) };
+    if (stream.isNull()) { return; }
+    let env = unsafe { EdgeCeeStreamEnv(stream) };
+    if (env.isNull() || unsafe { EdgeCeeEnvCleanupStarted(env) }) { return; }
+    unsafe { Host.of(env).enter(borrow Arrival { stream: stream, server: server, status: status }); }
+}
+
+/// listen(backlog): libuv's result; connections go to onconnection.
+/// Safety: the handle is made, and live while the stream is not gone; libuv refuses one that is closing.
+fn streamListen(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = streamAmong(call, STREAM_PIPE, STREAM_PIPE_IPC)?;
+    if (streamGone(own)) { return env.undefined(); }
+    let backlog = call.argument(0).toInt32()?;
+    if (streamState(own) != STREAM_OPEN || own.connecting.get()) { return env.int32(UV_EINVAL as i32); }
+    let error = unsafe { uv_listen(streamHandle(own), backlog, streamConnection) };
+    if (error == 0) { own.listening.set(true); }
+    return env.int32(error);
+}
+
+// A connection's request, as Node's ConnectWrap and ConnectionWrap::AfterConnect.
+
+/// A connection that libuv is making: its request, the request's object and async resource, and the handle's object,
+/// all held until libuv calls back. A box of its own, freed by `streamConnected`.
+struct Connecting {
+    uv: uv_connect_s;
+    host: Host;
+    env: *mut void;
+    request: RefCell<Reference?>;
+    handle: RefCell<Reference?>;
+    context: RefCell<AsyncContext?>;
+    id: f64;
+    token: Cell<*mut void>;
+}
+
+/// Makes `request` a request of the kind `name` (an async_hooks type), and gives its box to `start`, which hands
+/// libuv the request and `streamConnected`. What `start` answers is the method's answer: when it is not 0 the request
+/// is none again, as Node's, which the hooks have seen made and destroyed.
+/// Safety: libuv has the box's request from `start` to `streamConnected`, which frees the box; when `start` fails it
+/// is freed here. The registered name is a constant. libuv keeps one request for a handle, and none for a server:
+/// UV_EALREADY and UV_EINVAL for those, which never reach it.
+fn streamConnect<region s, S: Start>(
+    env: Env<s>,
+    own: borrow LibuvStream,
+    handle: Value<s>,
+    request: Value<s>,
+    name: StringView,
+    listed: CStr,
+    start: borrow S,
+) -> Result<Value<s>, Failure> {
+    let state = Native.find<ConnectState>(request)? ?? {
+        return Err(streamMisuse(env, "The \"req\" argument must be a connection's request"));
+    };
+    if (own.listening.get()) { return env.int32(UV_EINVAL as i32); }
+    if (own.connecting.get()) { return env.int32(UV_EALREADY as i32); }
+    let context = AsyncContext.of(request, name)?;
+    let id = unsafe { EdgeNapiAsyncContextId(context.pointer()) };
+    let raw = Box.intoRaw(Box.create(Connecting {
+        host: env.host(),
+        env: unsafe { env.raw() },
+        request: RefCell<Reference?>.create(Some(Reference.of(request)?)),
+        handle: RefCell<Reference?>.create(Some(Reference.of(handle)?)),
+        context: RefCell<AsyncContext?>.create(Some(context)),
+        id: id,
+        token: Cell.create(0 as *mut void),
+    })?);
+    let connecting = unsafe { Ptr.toBorrowMut(raw) };
+    let uv = borrow mut connecting.uv as *mut uv_connect_s;
+    unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
+    let error = start.start(uv);
+    if (error != 0) {
+        let freed: Box<Connecting> = unsafe { Box.fromRaw(raw) };
+        return env.int32(error);
+    }
+    own.connecting.set(true);
+    connecting.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), listed.ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
+    state.current.set(id);
+    return env.int32(0);
+}
+
+/// What starts a connection: libuv's function for the handle's kind, with its arguments.
+interface Start {
+    fn start(borrow this, request: *mut uv_connect_s) -> i32;
+}
+
+/// libuv is done with a connection: made, failed, or cancelled by the handle's close.
+/// Safety: libuv calls this once for each request, on the loop's thread, before the handle's close callback; its data
+/// is its box, freed here, last.
+@callback
+fn streamConnected(req: *mut uv_connect_s, status: i32) {
+    let raw = unsafe { uv_req_get_data(req as *uv_req_s) } as *mut Connecting;
+    let connecting = unsafe { Ptr.toBorrow(raw as *Connecting) };
+    if (!unsafe { EdgeCeeEnvCleanupStarted(connecting.env) }) {
+        unsafe { connecting.host.enter(borrow Connected { connecting: connecting, status: status }); }
+    }
+    let token = connecting.token.get();
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveRequestToken(connecting.env, token); } }
+    let freed: Box<Connecting> = unsafe { Box.fromRaw(raw) };
+}
+
+/// req's oncomplete(status, handle, req, readable, writable), in the request's async context; then the object is no
+/// request any more.
+struct Connected<region h> { connecting: borrow(h) Connecting; status: i32; }
+
+impl<region h> Entry for Connected<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        match (this.connecting.handle.read().data()) {
+            Some(held) => {
+                match (Native.find<LibuvStream>(held.value(env)?)?) {
+                    Some(own) => { own.connecting.set(false); }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        let request = (match (this.connecting.request.read().data()) {
+            Some(held) => Some(held.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let result = connectedCallback(env, this.connecting, request, this.status);
+        match (Native.find<ConnectState>(request)?) {
+            Some(state) => { if (state.current.get() == this.connecting.id) { state.current.set(-1.0); } }
+            null => {}
+        }
+        return result;
+    }
+}
+
+/// Safety: the handle's object is held by the box, so its stream is live, and its handle is made.
+fn connectedCallback<region s>(env: Env<s>, connecting: borrow Connecting, request: Value<s>, status: i32) -> Result<void, Failure> {
+    let handle = (match (connecting.handle.read().data()) {
+        Some(held) => Some(held.value(env)?),
+        null => null,
+    }) ?? { return Ok(); };
+    var readable = false;
+    var writable = false;
+    if (status == 0) {
+        match (Native.find<LibuvStream>(handle)?) {
+            Some(own) => {
+                if (streamAlive(own)) {
+                    readable = unsafe { uv_is_readable(streamHandle(own) as *uv_stream_s) } != 0;
+                    writable = unsafe { uv_is_writable(streamHandle(own) as *uv_stream_s) } != 0;
+                }
+            }
+            null => {}
+        }
+    }
+    let function = request.get(c"oncomplete")?;
+    if (function.kind()? != Kind.Function) { return Ok(); }
+    let arguments = [env.int32(status)?, handle, request, env.boolean(readable)?, env.boolean(writable)?];
+    let context = connecting.context.read();
+    match (context.data()) {
+        Some(async_) => { let _ = function.makeCallback(async_, request, arguments[..])?; }
+        null => {}
+    }
+    return Ok();
+}

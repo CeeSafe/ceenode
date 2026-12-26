@@ -36,6 +36,7 @@ same blob "$N" blob-dump.js
 same buffer "$N" buffer-dump.js
 same process_methods "$N" process-methods-dump.js
 same tty_wrap "$N" tty-dump.js
+same pipe_wrap "$N" pipe-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -67,6 +68,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/buffer-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/process-methods-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/tty-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/pipe-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -125,6 +127,11 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # fail on both builds (test-fatal-error by a line of the stack, test-start-trace-sigint and test-trace-sigint for want
 # of Node's --trace-sigint), and test-stdin-pause-resume and test-stdio-pipe-redirect die in Edge.js's C++ on both,
 # where the input is no terminal.
+# The pipe_wrap binding's are net's, the pipes' and child processes', with the handles sent to a child and the
+# process's streams on pipes and files, and the async hooks of pipes, their connections and their requests. Of them
+# test-child-process-ipc-next-tick fails on the C++ build each time and here some of the time: what a message's
+# listener throws leaves the messages read with it unheard until something else arrives. test-http2-pipe-named-pipe
+# is HTTP/2 over a pipe, which Edge.js's C++ reads through the stream base.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -157,6 +164,9 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/pseudo-tty | sed -nE 's/^(.*)\.(js|mjs)$/pseudo-tty\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(tty|ttywrap|stdout-|stdin-|stderr-|stdio-|readline|console-(log|methods|sync|tty|clear|group|table|stdio)|process-(stdin|stdout|stderr|raw)|stream-base|net-(write|end|socket-write|socket-end|pipe|persistent|after-close|bytes|connect-buffer|buffersize|zero-write|sync-cork)|pipe-(writev|unref|ref|stream|head|file)|http-(write-empty|zero-length|chunked|flush|pipeline)|child-process-(stdio|stdin|stdout|pipe)|worker-(stdio|stdin|stdout|stderr)).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(tty|pipe|tcp|shutdown|write|stream).*)\.(js|mjs)$/async-hooks\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(pipe|net|child-process|listen-fd|socket|stdio|stdin|stdout|stderr|process-send|http-unix-socket|https-unix-socket|http-client-pipe|http-pipe|tls-connect-pipe|tls-net|worker-stdio|stream-pipe|fs-readfile-pipe|fs-read-stream-fd|process-getactive|http2-pipe-named)[-.].*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/sequential | sed -nE 's/^(test-(net|pipe).*)\.js$/sequential\/\1/p'
+  ls test/async-hooks | sed -nE 's/^(test-net.*)\.(js|mjs)$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \

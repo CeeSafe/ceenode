@@ -217,6 +217,8 @@ fn stdioContainers(env: Env, value: Value, out: borrow mut Vector<StdioContainer
             let handle = entry.get(c"handle")?;
             let stream = unsafe { EdgeStreamBaseGetLibuvStream(env.raw(), handle.handle()) };
             if (stream.isNull()) {
+                // One of this package's handles that is closing or has closed, or whose handle was never made.
+                if (Native.find<LibuvStream>(handle)? is Some(_)) { return Err(closedStream(env)); }
                 return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options.stdio's handle must be a Pipe, a TCP or a TTY"));
             }
             if (streamClosing(stream as usize)) { return Err(closedStream(env)); }
