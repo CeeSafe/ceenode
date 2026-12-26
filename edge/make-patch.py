@@ -204,6 +204,27 @@ sub("src/edge_stream_base.cc", "uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_e
     'extern "C" uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value) {\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(napi_env env);\n",
     'extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitBlob(napi_env env);\n",
+    'extern "C" napi_value InitBlob(napi_env env);  // or CeeSafe\'s\n')
+# blob: Node's stream reads on while the queue is empty, as its reader gives a step with no bytes between parts;
+# Edge.js's C++ reader gives none, and its JavaScript stops at an empty queue.
+sub("lib/internal/blob.js", "            if (c.desiredSize <= 0) {", "            if (c.desiredSize < 0) {")
+# blob: structured clone finds a blob's handle, and takes its bytes, through CeeSafe's C functions when they are linked.
+sub("src/internal_binding/binding_messaging.cc", """bool IsBlobHandleValue(napi_env env, napi_value value) {
+  if (!IsObjectLike(env, value)) return false;
+""", """extern "C" __attribute__((weak)) bool EdgeBlobIsHandle(napi_env env, napi_value value);
+extern "C" __attribute__((weak)) napi_value EdgeBlobHandleContents(napi_env env, napi_value value);
+
+bool IsBlobHandleValue(napi_env env, napi_value value) {
+  if (!IsObjectLike(env, value)) return false;
+  if (&EdgeBlobIsHandle != nullptr) return EdgeBlobIsHandle(env, value);
+""")
+sub("src/internal_binding/binding_messaging.cc", """napi_value CreateBlobHandleCloneMarker(napi_env env, napi_value handle) {
+  napi_value blob_data = GetNamed(env, handle, "__edge_blob_data");
+""", """napi_value CreateBlobHandleCloneMarker(napi_env env, napi_value handle) {
+  napi_value blob_data = &EdgeBlobHandleContents != nullptr ? EdgeBlobHandleContents(env, handle)
+                                                            : GetNamed(env, handle, "__edge_blob_data");
+""")
 sub("src/internal_binding/binding_initializers.h", "napi_value InitSymbols(napi_env env);\n",
     'extern "C" napi_value InitSymbols(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitConfig(napi_env env);\n",
@@ -745,6 +766,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_udp_wrap.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
+    "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_config.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_constants.cc"

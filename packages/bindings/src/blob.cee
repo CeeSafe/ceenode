@@ -1,0 +1,1086 @@
+import napi;
+
+// `internalBinding('blob')`: the data under Blob, File, fs.openAsBlob() and blob: URLs. It follows Node's node_blob.cc
+// and the idempotent DataQueue of src/dataqueue, not Edge.js's C++. A blob is a list of parts that blobs and their
+// slices share: bytes, a blob within it, or a range of a file that is read when the blob is, and only while the file
+// has the size and modification time it had. A BlobReader is an async resource (BLOBREADER) whose pull(callback) gives
+// one part, or one read of a file of at most 64 KiB, at a time, as Node's does: at once for bytes, from the loop for a
+// file. The bytes given to createBlob are copied, and their buffer detached as Node detaches it (through
+// ArrayBuffer.prototype.transfer, as N-API's detach stops V8 on a buffer that cannot be); Node keeps the buffer's
+// memory instead. Edge.js's structured clone takes a blob's bytes through two C functions, so a blob can be
+// posted to a worker or cloned; one whose file cannot be read then cannot.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+// Not here: the FILEHANDLE and FILEHANDLEREADWRAP async resources of Node's file reads, and the permission model,
+// which Edge.js does not have.
+
+/// node_bob.h's statuses.
+const BOB_EOS: i32 = 0;
+const BOB_CONTINUE: i32 = 1;
+const BOB_WAIT: i32 = 3;
+
+const BLOB_EINVAL: i32 = -22;
+const BLOB_EOF: isize = -4095;
+
+/// The most a file's read asks for, as Node's FileHandle.
+const READ_CHUNK: u64 = 65536;
+
+fn lesser(a: u64, b: u64) -> u64 => if (a < b) a else b;
+
+fn greater(a: u64, b: u64) -> u64 => if (a > b) a else b;
+
+// The data.
+
+/// Bytes that blobs share, counted as external memory of their env while they live, as V8 counts a backing store.
+struct Bytes {
+    data: Vector<u8>;
+    /// The napi_env, whose objects alone hold the bytes.
+    env: usize;
+
+    /// Safety: as Host.adjustMemory; the env outlives what its objects hold, and they are dropped on its thread.
+    drop {
+        let host = unsafe { Host.of(this.env as *mut void) };
+        unsafe { host.adjustMemory(0 - truncate<i64>(this.data.length)); }
+    }
+}
+
+/// A file as it was when the blob was made: the path (with a zero byte after it), and what says it has not changed
+/// since, as Node's FdEntry compares them: the size and the nanoseconds of the modification time.
+struct FileSource {
+    path: Vector<u8>;
+    size: u64;
+    mtime: i64;
+}
+
+enum Part {
+    Empty,
+    /// The bytes, from an offset, for a length.
+    Memory(Arc<Bytes>, usize, usize),
+    /// A blob within this one.
+    Nested(Arc<Queue>),
+    /// A file, from a start to an end.
+    File(Arc<FileSource>, u64, u64),
+}
+
+/// A blob's data: its parts, and their size.
+struct Queue {
+    parts: Vector<Part>;
+    size: u64;
+}
+
+fn copyPart(part: borrow Part) -> Part => match (part) {
+    Part.Empty => Part.Empty,
+    Part.Memory(bytes, offset, length) => Part.Memory(bytes.clone(), offset, length),
+    Part.Nested(queue) => Part.Nested(queue.clone()),
+    Part.File(source, start, end) => Part.File(source.clone(), start, end),
+};
+
+fn partSize(part: borrow Part) -> u64 => match (part) {
+    Part.Empty => 0,
+    Part.Memory(bytes, offset, length) => length as u64,
+    Part.Nested(queue) => queue.get().size,
+    Part.File(source, start, end) => end - start,
+};
+
+/// A part from `start` to `end` of it, which a queue's slice keeps within it: as Node's entries slice.
+fn slicePart(part: borrow Part, start: u64, end: u64) -> Result<Part, Failure> {
+    match (part) {
+        Part.Empty => { return Ok(Part.Empty); }
+        Part.Memory(bytes, offset, length) => {
+            let limit = (offset as u64) + (length as u64);
+            let from = lesser((offset as u64) + start, limit);
+            let to = greater(from, lesser((offset as u64) + end, limit));
+            if (to == from) { return Ok(Part.Empty); }
+            return Ok(Part.Memory(bytes.clone(), truncate<usize>(from), truncate<usize>(to - from)));
+        }
+        Part.Nested(queue) => { return Ok(Part.Nested(Arc<Queue>.create(sliceQueue(queue.get(), start, end)?)?)); }
+        Part.File(source, first, last) => {
+            return Ok(Part.File(source.clone(), first + start, lesser(end + first, last)));
+        }
+    }
+}
+
+/// The bytes from `start` to `end`, each kept within the size, as Node's DataQueue slices: the parts they fall in,
+/// sliced. A part that the start reaches the end of is skipped only when the start is past it.
+fn sliceQueue(queue: borrow Queue, start: u64, end: u64) -> Result<Queue, Failure> {
+    let size = queue.size;
+    var from = lesser(start, size);
+    let to = greater(from, lesser(end, size));
+    let length = to - from;
+    var remaining = length;
+    var parts = Vector<Part>.create();
+    if (remaining > 0) {
+        for (i in 0..queue.parts.length) {
+            let part = borrow queue.parts[i];
+            let partLength = partSize(part);
+            if (from > partLength) {
+                from = from - partLength;
+                continue;
+            }
+            let take = lesser(remaining, partLength - from);
+            parts.push(slicePart(part, from, from + take)?)?;
+            remaining = remaining - take;
+            from = 0;
+            if (remaining == 0) { break; }
+        }
+    }
+    return Ok(Queue { parts: parts, size: length });
+}
+
+// Files.
+
+/// A file's size and the nanoseconds of its modification time.
+struct FileStat {
+    size: u64;
+    mtime: i64;
+}
+
+/// The file's size and modification time, as libuv's stat gives them; null when it cannot be read.
+/// Safety: `fs` is a C local that libuv fills for the call; the path ends with a zero byte.
+fn statFile(path: borrow Vector<u8>) -> FileStat? {
+    var fs: uv_fs_s;
+    let status = unsafe { uv_fs_stat(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, path.view().ptr as *CChar, 0 as extern "C" fn(*mut uv_fs_s)) };
+    var found: FileStat? = null;
+    if (status >= 0) {
+        let stat = unsafe { Ptr.toBorrow(uv_fs_get_statbuf(borrow mut fs as *mut uv_fs_s) as *uv_stat_t) };
+        found = Some(FileStat { size: stat.st_size, mtime: stat.st_mtim.tv_nsec as i64 });
+    }
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    return found;
+}
+
+/// Whether the open file is not the one the blob was made of, by Node's test; true when it cannot be stat'ed.
+/// Safety: as statFile.
+fn fileChanged(source: borrow FileSource, fd: i32) -> bool {
+    var fs: uv_fs_s;
+    let status = unsafe { uv_fs_fstat(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, fd, 0 as extern "C" fn(*mut uv_fs_s)) };
+    var changed = true;
+    if (status >= 0) {
+        let stat = unsafe { Ptr.toBorrow(uv_fs_get_statbuf(borrow mut fs as *mut uv_fs_s) as *uv_stat_t) };
+        changed = stat.st_size != source.size || (stat.st_mtim.tv_nsec as i64) != source.mtime;
+    }
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    return changed;
+}
+
+/// The file opened, if it is still the one the blob was made of; -1 otherwise.
+/// Safety: as statFile.
+fn openSource(source: borrow FileSource) -> i32 {
+    var fs: uv_fs_s;
+    let fd = unsafe { uv_fs_open(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, source.path.view().ptr as *CChar, 0, 0, 0 as extern "C" fn(*mut uv_fs_s)) };
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    if (fd < 0) { return -1; }
+    if (fileChanged(source, fd)) {
+        closeFile(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/// Safety: `fd` is open and this program's alone, and nothing reads it after.
+fn closeFile(fd: i32) {
+    if (fd < 0) { return; }
+    var fs: uv_fs_s;
+    let _ = unsafe { uv_fs_close(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, fd, 0 as extern "C" fn(*mut uv_fs_s)) };
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+}
+
+// Reading.
+
+/// A file part being read, as Node's FdEntry reader over its FileHandle: one read at a time, from where the last
+/// ended, while a pull waits.
+struct FileReader {
+    source: Arc<FileSource>;
+    fd: Cell<i32>;
+    offset: Cell<u64>;
+    remaining: Cell<u64>;
+    ended: Cell<bool>;
+    /// Reads go on while pulls wait: the FileHandle's reading.
+    reading: Cell<bool>;
+    /// A pull waits for the next read.
+    waiting: Cell<bool>;
+    /// The read libuv has; null when none.
+    inflight: Cell<*mut ReadRequest>;
+
+    /// Dropped with its reader, or at the env's teardown: a read on its way then has the file, and closes it.
+    /// Safety: a request in flight is libuv's until blobRead, which frees it and reads `orphan` first.
+    drop {
+        let request = this.inflight.get();
+        if (request.isNull()) {
+            closeFile(this.fd.get());
+        } else {
+            let waiting = unsafe { Ptr.toBorrow(request as *ReadRequest) };
+            waiting.orphan.set(true);
+        }
+    }
+}
+
+/// A read libuv has: freed by blobRead.
+struct ReadRequest {
+    fs: uv_fs_s;
+    buffer: RefCell<Vector<u8>>;
+    owner: *mut ReaderState;
+    fd: i32;
+    /// The reader is gone: the request closes the file, and nothing else.
+    orphan: Cell<bool>;
+}
+
+@derive(Equal)
+enum LeafKind { None, Empty, Memory, File }
+
+/// The reader of the part being read, when it is no blob: the leaf of the reader's levels.
+struct Leaf {
+    kind: LeafKind;
+    ended: bool;
+    bytes: Arc<Bytes>?;
+    offset: usize;
+    length: usize;
+    file: Box<FileReader>?;
+}
+
+fn emptyLeaf() -> Leaf =>
+    Leaf { kind: LeafKind.None, ended: false, bytes: null, offset: 0, length: 0, file: null };
+
+/// A blob being read: one level for it, and one for each blob within it that is being read, the deepest last.
+struct Level {
+    queue: Arc<Queue>;
+    index: usize;
+    started: bool;
+    ended: bool;
+    pending: bool;
+}
+
+fn levelOf(queue: Arc<Queue>) -> Level => Level { queue: queue, index: 0, started: false, ended: false, pending: false };
+
+enum Chunk {
+    Shared(Arc<Bytes>, usize, usize),
+    Owned(Vector<u8>),
+}
+
+/// What a pull's callback gets: a status, and the bytes, if any.
+struct Out {
+    status: i32;
+    chunk: Chunk?;
+}
+
+/// What a pull returns, and what its callback gets now; null when it waits for a read.
+struct Step {
+    ret: i32;
+    out: Out?;
+}
+
+fn ended() -> Step => Step { ret: BOB_EOS, out: Some(Out { status: BOB_EOS, chunk: null }) };
+
+fn failedStep(status: i32) -> Step => Step { ret: status, out: Some(Out { status: status, chunk: null }) };
+
+/// A BlobReader's state: its levels and leaf, the blob it holds, as Node's holds it, and the pull that waits.
+struct ReaderState {
+    host: Host;
+    loop_: *mut uv_loop_s;
+    levels: RefCell<Vector<Level>>;
+    leaf: RefCell<Leaf>;
+    blob: Reference;
+    context: AsyncContext;
+    eos: Cell<bool>;
+    /// The waiting pull's callback, and the reader's object, held until it is called.
+    callback: RefCell<Reference?>;
+    holder: RefCell<Reference?>;
+}
+
+/// One pull of the level k, as Node's IdempotentDataQueueReader pulls: from the part it is at, and on to the next
+/// when that one ends; the return is CONTINUE when it answered at once and has more.
+fn pullAt(levels: borrow mut Vector<Level>, leaf: borrow mut Leaf, k: usize, state: borrow ReaderState) -> Result<Step, Failure> {
+    if (levels[k].ended) { return Ok(ended()); }
+    if (!levels[k].started) {
+        if (levels[k].queue.get().parts.length == 0) {
+            levels[k].ended = true;
+            return Ok(ended());
+        }
+        levels[k].started = true;
+        levels[k].index = 0;
+    }
+    if (k + 1 == levels.length && leaf.kind == LeafKind.None) {
+        let levelQueue = levels[k].queue.clone();
+        let index = levels[k].index;
+        let current = levelQueue.get();
+        let part = copyPart(borrow current.parts[index]);
+        match (part) {
+            Part.Nested(nested) => { levels.push(levelOf(nested))?; }
+            Part.Empty => { leaf.kind = LeafKind.Empty; leaf.ended = false; }
+            Part.Memory(bytes, offset, length) => {
+                leaf.kind = LeafKind.Memory;
+                leaf.ended = false;
+                leaf.bytes = Some(bytes);
+                leaf.offset = offset;
+                leaf.length = length;
+            }
+            Part.File(source, start, end) => {
+                let fd = openSource(source.get());
+                if (fd < 0) { return Ok(failedStep(BLOB_EINVAL)); }
+                leaf.kind = LeafKind.File;
+                leaf.file = Some(Box.create(FileReader {
+                    source: source,
+                    fd: Cell.create(fd),
+                    offset: Cell.create(start),
+                    remaining: Cell.create(end - start),
+                    ended: Cell.create(false),
+                    reading: Cell.create(false),
+                    waiting: Cell.create(false),
+                    inflight: Cell.create(0 as *mut ReadRequest),
+                })?);
+            }
+        }
+    }
+    levels[k].pending = true;
+    var inner = Step { ret: BOB_EOS, out: null };
+    if (k + 1 < levels.length) {
+        inner = pullAt(levels, leaf, k + 1, state)?;
+    } else {
+        inner = leafPull(leaf, state)?;
+    }
+    let ret = inner.ret;
+    match (inner.out) {
+        Some(out) => {
+            levels[k].pending = false;
+            let answer = endOf(levels, leaf, k, out);
+            let back = if (!levels[k].ended) BOB_CONTINUE else ret;
+            return Ok(Step { ret: back, out: Some(answer) });
+        }
+        null => { return Ok(Step { ret: ret, out: null }); }
+    }
+}
+
+/// What the level k gives for what its part gave: at the part's end, the next part's start (CONTINUE, with nothing),
+/// or the blob's end after its last part.
+fn endOf(levels: borrow mut Vector<Level>, leaf: borrow mut Leaf, k: usize, out: Out) -> Out {
+    if (out.status != BOB_EOS) { return out; }
+    while (levels.length > k + 1) { let _ = levels.pop(); }
+    leaf.kind = LeafKind.None;
+    leaf.bytes = null;
+    leaf.file = null;
+    let next = levels[k].index + 1;
+    if (next == levels[k].queue.get().parts.length) {
+        levels[k].ended = true;
+        return Out { status: BOB_EOS, chunk: null };
+    }
+    levels[k].index = next;
+    return Out { status: BOB_CONTINUE, chunk: null };
+}
+
+fn leafPull(leaf: borrow mut Leaf, state: borrow ReaderState) -> Result<Step, Failure> {
+    match (leaf.kind) {
+        LeafKind.Empty => {
+            if (leaf.ended) { return Ok(ended()); }
+            leaf.ended = true;
+            return Ok(Step { ret: BOB_CONTINUE, out: Some(Out { status: BOB_CONTINUE, chunk: null }) });
+        }
+        LeafKind.Memory => {
+            if (leaf.ended) { return Ok(ended()); }
+            leaf.ended = true;
+            match (borrow leaf.bytes) {
+                Some(bytes) => {
+                    let chunk = Chunk.Shared(bytes.clone(), leaf.offset, leaf.length);
+                    return Ok(Step { ret: BOB_CONTINUE, out: Some(Out { status: BOB_CONTINUE, chunk: Some(chunk) }) });
+                }
+                null => { return Ok(ended()); }
+            }
+        }
+        LeafKind.File => {
+            match (borrow leaf.file) {
+                Some(file) => { return filePull(file, state); }
+                null => { return Ok(ended()); }
+            }
+        }
+        LeafKind.None => { return Ok(ended()); }
+    }
+}
+
+/// A pull of a file, as Node's FdEntry reader: nothing after its end or an error; EINVAL once the file changed; else
+/// the pull waits for a read, which starts unless one is on its way.
+fn filePull(file: borrow FileReader, state: borrow ReaderState) -> Result<Step, Failure> {
+    if (file.ended.get()) { return Ok(ended()); }
+    if (fileChanged(file.source.get(), file.fd.get())) {
+        drainFile(file);
+        return Ok(failedStep(BLOB_EINVAL));
+    }
+    file.waiting.set(true);
+    if (!file.reading.get()) {
+        file.reading.set(true);
+        match (readStart(file, state)?) {
+            Some(code) => { return Ok(Step { ret: BOB_WAIT, out: fileRead(file, code, Vector<u8>.create()) }); }
+            null => {}
+        }
+    }
+    return Ok(Step { ret: BOB_WAIT, out: null });
+}
+
+/// The file reader is done: no more reads, and the file closed.
+fn drainFile(file: borrow FileReader) {
+    if (file.ended.get()) { return; }
+    file.ended.set(true);
+    file.reading.set(false);
+    closeFile(file.fd.get());
+    file.fd.set(-1);
+}
+
+/// What a read gives the waiting pull, as Node's OnStreamRead: EINVAL if the file changed meanwhile, the end or the
+/// error, which end the reader, or the bytes. Null when the reader ended meanwhile.
+fn fileRead(file: borrow FileReader, nread: isize, data: Vector<u8>) -> Out? {
+    if (file.ended.get()) { return null; }
+    file.waiting.set(false);
+    if (fileChanged(file.source.get(), file.fd.get())) {
+        drainFile(file);
+        return Some(Out { status: BLOB_EINVAL, chunk: null });
+    }
+    if (nread < 0) {
+        let status = if (nread == BLOB_EOF) BOB_EOS else truncate<i32>(nread);
+        drainFile(file);
+        return Some(Out { status: status, chunk: null });
+    }
+    return Some(Out { status: BOB_CONTINUE, chunk: Some(Chunk.Owned(data)) });
+}
+
+/// The next read of the file, as FileHandle's ReadStart: none past the end, which is then UV_EOF at once, returned
+/// here; an error libuv gives at once, returned too.
+/// Safety: the request's box is libuv's from a read that starts until blobRead; the buffer is its spare capacity,
+/// which nothing else touches; the state outlives the request, or marks it orphaned as it goes.
+fn readStart(file: borrow FileReader, state: borrow ReaderState) -> Result<isize?, Failure> {
+    let remaining = file.remaining.get();
+    if (remaining == 0) { return Ok(Some(BLOB_EOF)); }
+    let want = truncate<usize>(lesser(remaining, READ_CHUNK));
+    let raw = Box.intoRaw(Box.create(ReadRequest {
+        buffer: RefCell.create(Vector<u8>.withCapacity(want)?),
+        owner: state as *ReaderState as *mut ReaderState,
+        fd: file.fd.get(),
+        orphan: Cell.create(false),
+    })?);
+    let request = unsafe { Ptr.toBorrow(raw as *ReadRequest) };
+    let fs = unsafe { borrow mut Ptr.toBorrowMut(raw).fs as *mut uv_fs_s };
+    unsafe { uv_req_set_data(fs as *mut uv_req_s, raw as *mut void); }
+    var guard = request.buffer.write();
+    var room = UvBuf { base: guard.data().viewMut().ptr as *mut CChar, len: want };
+    let started = unsafe { uv_fs_read(state.loop_, fs, file.fd.get(), borrow room as *UvBuf as *uv_buf_t, 1, truncate<i64>(file.offset.get()), blobRead) };
+    if (started < 0) {
+        let freed: Box<ReadRequest> = unsafe { Box.fromRaw(raw) };
+        return Ok(Some(started as isize));
+    }
+    file.inflight.set(raw);
+    return Ok(null);
+}
+
+/// A read is done: the file reader moves on by what was read, as the FileHandle does, and the waiting pull is
+/// answered from the loop.
+/// Safety: libuv calls this once, on the loop's thread, with the request readStart gave it; an orphan's reader is
+/// gone, and its file is the request's to close; otherwise the reader's state is live, held by the waiting pull.
+@callback
+fn blobRead(fs: *mut uv_fs_s) {
+    let raw = unsafe { uv_req_get_data(fs as *uv_req_s) } as *mut ReadRequest;
+    let request: Box<ReadRequest> = unsafe { Box.fromRaw(raw) };
+    var result = unsafe { uv_fs_get_result(fs as *uv_fs_s) };
+    unsafe { uv_fs_req_cleanup(fs); }
+    if (request.orphan.get()) {
+        closeFile(request.fd);
+        return;
+    }
+    let state = unsafe { Ptr.toBorrow(request.owner as *ReaderState) };
+    var data = request.buffer.replace(Vector<u8>.create());
+    {
+        var guard = state.leaf.write();
+        let leaf = guard.data();
+        match (borrow leaf.file) {
+            Some(file) => {
+                file.inflight.set(0 as *mut ReadRequest);
+                if (result >= 0) {
+                    let read = lesser(truncate<u64>(result), file.remaining.get());
+                    file.remaining.set(file.remaining.get() - read);
+                    file.offset.set(file.offset.get() + read);
+                    if (read == 0) {
+                        result = BLOB_EOF;
+                    } else {
+                        unsafe { data.setLength(truncate<usize>(read)); }
+                    }
+                }
+            }
+            null => {}
+        }
+    }
+    unsafe { state.host.enter(borrow ReadDone { state: state, nread: result, data: RefCell.create(data) }); }
+}
+
+/// A read's answer to the waiting pull; then the next read, while a pull waits again.
+struct ReadDone<region h> {
+    state: borrow(h) ReaderState;
+    nread: isize;
+    data: RefCell<Vector<u8>>;
+}
+
+impl<region h> Entry for ReadDone<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        var nread = this.nread;
+        var data = this.data.replace(Vector<u8>.create());
+        while (true) {
+            match (deliverRoot(this.state, nread, data)?) {
+                Some(out) => { answerLater(env, this.state, out)?; }
+                null => {}
+            }
+            match (afterRead(this.state)?) {
+                Some(code) => {
+                    nread = code;
+                    data = Vector<u8>.create();
+                }
+                null => { break; }
+            }
+        }
+        return Ok();
+    }
+}
+
+fn deliverRoot(state: borrow ReaderState, nread: isize, data: Vector<u8>) -> Result<Out?, Failure> {
+    var levels = state.levels.write();
+    var leaf = state.leaf.write();
+    return Ok(deliverAt(levels.data(), leaf.data(), 0, nread, data));
+}
+
+/// A read's answer, through the levels that wait for it, as the pull's callbacks pass it up in Node.
+fn deliverAt(levels: borrow mut Vector<Level>, leaf: borrow mut Leaf, k: usize, nread: isize, data: Vector<u8>) -> Out? {
+    var out: Out? = null;
+    if (k + 1 < levels.length) {
+        out = deliverAt(levels, leaf, k + 1, nread, data);
+    } else {
+        match (borrow leaf.file) {
+            Some(file) => { out = fileRead(file, nread, data); }
+            null => {}
+        }
+    }
+    match (out) {
+        Some(answer) => {
+            levels[k].pending = false;
+            return Some(endOf(levels, leaf, k, answer));
+        }
+        null => { return null; }
+    }
+}
+
+/// After a read's answer: the next read if a pull waits again, else the reads stop. A read past the end answers at
+/// once: its code is returned.
+fn afterRead(state: borrow ReaderState) -> Result<isize?, Failure> {
+    var guard = state.leaf.write();
+    let leaf = guard.data();
+    match (borrow leaf.file) {
+        Some(file) => {
+            if (!file.reading.get() || file.ended.get()) { return Ok(null); }
+            if (!file.waiting.get()) {
+                file.reading.set(false);
+                return Ok(null);
+            }
+            if (!file.inflight.get().isNull()) { return Ok(null); }
+            return readStart(file, state);
+        }
+        null => { return Ok(null); }
+    }
+}
+
+/// The arguments of a pull's callback, as Node's Pull gives them: the status and a new ArrayBuffer with the bytes,
+/// or the status and undefined.
+/// Safety: the new ArrayBuffer's memory is written before any JavaScript runs.
+fn answerArguments<region s>(env: Env<s>, out: borrow Out) -> Result<(Value<s>, Value<s>), Failure> {
+    match (borrow out.chunk) {
+        Some(chunk) => {
+            let bytes = match (chunk) {
+                Chunk.Shared(shared, offset, length) => shared.get().data.view()[offset..(offset + length)],
+                Chunk.Owned(owned) => owned.view(),
+            };
+            let buffer = env.arrayBuffer(bytes.length)?;
+            match (unsafe { buffer.contents()? }) {
+                Some(memory) => { if (bytes.length > 0) { memory.copyFrom(bytes); } }
+                null => {}
+            }
+            return Ok((env.uint32(truncate<u32>(out.status))?, buffer));
+        }
+        null => { return Ok((env.int32(out.status)?, env.undefined()?)); }
+    }
+}
+
+/// The waiting pull's callback, from the loop: in the reader's async context, as Node's MakeCallback.
+fn answerLater<region s>(env: Env<s>, state: borrow ReaderState, out: Out) -> Result<void, Failure> {
+    let callback = state.callback.take() ?? { return Ok(); };
+    let holder = state.holder.take() ?? { return Ok(); };
+    if (out.status == BOB_EOS) { state.eos.set(true); }
+    let (status, buffer) = answerArguments(env, borrow out)?;
+    let object = holder.value(env)?;
+    let _ = callback.value(env)?.makeCallback(borrow state.context, object, [status, buffer][..])?;
+    return Ok();
+}
+
+// The Blob and BlobReader classes.
+
+fn notInstalled(env: Env) -> Failure => env.throwError("ERR_INVALID_STATE", "Invalid state: the blob binding is not installed");
+
+struct BlobState { queue: Arc<Queue>; }
+
+struct BlobClassKey {}
+struct ReaderClassKey {}
+struct StoreKey {}
+struct ConstructKey {}
+struct ObjectKey {}
+struct TransferKey {}
+
+/// Detaches the buffer, as Node's createBlob detaches one that can be: ArrayBuffer.prototype.transfer, as the binding
+/// found it, detaches it as V8's Detach does, and refuses one that cannot be (a SharedArrayBuffer, a WebAssembly
+/// memory's), which is then left as it is.
+fn detachBuffer(env: Env, buffer: Value) -> Result<void, Failure> {
+    let transfer = kept<TransferKey>(env)? ?? { return Ok(); };
+    match (transfer.call(buffer, [env.int32(0)?][..])) {
+        Ok(_) => { return Ok(); }
+        Err(Failure.Pending) => {
+            let _ = env.takePending()?;
+            return Ok();
+        }
+        Err(failure) => { return Err(failure); }
+    }
+}
+
+/// The env's blob for a queue, made as Node's Blob::Create makes one.
+fn makeBlob<region s>(env: Env<s>, queue: Queue) -> Result<Value<s>, Failure> {
+    let class_ = kept<BlobClassKey>(env)? ?? { return Err(notInstalled(env)); };
+    let object = class_.construct([])?;
+    Native.attach(object, BlobState { queue: Arc<Queue>.create(queue)? })?;
+    return Ok(object);
+}
+
+fn blobFound<region s>(value: Value<s>) -> Result<(borrow(s) BlobState)?, Failure> {
+    let kind = value.kind()?;
+    if (kind != Kind.Object && kind != Kind.Function) { return Ok(null); }
+    return Native.find<BlobState>(value);
+}
+
+struct BlobClass {}
+
+impl Methods for BlobClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getReader", call: getReader },
+        1 => Method { name: c"slice", call: sliceBlob },
+        _ => null,
+    };
+}
+
+impl Class for BlobClass {
+    fn name() -> CStr<static> => c"Blob";
+
+    /// Node's template has no constructor of its own: `new` makes an object with no blob in it.
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+struct ReaderClass {}
+
+impl Methods for ReaderClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"pull", call: pull },
+        _ => null,
+    };
+}
+
+impl Class for ReaderClass {
+    fn name() -> CStr<static> => c"BlobReader";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// blob.getReader(): a reader from the blob's start, which holds the blob.
+fn getReader(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let blob = blobFound(call.receiver())? ?? { return env.undefined(); };
+    let class_ = kept<ReaderClassKey>(env)? ?? { return Err(notInstalled(env)); };
+    let object = class_.construct([])?;
+    let context = AsyncContext.of(object, "BLOBREADER")?;
+    var levels = Vector<Level>.create();
+    levels.push(levelOf(blob.queue.clone()))?;
+    Native.attach(object, ReaderState {
+        host: env.host(),
+        loop_: env.host().eventLoop()? as *mut uv_loop_s,
+        levels: RefCell.create(levels),
+        leaf: RefCell.create(emptyLeaf()),
+        blob: Reference.of(call.receiver())?,
+        context: context,
+        eos: Cell.create(false),
+        callback: RefCell<Reference?>.create(null),
+        holder: RefCell<Reference?>.create(null),
+    })?;
+    return Ok(object);
+}
+
+/// blob.slice(start, end): a blob of those bytes, each kept within the size.
+fn sliceBlob(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let blob = blobFound(call.receiver())? ?? { return env.undefined(); };
+    if (!uint32Valued(call.argument(0))? || !uint32Valued(call.argument(1))?) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The start and end of a slice must be uint32"));
+    }
+    let start = call.argument(0).asUint32()? as u64;
+    let end = call.argument(1).asUint32()? as u64;
+    return makeBlob(env, sliceQueue(blob.queue.get(), start, end)?);
+}
+
+/// Whether `function` can be called with `new`: Reflect.construct, as the binding found it, refuses a new.target
+/// that cannot before it reads anything of it.
+fn isConstructor(env: Env, function: Value) -> Result<bool, Failure> {
+    let construct = kept<ConstructKey>(env)? ?? { return Ok(false); };
+    let object = kept<ObjectKey>(env)? ?? { return Ok(false); };
+    let none = env.array(0)?;
+    match (construct.call(env.undefined()?, [object, none, function][..])) {
+        Ok(_) => { return Ok(true); }
+        Err(Failure.Pending) => {
+            let _ = env.takePending()?;
+            return Ok(false);
+        }
+        Err(failure) => { return Err(failure); }
+    }
+}
+
+fn readerPull(state: borrow ReaderState) -> Result<Step, Failure> {
+    var levels = state.levels.write();
+    var leaf = state.leaf.write();
+    return pullAt(levels.data(), leaf.data(), 0, state);
+}
+
+/// reader.pull(callback): the next part, as Node's Pull: the callback is called now when the data is at hand, in the
+/// reader's async context, and what it throws goes to the caller; otherwise from the loop, when a read is done. Called
+/// now, it leaves process.nextTick's queue and the microtasks to the JavaScript that pulled, as Node's nested callback
+/// scope does: a stream's promise is rejected before the stream can handle it.
+fn pull(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let object = call.receiver();
+    let kind = object.kind()?;
+    if (kind != Kind.Object && kind != Kind.Function) { return env.undefined(); }
+    let state = Native.find<ReaderState>(object)? ?? { return env.undefined(); };
+    let callback = call.argument(0);
+    if (callback.kind()? != Kind.Function || isConstructor(env, callback)?) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be a function that is not a constructor"));
+    }
+    if (state.eos.get()) {
+        let _ = callback.callIn(borrow state.context, object, [env.int32(BOB_EOS)?][..], Some(EdgeCloseCallbackScopeSkipTaskQueues), Thrown.Pending)?;
+        return env.int32(BOB_EOS);
+    }
+    let waiting = match (state.callback.read().data()) { Some(_) => true, null => false };
+    if (waiting) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: A pull is already pending")); }
+    let step = readerPull(state)?;
+    let ret = step.ret;
+    match (step.out) {
+        Some(out) => {
+            if (out.status == BOB_EOS) { state.eos.set(true); }
+            let (status, buffer) = answerArguments(env, borrow out)?;
+            let _ = callback.callIn(borrow state.context, object, [status, buffer][..], Some(EdgeCloseCallbackScopeSkipTaskQueues), Thrown.Pending)?;
+        }
+        null => {
+            let _ = state.callback.replace(Some(Reference.of(callback)?));
+            let _ = state.holder.replace(Some(Reference.of(object)?));
+        }
+    }
+    return env.int32(ret);
+}
+
+// The binding's functions.
+
+/// createBlob(sources, length): a blob of ArrayBuffers, views and blobs, read once each first. The bytes are copied,
+/// and a buffer that can be is detached, as Node's takes it; a blob is shared.
+/// Safety: a source's memory is copied before anything else runs, and its buffer detached after.
+fn createBlob(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let sources = call.argument(0);
+    if (!sources.isArray()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"sources\" argument must be an Array")); }
+    let count = sources.length()?;
+    let held = env.array(count as usize)?;
+    for (i in 0..count) { held.setAt(i, sources.at(i)?)?; }
+    var parts = Vector<Part>.create();
+    var size: u64 = 0;
+    for (i in 0..count) {
+        let source = held.at(i)?;
+        match (blobFound(source)?) {
+            Some(blob) => {
+                size = size + blob.queue.get().size;
+                parts.push(Part.Nested(blob.queue.clone()))?;
+                continue;
+            }
+            null => {}
+        }
+        let buffer = source.viewBuffer()? ?? {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "A blob's source must be an ArrayBuffer, a view or a blob"));
+        };
+        var copy = Vector<u8>.create();
+        match (unsafe { source.contents()? }) {
+            Some(bytes) => { copy.extend(bytes)?; }
+            null => { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "A blob's source must be an ArrayBuffer, a view or a blob")); }
+        }
+        detachBuffer(env, buffer)?;
+        let length = copy.length;
+        unsafe { env.host().adjustMemory(truncate<i64>(length)); }
+        let bytes = Arc<Bytes>.create(Bytes { data: copy, env: unsafe { env.raw() } as usize })?;
+        size = size + (length as u64);
+        parts.push(Part.Memory(bytes, 0, length))?;
+    }
+    return makeBlob(env, Queue { parts: parts, size: size });
+}
+
+/// concat(buffers): one ArrayBuffer of the bytes of ArrayBuffers and views, read once each first.
+/// Safety: no JavaScript runs while the memory is borrowed: the list is read into an array of its own first.
+fn concat(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let list = call.argument(0);
+    if (!list.isArray()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"buffers\" argument must be an Array")); }
+    let count = list.length()?;
+    let held = env.array(count as usize)?;
+    for (i in 0..count) { held.setAt(i, list.at(i)?)?; }
+    var total: usize = 0;
+    for (i in 0..count) {
+        let item = held.at(i)?;
+        let bytes = unsafe { item.contents()? } ?? {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Each buffer must be an ArrayBuffer or a view"));
+        };
+        total = total.checkedAdd(bytes.length) ?? { return Err(env.throwRangeError("ERR_BUFFER_TOO_LARGE", "The buffers are too large")); };
+    }
+    let out = env.arrayBuffer(total)?;
+    var at: usize = 0;
+    for (i in 0..count) {
+        let item = held.at(i)?;
+        let bytes = unsafe { item.contents()? } ?? { continue; };
+        let room = unsafe { out.contents()? } ?? { break; };
+        if (bytes.length > 0) { room[at..(at + bytes.length)].copyFrom(bytes); }
+        at = at + bytes.length;
+    }
+    return Ok(out);
+}
+
+/// createBlobFromFilePath(path): [a blob of the file, its size], the file read only when the blob is; it must be
+/// there now.
+/// Safety: a view's bytes are copied at once.
+fn createBlobFromFilePath(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let argument = call.argument(0);
+    var path = Vector<u8>.create();
+    if (argument.kind()? == Kind.String) {
+        path = argument.utf8()?;
+    } else {
+        match (unsafe { argument.viewMemory()? }) {
+            Some(bytes) => { path.extend(bytes)?; }
+            null => { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"path\" argument must be a string or a view")); }
+        }
+    }
+    path.push(0)?;
+    let stat = statFile(borrow path) ?? {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "Unable to open file as blob"));
+    };
+    let size = stat.size;
+    let source = Arc<FileSource>.create(FileSource { path: path, size: size, mtime: stat.mtime })?;
+    var parts = Vector<Part>.create();
+    parts.push(Part.File(source, 0, size))?;
+    let blob = makeBlob(env, Queue { parts: parts, size: size })?;
+    let out = env.array(2)?;
+    out.setAt(0, blob)?;
+    out.setAt(1, env.uint32(truncate<u32>(size))?)?;
+    return Ok(out);
+}
+
+// Blob URLs: the env's blobs by id, as Node's BlobBindingData keeps them.
+
+struct Stored {
+    id: Vector<u8>;
+    blob: Reference;
+    length: u32;
+    type_: Vector<u8>;
+}
+
+struct Store { entries: RefCell<Vector<Stored>>; }
+
+fn storeOf<region s>(env: Env<s>) -> Result<borrow(s) Store, Failure> {
+    let object = kept<StoreKey>(env)? ?? { return Err(notInstalled(env)); };
+    return Native.of<Store>(object);
+}
+
+/// storeDataObject(id, blob, length, type): the blob under the id, in place of what was there.
+fn storeDataObject(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let id = call.argument(0);
+    let blob = call.argument(1);
+    let length = call.argument(2);
+    let type_ = call.argument(3);
+    let isBlob = match (blobFound(blob)?) { Some(_) => true, null => false };
+    if (id.kind()? != Kind.String || !isBlob || !uint32Valued(length)? || type_.kind()? != Kind.String) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "storeDataObject takes an id, a blob, a length and a type"));
+    }
+    let key = id.utf8()?;
+    let stored = Stored { id: key, blob: Reference.of(blob)?, length: length.asUint32()?, type_: type_.utf8()? };
+    let store = storeOf(env)?;
+    var guard = store.entries.write();
+    let entries = guard.data();
+    for (i in 0..entries.length) {
+        if (entries[i].id.view() == stored.id.view()) {
+            entries[i] = stored;
+            return env.undefined();
+        }
+    }
+    entries.push(stored)?;
+    return env.undefined();
+}
+
+/// getDataObject(id): [blob, length, type], or undefined.
+fn getDataObject(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let id = call.argument(0);
+    if (id.kind()? != Kind.String) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"id\" argument must be a string")); }
+    let key = id.utf8()?;
+    let store = storeOf(env)?;
+    let guard = store.entries.read();
+    let entries = guard.data();
+    for (i in 0..entries.length) {
+        if (entries[i].id.view() == key.view()) {
+            let out = env.array(3)?;
+            out.setAt(0, entries[i].blob.value(env)?)?;
+            out.setAt(1, env.uint32(entries[i].length)?)?;
+            out.setAt(2, env.decoded(entries[i].type_.view())?)?;
+            return Ok(out);
+        }
+    }
+    return env.undefined();
+}
+
+/// revokeObjectURL(url): forgets the id that the URL's path has after its one colon.
+/// Safety: ada's pathname is a view into the URL, copied while the URL lives.
+fn revokeObjectURL(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let input = call.argument(0);
+    if (call.count() < 1 || input.kind()? != Kind.String) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"url\" argument must be a string"));
+    }
+    let text = input.utf8()?;
+    let url = Url.parse(text.view(), null);
+    if (!url.valid()) { return env.undefined(); }
+    let view = unsafe { ada_get_pathname(url.raw) };
+    var path = Vector<u8>.create();
+    if (view.length > 0) { path.extend(unsafe { Slice.fromRaw(view.data as *u8, view.length) })?; }
+    let bytes = path.view();
+    var colon = bytes.length;
+    for (i in 0..bytes.length) {
+        if (bytes[i] == 58) { colon = i; break; }
+    }
+    if (colon == bytes.length) { return env.undefined(); }
+    for (i in (colon + 1)..bytes.length) {
+        if (bytes[i] == 58) { return env.undefined(); }
+    }
+    let id = bytes[(colon + 1)..bytes.length];
+    let store = storeOf(env)?;
+    var guard = store.entries.write();
+    let entries = guard.data();
+    for (i in 0..entries.length) {
+        if (entries[i].id.view() == id) {
+            let _ = entries.remove(i);
+            break;
+        }
+    }
+    return env.undefined();
+}
+
+struct BlobFunctions {}
+
+impl Methods for BlobFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"createBlob", call: createBlob },
+        1 => Method { name: c"storeDataObject", call: storeDataObject },
+        2 => Method { name: c"getDataObject", call: getDataObject },
+        3 => Method { name: c"revokeObjectURL", call: revokeObjectURL },
+        4 => Method { name: c"concat", call: concat },
+        5 => Method { name: c"createBlobFromFilePath", call: createBlobFromFilePath },
+        _ => null,
+    };
+}
+
+// Structured clone: Edge.js's messaging asks for a blob's bytes, and makes a blob of them with createBlob.
+
+/// All of a blob's bytes, with its files read now; null if one cannot be.
+fn queueBytes(queue: borrow Queue, into: borrow mut Vector<u8>) -> Result<bool, Failure> {
+    for (i in 0..queue.parts.length) {
+        match (borrow queue.parts[i]) {
+            Part.Empty => {}
+            Part.Memory(bytes, offset, length) => { into.extend(bytes.get().data.view()[offset..(offset + length)])?; }
+            Part.Nested(nested) => { if (!queueBytes(nested.get(), into)?) { return Ok(false); } }
+            Part.File(source, start, end) => { if (!fileBytes(source.get(), start, end, into)?) { return Ok(false); } }
+        }
+    }
+    return Ok(true);
+}
+
+/// A file's bytes from `start` to `end`, read now, while it is the file the blob was made of.
+/// Safety: as statFile; each read writes at most the spare capacity it is given.
+fn fileBytes(source: borrow FileSource, start: u64, end: u64, into: borrow mut Vector<u8>) -> Result<bool, Failure> {
+    let fd = openSource(source);
+    if (fd < 0) { return Ok(false); }
+    var at = start;
+    var good = true;
+    while (at < end) {
+        let want = truncate<usize>(lesser(end - at, READ_CHUNK));
+        var chunk = Vector<u8>.withCapacity(want)?;
+        var room = UvBuf { base: chunk.viewMut().ptr as *mut CChar, len: want };
+        var fs: uv_fs_s;
+        let read = unsafe { uv_fs_read(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, fd, borrow room as *UvBuf as *uv_buf_t, 1, truncate<i64>(at), 0 as extern "C" fn(*mut uv_fs_s)) };
+        unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+        if (read <= 0) {
+            good = false;
+            break;
+        }
+        unsafe { chunk.setLength(truncate<usize>(read)); }
+        into.extend(chunk.view())?;
+        at = at + truncate<u64>(read);
+    }
+    if (good && fileChanged(source, fd)) { good = false; }
+    closeFile(fd);
+    return Ok(good);
+}
+
+/// Safety: `inspect`'s; Edge.js's messaging calls this with a value of the env, in a handle scope.
+@export("EdgeBlobIsHandle")
+unsafe fn blobIsHandle(env: *mut napi_env__, value: *mut napi_value__) -> bool =>
+    !inspect(env as *mut void, value as *mut void, blobLook).isNull();
+
+fn blobLook(value: Value) -> Result<*mut void, Failure> {
+    match (blobFound(value)?) {
+        Some(_) => { return Ok(1 as *mut void); }
+        null => { return Ok(0 as *mut void); }
+    }
+}
+
+/// Safety: `enterWith`'s; as blobIsHandle, with an ArrayBuffer made in the caller's handle scope, or null.
+@export("EdgeBlobHandleContents")
+unsafe fn blobHandleContents(env: *mut napi_env__, value: *mut napi_value__) -> *mut napi_value__ =>
+    enterWith(env as *mut void, value as *mut void, blobContents) as *mut napi_value__;
+
+/// Safety: `data` is the napi_value that blobHandleContents was given.
+fn blobContents(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let value = unsafe { env.adopt(data) };
+    let blob = blobFound(value)? ?? { return Err(Failure.Pending); };
+    var bytes = Vector<u8>.create();
+    if (!queueBytes(blob.queue.get(), mut bytes)?) { return Err(Failure.Pending); }
+    let out = env.arrayBuffer(bytes.length)?;
+    match (unsafe { out.contents()? }) {
+        Some(memory) => { if (bytes.length > 0) { memory.copyFrom(bytes.view()); } }
+        null => {}
+    }
+    return Ok(out);
+}
+
+fn blobBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<BlobFunctions>()?;
+    keep<BlobClassKey>(classOf<BlobClass>(env)?)?;
+    keep<ReaderClassKey>(classOf<ReaderClass>(env)?)?;
+    let store = env.object()?;
+    Native.attach(store, Store { entries: RefCell.create(Vector<Stored>.create()) })?;
+    keep<StoreKey>(store)?;
+    let global = env.global()?;
+    keep<ConstructKey>(global.get(c"Reflect")?.get(c"construct")?)?;
+    keep<ObjectKey>(global.get(c"Object")?)?;
+    keep<TransferKey>(global.get(c"ArrayBuffer")?.get(c"prototype")?.get(c"transfer")?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitBlob")
+unsafe fn installBlob(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, blobBinding) as *mut napi_value__;

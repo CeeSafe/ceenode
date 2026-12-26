@@ -356,6 +356,46 @@ public struct Value<region s> {
         return Ok(Some(SliceMut.fromRaw(data as *mut u8, length)));
     }
 
+    /// This ArrayBuffer, or the buffer a typed array or a DataView sees (a SharedArrayBuffer, for a view of one); null
+    /// for any other value.
+    /// Safety: as kind; N-API writes one handle for each pointer given, and reads nothing else.
+    public fn viewBuffer(this) -> Result<Value<s>?, Failure> {
+        let env = this.scope.env;
+        var yes = false;
+        check(unsafe { napi_is_arraybuffer(env, this.raw, borrow mut yes as *mut bool) })?;
+        if (yes) { return Ok(Some(this)); }
+        var buffer = 0 as *mut napi_value__;
+        var data = 0 as *mut void;
+        var offset: usize = 0;
+        var length: usize = 0;
+        check(unsafe { napi_is_typedarray(env, this.raw, borrow mut yes as *mut bool) })?;
+        if (yes) {
+            var type_ = napi_int8_array;
+            check(unsafe { napi_get_typedarray_info(
+                env,
+                this.raw,
+                borrow mut type_ as *mut napi_typedarray_type,
+                borrow mut length as *mut usize,
+                borrow mut data as *mut *mut void,
+                borrow mut buffer as *mut *mut napi_value__,
+                borrow mut offset as *mut usize,
+            ) })?;
+        } else {
+            check(unsafe { napi_is_dataview(env, this.raw, borrow mut yes as *mut bool) })?;
+            if (!yes) { return Ok(null); }
+            check(unsafe { napi_get_dataview_info(
+                env,
+                this.raw,
+                borrow mut length as *mut usize,
+                borrow mut data as *mut *mut void,
+                borrow mut buffer as *mut *mut napi_value__,
+                borrow mut offset as *mut usize,
+            ) })?;
+        }
+        if (buffer.isNull()) { return Ok(null); }
+        return Ok(Some(Value { scope: this.scope, raw: buffer }));
+    }
+
     /// The bytes of an ArrayBuffer, or of what a typed array or a DataView sees of one; null for any other value. A
     /// SharedArrayBuffer is not one, for N-API, but a view of one is.
     /// Safety: as memory. N-API gives a view's data from its first byte, and its length in elements, of the sizes here.

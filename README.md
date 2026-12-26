@@ -29,6 +29,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `url_pattern` (`URLPattern`) | `edge_url_pattern.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `cares_wrap` (`dns`: `lookup()` and `lookupService()`, and the c-ares queries behind `dns.Resolver`, `resolve*()` and `reverse()`, callbacks and promises) | `edge_cares_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `udp_wrap` (`dgram`: UDP sockets, their sends and messages, multicast and buffer sizes, and `cluster`'s over them) | `edge_udp_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `blob` (`Blob`, `File`, `fs.openAsBlob()`, `URL.createObjectURL()` and `revokeObjectURL()`, `buffer.resolveObjectURL()`) | `binding_blob.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -43,9 +44,9 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 `sequential/test-performance-eventloopdelay`), uv's two (`test-uv-binding-constant`, `test-err-name-deprecation`) and
 `test-binding-constants`, two of async_hooks' promises (`test-async-hooks-promise` and `-promise-triggerid`), and four
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
-`-textdecoder-utf16-surrogates`), and two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
-`.response`), so 313, and a few more or fewer as races are lost or won (313 in the last run, with
-`udp_wrap`). The tests that differ from run
+`-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
+`.response`), and two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), so 311, and a
+few more or fewer as races are lost or won (309 in the last run, with `blob`). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-child-process-ipc-next-tick`, `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -209,6 +210,21 @@ Known gaps:
   counts or values) it throws; on a handle that is closing, the calls that would use its socket return `UV_EBADF`.
   `asyncReset`'s second argument, an async id to take, is not used, as N-API makes its own. Not here: the close
   callback as a property under a symbol (it is kept natively), and trace events.
+- `blob` follows Node's node_blob.cc and its DataQueue: a blob is a list of parts that blobs and their slices share,
+  bytes, a blob within it, or a range of a file, read when the blob is and only while the file has the size and
+  modification time it had (`EINVAL` once it changed). A `BlobReader` is an async resource (`BLOBREADER`) that holds
+  its blob, and each `pull` gives what Node's does: a part's bytes in a new `ArrayBuffer` at once, a step with nothing
+  between parts, or a read of a file of at most 64 KiB from the loop. Edge.js's C++ gave no step between parts, and its
+  `lib/internal/blob.js` stopped a stream at an empty queue to suit; the patch gives Node's line back, which
+  the CeeSafe build needs, as a stream then waits for the step with nothing. The bytes `createBlob` is given are
+  copied, and their `ArrayBuffer` detached as Node detaches it (through `ArrayBuffer.prototype.transfer`, which leaves
+  one that cannot be, as a WebAssembly memory's); Node keeps the buffer's memory instead. Blob URLs are kept by id, per
+  env. Edge.js's structured clone takes a blob's bytes through two C functions the patch declares, so a blob reaches a
+  worker; Edge.js's C++ messaging clones a file's blob too, where Node's `[kClone]` refuses it, so
+  `test-blob-file-backed` fails on both builds. Where Node stops the process on misuse (arguments of the wrong kinds,
+  counts or values, a callback that is a constructor, a second `pull` while a read waits) it throws. Not here: the
+  `FILEHANDLE` and `FILEHANDLEREADWRAP` async resources of Node's file reads, and the permission model, which Edge.js
+  does not have.
 - Edge.js's N-API ran a context's callbacks in the caller's async context frame. The patch runs them, as Node's
   `napi_make_callback` and async work do, in the frame of the time `napi_async_init` made the context, so
   `AsyncLocalStorage`'s store reaches a callback from the event loop (`async-hooks/test-async-local-storage-dgram`

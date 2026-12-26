@@ -24,11 +24,24 @@ index 58d164cc..7d158a10 100644
  if(EDGE_IS_WASIX_TARGET)
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
+diff --git a/lib/internal/blob.js b/lib/internal/blob.js
+index ac9f331d..46abb4f7 100644
+--- a/lib/internal/blob.js
++++ b/lib/internal/blob.js
+@@ -481,7 +481,7 @@ function createBlobReaderStream(reader) {
+           // loop to turn in order to process any pending i/o. Using
+           // queueMicrotask won't allow the event loop to turn.
+           setImmediate(() => {
+-            if (c.desiredSize <= 0) {
++            if (c.desiredSize < 0) {
+               // A manual backpressure check.
+               if (this.pendingPulls.length !== 0) {
+                 // A case of waiting pull finished (= not yet canceled)
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..dd010704 100644
+index d6364884..4eabf9ac 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,38 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,39 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -55,6 +68,7 @@ index d6364884..dd010704 100644
 +    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
++    "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_config.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_constants.cc"
@@ -905,17 +919,19 @@ index 8de9dae0..18ff386c 100644
    napi_value binding = EdgeInstallFsBinding(env);
    if (binding == nullptr || IsUndefined(env, binding)) return Undefined(env);
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..1c2832f6 100644
+index 2f0cb465..06910d9a 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
-@@ -8,35 +8,35 @@ namespace internal_binding {
+@@ -7,36 +7,36 @@ namespace internal_binding {
+ 
  napi_value InitAsyncContextFrame(napi_env env);
  napi_value InitAsyncWrap(napi_env env);
- napi_value InitBlob(napi_env env);
+-napi_value InitBlob(napi_env env);
 -napi_value InitBlockList(napi_env env);
 -napi_value InitConfig(napi_env env);
 -napi_value InitConstants(napi_env env);
 -napi_value InitCredentials(napi_env env);
++extern "C" napi_value InitBlob(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitConfig(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitConstants(napi_env env);  // or CeeSafe's
@@ -954,6 +970,33 @@ index 2f0cb465..1c2832f6 100644
  
  }  // namespace internal_binding
  
+diff --git a/src/internal_binding/binding_messaging.cc b/src/internal_binding/binding_messaging.cc
+index 399d0b10..e031d5f8 100644
+--- a/src/internal_binding/binding_messaging.cc
++++ b/src/internal_binding/binding_messaging.cc
+@@ -740,8 +740,12 @@ bool IsTransferableValue(napi_env env, napi_value value) {
+          IsFunction(env, transfer_method);
+ }
+ 
++extern "C" __attribute__((weak)) bool EdgeBlobIsHandle(napi_env env, napi_value value);
++extern "C" __attribute__((weak)) napi_value EdgeBlobHandleContents(napi_env env, napi_value value);
++
+ bool IsBlobHandleValue(napi_env env, napi_value value) {
+   if (!IsObjectLike(env, value)) return false;
++  if (&EdgeBlobIsHandle != nullptr) return EdgeBlobIsHandle(env, value);
+   bool has_blob_data = false;
+   return napi_has_named_property(env, value, "__edge_blob_data", &has_blob_data) == napi_ok && has_blob_data;
+ }
+@@ -810,7 +814,8 @@ bool IsHandleCloneMarker(napi_env env,
+ }
+ 
+ napi_value CreateBlobHandleCloneMarker(napi_env env, napi_value handle) {
+-  napi_value blob_data = GetNamed(env, handle, "__edge_blob_data");
++  napi_value blob_data = &EdgeBlobHandleContents != nullptr ? EdgeBlobHandleContents(env, handle)
++                                                            : GetNamed(env, handle, "__edge_blob_data");
+   if (blob_data == nullptr) return nullptr;
+ 
+   return CreateHandleCloneMarker(env, "__ubiBlobHandleCloneMarker", blob_data);
 diff --git a/src/internal_binding/binding_performance.cc b/src/internal_binding/binding_performance.cc
 index b365f0f9..7320017c 100644
 --- a/src/internal_binding/binding_performance.cc
