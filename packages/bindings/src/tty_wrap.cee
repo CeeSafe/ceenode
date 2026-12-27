@@ -71,15 +71,10 @@ impl Class for TtyClass {
         let fd = call.argument(0).toInt32()?;
         if (fd < 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"fd\" argument must not be negative")); }
         let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
-        let stream = unsafe { EdgeCeeStreamNew(env.raw(), STREAM_TTY) };
-        if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
         let object = call.receiver();
-        if (Native.attach(object, LibuvStream { stream: stream, kind: STREAM_TTY, listening: Cell.create(false), connecting: Cell.create(false), reading: Cell.create(false), started: Cell.create(false), bytesRead: Cell.create(0.0) }) is Err(failure)) { return Err(failure); }
-        if (!unsafe { EdgeCeeStreamAttach(stream, object.handle()) }) {
-            return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
-        }
-        let error = unsafe { uv_tty_init(loop_, EdgeCeeStreamHandle(stream) as *mut uv_tty_s, fd, 0) };
-        unsafe { EdgeCeeStreamMade(stream, error == 0); }
+        let own = streamNew(env, object, STREAM_TTY)?;
+        let error = unsafe { uv_tty_init(loop_, streamHandle(own) as *mut uv_tty_s, fd, 0) };
+        streamMade(env, object, error == 0)?;
         if (error != 0) { collectUvError(env, call.argument(1), error, "uv_tty_init")?; }
         return Ok();
     }

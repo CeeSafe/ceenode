@@ -536,6 +536,15 @@ extern "C" double EdgeAsyncWrapSwapDefaultTriggerAsyncId(napi_env env, double id
   fields[kDefaultTriggerAsyncId] = id;
   return previous;
 }
+
+// The async id that the next resource takes: a handle has its id before async_hooks is told of it, as Node's
+// AsyncWrap, so what a hook asks of the handle is answered with it.
+extern "C" double EdgeAsyncWrapUpcomingAsyncId(napi_env env) {
+  double* fields = GetAsyncIdFields(env);
+  if (fields == nullptr) return -1;
+  constexpr size_t kAsyncIdCounter = 2;
+  return fields[kAsyncIdCounter] + 1;
+}
 """)
 # http_parser: Node's parser runs its callbacks in an InternalCallbackScope that skips the task queues
 # (kSkipTaskQueues), which N-API cannot ask for: this closes a callback scope as napi_close_callback_scope does,
@@ -788,9 +797,9 @@ extern "C" void EdgeStreamUnconsume(void* token) {
 """, encoding="utf8")
 # tty_wrap, pipe_wrap and tcp_wrap: the TTY, Pipe and TCP classes are CeeSafe's, with Node's prototypes, over Edge.js's
 # stream base.
-# A stream made here has the base and the handle's memory; CeeSafe makes the handle in it, and holds the stream until
-# its object is collected. What a pipe made for IPC is sent, a handle with a message, is accepted here, as Node's
-# LibuvStreamWrap accepts it, into an object of the handle's class.
+# A stream made here has the base, for its list of listeners, and the handle's memory; CeeSafe makes the handle in it,
+# and the handle's life is CeeSafe's: its states, its async resource, its place among the active handles and its
+# closing. The stream is freed with CeeSafe's state of the handle.
 # Edge.js's HTTP/2 reads the stream under a session by the handle's own readStart() and readStop(), called by name,
 # and by a `reading` that Edge.js's C++ handles keep on themselves; it counts on a second start being no error. Node's
 # handles, and so CeeSafe's, answer UV_EALREADY to a second start and keep no `reading`: for those it goes through the
@@ -998,7 +1007,8 @@ struct CeeSafeStream {
     uv_tcp_t tcp;
   } uv;
   int32_t kind = 0;
-  bool initialized = false;
+  // CeeSafe says the handle is made and open, until it has closed.
+  bool open = false;
   // The listener that gave the room of the read libuv is in; null when none did, and between reads.
   EdgeStreamListener* room_from = nullptr;
 };
@@ -1014,28 +1024,19 @@ CeeSafeStream* CeeSafeStreamOfBase(EdgeStreamBase* base) {
 
 uv_handle_t* CeeSafeStreamGetHandle(EdgeStreamBase* base) {
   auto* stream = CeeSafeStreamOfBase(base);
-  return stream != nullptr && stream->initialized ? &stream->uv.handle : nullptr;
+  return stream != nullptr && stream->open ? &stream->uv.handle : nullptr;
 }
 
 uv_stream_t* CeeSafeStreamGetStream(EdgeStreamBase* base) {
   auto* stream = CeeSafeStreamOfBase(base);
-  return stream != nullptr && stream->initialized ? &stream->uv.stream : nullptr;
-}
-
-void CeeSafeStreamAfterClose(uv_handle_t* handle) {
-  auto* stream = handle != nullptr ? static_cast<CeeSafeStream*>(handle->data) : nullptr;
-  if (stream != nullptr) EdgeStreamBaseOnClosed(&stream->base);
-}
-
-void CeeSafeStreamDestroy(EdgeStreamBase* base) {
-  delete CeeSafeStreamOfBase(base);
+  return stream != nullptr && stream->open ? &stream->uv.stream : nullptr;
 }
 
 // Reading that Edge.js's C++ starts and stops on a stream it consumes (HTTP/2, a stream pipe): CeeSafe's, where a
 // stream that reads already is no error to it, as with the C++ handles.
 int CeeSafeStreamOpRead(EdgeStreamBase* base, int32_t how) {
   auto* self = CeeSafeStreamOfBase(base);
-  if (self == nullptr || !self->initialized || base->env == nullptr || base->closing || base->closed) return UV_EINVAL;
+  if (self == nullptr || !self->open || base->env == nullptr || base->closing || base->closed) return UV_EINVAL;
   edge::HandleScope scope(base->env);
   if (!scope.is_open()) return UV_EINVAL;
   return EdgeCeeStreamReadFor(base->env, EdgeStreamBaseGetWrapper(base), how);
@@ -1057,11 +1058,12 @@ int CeeSafeStreamOpWriteBuffer(EdgeStreamBase* base, napi_value req_obj, napi_va
   return EdgeCeeStreamWriteDirect(base->env, EdgeStreamBaseGetWrapper(base), req_obj, payload, async_out);
 }
 
+// No close and no destroy: the base does not close these streams, nor free them.
 const EdgeStreamBaseOps kCeeSafeStreamOps = {
     CeeSafeStreamGetHandle,
     CeeSafeStreamGetStream,
-    CeeSafeStreamAfterClose,
-    CeeSafeStreamDestroy,
+    nullptr,
+    nullptr,
     nullptr,
     CeeSafeStreamOpReadStart,
     CeeSafeStreamOpReadStop,
@@ -1079,61 +1081,45 @@ uv_stream_t* CeeSafeStreamSendHandle(napi_env env, napi_value value) {
 }  // namespace
 
 // Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC, 4 a TCP
-// socket, 5 a TCP server. Its handle's memory is zeroed, for CeeSafe to make the handle in.
+// socket, 5 a TCP server. Its handle's memory is zeroed, for CeeSafe to make the handle in. The base is set up here
+// and not by EdgeStreamBaseInit, which takes an async id: the handle's async resource is CeeSafe's.
 extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
   if (env == nullptr || kind < 0 || kind > 5) return nullptr;
   auto* stream = new (std::nothrow) CeeSafeStream();
   if (stream == nullptr) return nullptr;
   std::memset(&stream->uv, 0, sizeof(stream->uv));
   stream->kind = kind;
-  const int32_t provider = kind == 0 ? kEdgeProviderTtyWrap
+  EdgeStreamBase* base = &stream->base;
+  base->env = env;
+  base->ops = &kCeeSafeStreamOps;
+  base->provider_type = kind == 0 ? kEdgeProviderTtyWrap
       : kind == 2 ? kEdgeProviderPipeServerWrap
       : kind == 4 ? kEdgeProviderTcpWrap
       : kind == 5 ? kEdgeProviderTcpServerWrap
       : kEdgeProviderPipeWrap;
-  EdgeStreamBaseInit(&stream->base, env, &kCeeSafeStreamOps, provider);
-  stream->base.default_listener.on_alloc = EdgeCeeStreamDefaultAlloc;
-  stream->base.default_listener.on_read = EdgeCeeStreamDefaultRead;
-  stream->base.default_listener.on_after_write = EdgeCeeStreamDefaultAfterWrite;
-  stream->base.default_listener.on_after_shutdown = EdgeCeeStreamDefaultAfterShutdown;
-  stream->base.user_buffer_listener.on_alloc = EdgeCeeStreamUserAlloc;
-  stream->base.user_buffer_listener.on_read = EdgeCeeStreamUserRead;
+  base->default_listener.env = env;
+  base->default_listener.on_alloc = EdgeCeeStreamDefaultAlloc;
+  base->default_listener.on_read = EdgeCeeStreamDefaultRead;
+  base->default_listener.on_after_write = EdgeCeeStreamDefaultAfterWrite;
+  base->default_listener.on_after_shutdown = EdgeCeeStreamDefaultAfterShutdown;
+  base->user_buffer_listener.env = env;
+  base->user_buffer_listener.on_alloc = EdgeCeeStreamUserAlloc;
+  base->user_buffer_listener.on_read = EdgeCeeStreamUserRead;
+  EdgeInitStreamListenerState(&base->listener_state, &base->default_listener);
   return stream;
 }
 
-extern "C" napi_env EdgeCeeStreamEnv(void* stream) {
-  return stream != nullptr ? CeeSafeStreamOf(stream)->base.env : nullptr;
+// CeeSafe's state of the stream's handle, which the stream's own listeners are called with.
+extern "C" void EdgeCeeStreamOwner(void* stream, void* owner) {
+  auto* self = CeeSafeStreamOf(stream);
+  if (self == nullptr) return;
+  self->base.default_listener.data = owner;
+  self->base.user_buffer_listener.data = owner;
 }
 
+// The stream's object; null once it is being collected.
 extern "C" napi_value EdgeCeeStreamWrapper(void* stream) {
   return stream != nullptr ? EdgeStreamBaseGetWrapper(&CeeSafeStreamOf(stream)->base) : nullptr;
-}
-
-// Calls `callback` on the stream's object in the handle's async context, as Node's MakeCallback of a handle.
-extern "C" void EdgeCeeStreamMakeCallback(void* stream, napi_value callback, size_t argc, napi_value* argv) {
-  auto* self = CeeSafeStreamOf(stream);
-  if (self == nullptr || callback == nullptr) return;
-  napi_value wrapper = EdgeStreamBaseGetWrapper(&self->base);
-  if (wrapper == nullptr) return;
-  napi_value ignored = nullptr;
-  (void)EdgeAsyncWrapMakeCallback(
-      self->base.env, self->base.async_id, wrapper, wrapper, callback, argc, argv, &ignored, kEdgeMakeCallbackNone);
-}
-
-// As EdgeCeeStreamMakeCallback, for a stream's onread: what the function returned, or null when it threw, which the
-// process has been told by then.
-extern "C" napi_value EdgeCeeStreamCall(void* stream, napi_value callback, size_t argc, napi_value* argv) {
-  auto* self = CeeSafeStreamOf(stream);
-  if (self == nullptr || callback == nullptr) return nullptr;
-  napi_value wrapper = EdgeStreamBaseGetWrapper(&self->base);
-  if (wrapper == nullptr) return nullptr;
-  napi_value result = nullptr;
-  if (EdgeAsyncWrapMakeCallback(self->base.env, self->base.async_id, wrapper, wrapper, callback, argc, argv, &result,
-                                kEdgeMakeCallbackNone) != napi_ok) {
-    result = nullptr;
-  }
-  (void)EdgeHandlePendingExceptionNow(self->base.env, nullptr);
-  return result;
 }
 
 // The stream's listeners, the last pushed first, are asked for room for a read, as by EdgeStreamEmitAlloc; false when
@@ -1197,7 +1183,7 @@ extern "C" uv_stream_t* EdgeCeeStreamHandle(void* stream) {
   return stream != nullptr ? &CeeSafeStreamOf(stream)->uv.stream : nullptr;
 }
 
-// Gives the stream its object, before CeeSafe makes the handle: nothing is left that can fail once libuv has it.
+// Gives the stream its object, which it does not keep alive: Edge.js's C++ reaches the handle's methods through it.
 extern "C" bool EdgeCeeStreamAttach(void* stream, napi_value wrapper) {
   auto* self = CeeSafeStreamOf(stream);
   if (self == nullptr || wrapper == nullptr || self->base.wrapper_ref != nullptr) return false;
@@ -1207,78 +1193,44 @@ extern "C" bool EdgeCeeStreamAttach(void* stream, napi_value wrapper) {
   return true;
 }
 
-// CeeSafe has made the handle, or failed to. A handle that was made is listed among the active ones, which keeps the
-// object, and async_hooks is told of it. Of one that failed the hooks are told as well, as by Node, whose AsyncWrap is
-// made before the handle.
-extern "C" void EdgeCeeStreamMade(void* stream, bool made) {
-  auto* self = CeeSafeStreamOf(stream);
-  if (self == nullptr || self->base.wrapper_ref == nullptr || self->initialized) return;
-  // The trigger is Node's: the default one where a scope has set it, or else what runs, which may be nothing (0).
-  napi_value wrapper = EdgeStreamBaseGetWrapper(&self->base);
-  if (wrapper != nullptr && self->base.async_id > 0) {
-    EdgeAsyncWrapEmitInit(self->base.env, self->base.async_id, self->base.provider_type,
-                          EdgeAsyncWrapDefaultTriggerAsyncId(self->base.env), wrapper);
-    self->base.async_init_emitted = true;
-  }
-  if (made) {
-    self->initialized = true;
-    self->uv.handle.data = self;
-    EdgeStreamBaseSetWrapperRef(&self->base, self->base.wrapper_ref);
-  }
-}
-
-// The object is collected, or was never given: the stream goes now, or once its handle has closed.
-extern "C" void EdgeCeeStreamFinalize(void* stream) {
+// The object is being collected: the stream has none from now.
+extern "C" void EdgeCeeStreamForgot(void* stream) {
   auto* self = CeeSafeStreamOf(stream);
   if (self == nullptr) return;
-  if (self->base.wrapper_ref == nullptr && !self->initialized) {
-    delete self;
-    return;
-  }
-  if (!self->initialized && self->base.async_id > 0 && !EdgeStreamBaseEnvCleanupStarted(self->base.env)) {
-    EdgeAsyncWrapQueueDestroyId(self->base.env, self->base.async_id);
-    self->base.async_id = -1;
-  }
-  EdgeStreamBaseFinalize(&self->base);
+  self->base.finalized = true;
+  DeleteRefIfPresent(self->base.env, &self->base.wrapper_ref);
 }
 
-// 0: the handle was not made; 1: open; 2: closing; 3: closed, and its close callback running; 4: closed and done with.
-extern "C" int32_t EdgeCeeStreamState(void* stream) {
+// CeeSafe says where the handle is, for Edge.js's C++ that reads the stream or writes to it: made and open, closing,
+// and closed, which the stream's listeners are told, and which lets them go.
+extern "C" void EdgeCeeStreamOpened(void* stream) {
+  if (stream != nullptr) CeeSafeStreamOf(stream)->open = true;
+}
+
+extern "C" void EdgeCeeStreamClosing(void* stream) {
+  if (stream != nullptr) CeeSafeStreamOf(stream)->base.closing = true;
+}
+
+extern "C" void EdgeCeeStreamClosed(void* stream) {
   auto* self = CeeSafeStreamOf(stream);
-  if (self == nullptr || !self->initialized) return 0;
-  if (self->base.closed) return self->base.close_callback_active ? 3 : 4;
-  if (self->base.closing || uv_is_closing(&self->uv.handle) != 0) return 2;
-  return 1;
+  if (self == nullptr) return;
+  self->open = false;
+  self->room_from = nullptr;
+  self->base.closing = false;
+  self->base.closed = true;
+  EdgeStreamNotifyClosed(&self->base.listener_state);
+}
+
+// CeeSafe's state of the handle is freed, and the stream with it.
+extern "C" void EdgeCeeStreamFree(void* stream) {
+  auto* self = CeeSafeStreamOf(stream);
+  if (self == nullptr) return;
+  DeleteRefIfPresent(self->base.env, &self->base.wrapper_ref);
+  delete self;
 }
 
 extern "C" EdgeStreamBase* EdgeCeeStreamBase(void* stream) {
   return stream != nullptr ? &CeeSafeStreamOf(stream)->base : nullptr;
-}
-
-// Closes an open handle; `callback`, if it is a function, runs once libuv is done.
-extern "C" void EdgeCeeStreamClose(void* stream, napi_value callback) {
-  auto* self = CeeSafeStreamOf(stream);
-  if (EdgeCeeStreamState(stream) != 1) return;
-  EdgeStreamBaseSetCloseCallback(&self->base, callback);
-  (void)uv_read_stop(&self->uv.stream);
-  self->base.closing = true;
-  uv_close(&self->uv.handle, CeeSafeStreamAfterClose);
-}
-
-// Closes an open TCP handle with a reset of its connection: libuv's result, and 0 for a handle that is not open, as
-// Node's reset(). `callback`, if it is a function, runs once libuv is done. A handle that libuv would not reset (one
-// with no socket, or shutting down) is closed all the same, with no callback.
-extern "C" int32_t EdgeCeeStreamReset(void* stream, napi_value callback) {
-  auto* self = CeeSafeStreamOf(stream);
-  if (EdgeCeeStreamState(stream) != 1) return 0;
-  const int rc = uv_tcp_close_reset(&self->uv.tcp, CeeSafeStreamAfterClose);
-  if (rc == 0) EdgeStreamBaseSetCloseCallback(&self->base, callback);
-  self->base.closing = true;
-  if (rc != 0) {
-    (void)uv_read_stop(&self->uv.stream);
-    uv_close(&self->uv.handle, CeeSafeStreamAfterClose);
-  }
-  return rc;
 }
 
 // For Edge.js's C++ that reads a stream it consumes (HTTP/2): 1 when the base is one of these streams and libuv reads
@@ -1291,12 +1243,8 @@ extern "C" int32_t EdgeCeeStreamBaseReading(EdgeStreamBase* base) {
   return EdgeCeeStreamReadFor(base->env, EdgeStreamBaseGetWrapper(base), 2);
 }
 
-// The writing is CeeSafe's. It counts the bytes a stream is given, tells the base when libuv is done with a request,
-// so that the stream's listeners hear of it, and asks for the libuv handle of an object to send.
-extern "C" void EdgeCeeStreamWrote(void* stream, size_t bytes) {
-  if (stream != nullptr) CeeSafeStreamOf(stream)->base.bytes_written += bytes;
-}
-
+// The writing is CeeSafe's. It tells the base when libuv is done with a request, so that the stream's listeners hear
+// of it, and asks for the libuv handle of an object to send.
 extern "C" void EdgeCeeStreamAfterWrite(void* stream, napi_value req, int32_t status) {
   EdgeStreamBaseEmitAfterWrite(EdgeCeeStreamBase(stream), req, status);
 }
@@ -1309,45 +1257,8 @@ extern "C" uv_stream_t* EdgeCeeStreamSendHandle(napi_env env, napi_value value) 
   return env != nullptr && value != nullptr ? CeeSafeStreamSendHandle(env, value) : nullptr;
 }
 
-extern "C" double EdgeCeeStreamBytesWritten(void* stream) {
-  return stream != nullptr ? static_cast<double>(CeeSafeStreamOf(stream)->base.bytes_written) : 0;
-}
-
 extern "C" napi_value EdgeCeeStreamExternal(void* stream) {
   return EdgeStreamBaseGetExternal(EdgeCeeStreamBase(stream));
-}
-
-extern "C" double EdgeCeeStreamAsyncId(void* stream) {
-  return stream != nullptr ? static_cast<double>(CeeSafeStreamOf(stream)->base.async_id) : -1;
-}
-
-extern "C" int32_t EdgeCeeStreamProvider(void* stream) {
-  return stream != nullptr ? CeeSafeStreamOf(stream)->base.provider_type : 0;
-}
-
-// As Node's AsyncWrap::AsyncReset: the old id's destroy, a new id, the resource kept on the object under
-// resource_symbol when it is another object, and init told with the resource.
-extern "C" void EdgeCeeStreamAsyncReset(void* stream, napi_value resource) {
-  EdgeStreamBase* base = EdgeCeeStreamBase(stream);
-  if (base == nullptr || base->env == nullptr) return;
-  napi_env env = base->env;
-  EdgeAsyncWrapReset(env, &base->async_id);
-  base->async_init_emitted = false;
-  napi_value self = EdgeStreamBaseGetWrapper(base);
-  bool same = false;
-  if (self != nullptr && resource != nullptr && napi_strict_equals(env, self, resource, &same) == napi_ok && !same) {
-    napi_value symbols = GetSymbolsBinding(env);
-    napi_value symbol = nullptr;
-    if (symbols != nullptr && napi_get_named_property(env, symbols, "resource_symbol", &symbol) == napi_ok &&
-        symbol != nullptr) {
-      (void)napi_set_property(env, self, symbol, resource);
-    }
-  }
-  if (resource == nullptr) resource = self;
-  if (base->async_id > 0 && resource != nullptr) {
-    EdgeAsyncWrapEmitInit(env, base->async_id, base->provider_type, EdgeAsyncWrapDefaultTriggerAsyncId(env), resource);
-    base->async_init_emitted = true;
-  }
 }
 """, encoding="utf8")
 sub("src/edge_pipe_wrap.h", """napi_value EdgeInstallPipeWrapBinding(napi_env env);

@@ -40,41 +40,49 @@ same pipe_wrap "$N" pipe-dump.js
 same tcp_wrap "$N" tcp-dump.js
 same stream_wrap "$N" stream-dump.js
 same "a stream's reading" "$N" stream-read-dump.js
+same "a handle's life" "$N" handle-life-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
     && echo "same credentials in secure mode: $(wc -l < "$d/got") lines" || { echo "DIFFERS credentials in secure mode"; bad=1; }
 else echo "credentials in secure mode: not checked, as it needs root"; fi
-"$S" --no-warnings --expose-internals --expose-gc $T/block-list-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/string-decoder-misuse.js || bad=1
+# A misuse test passes when it ends with 0 and has said so: one whose loop ran out of work before its end says nothing.
+misuse() {
+  "$S" --no-warnings --expose-internals --expose-gc "$T/$1" > "$d/misuse" 2>&1; r=$?
+  cat "$d/misuse"
+  [ $r = 0 ] && grep -q ': ok' "$d/misuse" || { echo "FAILED $1 ($r)"; bad=1; }
+}
+misuse block-list-misuse.js
+misuse string-decoder-misuse.js
 "$S" --no-warnings --expose-internals --expose-gc $T/os-leak.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/signal-wrap-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/credentials-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/performance-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/fs-event-wrap-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/encoding-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/url-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/uv-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/spawn-sync-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/constants-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/config-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/symbols-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/fs-dir-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/process-wrap-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/zlib-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/icu-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/http-parser-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/url-pattern-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/cares-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/udp-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/blob-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/buffer-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/process-methods-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/tty-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/pipe-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/tcp-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/stream-misuse.js || bad=1
-"$S" --no-warnings --expose-internals --expose-gc $T/stream-read-misuse.js || bad=1
+misuse signal-wrap-misuse.js
+misuse credentials-misuse.js
+misuse performance-misuse.js
+misuse fs-event-wrap-misuse.js
+misuse encoding-misuse.js
+misuse url-misuse.js
+misuse uv-misuse.js
+misuse spawn-sync-misuse.js
+misuse constants-misuse.js
+misuse config-misuse.js
+misuse symbols-misuse.js
+misuse fs-dir-misuse.js
+misuse process-wrap-misuse.js
+misuse zlib-misuse.js
+misuse icu-misuse.js
+misuse http-parser-misuse.js
+misuse url-pattern-misuse.js
+misuse cares-misuse.js
+misuse udp-misuse.js
+misuse blob-misuse.js
+misuse buffer-misuse.js
+misuse process-methods-misuse.js
+misuse tty-misuse.js
+misuse pipe-misuse.js
+misuse tcp-misuse.js
+misuse stream-misuse.js
+misuse stream-read-misuse.js
+misuse handle-life-misuse.js
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -144,7 +152,10 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # The stream_wrap binding's, with the writing of the handles, are those of writes, ends and shutdowns over net, tls,
 # http and http2, which are above, of streams wrapped in JavaScript, and the async hooks of the two requests. Those
 # of the handles' reading are the same tests: every one that reads a socket, a pipe or a terminal, net's and tls's
-# onread option with a buffer of the caller's among them, and the child processes that are sent handles.
+# onread option with a buffer of the caller's among them, and the child processes that are sent handles. Those of a
+# handle's life (its closing, its async resource, its place among the active handles) are the same again, with the
+# async hooks' tests of handles, which are in the lists above, and AsyncWrap's own; of those
+# test-async-wrap-uncaughtexception fails on both builds.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -184,6 +195,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/async-hooks | sed -nE 's/^(test-(tls|graph\.tls).*)\.(js|mjs)$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(stream-wrap|stream-base|stream-pipe|wrap-js-stream|net-(write|end|socket-write|bytes|buffersize|connect-buffer)|http-(write|outgoing-(end|write|finish))).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(writewrap|shutdownwrap|graph\.shutdown|graph\.tls-write).*)\.(js|mjs)$/async-hooks\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-async-wrap[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
@@ -196,16 +208,17 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'pseudo-tty/test-(fatal-error|start-trace-sigint|trace-sigint)$|test-stdin-pause-resume$|test-stdio-pipe-redirect$' \
   | grep -vE 'test-http2-(client-destroy|createwritereq)$|test-tls-(cnnic-whitelist|connect-abort-controller)$' \
   | grep -vE 'test-http-agent-domain-reused-gc$|test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
+  | grep -vE 'test-async-wrap-uncaughtexception$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
 { ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process|fs-opendir|zlib|https?-|dgram|buffer|tls|http2).*)\.js$/sequential\/\1/p' \
     | grep -vE 'test-zlib-crc32-fast-api$'
   ls test/pummel | sed -nE 's/^(test-(fs-watch|blob|buffer|string-decoder).*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
-# The encoding, URL, compression, URLPattern, Blob and File web-platform tests run each file in a vm context in a Worker. Edge.js's C++ frees memory it never
-# allocated as a Worker's contexts are torn down (DestroyContextifyScriptInstance, a double free), on both builds, and
-# test-url dies of it in about half its runs. So these run on their own: a failure counts, and only a death by a signal
-# is tried again, up to six times in all.
+# The encoding, URL, compression, URLPattern, Blob and File web-platform tests run each file in a vm context in a
+# Worker. They run on their own: a failure counts, and only a death by a signal is tried again, up to six times in
+# all. On the C++ build test-url died so in about half its runs, as a Worker's contexts were torn down; the patch
+# mends that (a vm.Script's native state is let go once), and none has died here since.
 for t in wpt/test-encoding wpt/test-url wpt/test-compression wpt/test-urlpattern wpt/test-blob wpt/test-file; do
   for try in 1 2 3 4 5 6; do
     "$S" "test/$t.js" > /tmp/wpt.txt 2>&1; r=$?

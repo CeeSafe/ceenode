@@ -25,12 +25,10 @@ extern "C" {
     fn EdgeCeeStreamEmitRead(stream: *mut void, nread: isize, buf: *uv_buf_t);
     /// Puts the stream's listener for a buffer of the user's before the others, once.
     fn EdgeCeeStreamUserListener(stream: *mut void);
-    /// As EdgeCeeStreamMakeCallback, and gives what the function returned; null when it threw.
-    fn EdgeCeeStreamCall(stream: *mut void, callback: *mut void, count: usize, arguments: *mut *mut void) -> *mut void;
 }
 
 /// Edge.js's EdgeStreamListener as C lays it out: the listener before it, the env, six functions, and `data`, which
-/// for a stream's own listeners is its stream base, the stream's first member and so its address.
+/// for a stream's own listeners is the stream's state here.
 @repr(C)
 struct StreamListener {
     previous: *mut void;
@@ -53,7 +51,7 @@ fn streamUserBufferSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
 
 /// Has libuv read the stream: its answer, and UV_EALREADY when it reads already.
 /// Safety: the handle is made and its memory live; libuv refuses one that is closing. The two callbacks are this
-/// file's, and the handle's data is its stream from when it is made.
+/// file's, and the handle's data is its state from when it is made.
 fn streamReadBegin(own: borrow LibuvStream) -> i32 {
     let error = unsafe { uv_read_start(streamHandle(own), streamRoom, streamArrived) };
     if (error == 0 || error == UV_EALREADY as i32) { own.reading.set(true); }
@@ -117,15 +115,16 @@ fn streamReadOver(object: Value) -> Result<void, Failure> {
 // libuv's callbacks.
 
 /// libuv asks for room for a read: the listeners', or else room that the read's own end lets go.
-/// Safety: libuv calls this on the loop's thread with a handle that reads, whose data is its stream, and with a
+/// Safety: libuv calls this on the loop's thread with a handle that reads, whose data is its state, and with a
 /// uv_buf_t to fill, which UvBuf lays out; it reads into the room at once and hands it to streamArrived, with no
 /// JavaScript in between.
 @callback
 fn streamRoom(handle: *mut uv_handle_s, suggested: usize, buf: *mut uv_buf_t) {
     unsafe { (buf as *mut UvBuf).write(UvBuf { base: 0 as *mut CChar, len: 0 }); }
-    let stream = unsafe { uv_handle_get_data(handle as *uv_handle_s) };
-    if (stream.isNull()) { return; }
-    if (unsafe { EdgeCeeStreamEmitAlloc(stream, suggested, buf) }) { return; }
+    let raw = unsafe { uv_handle_get_data(handle as *uv_handle_s) } as *LibuvStream;
+    if (raw.isNull()) { return; }
+    let own = unsafe { Ptr.toBorrow(raw) };
+    if (unsafe { EdgeCeeStreamEmitAlloc(own.stream, suggested, buf) }) { return; }
     let room = unsafe { malloc(suggested) };
     unsafe { (buf as *mut UvBuf).write(UvBuf { base: room as *mut CChar, len: if (room.isNull()) 0 else suggested }); }
 }
@@ -135,31 +134,27 @@ fn streamRoom(handle: *mut uv_handle_s, suggested: usize, buf: *mut uv_buf_t) {
 /// Safety: as streamRoom; the room is the listeners' to let go, which EdgeCeeStreamEmitRead sees to.
 @callback
 fn streamArrived(handle: *mut uv_stream_s, nread: isize, buf: *uv_buf_t) {
-    let stream = unsafe { uv_handle_get_data(handle as *uv_handle_s) };
-    if (stream.isNull()) { return; }
-    let env = unsafe { EdgeCeeStreamEnv(stream) };
-    if (!env.isNull() && !unsafe { EdgeCeeEnvCleanupStarted(env) }) {
-        unsafe { Host.of(env).enter(borrow Arrived { stream: stream, nread: nread }); }
+    let raw = unsafe { uv_handle_get_data(handle as *uv_handle_s) } as *LibuvStream;
+    if (raw.isNull()) { return; }
+    let own = unsafe { Ptr.toBorrow(raw) };
+    // libuv stops reading at the end and at an error, but not for want of room.
+    if (nread < 0 && nread != UV_ENOBUFS as i32 as isize) { own.reading.set(false); }
+    if (nread > 0) {
+        own.bytesRead.set(own.bytesRead.get() + round<f64>(nread));
+        if (own.kind == STREAM_PIPE_IPC && !own.teardown.get() && !unsafe { EdgeCeeEnvCleanupStarted(own.env) }) {
+            unsafe { own.host.enter(borrow Arrived { own: own }); }
+        }
     }
-    unsafe { EdgeCeeStreamEmitRead(stream, nread, buf); }
+    unsafe { EdgeCeeStreamEmitRead(own.stream, nread, buf); }
 }
 
-/// What a stream notes of a read before its listeners have it.
-struct Arrived { stream: *mut void; nread: isize; }
+/// What came to a pipe made for IPC, before its listeners have what was read.
+struct Arrived<region h> { own: borrow(h) LibuvStream; }
 
-impl Entry for Arrived {
-    /// Safety: the stream's handle is open, as libuv has just read it, and its object is held while it is.
+impl<region h> Entry for Arrived<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
-        let raw = unsafe { EdgeCeeStreamWrapper(this.stream) };
-        if (raw.isNull()) { return Ok(); }
-        let object = unsafe { env.adopt(raw) };
-        let own = Native.find<LibuvStream>(object)? ?? { return Ok(); };
-        // libuv stops reading at the end and at an error, but not for want of room.
-        if (this.nread < 0 && this.nread != UV_ENOBUFS as i32 as isize) { own.reading.set(false); }
-        if (this.nread <= 0) { return Ok(); }
-        own.bytesRead.set(own.bytesRead.get() + round<f64>(this.nread));
-        if (own.kind == STREAM_PIPE_IPC) { streamAcceptSent(env, own, object)?; }
-        return Ok();
+        let object = streamObject(env, this.own) ?? { return Ok(); };
+        return streamAcceptSent(env, this.own, object);
     }
 }
 
@@ -186,25 +181,27 @@ fn streamSentObject<region s>(env: Env<s>, type_: uv_handle_type) -> Result<Valu
 
 /// The handle that came with what was read is accepted into a new object of its class, which the pipe's async
 /// resource triggers, and is the pipe's `pendingHandle` for onread to take. One that cannot be accepted is closed.
-/// Safety: the pipe is open; the new object's handle is made and open, or it is not accepted into.
+/// Safety: the pipe is open, as libuv has just read it, and is asked again once the new object is made; that
+/// object's handle is made and open, or it is not accepted into.
 fn streamAcceptSent<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>) -> Result<void, Failure> {
+    if (streamState(own) != STREAM_OPEN) { return Ok(); }
     let pipe = streamHandle(own) as *mut uv_pipe_s;
     if (unsafe { uv_pipe_pending_count(pipe) } <= 0) { return Ok(); }
     let type_ = unsafe { uv_pipe_pending_type(pipe) };
-    let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), EdgeCeeStreamAsyncId(own.stream)) };
+    let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), own.asyncId.get()) };
     let constructed = streamSentObject(env, type_);
     let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
     let made = constructed? ?? { return Ok(); };
     var target = 0 as *mut uv_stream_s;
-    let stream = Native.find<LibuvStream>(made)?;
+    let stream = streamFound(made)?;
     match (stream) {
         Some(accepting) => { if (streamState(accepting) == STREAM_OPEN) { target = streamHandle(accepting); } }
         null => { target = udpHandleIn(made)? as *mut uv_stream_s; }
     }
     if (target.isNull()) { return Ok(); }
-    if (unsafe { uv_accept(streamHandle(own), target) } != 0) {
+    if (streamState(own) != STREAM_OPEN || unsafe { uv_accept(streamHandle(own), target) } != 0) {
         match (stream) {
-            Some(accepting) => { unsafe { EdgeCeeStreamClose(accepting.stream, 0 as *mut void); } }
+            Some(accepting) => { if (streamState(accepting) == STREAM_OPEN) { streamShut(accepting); } }
             null => {}
         }
         return Ok();
@@ -215,17 +212,19 @@ fn streamAcceptSent<region s>(env: Env<s>, own: borrow LibuvStream, object: Valu
 // The stream's own listeners.
 
 /// The stream of one of its own listeners; null for none.
-/// Safety: the listener is one of a stream's own two, in the stream's base, live while the stream is.
-fn streamListening(listener: *mut StreamListener) -> *mut void {
-    if (listener.isNull()) { return 0 as *mut void; }
-    return unsafe { Ptr.toBorrow(listener as *StreamListener) }.data;
+/// Safety: the listener is one of a stream's own two, in Edge.js's stream, which lives as long as the state that it
+/// was told of, its listeners' data.
+fn streamListening<region h>(listener: *mut StreamListener) -> (borrow(h) LibuvStream)? {
+    if (listener.isNull()) { return null; }
+    let data = unsafe { Ptr.toBorrow(listener as *StreamListener) }.data as *LibuvStream;
+    if (data.isNull()) { return null; }
+    return Some(unsafe { Ptr.toBorrow(data) });
 }
 
 /// onread(buffer) on the handle's object, in the handle's async context, with the count or the error and the
-/// buffer's offset in streamBaseState; what it returned, or null when there is no onread or it threw. What it throws
-/// goes to the process.
-/// Safety: the stream is live and `object` its object; the values are of this scope.
-fn streamDeliver<region s>(env: Env<s>, object: Value<s>, stream: *mut void, nread: i32, buffer: Value<s>?) -> Result<Value<s>?, Failure> {
+/// buffer's offset in streamBaseState; what it returned, undefined when it threw, or null when there is no onread.
+/// What it throws goes to the process.
+fn streamDeliver<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, nread: i32, buffer: Value<s>?) -> Result<Value<s>?, Failure> {
     streamStateSet(env, STATE_READ_BYTES_OR_ERROR, nread)?;
     streamStateSet(env, STATE_ARRAY_BUFFER_OFFSET, 0)?;
     let callback = object.property(streamOnReadSymbol(env)?)?;
@@ -234,37 +233,33 @@ fn streamDeliver<region s>(env: Env<s>, object: Value<s>, stream: *mut void, nre
         Some(value) => value,
         null => env.undefined()?,
     };
-    var arguments = [unsafe { given.handle() }];
-    let answer = unsafe { EdgeCeeStreamCall(stream, callback.handle(), 1, borrow mut arguments[0] as *mut *mut void) };
-    if (answer.isNull()) { return Ok(null); }
-    return Ok(Some(unsafe { env.adopt(answer) }));
+    return Ok(Some(streamCall(env, own, object, callback, [given][..])?));
 }
 
 /// A read for JavaScript: `nread` bytes at `bytes`, or an error. `user` when they are in the user's buffer, which
 /// onread's answer may replace.
-struct ReadDelivery { stream: *mut void; nread: isize; bytes: *u8; room: usize; user: bool; }
+struct ReadDelivery<region h> { own: borrow(h) LibuvStream; nread: isize; bytes: *u8; room: usize; user: bool; }
 
-impl Entry for ReadDelivery {
+impl<region h> Entry for ReadDelivery<h> {
     /// Safety: `nread` bytes at `bytes`, when it is not `user`, are what libuv read into the room of `room` bytes
     /// that this stream's listener gave, live until this returns.
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
-        let raw = unsafe { EdgeCeeStreamWrapper(this.stream) };
-        if (raw.isNull()) { return Ok(); }
-        let object = unsafe { env.adopt(raw) };
+        let own = this.own;
+        let object = streamObject(env, own) ?? { return Ok(); };
         if (this.user) {
-            let answer = streamDeliver(env, object, this.stream, truncate<i32>(this.nread), null)?;
+            let answer = streamDeliver(env, own, object, truncate<i32>(this.nread), null)?;
             if (answer is Some(next)) {
                 if (next.isArrayBufferView()?) { object.setProperty(streamUserBufferSymbol(env)?, next)?; }
             }
             return Ok();
         }
         if (this.nread < 0) {
-            let _ = streamDeliver(env, object, this.stream, truncate<i32>(this.nread), null)?;
+            let _ = streamDeliver(env, own, object, truncate<i32>(this.nread), null)?;
             return Ok();
         }
         let length = truncate<usize>(this.nread);
         if (this.bytes.isNull() || length > this.room) {
-            let _ = streamDeliver(env, object, this.stream, UV_ENOBUFS as i32, null)?;
+            let _ = streamDeliver(env, own, object, UV_ENOBUFS as i32, null)?;
             return Ok();
         }
         match (env.arrayBuffer(length)) {
@@ -273,12 +268,12 @@ impl Entry for ReadDelivery {
                     Some(memory) => { memory.copyFrom(unsafe { Slice.fromRaw(this.bytes, length) }); }
                     null => {}
                 }
-                let _ = streamDeliver(env, object, this.stream, truncate<i32>(this.nread), Some(buffer))?;
+                let _ = streamDeliver(env, own, object, truncate<i32>(this.nread), Some(buffer))?;
             }
             Err(_) => {
                 // No memory for the bytes: onread hears of it, as of libuv's own want of room, and not of an empty read.
                 env.clearPending()?;
-                let _ = streamDeliver(env, object, this.stream, UV_ENOBUFS as i32, null)?;
+                let _ = streamDeliver(env, own, object, UV_ENOBUFS as i32, null)?;
             }
         }
         return Ok();
@@ -301,12 +296,11 @@ unsafe fn streamDefaultRoom(listener: *mut StreamListener, size: usize, out: *mu
 /// listener gave by malloc (this one, or Edge.js's own for a listener that gives none), which is this one's to free.
 @export("EdgeCeeStreamDefaultRead")
 unsafe fn streamDefaultRead(listener: *mut StreamListener, nread: isize, buf: *uv_buf_t) -> bool {
-    let stream = streamListening(listener);
     let given = if (buf.isNull()) UvBuf { base: 0 as *mut CChar, len: 0 } else (buf as *UvBuf).read();
-    if (!stream.isNull() && nread != 0) {
-        let env = EdgeCeeStreamEnv(stream);
-        if (!env.isNull()) {
-            Host.of(env).enter(borrow ReadDelivery { stream: stream, nread: nread, bytes: given.base as *u8, room: given.len, user: false });
+    if (nread != 0) {
+        match (streamListening(listener)) {
+            Some(own) => { own.host.enter(borrow ReadDelivery { own: own, nread: nread, bytes: given.base as *u8, room: given.len, user: false }); }
+            null => {}
         }
     }
     free(given.base as *mut void);
@@ -314,15 +308,14 @@ unsafe fn streamDefaultRead(listener: *mut StreamListener, nread: isize, buf: *u
 }
 
 /// The user's buffer as it is now, for a read.
-struct UserRoom { stream: *mut void; base: Cell<*mut u8>; length: Cell<usize>; }
+struct UserRoom<region h> { own: borrow(h) LibuvStream; base: Cell<*mut u8>; length: Cell<usize>; }
 
-impl Entry for UserRoom {
+impl<region h> Entry for UserRoom<h> {
     /// Safety: the address is the buffer's memory as V8 has it now; libuv reads into it at once, before any
     /// JavaScript runs, and the object keeps the buffer.
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
-        let raw = unsafe { EdgeCeeStreamWrapper(this.stream) };
-        if (raw.isNull()) { return Ok(); }
-        let buffer = unsafe { env.adopt(raw) }.property(streamUserBufferSymbol(env)?)?;
+        let object = streamObject(env, this.own) ?? { return Ok(); };
+        let buffer = object.property(streamUserBufferSymbol(env)?)?;
         if (!buffer.isArrayBufferView()?) { return Ok(); }
         match (unsafe { buffer.contents()? }) {
             Some(memory) => {
@@ -341,12 +334,10 @@ impl Entry for UserRoom {
 @export("EdgeCeeStreamUserAlloc")
 unsafe fn streamUserRoom(listener: *mut StreamListener, size: usize, out: *mut uv_buf_t) -> bool {
     if (out.isNull()) { return false; }
-    let stream = streamListening(listener);
-    let room = UserRoom { stream: stream, base: Cell.create(0 as *mut u8), length: Cell.create(0usize) };
-    if (!stream.isNull()) {
-        let env = EdgeCeeStreamEnv(stream);
-        if (!env.isNull()) { Host.of(env).enter(borrow room); }
-    }
+    (out as *mut UvBuf).write(UvBuf { base: 0 as *mut CChar, len: 0 });
+    let own = streamListening(listener) ?? { return true; };
+    let room = UserRoom { own: own, base: Cell.create(0 as *mut u8), length: Cell.create(0usize) };
+    own.host.enter(borrow room);
     (out as *mut UvBuf).write(UvBuf { base: room.base.get() as *mut CChar, len: room.length.get() });
     return true;
 }
@@ -356,28 +347,22 @@ unsafe fn streamUserRoom(listener: *mut StreamListener, size: usize, out: *mut u
 /// Safety: as streamDefaultRead; the room is the user's buffer, which nothing here frees.
 @export("EdgeCeeStreamUserRead")
 unsafe fn streamUserRead(listener: *mut StreamListener, nread: isize, buf: *uv_buf_t) -> bool {
-    let stream = streamListening(listener);
-    if (stream.isNull()) { return true; }
+    let own = streamListening(listener) ?? { return true; };
     let roomless = buf.isNull() || (buf as *UvBuf).read().base.isNull();
-    let env = EdgeCeeStreamEnv(stream);
-    if (!env.isNull()) {
-        Host.of(env).enter(borrow ReadDelivery { stream: stream, nread: nread, bytes: 0 as *u8, room: 0, user: !(roomless && nread < 0) });
-    }
+    own.host.enter(borrow ReadDelivery { own: own, nread: nread, bytes: 0 as *u8, room: 0, user: !(roomless && nread < 0) });
     return true;
 }
 
 /// A request of the stream's is over, and no other listener took it.
-struct Completed { stream: *mut void; request: *mut void; status: i32; }
+struct Completed<region h> { own: borrow(h) LibuvStream; request: *mut void; status: i32; }
 
-impl Entry for Completed {
+impl<region h> Entry for Completed<h> {
     /// oncomplete(status, handle, undefined) on the request's object, in the request's async context, when it is a
     /// function. The request's async resource is out of the request while the function runs, so that nothing it does
     /// to the request ends the resource under it, and back in after, unless the object is another request by then.
     /// Safety: the request is a value of the caller's, live in its scope, which is open around this one.
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
-        let raw = unsafe { EdgeCeeStreamWrapper(this.stream) };
-        if (raw.isNull()) { return Ok(); }
-        let handle = unsafe { env.adopt(raw) };
+        let handle = streamObject(env, this.own) ?? { return Ok(); };
         let request = unsafe { env.adopt(this.request) };
         let req = Native.find<StreamReq>(request)? ?? { return Ok(); };
         if (!streamReqActive(req)) { return Ok(); }
@@ -396,11 +381,9 @@ impl Entry for Completed {
 /// Safety: Edge.js's stream base calls this on the env's thread, in a handle scope, for the stream's own listener,
 /// with the request's object.
 unsafe fn streamRequestOver(listener: *mut StreamListener, request: *mut void, status: i32) -> bool {
-    let stream = streamListening(listener);
-    if (stream.isNull() || request.isNull()) { return true; }
-    let env = EdgeCeeStreamEnv(stream);
-    if (env.isNull() || EdgeCeeEnvCleanupStarted(env)) { return true; }
-    Host.of(env).enter(borrow Completed { stream: stream, request: request, status: status });
+    let own = streamListening(listener) ?? { return true; };
+    if (request.isNull() || own.teardown.get() || EdgeCeeEnvCleanupStarted(own.env)) { return true; }
+    own.host.enter(borrow Completed { own: own, request: request, status: status });
     return true;
 }
 
@@ -427,7 +410,7 @@ struct ReadAsked { wrapper: *mut void; how: i32; answer: Cell<i32>; }
 impl Entry for ReadAsked {
     /// Safety: the wrapper is a value of the caller's, live in its scope, which is open around this one.
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
-        let own = Native.find<LibuvStream>(unsafe { env.adopt(this.wrapper) })? ?? { return Ok(); };
+        let own = streamFound(unsafe { env.adopt(this.wrapper) })? ?? { return Ok(); };
         if (this.how == READ_ASK) {
             this.answer.set(if (own.reading.get()) 1 else 0);
             return Ok();

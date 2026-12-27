@@ -16,8 +16,6 @@ import napi;
 // the object is no request, whatever they did.
 
 extern "C" {
-    /// Adds to the bytes the stream has been given to write, which its bytesWritten answers.
-    fn EdgeCeeStreamWrote(stream: *mut void, bytes: usize);
     /// Tells Edge.js's stream base that a write is over, or a shutdown.
     fn EdgeCeeStreamAfterWrite(stream: *mut void, request: *mut void, status: i32);
     fn EdgeCeeStreamAfterShutdown(stream: *mut void, request: *mut void, status: i32);
@@ -62,6 +60,11 @@ struct Shutting {
     token: Cell<*mut void>;
 }
 
+/// The stream counts the bytes it is given to write.
+fn streamWrote(own: borrow LibuvStream, bytes: usize) {
+    own.bytesWritten.set(own.bytesWritten.get() + round<f64>(bytes));
+}
+
 /// The object a write or a shutdown makes its request of: a WriteWrap or a ShutdownWrap that is none now.
 fn streamIdleRequest<region s>(env: Env<s>, request: Value<s>) -> Result<borrow(s) StreamReq, Failure> {
     let req = Native.find<StreamReq>(request)? ?? {
@@ -94,7 +97,7 @@ fn streamWriteOut<region s>(
 ) -> Result<Value<s>, Failure> {
     var total: usize = 0;
     for (i in 0..bufs.length) { total += bufs[i].len; }
-    if (!shortcut) { unsafe { EdgeCeeStreamWrote(own.stream, total); } }
+    if (!shortcut) { streamWrote(own, total); }
     var first: usize = 0;
     if (target.isNull()) {
         if (bufs.length == 0) {
@@ -106,7 +109,7 @@ fn streamWriteOut<region s>(
             streamWriteResult(env, total, false)?;
             return env.int32(tried);
         }
-        if (shortcut) { unsafe { EdgeCeeStreamWrote(own.stream, total); } }
+        if (shortcut) { streamWrote(own, total); }
         var written: usize = if (tried > 0) truncate<u32>(tried) as usize else 0;
         while (first < bufs.length) {
             if (bufs[first].len > written) {
@@ -122,7 +125,7 @@ fn streamWriteOut<region s>(
             return env.int32(0);
         }
     } else if (shortcut) {
-        unsafe { EdgeCeeStreamWrote(own.stream, total); }
+        streamWrote(own, total);
     }
 
     let object = match (request) {
@@ -130,7 +133,7 @@ fn streamWriteOut<region s>(
         null => streamReqMade(env)?,
     };
     let req = streamIdleRequest(env, object)?;
-    streamReqStart(object, req, PROVIDER_WRITEWRAP, unsafe { EdgeCeeStreamAsyncId(own.stream) })?;
+    streamReqStart(object, req, PROVIDER_WRITEWRAP, own.asyncId.get())?;
     let boxed = streamWriting(env, handle, object, kept, sent, owned, req.id.get());
     let raw = match (boxed) {
         Ok(made) => made,
@@ -244,7 +247,7 @@ impl<region h> Entry for Finished<h> {
             null => null,
         }) ?? { return Ok(); };
         let req = Native.find<StreamReq>(request)?;
-        match (Native.find<LibuvStream>(handle)?) {
+        match (streamFound(handle)?) {
             Some(own) => {
                 if (streamKept(own)) {
                     unsafe {
@@ -273,7 +276,7 @@ fn streamShutdown(call: Call) -> Result<Value, Failure> {
     if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
     let request = streamRequest(call)?;
     let req = streamIdleRequest(env, request)?;
-    streamReqStart(request, req, PROVIDER_SHUTDOWNWRAP, unsafe { EdgeCeeStreamAsyncId(own.stream) })?;
+    streamReqStart(request, req, PROVIDER_SHUTDOWNWRAP, own.asyncId.get())?;
     let boxed = streamShutting(env, call.receiver(), request, req.id.get());
     let raw = match (boxed) {
         Ok(made) => made,
@@ -486,7 +489,7 @@ impl Entry for DirectWrite {
     /// streamWriteBuffer.
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         let handle = unsafe { env.adopt(this.handle) };
-        let own = Native.find<LibuvStream>(handle)? ?? { return Ok(); };
+        let own = streamFound(handle)? ?? { return Ok(); };
         if (!streamAlive(own)) { return Ok(); }
         let payload = unsafe { env.adopt(this.payload) };
         if (!payload.isArrayBufferView()?) {

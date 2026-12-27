@@ -902,6 +902,8 @@ fn asyncReset(call: Call) -> Result<Value, Failure> {
     };
     if (!objectLike(resource)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"resource\" argument must be an object")); }
     if (udpGone(udp)) { return env.undefined(); }
+    // The object keeps the resource under Node's symbol for it, as every handle's.
+    streamResourceKept(env, call.receiver(), resource)?;
     let old = udp.context.take();
     let fresh = AsyncContext.of(resource, "UDPWRAP")?;
     udp.asyncId.set(unsafe { EdgeNapiAsyncContextId(fresh.pointer()) });
@@ -955,14 +957,8 @@ impl Class for UdpClass {
         }
         unsafe { uv_handle_set_data(uv as *mut uv_handle_s, raw as *mut void); }
         let object = call.receiver();
-        match (Native.attach(object, UdpHandle { handle: raw })) {
-            Ok(_) => {}
-            Err(failure) => {
-                udp.orphan.set(true);
-                closeUdp(udp);
-                return Err(failure);
-            }
-        }
+        // An object that cannot take it drops the UdpHandle, which closes the handle as an orphan's.
+        Native.attach(object, UdpHandle { handle: raw })?;
         unsafe { host.addCleanup(udpTornDown, raw as *mut void)?; }
         udp.hooked.set(true);
         let context = AsyncContext.of(object, "UDPWRAP")?;

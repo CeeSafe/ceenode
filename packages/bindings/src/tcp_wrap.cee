@@ -169,14 +169,14 @@ fn tcpSetKeepAlive(call: Call) -> Result<Value, Failure> {
 /// reset(callback): closes the handle with a reset of its connection; libuv's result, and 0 for a handle that is not
 /// open. The callback runs with the object as `this` once libuv is done; a handle that libuv would not reset is closed
 /// all the same, with no callback.
-/// Safety: the stream is live while its object is; the callback is a value of the call.
 fn tcpReset(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
     if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
-    let open = streamState(own) == STREAM_OPEN;
-    let answer = unsafe { EdgeCeeStreamReset(own.stream, call.argument(0).handle()) };
-    if (open) { streamReadOver(call.receiver())?; }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(0); }
+    let answer = streamShutReset(own);
+    if (answer == 0) { streamOnClose(env, call.receiver(), call.argument(0))?; }
+    streamReadOver(call.receiver())?;
     return env.int32(answer);
 }
 
@@ -214,18 +214,13 @@ impl Class for TcpClass {
         if (kind < 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"type\" argument must be SOCKET or SERVER")); }
         let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
         let owner = perIsolate(env)?.get(c"owner_symbol")?;
-        let stream = unsafe { EdgeCeeStreamNew(env.raw(), kind) };
-        if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
         let object = call.receiver();
-        if (Native.attach(object, LibuvStream { stream: stream, kind: kind, listening: Cell.create(false), connecting: Cell.create(false), reading: Cell.create(false), started: Cell.create(false), bytesRead: Cell.create(0.0) }) is Err(failure)) { return Err(failure); }
+        let own = streamNew(env, object, kind)?;
         object.set(c"reading", env.boolean(false)?)?;
         object.set(c"onconnection", env.null_()?)?;
         object.setProperty(owner, env.null_()?)?;
-        if (!unsafe { EdgeCeeStreamAttach(stream, object.handle()) }) {
-            return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
-        }
-        let error = unsafe { uv_tcp_init(loop_, EdgeCeeStreamHandle(stream) as *mut uv_tcp_s) };
-        unsafe { EdgeCeeStreamMade(stream, error == 0); }
+        let error = unsafe { uv_tcp_init(loop_, streamHandle(own) as *mut uv_tcp_s) };
+        streamMade(env, object, error == 0)?;
         if (error != 0) { return Err(env.throw_(uvException(env, error, "uv_tcp_init", null, null)?)); }
         return Ok();
     }

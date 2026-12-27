@@ -114,15 +114,10 @@ impl Class for PipeClass {
         let kind = if (type_ == PIPE_SOCKET) STREAM_PIPE else if (type_ == PIPE_SERVER) STREAM_PIPE_SERVER else if (type_ == PIPE_IPC) STREAM_PIPE_IPC else -1;
         if (kind < 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"type\" argument must be SOCKET, SERVER or IPC")); }
         let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
-        let stream = unsafe { EdgeCeeStreamNew(env.raw(), kind) };
-        if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
         let object = call.receiver();
-        if (Native.attach(object, LibuvStream { stream: stream, kind: kind, listening: Cell.create(false), connecting: Cell.create(false), reading: Cell.create(false), started: Cell.create(false), bytesRead: Cell.create(0.0) }) is Err(failure)) { return Err(failure); }
-        if (!unsafe { EdgeCeeStreamAttach(stream, object.handle()) }) {
-            return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
-        }
-        let error = unsafe { uv_pipe_init(loop_, EdgeCeeStreamHandle(stream) as *mut uv_pipe_s, if (kind == STREAM_PIPE_IPC) 1 else 0) };
-        unsafe { EdgeCeeStreamMade(stream, error == 0); }
+        let own = streamNew(env, object, kind)?;
+        let error = unsafe { uv_pipe_init(loop_, streamHandle(own) as *mut uv_pipe_s, if (kind == STREAM_PIPE_IPC) 1 else 0) };
+        streamMade(env, object, error == 0)?;
         if (error != 0) { return Err(env.throw_(uvException(env, error, "uv_pipe_init", null, null)?)); }
         return Ok();
     }

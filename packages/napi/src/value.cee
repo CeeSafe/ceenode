@@ -605,7 +605,8 @@ public struct Value<region s> {
     /// Calls this function as Node calls back from the event loop: in `context`, for async_hooks, and then, when no other
     /// callback is running, process.nextTick's queue and the microtasks. An exception it throws goes to process
     /// 'uncaughtException' inside the context, before async_hooks' after, as in Node, and the result is undefined; with
-    /// no handler, the process ends. While the env terminates (process.exit(), a worker's terminate()) it fails Pending.
+    /// no handler, the process ends. What the queues throw goes there too, as the scope closes, and what is left of
+    /// them runs after. While the env terminates (process.exit(), a worker's terminate()) it fails Pending.
     /// Safety: as call; the context is live, and its env is this value's, or N-API refuses it. The callback scope is
     /// closed on every path once it is open. The fatal path emits after for the open contexts itself, so the scope then
     /// closes as failed, with the error raised again and cleared after, as Node's does; the tick queue then runs, as
@@ -629,6 +630,8 @@ public struct Value<region s> {
         let result = this.call(receiver, arguments);
         if (!(result is Err(Failure.Pending))) {
             let _ = unsafe { napi_close_callback_scope(env, scope) };
+            // What the queues threw as the scope closed.
+            this.env().settleQueues()?;
             return result;
         }
         let error = unsafe { report(env) };
@@ -642,7 +645,10 @@ public struct Value<region s> {
             let _ = napi_close_callback_scope(env, scope);
             let _ = napi_get_and_clear_last_exception(env, borrow mut ignored as *mut *mut napi_value__);
         }
-        this.env().drainTicks()?;
+        match (this.env().drainTicks()) {
+            Err(Failure.Pending) => { this.env().settleQueues()?; }
+            other => { other?; }
+        }
         return this.env().undefined();
     }
 
@@ -673,6 +679,8 @@ public struct Value<region s> {
         let result = this.call(receiver, arguments);
         if (!(result is Err(Failure.Pending)) || thrown == Thrown.Pending) {
             unsafe { closeScope(env, scope, skipQueues); }
+            // What the queues threw as the scope closed, when it ran them.
+            if (skipQueues is null && !(result is Err(Failure.Pending))) { this.env().settleQueues()?; }
             return Ok(Some(result?));
         }
         let error = unsafe { report(env) };

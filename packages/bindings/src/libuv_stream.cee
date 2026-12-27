@@ -4,45 +4,43 @@ import napi;
 // AsyncWrap prototypes, one of each for an env, as stream_wrap.cc, stream_base.cc, handle_wrap.cc and async_wrap.cc make
 // them, with a server's connections and a connection's request as connection_wrap.cc has them.
 // The writing is stream_write.cee's, the requests stream_wrap.cee's, and the reading, with what a stream tells
-// JavaScript of it, stream_read.cee's. The closing and the list of a stream's listeners are still Edge.js's stream
-// base, in C++, which this reaches by C names: a stream made there holds the base and the handle's memory, the handle
-// is made here, and the object holds the stream until it is collected.
+// JavaScript of it, stream_read.cee's.
+//
+// A handle's life is here, as Node's HandleWrap and AsyncWrap have it: not made, open, closing, closed while its close
+// callback runs, and gone after; with its async resource, its place among the active handles, which keeps its object
+// while it is open, and its closing when the env is torn down. Its state is a box that libuv has as the handle's data,
+// and that goes with whichever is later, the object or the close.
+//
+// The list of a stream's listeners is still Edge.js's stream base, in C++, which this reaches by C names: a stream made
+// there holds that list and the handle's memory, and is freed with the state here.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 
 extern "C" {
     /// A stream for a handle of the kind (STREAM_TTY and the others), with zeroed memory for the handle; null when
     /// there is no memory.
     fn EdgeCeeStreamNew(env: *mut void, kind: i32) -> *mut void;
+    /// Tells the stream its state, which its own listeners are then called with.
+    fn EdgeCeeStreamOwner(stream: *mut void, owner: *mut void);
     fn EdgeCeeStreamHandle(stream: *mut void) -> *mut uv_stream_s;
-    /// Gives the stream its object, before its handle is made; false when there is no memory.
+    /// Gives the stream its object, which it does not keep alive; false when there is no memory.
     fn EdgeCeeStreamAttach(stream: *mut void, wrapper: *mut void) -> bool;
-    /// The handle was made in the stream's memory, or could not be.
-    fn EdgeCeeStreamMade(stream: *mut void, made: bool);
-    /// The object is gone: the stream goes now, or once its handle has closed.
-    fn EdgeCeeStreamFinalize(stream: *mut void);
-    /// 0: the handle was not made; 1: open; 2: closing; 3: closed, with its close callback running; 4: gone.
-    fn EdgeCeeStreamState(stream: *mut void) -> i32;
-    fn EdgeCeeStreamBase(stream: *mut void) -> *mut void;
-    fn EdgeCeeStreamClose(stream: *mut void, callback: *mut void);
-    /// Closes an open TCP handle with a reset of its connection: libuv's result, and 0 for a handle that is not open.
-    /// `callback`, if it is a function, runs once libuv is done. A handle that libuv would not reset is closed as by
-    /// EdgeCeeStreamClose, with no callback.
-    fn EdgeCeeStreamReset(stream: *mut void, callback: *mut void) -> i32;
-    fn EdgeCeeStreamBytesWritten(stream: *mut void) -> f64;
-    fn EdgeCeeStreamExternal(stream: *mut void) -> *mut void;
-    fn EdgeCeeStreamAsyncId(stream: *mut void) -> f64;
-    fn EdgeCeeStreamProvider(stream: *mut void) -> i32;
-    fn EdgeCeeStreamAsyncReset(stream: *mut void, resource: *mut void);
-    /// The stream's env, and its object, null once that is collected.
-    fn EdgeCeeStreamEnv(stream: *mut void) -> *mut void;
+    /// The stream's object; null once that is being collected.
     fn EdgeCeeStreamWrapper(stream: *mut void) -> *mut void;
-    /// Calls the function on the stream's object in the handle's async context; an exception goes to the process, as
-    /// from any callback of the loop.
-    fn EdgeCeeStreamMakeCallback(stream: *mut void, callback: *mut void, count: usize, arguments: *mut *mut void);
+    /// The object is being collected: the stream has none from now.
+    fn EdgeCeeStreamForgot(stream: *mut void);
+    /// Edge.js's C++ is told where the handle is: open, closing, and closed, which the stream's listeners hear of.
+    fn EdgeCeeStreamOpened(stream: *mut void);
+    fn EdgeCeeStreamClosing(stream: *mut void);
+    fn EdgeCeeStreamClosed(stream: *mut void);
+    fn EdgeCeeStreamFree(stream: *mut void);
+    fn EdgeCeeStreamBase(stream: *mut void) -> *mut void;
+    fn EdgeCeeStreamExternal(stream: *mut void) -> *mut void;
     /// A new private symbol: a property under it is the object's own, and hidden from every script.
     fn EdgeCeePrivateSymbol(env: *mut void, description: *CChar) -> *mut void;
     /// The env is being torn down: no JavaScript runs any more.
     fn EdgeCeeEnvCleanupStarted(env: *mut void) -> bool;
+    /// The async id that the next async resource takes.
+    fn EdgeAsyncWrapUpcomingAsyncId(env: *mut void) -> f64;
 }
 
 /// The kinds of stream, as EdgeCeeStreamNew takes them.
@@ -53,16 +51,48 @@ const STREAM_PIPE_IPC: i32 = 3;
 const STREAM_TCP: i32 = 4;
 const STREAM_TCP_SERVER: i32 = 5;
 
+/// Where a handle is: not made, when libuv refused to make it; open; closing, once close() or the env's teardown has
+/// asked; closed, while its close callback runs; and gone after, when Node has deleted its wrap and most methods
+/// find none.
 const STREAM_UNMADE: i32 = 0;
 const STREAM_OPEN: i32 = 1;
 const STREAM_CLOSING: i32 = 2;
 const STREAM_CLOSED: i32 = 3;
 const STREAM_GONE: i32 = 4;
 
-/// What a stream handle's object owns: Edge.js's stream, from the constructor until the object is collected.
+/// async_wrap's Providers numbers of the handles.
+const PROVIDER_PIPESERVERWRAP: i32 = 24;
+const PROVIDER_PIPEWRAP: i32 = 25;
+const PROVIDER_TCPSERVERWRAP: i32 = 40;
+const PROVIDER_TCPWRAP: i32 = 41;
+const PROVIDER_TTYWRAP: i32 = 42;
+
+/// A stream handle's state: a box of its own, whose address libuv keeps as the handle's data from when the handle is
+/// made to its close callback, and Edge.js's stream as its listeners'. It is freed by whichever of the object's drop
+/// and the close callback is second, or by the drop alone when the handle was never made.
 struct LibuvStream {
+    /// Edge.js's stream: the list of listeners and the handle's memory.
     stream: *mut void;
+    host: Host;
+    env: *mut void;
     kind: i32;
+    /// STREAM_UNMADE and the others.
+    phase: Cell<i32>;
+    /// The object was dropped before the handle closed: the close callback frees this.
+    orphan: Cell<bool>;
+    /// The env's teardown closed it: no more JavaScript.
+    teardown: Cell<bool>;
+    /// The env's cleanup hook was added, which the close callback removes.
+    hooked: Cell<bool>;
+    /// The async resource, lent out while a callback runs in it; asyncReset puts a new one in its place.
+    context: RefCell<AsyncContext?>;
+    asyncId: Cell<f64>;
+    /// How many async resources the handle has had: one that a hook began while another was being made is the later.
+    resources: Cell<i64>;
+    /// Edge.js's token for the handle in its list of active handles, or null.
+    token: Cell<*mut void>;
+    /// The bytes the handle was given to write.
+    bytesWritten: Cell<f64>;
     /// The handle is a server: libuv takes no connection request for one.
     listening: Cell<bool>;
     /// A connection request is with libuv, which keeps one for a handle.
@@ -74,14 +104,48 @@ struct LibuvStream {
     /// The bytes libuv has read from the handle.
     bytesRead: Cell<f64>;
 
-    /// Safety: the stream is the one the constructor made, and nothing here uses it after this.
+    /// Safety: the stream is the one this was made with, which nothing uses after its state.
     drop {
-        unsafe { EdgeCeeStreamFinalize(this.stream); }
+        unsafe { EdgeCeeStreamFree(this.stream); }
+    }
+}
+
+/// What a stream handle's object owns.
+struct StreamOwner {
+    state: *mut LibuvStream;
+
+    /// The object is gone: after the close, since the list of active handles holds it while the handle is open; at
+    /// the env's teardown; or with a handle that was never made, or that nothing listed.
+    /// Safety: the box is live until it is freed here or by `streamShutDone`, whichever runs second; `orphan` says
+    /// which. It is not used here once it is freed.
+    drop {
+        let own = unsafe { Ptr.toBorrow(this.state as *LibuvStream) };
+        unsafe { EdgeCeeStreamForgot(own.stream); }
+        let phase = own.phase.get();
+        if (phase == STREAM_UNMADE || phase == STREAM_GONE) {
+            let freed: Box<LibuvStream> = unsafe { Box.fromRaw(this.state) };
+        } else {
+            own.orphan.set(true);
+            if (phase == STREAM_OPEN) { streamShut(own); }
+        }
     }
 }
 
 /// The stream that the call is on; V8's TypeError for any other receiver, as Node's signature gives.
-fn streamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => Native.of<LibuvStream>(call.receiver());
+/// Safety: the object keeps its state's box until it is dropped, and is borrowed for the call.
+fn streamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> {
+    let owner = Native.of<StreamOwner>(call.receiver())?;
+    return Ok(unsafe { Ptr.toBorrow(owner.state as *LibuvStream) });
+}
+
+/// The stream that `value` is the object of, or null.
+/// Safety: as streamIn.
+fn streamFound<region s>(value: Value<s>) -> Result<(borrow(s) LibuvStream)?, Failure> {
+    return match (Native.find<StreamOwner>(value)?) {
+        Some(owner) => Ok(Some(unsafe { Ptr.toBorrow(owner.state as *LibuvStream) })),
+        null => Ok(null),
+    };
+}
 
 /// The stream that the call is on when its handle is of one of the kinds from `first` to `last`: a method of one
 /// class's prototype refuses a handle of another class, as Node's signature does.
@@ -91,8 +155,7 @@ fn streamAmong<region s>(call: Call<s>, first: i32, last: i32) -> Result<borrow(
     return Ok(own);
 }
 
-/// Safety: the stream is live while its object is.
-fn streamState(own: borrow LibuvStream) -> i32 => unsafe { EdgeCeeStreamState(own.stream) };
+fn streamState(own: borrow LibuvStream) -> i32 => own.phase.get();
 
 /// Node deletes its wrap when the handle has closed and its close callback has run: after that most of a handle's
 /// methods do nothing. In the callback the wrap is still there, and not alive.
@@ -107,6 +170,269 @@ fn streamKept(own: borrow LibuvStream) -> bool => streamState(own) != STREAM_UNM
 
 /// Safety: the handle's memory is the stream's, and holds a handle while the stream is alive.
 fn streamHandle(own: borrow LibuvStream) -> *mut uv_stream_s => unsafe { EdgeCeeStreamHandle(own.stream) };
+
+/// The handle's object; null once that is being collected.
+/// Safety: Edge.js's stream is live while its state is, and gives a value of the env's, in the caller's scope.
+fn streamObject<region s>(env: Env<s>, own: borrow LibuvStream) -> Value<s>? {
+    let raw = unsafe { EdgeCeeStreamWrapper(own.stream) };
+    if (raw.isNull()) { return null; }
+    return Some(unsafe { env.adopt(raw) });
+}
+
+/// The async_hooks type of a handle of the kind, and its Providers number.
+fn streamType(kind: i32) -> StringView {
+    if (kind == STREAM_TTY) { return "TTYWRAP"; }
+    if (kind == STREAM_PIPE_SERVER) { return "PIPESERVERWRAP"; }
+    if (kind == STREAM_TCP) { return "TCPWRAP"; }
+    if (kind == STREAM_TCP_SERVER) { return "TCPSERVERWRAP"; }
+    return "PIPEWRAP";
+}
+
+fn streamProviderOf(kind: i32) -> i32 {
+    if (kind == STREAM_TTY) { return PROVIDER_TTYWRAP; }
+    if (kind == STREAM_PIPE_SERVER) { return PROVIDER_PIPESERVERWRAP; }
+    if (kind == STREAM_TCP) { return PROVIDER_TCPWRAP; }
+    if (kind == STREAM_TCP_SERVER) { return PROVIDER_TCPSERVERWRAP; }
+    return PROVIDER_PIPEWRAP;
+}
+
+/// What process.getActiveResourcesInfo() calls a handle of the kind.
+fn streamListedAs(kind: i32) -> CStr<static> {
+    if (kind == STREAM_TTY) { return c"TTYWrap"; }
+    if (kind == STREAM_TCP) { return c"TCPSocketWrap"; }
+    if (kind == STREAM_TCP_SERVER) { return c"TCPServerWrap"; }
+    return c"PipeWrap";
+}
+
+// A handle's life.
+
+/// A stream's state for `object`, which owns it from now, with a handle that is not made yet: libuv makes it next,
+/// in the stream's zeroed memory, and streamMade is told.
+/// Safety: the box is the object's once it is attached; before that its own drop, or the owner's, frees it and the
+/// stream. Edge.js's stream is told its state before anything can call a listener.
+fn streamNew<region s>(env: Env<s>, object: Value<s>, kind: i32) -> Result<borrow(s) LibuvStream, Failure> {
+    let stream = unsafe { EdgeCeeStreamNew(env.raw(), kind) };
+    if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
+    let raw = Box.intoRaw(Box.create(LibuvStream {
+        stream: stream,
+        host: env.host(),
+        env: unsafe { env.raw() },
+        kind: kind,
+        phase: Cell.create(STREAM_UNMADE),
+        orphan: Cell.create(false),
+        teardown: Cell.create(false),
+        hooked: Cell.create(false),
+        context: RefCell<AsyncContext?>.create(null),
+        asyncId: Cell<f64>.create(-1.0),
+        resources: Cell<i64>.create(0),
+        token: Cell.create(0 as *mut void),
+        bytesWritten: Cell<f64>.create(0.0),
+        listening: Cell.create(false),
+        connecting: Cell.create(false),
+        reading: Cell.create(false),
+        started: Cell.create(false),
+        bytesRead: Cell<f64>.create(0.0),
+    })?);
+    unsafe { EdgeCeeStreamOwner(stream, raw as *mut void); }
+    Native.attach(object, StreamOwner { state: raw })?;
+    if (!unsafe { EdgeCeeStreamAttach(stream, object.handle()) }) {
+        return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
+    }
+    return Ok(unsafe { Ptr.toBorrow(raw as *LibuvStream) });
+}
+
+/// libuv made the handle of `object`'s stream, or could not. async_hooks is told of the handle either way, as by
+/// Node, whose AsyncWrap is made before the handle, and what it calls then finds a handle that is not made. One that
+/// was made is open after that: its state is libuv's data for it, it is listed among the active handles, which keeps
+/// the object, and the env's teardown closes it. When any of that fails the handle is closed, and this fails.
+/// Safety: the object owns the box, which is libuv's data for the handle until `streamShutDone`; the cleanup hook is
+/// given the box, and removed before the box can be freed.
+fn streamMade<region s>(env: Env<s>, object: Value<s>, made: bool) -> Result<void, Failure> {
+    let raw = Native.of<StreamOwner>(object)?.state;
+    let own = unsafe { Ptr.toBorrow(raw as *LibuvStream) };
+    let begun = streamResource(env, own, object);
+    if (made) {
+        unsafe { uv_handle_set_data(streamHandle(own) as *mut uv_handle_s, raw as *mut void); }
+        own.phase.set(STREAM_OPEN);
+        unsafe { EdgeCeeStreamOpened(own.stream); }
+    }
+    match (begun) {
+        Ok(_) => {}
+        Err(failure) => {
+            if (made) { streamShut(own); }
+            return Err(failure);
+        }
+    }
+    if (!made) { return Ok(); }
+    match (unsafe { own.host.addCleanup(streamEnvGone, raw as *mut void) }) {
+        Ok(_) => { own.hooked.set(true); }
+        Err(failure) => {
+            streamShut(own);
+            return Err(failure);
+        }
+    }
+    own.token.set(unsafe {
+        EdgeRegisterActiveHandle(env.raw(), object.handle(), streamListedAs(own.kind).ptr(), streamListed, streamOwnerOf, raw as *mut void, 0 as *mut void)
+    });
+    return Ok();
+}
+
+/// Starts closing an open handle: nothing more is read, and `streamShutDone` runs once libuv is done with it.
+/// Safety: the handle is made and open, in the stream's memory, which lives until its state is freed, after the
+/// callback.
+fn streamShut(own: borrow LibuvStream) {
+    own.phase.set(STREAM_CLOSING);
+    own.reading.set(false);
+    own.started.set(false);
+    unsafe {
+        EdgeCeeStreamClosing(own.stream);
+        let _ = uv_read_stop(streamHandle(own));
+        uv_close(streamHandle(own) as *mut uv_handle_s, streamShutDone);
+    }
+}
+
+/// Closes an open TCP handle with a reset of its connection: libuv's answer. One that libuv would not reset (with no
+/// socket, or shutting down) is closed all the same.
+/// Safety: as streamShut; the handle is a TCP one.
+fn streamShutReset(own: borrow LibuvStream) -> i32 {
+    let error = unsafe { uv_tcp_close_reset(streamHandle(own) as *mut uv_tcp_s, streamShutDone) };
+    if (error != 0) {
+        streamShut(own);
+        return error;
+    }
+    own.phase.set(STREAM_CLOSING);
+    own.reading.set(false);
+    own.started.set(false);
+    unsafe { EdgeCeeStreamClosing(own.stream); }
+    return 0;
+}
+
+/// Keeps close()'s function on the object, under Node's symbol for it, when it is one. An object that takes no new
+/// property keeps none, as in Node.
+fn streamOnClose<region s>(env: Env<s>, object: Value<s>, callback: Value<s>) -> Result<void, Failure> {
+    if (callback.kind()? != Kind.Function) { return Ok(); }
+    return match (object.setProperty(perIsolate(env)?.get(c"handle_onclose_symbol")?, callback)) {
+        Err(Failure.Refused(_)) => Ok(),
+        other => other,
+    };
+}
+
+/// libuv is done with the handle, after every callback of its requests.
+/// Safety: libuv calls this once, on the loop's thread, with the handle that streamShut closed, whose data is its
+/// state; the box is freed last, and only when the object has been dropped.
+@callback
+fn streamShutDone(uv: *mut uv_handle_s) {
+    let raw = unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut LibuvStream;
+    let own = unsafe { Ptr.toBorrow(raw as *LibuvStream) };
+    own.phase.set(STREAM_CLOSED);
+    if (own.hooked.get() && !own.teardown.get()) { unsafe { own.host.removeCleanup(streamEnvGone, raw as *mut void); } }
+    unsafe { own.host.enter(borrow StreamShutting { own: own }); }
+    unsafe { EdgeCeeStreamClosed(own.stream); }
+    let token = own.token.get();
+    own.token.set(0 as *mut void);
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveHandle(own.env, token); } }
+    own.phase.set(STREAM_GONE);
+    if (own.orphan.get()) { let freed: Box<LibuvStream> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// The close callback's JavaScript: close()'s function, from the object, with the object as `this`, in the handle's
+/// async context, which ends after: async_hooks' destroy.
+struct StreamShutting<region h> { own: borrow(h) LibuvStream; }
+
+impl<region h> Entry for StreamShutting<h> {
+    /// Safety: the env is the state's own, live while its loop calls back.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let own = this.own;
+        let context = own.context.take();
+        if (own.orphan.get() || own.teardown.get() || unsafe { EdgeCeeEnvCleanupStarted(own.env) }) { return Ok(); }
+        let object = streamObject(env, own) ?? { return Ok(); };
+        let async_ = context ?? { return Ok(); };
+        let function = object.property(perIsolate(env)?.get(c"handle_onclose_symbol")?)?;
+        let result = if (function.kind()? == Kind.Function) function.makeCallback(borrow async_, object, []) else env.undefined();
+        // The handle's resource ends, and then one that the callback's asyncReset began, as Node tells of them.
+        let _ = async_;
+        let _ = own.context.take();
+        let _ = result?;
+        return Ok();
+    }
+}
+
+/// The env is being torn down: the handle closes while it can, without JavaScript.
+/// Safety: `data` is the state that added this hook, which `streamShutDone` removes before the box can be freed.
+@callback
+fn streamEnvGone(data: *mut void) {
+    let own = unsafe { Ptr.toBorrow(data as *LibuvStream) };
+    own.teardown.set(true);
+    if (streamState(own) == STREAM_OPEN) { streamShut(own); }
+}
+
+/// Whether the list of active handles shows the handle: Node lists one that keeps the loop alive until it has closed.
+/// Safety: Edge.js calls this with the state it was given, whose token `streamShutDone` gives back before the box is
+/// freed.
+@callback
+fn streamListed(data: *mut void) -> bool {
+    let own = unsafe { Ptr.toBorrow(data as *LibuvStream) };
+    return streamAlive(own) && unsafe { uv_has_ref(streamHandle(own) as *uv_handle_s) } != 0;
+}
+
+/// The handle's entry in process._getActiveHandles(): its owner (the net.Socket, say), else the object, as Node gives.
+/// Safety: as streamListed; Edge.js calls this in a handle scope, on the env's thread.
+@callback
+fn streamOwnerOf(env: *mut void, data: *mut void) -> *mut void => unsafe { enterWith(env, data, streamOwnerIn) };
+
+/// Safety: Edge.js gives the state it registered, live while it is listed.
+fn streamOwnerIn(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let own = unsafe { Ptr.toBorrow(data as *LibuvStream) };
+    let object = streamObject(env, own) ?? { return Err(Failure.Pending); };
+    let owner = object.property(perIsolate(env)?.get(c"owner_symbol")?)?;
+    let kind = owner.kind()?;
+    if (kind == Kind.Undefined || kind == Kind.Null) { return Ok(object); }
+    return Ok(owner);
+}
+
+/// Begins an async resource for the handle, which is `resource` to async_hooks, and ends the one it had. The handle
+/// has the new id before the hooks are told, as Node's AsyncWrap, so a hook that asks the handle hears it; and when
+/// a hook resets the handle meanwhile, that resource is the handle's and this one ends, as there.
+/// Safety: the env is the state's own, in whose scope this runs; the context is live when its id is read.
+fn streamResource<region s>(env: Env<s>, own: borrow LibuvStream, resource: Value<s>) -> Result<void, Failure> {
+    let count = own.resources.get();
+    let before = own.asyncId.get();
+    own.asyncId.set(unsafe { EdgeAsyncWrapUpcomingAsyncId(own.env) });
+    let begun = AsyncContext.of(resource, streamType(own.kind));
+    let later = own.resources.get() != count;
+    let context = match (begun) {
+        Ok(context) => context,
+        Err(failure) => {
+            if (!later) { own.asyncId.set(before); }
+            return Err(failure);
+        }
+    };
+    if (later) { return Ok(); }
+    own.resources.set(count + 1);
+    own.asyncId.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+    let _ = own.context.replace(Some(context));
+    return Ok();
+}
+
+/// Keeps asyncReset's resource on the handle's object, under Node's symbol for it.
+fn streamResourceKept<region s>(env: Env<s>, object: Value<s>, resource: Value<s>) -> Result<void, Failure> {
+    return match (object.setProperty(perIsolate(env)?.get(c"resource_symbol")?, resource)) {
+        Err(Failure.Refused(_)) => Ok(),
+        other => other,
+    };
+}
+
+/// Calls `function` on the handle's object in the handle's async context, as Node's MakeCallback of a handle: what it
+/// returned, and undefined when it threw, which the process has been told by then. The context is lent for the call,
+/// and one that asyncReset made meanwhile takes its place, the lent one ending.
+fn streamCall<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, function: Value<s>, arguments: Slice<Value>) -> Result<Value<s>, Failure> {
+    // No context: a callback of the handle's is running in it, beneath this one.
+    let context = own.context.take() ?? { return function.call(object, arguments); };
+    let result = function.makeCallback(borrow context, object, arguments);
+    let empty = match (own.context.read().data()) { Some(_) => false, null => true };
+    if (empty && !streamGone(own)) { let _ = own.context.replace(Some(context)); }
+    return result;
+}
 
 fn streamTrue(value: Value) -> Result<bool, Failure> => Ok(value.kind()? == Kind.Boolean && value.asBool()?);
 
@@ -165,10 +491,9 @@ fn streamExternal(call: Call) -> Result<Value, Failure> {
     return Ok(unsafe { env.adopt(EdgeCeeStreamExternal(own.stream)) });
 }
 
-/// Safety: the stream is live while its object is.
 fn streamBytesWritten(call: Call) -> Result<Value, Failure> {
     let own = streamIn(call)?;
-    return call.env().number(if (streamGone(own)) 0.0 else unsafe { EdgeCeeStreamBytesWritten(own.stream) });
+    return call.env().number(if (streamGone(own)) 0.0 else own.bytesWritten.get());
 }
 
 /// The request object a write or a shutdown is given first.
@@ -205,14 +530,15 @@ fn streamSetOnRead(call: Call) -> Result<Value, Failure> {
 
 // HandleWrap's.
 
-/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts.
-/// Safety: the stream is live while its object is; Edge.js closes only an open handle.
+/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts, and
+/// only its callback is kept.
 fn streamClose(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamIn(call)?;
-    let open = streamState(own) == STREAM_OPEN;
-    unsafe { EdgeCeeStreamClose(own.stream, call.argument(0).handle()); }
-    if (open) { streamReadOver(call.receiver())?; }
+    if (streamState(own) != STREAM_OPEN) { return env.undefined(); }
+    streamShut(own);
+    streamOnClose(env, call.receiver(), call.argument(0))?;
+    streamReadOver(call.receiver())?;
     return env.undefined();
 }
 
@@ -249,11 +575,10 @@ struct ConnectState {
 
 /// getAsyncId(): the handle's async id, or the request's (a connection's, a write's, a shutdown's); -1 once the handle
 /// has closed or while there is no request.
-/// Safety: the stream is live while its object is.
 fn streamAsyncId(call: Call) -> Result<Value, Failure> {
     let env = call.env();
-    if (Native.find<LibuvStream>(call.receiver())? is Some(own)) {
-        return env.number(if (streamGone(own)) -1.0 else unsafe { EdgeCeeStreamAsyncId(own.stream) });
+    if (streamFound(call.receiver())? is Some(own)) {
+        return env.number(if (streamGone(own)) -1.0 else own.asyncId.get());
     }
     if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.number(req.id.get()); }
     return env.number(Native.of<ConnectState>(call.receiver())?.current.get());
@@ -261,28 +586,30 @@ fn streamAsyncId(call: Call) -> Result<Value, Failure> {
 
 /// getProviderType(): async_wrap's Providers number; 0, Providers.NONE, once the handle has closed or while there is
 /// no request.
-/// Safety: as streamAsyncId.
 fn streamProvider(call: Call) -> Result<Value, Failure> {
     let env = call.env();
-    if (Native.find<LibuvStream>(call.receiver())? is Some(own)) {
-        return env.int32(if (streamGone(own)) 0 else unsafe { EdgeCeeStreamProvider(own.stream) });
+    if (streamFound(call.receiver())? is Some(own)) {
+        return env.int32(if (streamGone(own)) 0 else streamProviderOf(own.kind));
     }
     if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.int32(req.provider.get()); }
     let state = Native.of<ConnectState>(call.receiver())?;
     return env.int32(if (state.current.get() < 0.0) 0 else state.provider);
 }
 
-/// asyncReset(resource): the handle's async resource ends and a new one begins, which is `resource` to the hooks.
-/// Nothing for a request.
-/// Safety: as streamAsyncId.
+/// asyncReset(resource): the handle's async resource ends, which is async_hooks' destroy, and a new one begins, which
+/// is `resource` to the hooks; the object keeps the resource under Node's symbol for it, itself when it is its own,
+/// as Node's AsyncWrap::AsyncReset leaves it. An object that takes no new property keeps none. Nothing for a request.
+/// Safety: Edge.js gives the id of the context it made, which is live.
 fn streamAsyncReset(call: Call) -> Result<Value, Failure> {
     let env = call.env();
-    let found = Native.find<LibuvStream>(call.receiver())?;
+    let found = streamFound(call.receiver())?;
     if (found is null && Native.find<StreamReq>(call.receiver())? is null) { let _ = Native.of<ConnectState>(call.receiver())?; }
-    if (!objectLike(call.argument(0))?) { return Err(streamMisuse(env, "The \"resource\" argument must be an object")); }
-    if (found is Some(own)) {
-        if (!streamGone(own)) { unsafe { EdgeCeeStreamAsyncReset(own.stream, call.argument(0).handle()); } }
-    }
+    let resource = call.argument(0);
+    if (!objectLike(resource)?) { return Err(streamMisuse(env, "The \"resource\" argument must be an object")); }
+    let own = found ?? { return env.undefined(); };
+    if (streamGone(own)) { return env.undefined(); }
+    streamResourceKept(env, call.receiver(), resource)?;
+    streamResource(env, own, resource)?;
     return env.undefined();
 }
 
@@ -443,7 +770,7 @@ fn requestInherit<region s>(env: Env<s>, class_: Value<s>) -> Result<void, Failu
 /// The stream of a handle's object when it is open and of one of the kinds from `first` to `last`, for Edge.js's C++;
 /// null for any other value.
 fn streamOfKind(value: Value, first: i32, last: i32) -> Result<*mut void, Failure> {
-    let own = Native.find<LibuvStream>(value)? ?? { return Ok(0 as *mut void); };
+    let own = streamFound(value)? ?? { return Ok(0 as *mut void); };
     if (own.kind < first || own.kind > last || streamState(own) != STREAM_OPEN) { return Ok(0 as *mut void); }
     return Ok(own.stream);
 }
@@ -462,53 +789,51 @@ fn connectionClass<region s>(env: Env<s>, kind: i32) -> Result<Value<s>?, Failur
 }
 
 /// A connection has come to a server, or failed to.
-struct Arrival {
-    stream: *mut void;
+struct Arrival<region h> {
+    own: borrow(h) LibuvStream;
     server: *mut uv_stream_s;
     status: i32;
 }
 
-impl Entry for Arrival {
+impl<region h> Entry for Arrival<h> {
     /// onconnection(status, handle): a new handle of the server's class, which has accepted the connection and which
     /// the server's async resource triggers, or undefined with libuv's error. Nothing when the connection cannot be accepted, as Node; its handle is closed.
-    /// Safety: the stream is the server's, live while its handle is open, and libuv calls with that handle; the new
-    /// object's handle is made and open.
+    /// Safety: the state is the server's, live while its handle is open, and libuv calls with that handle; the new
+    /// object's handle is made and open, or nothing is accepted into it.
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
-        let raw = unsafe { EdgeCeeStreamWrapper(this.stream) };
-        if (raw.isNull()) { return Ok(); }
-        let object = unsafe { env.adopt(raw) };
+        let own = this.own;
+        let object = streamObject(env, own) ?? { return Ok(); };
         var client = env.undefined()?;
         if (this.status == 0) {
-            let own = Native.find<LibuvStream>(object)? ?? { return Ok(); };
             let class_ = connectionClass(env, own.kind)? ?? { return Ok(); };
-            let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), EdgeCeeStreamAsyncId(this.stream)) };
+            let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), own.asyncId.get()) };
             let constructed = class_.construct([env.int32(0)?][..]);
             let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
             let made = constructed?;
-            let accepted = Native.find<LibuvStream>(made)? ?? { return Ok(); };
-            if (unsafe { uv_accept(this.server, streamHandle(accepted)) } != 0) {
-                unsafe { EdgeCeeStreamClose(accepted.stream, 0 as *mut void); }
+            let accepted = streamFound(made)? ?? { return Ok(); };
+            if (streamState(accepted) != STREAM_OPEN) { return Ok(); }
+            if (streamState(own) != STREAM_OPEN || unsafe { uv_accept(this.server, streamHandle(accepted)) } != 0) {
+                streamShut(accepted);
                 return Ok();
             }
             client = made;
         }
         let callback = object.get(c"onconnection")?;
         if (callback.kind()? != Kind.Function) { return Ok(); }
-        var arguments = [unsafe { env.int32(this.status)?.handle() }, unsafe { client.handle() }];
-        unsafe { EdgeCeeStreamMakeCallback(this.stream, callback.handle(), 2, borrow mut arguments[0] as *mut *mut void); }
+        let _ = streamCall(env, own, object, callback, [env.int32(this.status)?, client][..])?;
         return Ok();
     }
 }
 
 /// libuv's callback for a server.
-/// Safety: libuv calls this on the loop's thread with the server's handle, whose data is its stream while it is open.
+/// Safety: libuv calls this on the loop's thread with the server's handle, whose data is its state while it is open.
 @callback
 fn streamConnection(server: *mut uv_stream_s, status: i32) {
-    let stream = unsafe { uv_handle_get_data(server as *uv_handle_s) };
-    if (stream.isNull()) { return; }
-    let env = unsafe { EdgeCeeStreamEnv(stream) };
-    if (env.isNull() || unsafe { EdgeCeeEnvCleanupStarted(env) }) { return; }
-    unsafe { Host.of(env).enter(borrow Arrival { stream: stream, server: server, status: status }); }
+    let raw = unsafe { uv_handle_get_data(server as *uv_handle_s) } as *LibuvStream;
+    if (raw.isNull()) { return; }
+    let own = unsafe { Ptr.toBorrow(raw) };
+    if (own.teardown.get() || unsafe { EdgeCeeEnvCleanupStarted(own.env) }) { return; }
+    unsafe { own.host.enter(borrow Arrival { own: own, server: server, status: status }); }
 }
 
 /// A pipe's listen(backlog): libuv's result; connections go to onconnection.
@@ -567,7 +892,7 @@ fn streamConnect<region s, S: Start>(
     let pipe = own.kind >= STREAM_PIPE && own.kind <= STREAM_PIPE_IPC;
     if (pipe && own.listening.get()) { return env.int32(UV_EINVAL as i32); }
     if (pipe && own.connecting.get()) { return env.int32(UV_EALREADY as i32); }
-    let before = if (triggered) unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), EdgeCeeStreamAsyncId(own.stream)) } else 0.0;
+    let before = if (triggered) unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), own.asyncId.get()) } else 0.0;
     let made = AsyncContext.of(request, name);
     if (triggered) { let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) }; }
     let context = made?;
@@ -623,7 +948,7 @@ impl<region h> Entry for Connected<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         match (this.connecting.handle.read().data()) {
             Some(held) => {
-                match (Native.find<LibuvStream>(held.value(env)?)?) {
+                match (streamFound(held.value(env)?)?) {
                     Some(own) => { own.connecting.set(false); }
                     null => {}
                 }
@@ -652,7 +977,7 @@ fn connectedCallback<region s>(env: Env<s>, connecting: borrow Connecting, reque
     var readable = false;
     var writable = false;
     if (status == 0) {
-        match (Native.find<LibuvStream>(handle)?) {
+        match (streamFound(handle)?) {
             Some(own) => {
                 if (streamAlive(own)) {
                     readable = unsafe { uv_is_readable(streamHandle(own) as *uv_stream_s) } != 0;

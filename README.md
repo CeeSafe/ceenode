@@ -35,7 +35,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `tty_wrap` (`tty.ReadStream`, `tty.WriteStream`, `tty.isatty()`, and `process.stdin`, `stdout` and `stderr` on a terminal) | `edge_tty_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `pipe_wrap` (`net`'s sockets and servers on a path, a child process's `stdio` pipes and its IPC channel with the handles sent over it, and `process.stdin`, `stdout` and `stderr` on a pipe) | `edge_pipe_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `tcp_wrap` (`net`'s sockets and servers on an address and a port, under `http`, `https`, `http2`, `tls` and `cluster`) | `edge_tcp_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
-| `stream_wrap` (the requests of a write and a shutdown, and the writing and the reading of every socket, pipe and terminal: `socket.write()`, `end()`, `cork()`, `'data'`, `pause()`, the `onread` option's buffer, the handles a child process is sent, and what `http`, `tls` and `http2` write and read under them) | `edge_stream_wrap.cc`, and the writes, shutdowns and reads of `edge_stream_base.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `stream_wrap` (the requests of a write and a shutdown, and the writing, the reading and the life of every socket, pipe and terminal: `socket.write()`, `end()`, `cork()`, `'data'`, `pause()`, the `onread` option's buffer, `destroy()` and `'close'`, `ref()` and `unref()`, what `async_hooks` and `process.getActiveResourcesInfo()` say of them, the handles a child process is sent, and what `http`, `tls` and `http2` write and read under them) | `edge_stream_wrap.cc`, and the writes, shutdowns, reads, closes and async resources of `edge_stream_base.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -53,7 +53,7 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), and
 `test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), so 309, and a
-few more or fewer as races are lost or won (303 in the last run, with the streams' reading). The tests that differ from run
+few more or fewer as races are lost or won (304 in the last run, with the handles' life). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -251,9 +251,10 @@ Known gaps:
   methods and getters (`writeQueueSize` enumerable; `fd`, `bytesRead`, `bytesWritten`, `_externalStream` and `onread`
   not), over `HandleWrap.prototype` (`close`, `hasRef`, `ref`, `unref`), over `AsyncWrap.prototype`. Edge.js's C++ had
   one flat prototype, and properties on each handle; of the test's 180 lines of output it differs from Node on 77. The
-  class and the libuv handle are CeeSafe's, and the writing and the reading are `stream_wrap`'s, below. The closing,
-  the async ids and the list of a stream's listeners are still Edge.js's stream base, in C++, which a TTY shares with pipes and sockets: the patch gives it a small C interface,
-  where a stream holds the base and the handle's memory, and the object holds the stream until it is collected.
+  class and the libuv handle are CeeSafe's, and the writing, the reading, the closing and the async resource are
+  `stream_wrap`'s, below. The list of a stream's listeners is still Edge.js's stream base, in C++, which a TTY shares
+  with pipes and sockets: the patch gives it a small C interface, where a stream holds the base and the handle's
+  memory.
   `fd` is libuv's own descriptor, not the one given. Raw mode is libuv's `UV_TTY_MODE_RAW_VT`, as Node's, and
   `setRawMode` and `setBlocking` take `true` and nothing else for yes. A handle answers by its state as Node's does:
   while it closes, with libuv's errors; in its close callback, with `UV_EINVAL` or libuv's; after it, with nothing,
@@ -352,7 +353,24 @@ Known gaps:
   symbol, and what it answers that is no view is left aside. A handle that comes with a read on a pipe made for IPC
   is accepted into a new `TCP`, `Pipe` or `UDP` that the pipe's async resource triggers, and is the pipe's
   `pendingHandle` while `onread` runs, only for a read that has bytes, as Node's. A request that is over has its
-  `oncomplete(status, handle, undefined)` called when that is a function, and nothing otherwise. Still C++: the
+  `oncomplete(status, handle, undefined)` called when that is a function, and nothing otherwise.
+  The life of those handles is Node's HandleWrap's and AsyncWrap's. A handle is an async resource from before libuv
+  makes it (`TCPWRAP`, `TCPSERVERWRAP`, `PIPEWRAP`, `PIPESERVERWRAP`, `TTYWRAP`), so one that libuv would not make
+  still has an async id; its callbacks run in its context, triggered by what made it, an accepted connection by its
+  server. While it is open it is among the active handles, which is what keeps its object: one that is dropped
+  open stays open, and is found there. `close(callback)` stops the reading, keeps a function under
+  `handle_onclose` (an object that takes no new property keeps none, and closes all the same) and closes; when
+  libuv is done, what is under the symbol then is called in the handle's context, with the async id, the provider
+  and `hasRef()` still answered, and only after it are they -1, 0 and `undefined`, and async_hooks' destroy told.
+  `asyncReset(resource)` ends the resource and begins another, which is `resource` to the hooks and under
+  `resource_symbol` on the handle. A handle has its id before the hooks are told of it, and a reset that a hook
+  makes then is the one that stays, as Node's.
+  The state is a box of the stream's own that libuv's handle points to: the object's collection and libuv's close
+  callback come in either order, and the second of them frees it. When an env ends with handles open, a worker's
+  or the process's, each is closed without JavaScript. A handle's callbacks are called through N-API's callback
+  scope, where Edge.js leaves what `process.nextTick`'s queue threw as the scope closed pending, and the next
+  handle's callback was lost to it; the N-API package gives it to `uncaughtException` there and runs what is left
+  of the queue, as Node does, for every binding's callbacks. Still C++: the
   list of a stream's listeners, in Edge.js's stream base, where its TLS, HTTP/2 and stream pipes and the HTTP
   parser's `consume()` put theirs before the stream's own; they start and stop the reading through it. The stream
   notes which listener gave the room for a read, and when the read can be told to none of them (the env has stopped
