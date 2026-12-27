@@ -1,0 +1,2175 @@
+import napi;
+
+// internalBinding('tls_wrap'): TLSWrap, a stream that is TLS over another one, as Node's crypto_tls.cc has it: what
+// lib/'s tls.TLSSocket runs on, and so https and HTTP/2.
+//
+// A TLSWrap is a stream as a TCP socket is one (libuv_stream.cee), of a kind with no handle: the stream under it, any
+// other of CeeSafe's (a TCP socket, a pipe, a stream in JavaScript, another TLSWrap), has what it writes and gives what
+// it reads. OpenSSL does the TLS, between two BIOs in memory (tls_bio.cee): what comes from below goes into one, and
+// what OpenSSL puts into the other goes down. A listener in the lower stream's list (stream_listener.cee) hears what is
+// read, when a write is over and when the stream is gone.
+//
+// The work is the three steps of tlsCycle: tlsClearIn gives OpenSSL what JavaScript wrote and it could not take yet,
+// tlsClearOut takes what it has made plain, for the TLSWrap's own listeners, and tlsEncOut writes what it has encrypted.
+// OpenSSL calls back meanwhile, for a session, a certificate or a key, and so runs JavaScript, which may do anything to
+// the TLSWrap, destroy it included. So its connection is freed only when no call to OpenSSL is under way, and a step that
+// would call OpenSSL while it waits for an answer comes after instead (`busy`).
+//
+// What a callback throws is the program's caller's when JavaScript is what called, and the process's when the event loop
+// did, as for a file handle. In the first case the work goes on, and it is thrown at the end (TlsTurn).
+//
+// The secure contexts are Edge.js's C++ still, and so are the objects of certificates (tls_cert.cee). An HTTP/2 stream,
+// which is C++ too, cannot be the stream under a TLSWrap itself; lib/ puts a stream in JavaScript between.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a connection that has been
+// destroyed), this throws.
+
+extern "C" {
+    /// The SSL_CTX of a SecureContext, which stays that object's; null for any other value, and for one that is closed.
+    fn EdgeCeeSecureContext(env: *mut void, value: *mut void) -> *mut ssl_ctx_st;
+    /// Whether the value is a SecureContext.
+    fn EdgeCeeIsSecureContext(env: *mut void, value: *mut void) -> bool;
+    /// The event loop's time in milliseconds, from the env's beginning, as Node's Environment::GetNow.
+    fn EdgeCeeEnvNow(env: *mut void) -> f64;
+}
+
+/// What V8 is told that a connection takes outside its heap, as Node reckons it.
+const TLS_MEMORY: i64 = 6224 + 1040 + 42 * 1024;
+/// How much is taken from OpenSSL at a time.
+const TLS_CHUNK: usize = 16384;
+/// Room for a ClientHello, and for what a server first answers.
+const TLS_HELLO: usize = 16384;
+const TLS_CLIENT_ROOM: usize = 4096;
+/// The largest session that JavaScript is given to keep.
+const TLS_SESSION_MOST: i32 = 10 * 1024;
+
+/// The connection of a TLSWrap: a box of its own, that lives as long as the stream's state.
+struct TlsState {
+    server: bool;
+    /// OpenSSL's; null once it is destroyed. The BIOs are its own.
+    ssl: Cell<*mut ssl_st>;
+    encIn: Cell<*mut bio_st>;
+    encOut: Cell<*mut bio_st>;
+    /// The context that it was made with, of which this holds one count.
+    ctx: Cell<*mut ssl_ctx_st>;
+    /// Where enableTrace() has it printed; null for nowhere.
+    trace: Cell<*mut bio_st>;
+    /// The stream under this; null once it is gone, or this has left it.
+    under: Cell<*mut LibuvStream>;
+    /// The listener in that stream's list, a box of its own.
+    listener: *mut StreamListener;
+    hello: HelloParser;
+    /// The calls to OpenSSL under way, and a connection to free when they are over.
+    inside: Cell<u32>;
+    doomed: Cell<*mut ssl_st>;
+    /// Those of them that wait for an answer of JavaScript's, during which no step is taken; `again` that one was asked.
+    busy: Cell<u32>;
+    again: Cell<bool>;
+    depth: Cell<u32>;
+    started: Cell<bool>;
+    established: Cell<bool>;
+    eof: Cell<bool>;
+    shut: Cell<bool>;
+    /// JavaScript wants sessions, and has one that it has not said it is done with.
+    sessions: Cell<bool>;
+    sessionWaits: Cell<bool>;
+    /// The stream under this had something to write when this was put over it, which is not over.
+    writesBefore: Cell<bool>;
+    /// JavaScript wants to be asked for a certificate, and is being asked.
+    certWanted: Cell<bool>;
+    certRunning: Cell<bool>;
+    alpnAsked: Cell<bool>;
+    /// The write that runs may be over once all is written.
+    scheduled: Cell<bool>;
+    inWrite: Cell<bool>;
+    /// The bytes of `encOut` that the stream under this is writing.
+    writing: Cell<usize>;
+    /// The request of the write that runs, and of an empty one; the async ids say whether they are still those.
+    current: RefCell<Reference?>;
+    currentId: Cell<f64>;
+    empty: RefCell<Reference?>;
+    emptyId: Cell<f64>;
+    /// The empty one's end comes in the check phase, whatever becomes of the connection.
+    emptyDue: Cell<bool>;
+    /// What was written and OpenSSL has not taken.
+    waiting: RefCell<Vector<u8>>;
+    /// The session that JavaScript found for the ClientHello.
+    session: Cell<*mut ssl_session_st>;
+    ocsp: RefCell<Reference?>;
+    alpn: RefCell<Vector<u8>>;
+    /// What a callback threw that JavaScript is to have, in an object's `thrown`.
+    thrown: RefCell<Reference?>;
+    hooked: Cell<bool>;
+
+    /// Safety: the connection has been released, so no list has the listener and OpenSSL has nothing of this.
+    drop {
+        let freed: Box<StreamListener> = unsafe { Box.fromRaw(this.listener) };
+    }
+}
+
+/// Safety: a TLSWrap's connection is a box that lives until the object goes, when nothing is running on it.
+fn tlsOf<region h>(own: borrow(h) LibuvStream) -> borrow(h) TlsState => unsafe { Ptr.toBorrow(own.tls.get() as *TlsState) };
+
+/// The TLSWrap that the call is on; null for one that JavaScript made with `new`, which is none. V8's TypeError for any
+/// other receiver.
+fn tlsHere<region s>(call: Call<s>) -> Result<(borrow(s) LibuvStream)?, Failure> {
+    let own = tlsIn(call)?;
+    return Ok(if (own.tls.get().isNull()) null else Some(own));
+}
+
+fn tlsIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => streamOfClass(call, STREAM_TLS);
+
+/// The connection of the TLSWrap that the call is on, for a method that needs one: null for a TLSWrap that is none, which
+/// answers undefined, and an error for one that is destroyed.
+fn tlsConnected<region s>(call: Call<s>) -> Result<*mut ssl_st, Failure> {
+    let own = tlsHere(call)? ?? { return Ok(0 as *mut ssl_st); };
+    let ssl = tlsOf(own).ssl.get();
+    if (ssl.isNull()) { return Err(tlsDestroyed(call.env())); }
+    return Ok(ssl);
+}
+
+fn tlsDestroyed(env: Env) -> Failure => env.throwError("ERR_INVALID_STATE", "Invalid state: The TLS connection is destroyed");
+
+/// The connection has not been destroyed, and the stream under it is alive.
+fn tlsAlive(own: borrow LibuvStream) -> bool {
+    if (own.tls.get().isNull() || tlsOf(own).ssl.get().isNull()) { return false; }
+    let under = tlsUnder(own) ?? { return false; };
+    return streamAlive(under);
+}
+
+/// The stream under a TLSWrap; null for none.
+/// Safety: a stream tells its listeners before it goes, and this listener then has none.
+fn tlsUnder<region h>(own: borrow(h) LibuvStream) -> (borrow(h) LibuvStream)? {
+    if (own.tls.get().isNull()) { return null; }
+    let raw = tlsOf(own).under.get();
+    if (raw.isNull()) { return null; }
+    return Some(unsafe { Ptr.toBorrow(raw as *LibuvStream) });
+}
+
+/// The stream under them all, which is no TLSWrap; the stream itself, when it is none. Null when a stream under one is gone.
+fn tlsBottom<region h>(own: borrow(h) LibuvStream) -> (borrow(h) LibuvStream)? {
+    if (own.kind != STREAM_TLS) { return Some(own); }
+    let under = tlsUnder(own) ?? { return null; };
+    return tlsBottom(under);
+}
+
+/// readStart() and readStop() of a TLSWrap are those of the stream under it; nothing to start after the end.
+fn tlsReadAsk(own: borrow LibuvStream, start: bool) -> i32 {
+    let under = tlsUnder(own) ?? { return 0; };
+    if (!start) { return streamReadEnd(under); }
+    if (tlsOf(own).eof.get()) { return 0; }
+    return streamReadBegin(under);
+}
+
+// Whose the exceptions are.
+
+/// Something that calls a TLSWrap: JavaScript, or the event loop. It has what callbacks throw meanwhile, and what an
+/// earlier one has waits for that one's end.
+struct TlsTurn { looped: bool; thrown: Reference?; }
+
+fn tlsBegin(own: borrow LibuvStream, looped: bool) -> TlsTurn {
+    let turn = TlsTurn { looped: own.looped.get(), thrown: tlsOf(own).thrown.replace(null) };
+    own.looped.set(looped);
+    return turn;
+}
+
+/// The end of a turn: the steps that were asked for while OpenSSL waited are taken, and then what a callback threw goes
+/// to JavaScript.
+fn tlsEnd(env: Env, own: borrow LibuvStream, turn: TlsTurn, result: Result<void, Failure>) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    var outcome = result;
+    while (!(outcome is Err(_)) && state.again.get() && state.busy.get() == 0 && state.depth.get() == 0) {
+        state.again.set(false);
+        outcome = tlsCycle(env, own);
+    }
+    own.looped.set(turn.looped);
+    let thrown = state.thrown.replace(turn.thrown);
+    outcome?;
+    let holder = thrown ?? { return Ok(); };
+    return Err(env.throw_(holder.value(env)?.get(c"thrown")?));
+}
+
+/// After a callback: an exception that it left for JavaScript is put aside until the turn's end. It fails when no
+/// JavaScript can run any more.
+/// Safety: the env is live.
+fn tlsSettled(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    if (!unsafe { env.host().unwinding() }) { return Ok(); }
+    let thrown = env.takePending()?;
+    if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
+    let state = tlsOf(own);
+    if (state.thrown.read().data() is Some(_)) { return Ok(); }
+    let holder = env.object()?;
+    holder.set(c"thrown", thrown)?;
+    let _ = state.thrown.replace(Some(Reference.of(holder)?));
+    return Ok();
+}
+
+/// Calls the object's function under `key`, in the TLSWrap's async context: what it returned, undefined when it is not
+/// there, and null when it threw.
+/// Safety: the env is live.
+fn tlsCallKey<region s>(env: Env<s>, own: borrow LibuvStream, key: Value<s>, arguments: Slice<Value>) -> Result<Value<s>?, Failure> {
+    let object = streamObject(env, own) ?? { return Ok(null); };
+    let answer = tlsCalled(env, own, object, key, arguments);
+    let threw = answer is Err(Failure.Pending) || unsafe { env.host().unwinding() };
+    if (threw) {
+        tlsSettled(env, own)?;
+        return Ok(null);
+    }
+    return Ok(Some(answer?));
+}
+
+fn tlsCalled<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, key: Value<s>, arguments: Slice<Value>) -> Result<Value<s>, Failure> {
+    let function = object.property(key)?;
+    if (function.kind()? != Kind.Function) { return env.undefined(); }
+    return streamCall(env, own, object, function, arguments);
+}
+
+fn tlsCall<region s>(env: Env<s>, own: borrow LibuvStream, name: StringView, arguments: Slice<Value>) -> Result<Value<s>?, Failure> =>
+    tlsCallKey(env, own, env.string(name)?, arguments);
+
+/// Gives the TLSWrap's listeners a read, or its error.
+/// Safety: the room is what the listeners gave, or none.
+fn tlsHand(env: Env, own: borrow LibuvStream, nread: isize, room: UvBuf) -> Result<void, Failure> {
+    streamHand(own, nread, room);
+    return tlsSettled(env, own);
+}
+
+fn tlsNoRoom() -> UvBuf => UvBuf { base: 0 as *mut CChar, len: 0 };
+
+// OpenSSL, and what it may do to the connection meanwhile.
+
+/// Before a call to OpenSSL that may call back, and after it, when a connection that was destroyed meanwhile goes.
+fn tlsEnter(state: borrow TlsState) {
+    state.inside.set(state.inside.get() + 1);
+    state.busy.set(state.busy.get() + 1);
+}
+
+/// Safety: the doomed connection is no other's, and no call to OpenSSL has it now.
+fn tlsLeave(state: borrow TlsState) {
+    state.busy.set(state.busy.get() - 1);
+    state.inside.set(state.inside.get() - 1);
+    if (state.inside.get() != 0) { return; }
+    let doomed = state.doomed.get();
+    state.doomed.set(0 as *mut ssl_st);
+    if (!doomed.isNull()) { unsafe { SSL_free(doomed); } }
+}
+
+/// What a call to OpenSSL came to: its answer, and why, when that is no success; -1 and no reason when the connection
+/// was destroyed meanwhile.
+struct TlsDone { count: i32; reason: i32; }
+
+/// Reads up to `size` bytes of what has come, made plain, into `out`.
+/// Safety: `out` has room for `size` bytes; the connection is live until tlsLeave.
+unsafe fn tlsTake(state: borrow TlsState, out: *mut u8, size: usize) -> TlsDone {
+    let ssl = state.ssl.get();
+    tlsEnter(state);
+    let count = SSL_read(ssl, out as *mut void, truncate<i32>(size));
+    return tlsOutcome(state, ssl, count);
+}
+
+/// Encrypts `bytes`: all of them, or none.
+/// Safety: as tlsTake; the bytes stay where they are although JavaScript may run.
+unsafe fn tlsGive(state: borrow TlsState, bytes: Slice<u8>) -> TlsDone {
+    let ssl = state.ssl.get();
+    tlsBioOf(state.encOut.get()).expect(bytes.length);
+    tlsEnter(state);
+    let count = SSL_write(ssl, bytes.ptr as *void, truncate<i32>(bytes.length));
+    return tlsOutcome(state, ssl, count);
+}
+
+/// Safety: as tlsTake, whose end this is.
+unsafe fn tlsOutcome(state: borrow TlsState, ssl: *mut ssl_st, count: i32) -> TlsDone {
+    let live = state.ssl.get() == ssl;
+    let reason = if (live && count <= 0) SSL_get_error(ssl as *ssl_st, count) else 0;
+    tlsLeave(state);
+    return TlsDone { count: if (live) count else -1, reason: reason };
+}
+
+/// Whether OpenSSL has given up, and not only wants more.
+fn tlsFatal(done: TlsDone) -> bool => done.reason == SSL_ERROR_SSL || done.reason == SSL_ERROR_SYSCALL;
+
+/// The bytes that OpenSSL has encrypted and nobody has written.
+/// Safety: the BIO is the connection's, live with it.
+fn tlsPending(state: borrow TlsState) -> usize => if (state.encOut.get().isNull()) 0 else unsafe { tlsBioOf(state.encOut.get()) }.length;
+
+// The steps.
+
+/// The three steps, again when one of them led here.
+fn tlsCycle(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    if (state.busy.get() != 0) {
+        state.again.set(true);
+        return Ok();
+    }
+    state.depth.set(state.depth.get() + 1);
+    if (state.depth.get() > 1) { return Ok(); }
+    while (state.depth.get() > 0) {
+        if (tlsSteps(env, own) is Err(failure)) {
+            state.depth.set(0);
+            return Err(failure);
+        }
+        state.depth.set(state.depth.get() - 1);
+    }
+    return Ok();
+}
+
+fn tlsSteps(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    tlsClearIn(env, own)?;
+    tlsClearOut(env, own)?;
+    return tlsEncOut(env, own);
+}
+
+/// Gives OpenSSL what it could not take when it was written.
+/// Safety: the bytes are this call's own while OpenSSL has them.
+fn tlsClearIn(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    if (!state.hello.ended() || state.ssl.get().isNull() || state.waiting.read().data().length == 0) { return Ok(); }
+    if (state.busy.get() != 0) {
+        state.again.set(true);
+        return Ok();
+    }
+    let bytes = state.waiting.replace(Vector<u8>.create());
+    unsafe { let _ = ERR_set_mark(); }
+    let done = unsafe { tlsGive(state, bytes.view()) };
+    let fatal = tlsFatal(done);
+    let line = if (fatal) unsafe { errorLine() } else Vector<u8>.create();
+    unsafe { let _ = ERR_pop_to_mark(); }
+    if (done.count > 0 || state.ssl.get().isNull()) { return Ok(); }
+    if (fatal) {
+        state.scheduled.set(true);
+        return tlsInvoke(env, own, UV_EPROTO as i32, Some(line.view()));
+    }
+    let _ = state.waiting.replace(bytes);
+    return Ok();
+}
+
+/// Has the TLSWrap's listeners read what OpenSSL can make plain.
+/// Safety: OpenSSL's marks are this thread's, set and taken back here, whatever JavaScript does between.
+fn tlsClearOut(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    if (!state.hello.ended() || state.eof.get() || state.ssl.get().isNull()) { return Ok(); }
+    if (state.busy.get() != 0) {
+        state.again.set(true);
+        return Ok();
+    }
+    unsafe { let _ = ERR_set_mark(); }
+    let result = tlsReadAll(env, own);
+    unsafe { let _ = ERR_pop_to_mark(); }
+    return result;
+}
+
+/// Safety: the chunk is this call's; OpenSSL's error is looked at before any JavaScript runs.
+fn tlsReadAll(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    var chunk = [0u8; 16384];
+    var done = TlsDone { count: 0, reason: 0 };
+    while (true) {
+        done = unsafe { tlsTake(state, borrow mut chunk[0] as *mut u8, TLS_CHUNK) };
+        if (done.count <= 0) { break; }
+        tlsDeliver(env, own, chunk[0..truncate<u32>(done.count) as usize])?;
+        if (state.ssl.get().isNull()) { return Ok(); }
+    }
+    if (state.ssl.get().isNull()) { return Ok(); }
+    if (done.reason == SSL_ERROR_ZERO_RETURN) {
+        if (state.eof.get()) { return Ok(); }
+        state.eof.set(true);
+        return tlsHand(env, own, UV_EOF as i32 as isize, tlsNoRoom());
+    }
+    if (!tlsFatal(done)) { return Ok(); }
+    let error = unsafe { connectionError(env)? } ?? { return Ok(); };
+    // An alert for the other side goes out before JavaScript destroys the connection.
+    if (tlsPending(state) != 0) { tlsEncOut(env, own)?; }
+    let _ = tlsCall(env, own, "onerror", [error][..])?;
+    return Ok();
+}
+
+/// Gives the listeners what was read, in as many pieces as their room takes.
+/// Safety: the room is the listeners', of the size they said, and is written before any JavaScript runs.
+fn tlsDeliver(env: Env, own: borrow LibuvStream, bytes: Slice<u8>) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    var at: usize = 0;
+    while (at < bytes.length) {
+        let room = streamAsk(own, bytes.length - at);
+        if (room.base.isNull() || room.len == 0) { return tlsHand(env, own, UV_ENOBUFS as i32 as isize, tlsNoRoom()); }
+        let count = least(room.len, bytes.length - at);
+        unsafe { let _ = memmove(room.base as *mut void, bytes.ptr.add(at) as *void, count); }
+        own.bytesRead.set(own.bytesRead.get() + round<f64>(count));
+        tlsHand(env, own, truncate<isize>(count), room)?;
+        if (state.ssl.get().isNull()) { return Ok(); }
+        at += count;
+    }
+    return Ok();
+}
+
+/// Writes what OpenSSL has encrypted to the stream under this, one write at a time. With nothing to write, the write
+/// that JavaScript made is over.
+/// Safety: the pieces are the BIO's, and stay until tlsWritten drops them; what the stream under this does not write at
+/// once it copies, as the BIO may go before.
+fn tlsEncOut(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    if (!state.hello.ended() || state.writing.get() != 0 || state.sessionWaits.get() || state.writesBefore.get()) { return Ok(); }
+    if (state.established.get() && state.current.read().data() is Some(_)) { state.scheduled.set(true); }
+    if (state.ssl.get().isNull()) { return Ok(); }
+    if (tlsPending(state) == 0) {
+        if (state.waiting.read().data().length != 0) { return Ok(); }
+        if (!state.inWrite.get()) { return tlsInvoke(env, own, 0, null); }
+        // Not from within the write itself.
+        return tlsSoon(env, own, TLS_SOON_OVER);
+    }
+    let under = tlsUnder(own) ?? { return Ok(); };
+    let handle = streamObject(env, under) ?? { return Ok(); };
+    var bufs = [tlsNoRoom(); 10];
+    let pending = unsafe { tlsBioOf(state.encOut.get()) }.pending(mut bufs[..]);
+    state.writing.set(pending.bytes);
+    let written = tlsWriteUnder(env, under, handle, mut bufs[0..pending.pieces])?;
+    if (written.error != 0) { return tlsInvoke(env, own, written.error, null); }
+    if (written.waits) { return Ok(); }
+    return tlsSoon(env, own, TLS_SOON_WRITTEN);
+}
+
+/// Safety: streamWriteTo's, for pieces that are this call's only.
+fn tlsWriteUnder<region s>(env: Env<s>, under: borrow LibuvStream, handle: Value<s>, bufs: SliceMut<UvBuf>) -> Result<StreamWritten, Failure> {
+    if (!streamAlive(under)) { return Ok(StreamWritten { error: UV_EBADF as i32, bytes: 0, waits: false }); }
+    return streamWriteTo(env, under, handle, null, bufs, null, Vector<u8>.create(), null, 0 as *mut uv_stream_s, false);
+}
+
+/// The stream under this has written what tlsEncOut gave it, or an empty write, or could not.
+/// Safety: the BIO is live with the connection.
+fn tlsWritten(env: Env, own: borrow LibuvStream, status: i32) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    if (state.empty.replace(null) is Some(held)) { return tlsFinish(env, own, held, state.emptyId.get(), status, null); }
+    let error = if (state.ssl.get().isNull()) UV_ECANCELED as i32 else status;
+    if (error != 0) {
+        if (state.shut.get()) { return Ok(); }
+        return tlsInvoke(env, own, error, null);
+    }
+    let _ = unsafe { tlsBioOf(state.encOut.get()).take(0 as *mut u8, state.writing.get()) };
+    let cleared = tlsClearIn(env, own);
+    state.writing.set(0);
+    cleared?;
+    return tlsEncOut(env, own);
+}
+
+/// The write that JavaScript made is over, if it has come that far.
+fn tlsInvoke(env: Env, own: borrow LibuvStream, status: i32, error: Slice<u8>?) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    if (!state.scheduled.get()) { return Ok(); }
+    let held = state.current.replace(null) ?? { return Ok(); };
+    return tlsFinish(env, own, held, state.currentId.get(), status, error);
+}
+
+/// Tells the TLSWrap's listeners that a write's request is over, with the error's text as its `error`; then the object is
+/// no request.
+fn tlsFinish(env: Env, own: borrow LibuvStream, held: Reference, id: f64, status: i32, error: Slice<u8>?) -> Result<void, Failure> {
+    let request = held.value(env)?;
+    let req = Native.find<StreamReq>(request)? ?? { return Ok(); };
+    if (req.id.get() != id) { return Ok(); }
+    if (error is Some(text)) { tlsMark(request, text)?; }
+    streamTellOver(own, request, false, status);
+    if (req.id.get() == id) { streamReqEnd(req); }
+    return tlsSettled(env, own);
+}
+
+/// Sets a request's `error`; an object that takes no property keeps none.
+fn tlsMark(request: Value, text: Slice<u8>) -> Result<void, Failure> => match (request.set(c"error", request.env().latin1(text)?)) {
+    Err(Failure.Refused(_)) => Ok(),
+    other => other,
+};
+
+// What comes in the check phase after, as Node's SetImmediate gives it.
+
+/// The write that runs is over, and the stream under this has written.
+const TLS_SOON_OVER: i32 = 0;
+const TLS_SOON_WRITTEN: i32 = 1;
+
+struct TlsSoon { object: Reference; what: i32; }
+
+/// Safety: the queue has the box until tlsSoonRun.
+fn tlsSoon(env: Env, own: borrow LibuvStream, what: i32) -> Result<void, Failure> {
+    let object = streamObject(env, own) ?? { return Ok(); };
+    let queue = immediatesFor(env)?;
+    let soon = Box.intoRaw(Box.create(TlsSoon { object: Reference.of(object)?, what: what })?);
+    immediatesAdd(queue, soon as *mut void, tlsSoonRun);
+    return Ok();
+}
+
+/// Safety: `data` is a TlsSoon's box, freed here, once.
+fn tlsSoonRun(host: Host, data: *mut void, live: bool) {
+    let soon: Box<TlsSoon> = unsafe { Box.fromRaw(data as *mut TlsSoon) };
+    if (live) { unsafe { host.enter(borrow TlsSoonNow { soon: borrow soon }); } }
+}
+
+struct TlsSoonNow<region h> { soon: borrow(h) TlsSoon; }
+
+impl<region h> Entry for TlsSoonNow<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let own = streamFound(this.soon.object.value(env)?)? ?? { return Ok(); };
+        if (own.tls.get().isNull()) { return Ok(); }
+        let turn = tlsBegin(own, true);
+        return tlsEnd(env, own, turn, if (this.soon.what == TLS_SOON_OVER) tlsInvoke(env, own, 0, null) else tlsWritten(env, own, 0));
+    }
+}
+
+// What the stream under this tells.
+
+const TLS_TOLD_READ: i32 = 0;
+const TLS_TOLD_WRITTEN: i32 = 1;
+
+/// One of those: a read's bytes or its error, or the status of a write that is over.
+struct TlsTold<region h> { own: borrow(h) LibuvStream; what: i32; number: isize; looped: bool; }
+
+impl<region h> Entry for TlsTold<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        // Held while this runs, so that nothing here goes with it.
+        if (streamObject(env, this.own) is null) { return Ok(); }
+        let turn = tlsBegin(this.own, this.looped);
+        let result = if (this.what == TLS_TOLD_READ) tlsArrived(env, this.own, this.number) else tlsWritten(env, this.own, truncate<i32>(this.number));
+        return tlsEnd(env, this.own, turn, result);
+    }
+}
+
+/// The TLSWrap of its listener.
+/// Safety: the listener's data is its stream's state, which takes it out of the list before it goes.
+fn tlsListening<region h>(listener: *mut StreamListener) -> borrow(h) LibuvStream =>
+    unsafe { Ptr.toBorrow(Ptr.toBorrow(listener as *StreamListener).data as *LibuvStream) };
+
+/// Whether the event loop is what the stream under this was called by.
+fn tlsLooped(own: borrow LibuvStream) -> bool => match (tlsUnder(own)) {
+    Some(under) => !streamNested(under),
+    null => false,
+};
+
+/// The stream under this wants room for a read: the BIO's own. JavaScript may run before the read is handed over when it
+/// is a file's, or a pipe's made for IPC, for a handle that came with it: they get room that outlives the connection.
+/// Safety: the list calls this with a uv_buf_t to fill; the room is written before anything else is done to the BIO.
+@callback
+fn tlsRoom(listener: *mut StreamListener, size: usize, out: *mut uv_buf_t) -> bool {
+    let own = tlsListening(listener);
+    let state = tlsOf(own);
+    if (out.isNull() || state.encIn.get().isNull()) { return false; }
+    var room = tlsNoRoom();
+    if (tlsUnderLater(own)) {
+        room.base = unsafe { malloc(size) } as *mut CChar;
+        room.len = size;
+    } else {
+        room = unsafe { tlsBioOf(state.encIn.get()) }.room(size);
+    }
+    if (room.base.isNull()) { return false; }
+    unsafe { (out as *mut UvBuf).write(room); }
+    return true;
+}
+
+fn tlsUnderLater(own: borrow LibuvStream) -> bool => match (tlsUnder(own)) {
+    Some(under) => tlsReadsLater(under),
+    null => false,
+};
+
+fn tlsReadsLater(under: borrow LibuvStream) -> bool => under.kind == STREAM_PIPE_IPC || under.kind == STREAM_FILE;
+
+/// Whether the room that a listener of the stream gave is a BIO's, and no one's to free.
+/// Safety: the listener is null, or in the stream's list, or was as the room was given and has not been freed since: a
+/// TLSWrap goes only between libuv's calls, and only what reads later than it asks could outlive it.
+fn tlsLent(under: borrow LibuvStream, from: *mut StreamListener) -> bool {
+    if (tlsReadsLater(under) || from.isNull()) { return false; }
+    let lends: extern "C" fn(*mut StreamListener, usize, *mut uv_buf_t) -> bool = tlsRoom;
+    return unsafe { (from as *StreamListener).read() }.onAlloc == lends;
+}
+
+/// The stream under this has read into the room that tlsRoom gave, or has not.
+/// Safety: as tlsRoom; the room is this listener's, whose bytes the BIO counts now, before any JavaScript runs.
+@callback
+fn tlsRead(listener: *mut StreamListener, nread: isize, buf: *uv_buf_t) -> bool {
+    let own: borrow LibuvStream = tlsListening(listener);
+    let state = tlsOf(own);
+    let room = if (buf.isNull()) tlsNoRoom() else unsafe { (buf as *UvBuf).read() };
+    if (nread > 0 && !state.encIn.get().isNull() && !state.eof.get()) {
+        let size = truncate<usize>(nread);
+        let bio = unsafe { tlsBioOf(state.encIn.get()) };
+        if (tlsUnderLater(own)) { let _ = unsafe { bio.put(room.base as *u8, size) }; } else { bio.commit(size); }
+    }
+    if (tlsUnderLater(own)) { unsafe { free(room.base as *mut void); } }
+    let told = TlsTold { own: own, what: TLS_TOLD_READ, number: nread, looped: tlsLooped(own) };
+    let _ = unsafe { own.host.reenter(borrow told) };
+    return true;
+}
+
+/// A write to the stream under this is over: one of this's, but for those that were made before.
+/// Safety: as tlsRoom.
+@callback
+fn tlsWriteOver(listener: *mut StreamListener, request: *mut void, status: i32) -> bool {
+    let own: borrow LibuvStream = tlsListening(listener);
+    if (tlsOf(own).writesBefore.get()) { return false; }
+    let told = TlsTold { own: own, what: TLS_TOLD_WRITTEN, number: status as isize, looped: tlsLooped(own) };
+    let _ = unsafe { own.host.reenter(borrow told) };
+    return true;
+}
+
+/// The stream under this is gone.
+@callback
+fn tlsUnderGone(listener: *mut StreamListener) {
+    tlsOf(tlsListening(listener)).under.set(0 as *mut LibuvStream);
+}
+
+/// What has come, which the BIO has already, or an error: the ClientHello is looked at when JavaScript wants its session,
+/// and then OpenSSL has it. Nothing counts after the end.
+/// Safety: the BIO's bytes stay while they are looked at, which runs no JavaScript.
+fn tlsArrived(env: Env, own: borrow LibuvStream, nread: isize) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    if (state.eof.get()) { return Ok(); }
+    if (nread < 0) {
+        // What came before the error is read first.
+        tlsClearOut(env, own)?;
+        if (nread == UV_EOF as i32 as isize) { state.eof.set(true); }
+        return tlsHand(env, own, nread, tlsNoRoom());
+    }
+    if (state.ssl.get().isNull()) { return Ok(); }
+    if (state.hello.ended()) { return tlsCycle(env, own); }
+    let bytes = unsafe { tlsBioOf(state.encIn.get()).first() };
+    return match (state.hello.parse(bytes)) {
+        HelloFound.More => Ok(),
+        HelloFound.Ended => tlsHelloOver(env, own),
+        HelloFound.Found(hello) => {
+            let told = env.object()?;
+            told.set(c"sessionId", env.buffer(hello.session)?)?;
+            told.set(c"servername", env.latin1(hello.servername)?)?;
+            told.set(c"tlsTicket", env.boolean(hello.ticket)?)?;
+            let _ = tlsCall(env, own, "onclienthello", [told][..])?;
+            Ok()
+        }
+    };
+}
+
+/// The ClientHello has been looked at: OpenSSL has it from now.
+fn tlsHelloOver(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    if (tlsOf(own).hello.ended()) { return Ok(); }
+    tlsOf(own).hello.state.set(HELLO_ENDED);
+    return tlsCycle(env, own);
+}
+
+// Writing and shutting down.
+
+/// A write to a TLSWrap, as Node's StreamBase::Write and TLSWrap::DoWrite: encrypted now, or once it can be. The request
+/// is over once what it came to is written.
+/// Safety: each piece is `len` bytes at `base`, until JavaScript runs. What OpenSSL reads while it may run any is a copy.
+fn tlsWriteOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s>?, bufs: SliceMut<UvBuf>, total: usize) -> Result<StreamWritten, Failure> {
+    let state = tlsOf(own);
+    if (state.current.read().data() is Some(_) || state.empty.read().data() is Some(_)) {
+        return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: A write to the TLS connection has not finished"));
+    }
+    if (total > 0x7fffffff) { return Ok(StreamWritten { error: UV_ENOBUFS as i32, bytes: total, waits: false }); }
+    // Making the request tells async_hooks, whose JavaScript may take the bytes from under the pieces.
+    var bytes = Vector<u8>.withCapacity(total)?;
+    for (buf in bufs) {
+        if (buf.len != 0) { bytes.extend(unsafe { Slice.fromRaw(buf.base as *u8, buf.len) })?; }
+    }
+    streamWrote(own, total);
+    let object = match (request) {
+        Some(given) => given,
+        null => streamReqMade(env)?,
+    };
+    let req = streamIdleRequest(env, object)?;
+    streamReqStart(object, req, PROVIDER_WRITEWRAP, own.asyncId.get())?;
+    let id = req.id.get();
+    if (state.ssl.get().isNull()) {
+        streamReqEnd(req);
+        tlsMark(object, "Write after DestroySSL".bytes())?;
+        return Ok(StreamWritten { error: UV_EPROTO as i32, bytes: total, waits: false });
+    }
+    let turn = tlsBegin(own, own.looped.get());
+    var error: i32 = 0;
+    let written: Result<void, Failure> = match (tlsWrite(env, own, object, id, bytes)) {
+        Ok(code) => {
+            error = code;
+            Ok()
+        }
+        Err(failure) => Err(failure),
+    };
+    if (error != 0 && req.id.get() == id) { streamReqEnd(req); }
+    tlsEnd(env, own, turn, written)?;
+    return Ok(StreamWritten { error: error, bytes: total, waits: error == 0 });
+}
+
+/// Safety: the bytes are this call's own, or the state's.
+fn tlsWrite<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, id: f64, bytes: Vector<u8>) -> Result<i32, Failure> {
+    let state = tlsOf(own);
+    if (bytes.length == 0) {
+        // No record is made of nothing. A handshake's message may come of a read; else the stream under this writes
+        // nothing, so that the end comes as any write's.
+        tlsClearOut(env, own)?;
+        if (tlsPending(state) == 0) { return tlsWriteNothing(env, own, object, id); }
+        if (state.ssl.get().isNull()) { return Ok(UV_ECANCELED as i32); }
+    }
+    let _ = state.current.replace(Some(Reference.of(object)?));
+    state.currentId.set(id);
+    let some = bytes.length != 0;
+    if (some) {
+        if (state.busy.get() != 0) {
+            let _ = state.waiting.replace(bytes);
+            state.again.set(true);
+        } else {
+            unsafe { let _ = ERR_set_mark(); }
+            let done = unsafe { tlsGive(state, bytes.view()) };
+            unsafe { let _ = ERR_pop_to_mark(); }
+            if (tlsFatal(done)) {
+                let _ = state.current.replace(null);
+                return Ok(UV_EPROTO as i32);
+            }
+            if (done.count <= 0) { let _ = state.waiting.replace(bytes); }
+        }
+    }
+    let before = state.inWrite.get();
+    state.inWrite.set(some);
+    let result = tlsEncOut(env, own);
+    state.inWrite.set(before);
+    result?;
+    return Ok(0);
+}
+
+fn tlsWriteNothing<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, id: f64) -> Result<i32, Failure> {
+    let state = tlsOf(own);
+    let _ = state.empty.replace(Some(Reference.of(object)?));
+    state.emptyId.set(id);
+    state.emptyDue.set(true);
+    if (tlsUnder(own) is Some(under)) {
+        if (streamObject(env, under) is Some(handle)) {
+            var none = [tlsNoRoom()];
+            let written = tlsWriteUnder(env, under, handle, mut none[0..0])?;
+            if (written.waits) {
+                state.emptyDue.set(false);
+                return Ok(0);
+            }
+        }
+    }
+    tlsSoon(env, own, TLS_SOON_WRITTEN)?;
+    return Ok(0);
+}
+
+/// Shuts a TLSWrap down, with a request that runs: TLS says goodbye, for each TLSWrap down to the stream under them all,
+/// which is then shut down, with the request as its own.
+/// Safety: OpenSSL's marks are as tlsClearOut's; a stream is found anew after JavaScript may have run.
+fn tlsShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s>, req: borrow StreamReq) -> Result<i32, Failure> {
+    let id = req.id.get();
+    let turn = tlsBegin(own, own.looped.get());
+    tlsEnd(env, own, turn, tlsGoodbye(env, own))?;
+    let at = tlsUnder(own) ?? {
+        if (req.id.get() == id) { streamReqEnd(req); }
+        return Ok(UV_ECANCELED as i32);
+    };
+    if (at.kind == STREAM_TLS && req.id.get() == id) { return tlsShutdownOut(env, at, request, req); }
+    let handle = streamObject(env, at) ?? { return Ok(UV_ECANCELED as i32); };
+    if (req.id.get() != id) { return Ok(UV_ECANCELED as i32); }
+    if (at.kind == STREAM_JS) { return jsShutdownOut(at, handle, request, req); }
+    if (at.kind == STREAM_FILE || !streamAlive(at)) {
+        streamReqEnd(req);
+        return Ok(if (at.kind == STREAM_FILE) UV_ENOSYS as i32 else UV_ENOTCONN as i32);
+    }
+    return streamShutdownOn(env, at, handle, request, req);
+}
+
+/// Safety: the connection is live until tlsLeave.
+fn tlsGoodbye(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    let ssl = state.ssl.get();
+    if (!ssl.isNull()) {
+        unsafe { let _ = ERR_set_mark(); }
+        tlsEnter(state);
+        if (unsafe { SSL_shutdown(ssl) } == 0 && state.ssl.get() == ssl) { let _ = unsafe { SSL_shutdown(ssl) }; }
+        tlsLeave(state);
+        unsafe { let _ = ERR_pop_to_mark(); }
+    }
+    state.shut.set(true);
+    return tlsEncOut(env, own);
+}
+
+// The end of a connection.
+
+/// destroySSL(): the write that runs is cancelled, and the connection is no more.
+fn tlsDestroy(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    let state = tlsOf(own);
+    if (state.ssl.get().isNull()) { return Ok(); }
+    state.scheduled.set(true);
+    let cancelled = tlsInvoke(env, own, UV_ECANCELED as i32, Some("Canceled because of SSL destruction".bytes()));
+    if (streamObject(env, own) is Some(object)) {
+        let none = env.undefined()?;
+        object.setProperty(tlsContextSymbol(env)?, none)?;
+        object.setProperty(tlsSniSymbol(env)?, none)?;
+    }
+    if (!state.emptyDue.get()) { tlsForget(borrow state.empty, state.emptyId.get(), Some(env)); }
+    tlsRelease(own);
+    return cancelled;
+}
+
+/// A request whose end will not come is none.
+fn tlsForget(held: borrow RefCell<Reference?>, id: f64, env: Env?) {
+    let reference = held.replace(null) ?? { return; };
+    let live = env ?? { return; };
+    let request = match (reference.value(live)) {
+        Ok(value) => value,
+        Err(_) => { return; }
+    };
+    if (Native.find<StreamReq>(request) is Ok(Some(req))) { if (req.id.get() == id) { streamReqEnd(req); } }
+}
+
+/// Lets go of what the connection has, without JavaScript: OpenSSL's, once no call to it is under way, and the place in
+/// the list of the stream under it.
+/// Safety: the stream under this is live while this has it; each of OpenSSL's objects is this's own, freed once.
+fn tlsRelease(own: borrow LibuvStream) {
+    let state = tlsOf(own);
+    let ssl = state.ssl.get();
+    if (ssl.isNull()) { return; }
+    state.ssl.set(0 as *mut ssl_st);
+    state.encIn.set(0 as *mut bio_st);
+    state.encOut.set(0 as *mut bio_st);
+    if (tlsUnder(own) is Some(under)) { let _ = unsafe { streamListenerTake(streamListeners(under), state.listener) }; }
+    state.under.set(0 as *mut LibuvStream);
+    if (state.inside.get() != 0) { state.doomed.set(ssl); } else { unsafe { SSL_free(ssl); } }
+    unsafe {
+        SSL_CTX_free(state.ctx.get());
+        own.host.adjustMemory(-TLS_MEMORY);
+    }
+    state.ctx.set(0 as *mut ssl_ctx_st);
+}
+
+/// The object is gone, and the connection with it.
+/// Safety: nothing runs on the connection, as what does holds the object; the box is freed once, here.
+fn tlsDropped(own: borrow LibuvStream) {
+    let raw = own.tls.get();
+    if (raw.isNull()) { return; }
+    let state = tlsOf(own);
+    if (state.hooked.get()) { unsafe { own.host.removeCleanup(tlsEnvGone, own as *LibuvStream as *mut void); } }
+    tlsRelease(own);
+    own.tls.set(0 as *mut TlsState);
+    unsafe {
+        if (!state.trace.get().isNull()) { let _ = BIO_free(state.trace.get()); }
+        if (!state.session.get().isNull()) { SSL_SESSION_free(state.session.get()); }
+    }
+    let freed: Box<TlsState> = unsafe { Box.fromRaw(raw) };
+}
+
+/// The env is being torn down: the streams go in any order after this.
+/// Safety: `data` is the state that added this hook, removed before it is freed.
+@callback
+fn tlsEnvGone(data: *mut void) {
+    let own = unsafe { Ptr.toBorrow(data as *LibuvStream) };
+    let state = tlsOf(own);
+    state.hooked.set(false);
+    tlsRelease(own);
+    let _ = state.current.replace(null);
+    let _ = state.empty.replace(null);
+    let _ = state.ocsp.replace(null);
+    let _ = state.thrown.replace(null);
+}
+
+// OpenSSL's callbacks. Each is beneath a call to OpenSSL that a step made, on the env's thread, for a connection whose
+// object that step holds.
+
+/// The TLSWrap of a connection.
+/// Safety: a connection has its stream's state from when it is made, and is freed before that goes.
+fn tlsOfSsl<region h>(ssl: *ssl_st) -> borrow(h) LibuvStream => unsafe { Ptr.toBorrow(SSL_get_ex_data(ssl, 0) as *LibuvStream) };
+
+/// The questions that OpenSSL asks.
+const ASK_HELLO_BEGUN: i32 = 0;
+const ASK_HELLO_DONE: i32 = 1;
+const ASK_KEYLOG: i32 = 2;
+const ASK_SESSION: i32 = 3;
+const ASK_CERTIFICATE: i32 = 4;
+const ASK_SNI: i32 = 5;
+const ASK_STATUS: i32 = 6;
+const ASK_ALPN: i32 = 7;
+const ASK_PSK_SERVER: i32 = 8;
+const ASK_PSK_CLIENT: i32 = 9;
+
+/// One of them, with what it brings, and the answer.
+struct TlsAsked<region h> {
+    own: borrow(h) LibuvStream;
+    ssl: *mut ssl_st;
+    what: i32;
+    bytes: Slice<h, u8>;
+    session: *mut ssl_session_st;
+    key: *mut u8;
+    keyRoom: usize;
+    name: *mut u8;
+    nameRoom: usize;
+    answer: Cell<i32>;
+}
+
+fn tlsQuestion<region h>(own: borrow(h) LibuvStream, ssl: *mut ssl_st, what: i32, bytes: Slice<h, u8>, answer: i32) -> TlsAsked<h> => TlsAsked {
+    own: own,
+    ssl: ssl,
+    what: what,
+    bytes: bytes,
+    session: 0 as *mut ssl_session_st,
+    key: 0 as *mut u8,
+    keyRoom: 0,
+    name: 0 as *mut u8,
+    nameRoom: 0,
+    answer: Cell.create(answer),
+};
+
+impl<region h> Entry for TlsAsked<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => match (this.what) {
+        ASK_HELLO_BEGUN => tlsAskBegun(env, this),
+        ASK_HELLO_DONE => tlsAskDone(env, this),
+        ASK_KEYLOG => tlsAskKeylog(env, this),
+        ASK_SESSION => tlsAskSession(env, this),
+        ASK_CERTIFICATE => tlsAskCertificate(env, this),
+        ASK_SNI => tlsAskSni(env, this),
+        ASK_STATUS => tlsAskStatus(env, this),
+        ASK_ALPN => tlsAskAlpn(env, this),
+        ASK_PSK_SERVER => tlsAskPskServer(env, this),
+        _ => tlsAskPskClient(env, this),
+    };
+}
+
+/// Safety: the host's env is live, and the caller is beneath one of its calls, with a handle scope.
+fn tlsAsk(asked: borrow TlsAsked) -> i32 {
+    if (unsafe { EdgeCeeEnvCleanupStarted(asked.own.env) }) { return asked.answer.get(); }
+    let _ = unsafe { asked.own.host.reenter(asked) };
+    return asked.answer.get();
+}
+
+/// The other side's certificate is looked at by OpenSSL and judged by JavaScript, which asks verifyError() once the
+/// handshake is done, so none ends the handshake.
+@callback
+fn tlsOnVerify(ok: i32, ctx: *mut x509_store_ctx_st) -> i32 => 1;
+
+/// A handshake begins, or is done.
+/// Safety: the connection is live in this call.
+@callback
+fn tlsOnInfo(ssl: *ssl_st, where: i32, ret: i32) {
+    let raw = unsafe { SSL_get_ex_data(ssl, 0) };
+    if (raw.isNull()) { return; }
+    let own: borrow LibuvStream = tlsOfSsl(ssl);
+    let bits = truncate<u32>(where);
+    if ((bits & truncate<u32>(SSL_CB_HANDSHAKE_START)) != 0) { let _ = tlsAsk(borrow tlsQuestion(own, ssl as *mut ssl_st, ASK_HELLO_BEGUN, "".bytes(), 0)); }
+    if ((bits & truncate<u32>(SSL_CB_HANDSHAKE_DONE)) == 0 || unsafe { SSL_renegotiate_pending(ssl) } != 0) { return; }
+    tlsOf(own).established.set(true);
+    // OpenSSL has done with the handshake by now, and may be called for what JavaScript writes at once.
+    let state = tlsOf(own);
+    let busy = state.busy.get();
+    state.busy.set(0);
+    let _ = tlsAsk(borrow tlsQuestion(own, ssl as *mut ssl_st, ASK_HELLO_DONE, "".bytes(), 0));
+    state.busy.set(busy);
+}
+
+/// Safety: the env is live.
+fn tlsAskBegun(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let now = unsafe { EdgeCeeEnvNow(env.raw()) };
+    let _ = tlsCall(env, asked.own, "onhandshakestart", [env.number(now)?][..])?;
+    return Ok();
+}
+
+fn tlsAskDone(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let _ = tlsCall(env, asked.own, "onhandshakedone", [])?;
+    return Ok();
+}
+
+/// A line for SSLKEYLOGFILE.
+/// Safety: OpenSSL gives a C string, live in this call.
+@callback
+fn tlsOnKeylog(ssl: *ssl_st, line: *CChar) {
+    let _ = tlsAsk(borrow tlsQuestion(tlsOfSsl(ssl), ssl as *mut ssl_st, ASK_KEYLOG, unsafe { cText(line) }, 0));
+}
+
+fn tlsAskKeylog(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    var line = Vector<u8>.create();
+    line.extend(asked.bytes)?;
+    line.push(10)?;
+    let _ = tlsCall(env, asked.own, "onkeylog", [env.buffer(line.view())?][..])?;
+    return Ok();
+}
+
+/// A server's client names a session: the one that JavaScript found for it, which is OpenSSL's from now.
+/// Safety: OpenSSL gives a number to write.
+@callback
+fn tlsOnGetSession(ssl: *mut ssl_st, key: *u8, length: i32, copy: *mut i32) -> *mut ssl_session_st {
+    unsafe { copy.write(0); }
+    let state = tlsOf(tlsOfSsl(ssl as *ssl_st));
+    let session = state.session.get();
+    state.session.set(0 as *mut ssl_session_st);
+    return session;
+}
+
+/// A session that could be resumed: JavaScript has it to keep. A server's handshake goes on once it says so. 0, as the
+/// session stays OpenSSL's.
+@callback
+fn tlsOnNewSession(ssl: *mut ssl_st, session: *mut ssl_session_st) -> i32 {
+    let own: borrow LibuvStream = tlsOfSsl(ssl as *ssl_st);
+    if (!tlsOf(own).sessions.get()) { return 0; }
+    var asked = tlsQuestion(own, ssl, ASK_SESSION, "".bytes(), 0);
+    asked.session = session;
+    let _ = tlsAsk(borrow asked);
+    return 0;
+}
+
+/// Safety: the session is OpenSSL's, live in this call, and so is its id.
+fn tlsAskSession(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let state = tlsOf(asked.own);
+    let bytes = (unsafe { tlsSessionBytes(asked.session)? }) ?? { return Ok(); };
+    if (bytes.length > truncate<u32>(TLS_SESSION_MOST) as usize) { return Ok(); }
+    var length: u32 = 0;
+    let id = unsafe { SSL_SESSION_get_id(asked.session as *ssl_session_st, borrow mut length as *mut u32) };
+    let name = env.buffer(if (id.isNull()) "".bytes() else unsafe { Slice.fromRaw(id, length as usize) })?;
+    if (state.server) { state.sessionWaits.set(true); }
+    let _ = tlsCall(env, asked.own, "onnewsession", [name, env.buffer(bytes.view())?][..])?;
+    return Ok();
+}
+
+/// A session as bytes; null for one that has none.
+/// Safety: the session is live; OpenSSL writes as many bytes as it said.
+unsafe fn tlsSessionBytes(session: *mut ssl_session_st) -> Result<Vector<u8>?, Failure> {
+    let size = i2d_SSL_SESSION(session as *ssl_session_st, 0 as *mut *mut u8);
+    if (size <= 0) { return Ok(null); }
+    let length = truncate<u32>(size) as usize;
+    var bytes = Vector<u8>.withCapacity(length)?;
+    var at = bytes.viewMut().ptr;
+    if (i2d_SSL_SESSION(session as *ssl_session_st, borrow mut at as *mut *mut u8) != size) { return Ok(null); }
+    bytes.setLength(length);
+    return Ok(Some(bytes));
+}
+
+/// A server is about to choose its certificate: JavaScript is asked once, when it wants to be, and the handshake waits
+/// (-1) until it calls certCbDone().
+@callback
+fn tlsOnCertificate(ssl: *mut ssl_st, data: *mut void) -> i32 {
+    let own: borrow LibuvStream = tlsOfSsl(ssl as *ssl_st);
+    let state = tlsOf(own);
+    if (!state.server || !state.certWanted.get()) { return 1; }
+    if (state.certRunning.get()) { return -1; }
+    state.certRunning.set(true);
+    let _ = tlsAsk(borrow tlsQuestion(own, ssl, ASK_CERTIFICATE, "".bytes(), 0));
+    return if (state.certRunning.get()) -1 else 1;
+}
+
+/// Safety: the connection is the one that asks, live in this call.
+fn tlsAskCertificate(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let name = unsafe { SSL_get_servername(asked.ssl as *ssl_st, TLSEXT_NAMETYPE_host_name) };
+    let status = unsafe { SSL_ctrl(asked.ssl, SSL_CTRL_GET_TLSEXT_STATUS_REQ_TYPE, 0, 0 as *mut void) };
+    let info = env.object()?;
+    info.set(c"servername", env.latin1(unsafe { cText(name) })?)?;
+    info.set(c"OCSPRequest", env.boolean(status == TLSEXT_STATUSTYPE_ocsp)?)?;
+    let _ = tlsCall(env, asked.own, "oncertcb", [info][..])?;
+    return Ok();
+}
+
+/// A server's client names a host: the context that JavaScript has for it is taken, if there is one already.
+@callback
+fn tlsOnServername(ssl: *mut ssl_st, alert: *mut i32, data: *mut void) -> i32 =>
+    tlsAsk(borrow tlsQuestion(tlsOfSsl(ssl as *ssl_st), ssl, ASK_SNI, "".bytes(), SSL_TLSEXT_ERR_NOACK));
+
+/// The owner of a handle's object (a tls.TLSSocket), as Node's AsyncWrap::GetOwner finds it; the object itself for none.
+fn tlsOwner<region s>(env: Env<s>, object: Value<s>) -> Result<Value<s>, Failure> {
+    let symbol = perIsolate(env)?.get(c"owner_symbol")?;
+    var at = object;
+    while (true) {
+        let owner = at.property(symbol)?;
+        if (!objectLike(owner)? || owner.same(at)?) { return Ok(at); }
+        at = owner;
+    }
+    return Ok(at);
+}
+
+/// Safety: as tlsAskCertificate; the context is its object's, live while that is held, and the connection holds it too.
+fn tlsAskSni(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let own = asked.own;
+    let name = unsafe { SSL_get_servername(asked.ssl as *ssl_st, TLSEXT_NAMETYPE_host_name) };
+    if (name.isNull()) { return Ok(); }
+    let object = streamObject(env, own) ?? { return Ok(); };
+    tlsOwner(env, object)?.set(c"servername", env.latin1(unsafe { cText(name) })?)?;
+    let context = object.get(c"sni_context")?;
+    if (!objectLike(context)?) { return Ok(); }
+    let ctx = unsafe { EdgeCeeSecureContext(env.raw(), context.handle()) };
+    if (ctx.isNull()) { return tlsSniWrong(env, own); }
+    object.setProperty(tlsSniSymbol(env)?, context)?;
+    unsafe {
+        tlsStatusOn(ctx);
+        let _ = SSL_set_SSL_CTX(asked.ssl, ctx);
+        let _ = tlsTrust(asked.ssl, ctx);
+    }
+    asked.answer.set(SSL_TLSEXT_ERR_OK);
+    return Ok();
+}
+
+/// What JavaScript has for a name is no SecureContext.
+fn tlsSniWrong(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
+    let _ = env.throwPlainTypeError("Invalid SNI context");
+    let error = env.takePending()?;
+    let _ = tlsCall(env, own, "onerror", [error][..])?;
+    return Ok();
+}
+
+/// The connection trusts what the context does, and names to its clients those it would.
+/// Safety: both are live; the connection owns the list it is given.
+unsafe fn tlsTrust(ssl: *mut ssl_st, ctx: *mut ssl_ctx_st) -> bool {
+    if (SSL_ctrl(ssl, SSL_CTRL_SET_VERIFY_CERT_STORE, 1, SSL_CTX_get_cert_store(ctx as *ssl_ctx_st) as *mut void) != 1) { return false; }
+    SSL_set_client_CA_list(ssl, SSL_dup_CA_list(SSL_CTX_get_client_CA_list(ctx as *ssl_ctx_st) as *stack_st_X509_NAME));
+    return true;
+}
+
+/// The connection has the context's certificate, with its key and chain.
+/// Safety: as tlsTrust; the connection takes its own count of each.
+unsafe fn tlsIdentity(ssl: *mut ssl_st, ctx: *mut ssl_ctx_st) -> bool {
+    let cert = SSL_CTX_get0_certificate(ctx as *ssl_ctx_st);
+    if (cert.isNull()) { return false; }
+    if (SSL_use_certificate(ssl, cert) != 1 || SSL_use_PrivateKey(ssl, SSL_CTX_get0_privatekey(ctx as *ssl_ctx_st)) != 1) { return false; }
+    let chain = sslContextChain(ctx);
+    return chain.isNull() || SSL_ctrl(ssl, SSL_CTRL_CHAIN, 1, chain as *mut void) == 1;
+}
+
+/// OCSP: a client has the server's response, or a server is asked for one.
+@callback
+fn tlsOnStatus(ssl: *mut ssl_st, data: *mut void) -> i32 {
+    let own: borrow LibuvStream = tlsOfSsl(ssl as *ssl_st);
+    return tlsAsk(borrow tlsQuestion(own, ssl, ASK_STATUS, "".bytes(), if (tlsOf(own).server) SSL_TLSEXT_ERR_NOACK else 1));
+}
+
+/// Has the context's connections ask that.
+/// Safety: the context is live; OpenSSL calls the function with the two arguments it has. A function's address is read as
+/// that of one without arguments, as SSL_CTX_callback_ctrl wants it.
+unsafe fn tlsStatusOn(ctx: *mut ssl_ctx_st) {
+    let asked: extern "C" fn(*mut ssl_st, *mut void) -> i32 = tlsOnStatus;
+    let _ = SSL_CTX_callback_ctrl(ctx, SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB, (borrow asked as *extern "C" fn(*mut ssl_st, *mut void) -> i32 as *extern "C" fn()).read());
+}
+
+/// Has the context's connections ask for a name's context.
+/// Safety: as tlsStatusOn, with three arguments.
+unsafe fn tlsNamesOn(ctx: *mut ssl_ctx_st) {
+    let asked: extern "C" fn(*mut ssl_st, *mut i32, *mut void) -> i32 = tlsOnServername;
+    let _ = SSL_CTX_callback_ctrl(ctx, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, (borrow asked as *extern "C" fn(*mut ssl_st, *mut i32, *mut void) -> i32 as *extern "C" fn()).read());
+}
+
+/// Safety: as tlsAskCertificate. OpenSSL frees the response that it takes, which is of its own memory.
+fn tlsAskStatus(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let state = tlsOf(asked.own);
+    if (!state.server) {
+        var response = 0 as *u8;
+        let size = unsafe { SSL_ctrl(asked.ssl, SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP, 0, borrow mut response as *mut *u8 as *mut void) };
+        let given = if (response.isNull() || size < 0) env.null_()? else env.buffer(unsafe { Slice.fromRaw(response, truncate<usize>(size)) })?;
+        let _ = tlsCall(env, asked.own, "onocspresponse", [given][..])?;
+        return Ok();
+    }
+    let held = state.ocsp.replace(null) ?? { return Ok(); };
+    let bytes = (unsafe { held.value(env)?.anyContents()? }) ?? { return Ok(); };
+    unsafe {
+        let copy = CRYPTO_malloc(bytes.length, c"tls_wrap".ptr(), 0);
+        if (copy.isNull() && bytes.length != 0) { return Ok(); }
+        if (bytes.length != 0) { let _ = memmove(copy, bytes.ptr as *void, bytes.length); }
+        if (SSL_ctrl(asked.ssl, SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP, truncate<i64>(bytes.length), copy) == 0) {
+            CRYPTO_free(copy, c"tls_wrap".ptr(), 0);
+        }
+    }
+    asked.answer.set(SSL_TLSEXT_ERR_OK);
+    return Ok();
+}
+
+/// A server's client offers protocols: JavaScript chooses, or the first of the server's own that is among them is taken.
+/// None is a fatal alert.
+/// Safety: `offered` is `length` bytes, live as long as `out` is read, which points into it or into the server's list.
+@callback
+fn tlsOnAlpn(ssl: *mut ssl_st, out: *mut *u8, outLength: *mut u8, offered: *u8, length: u32, data: *mut void) -> i32 {
+    let own: borrow LibuvStream = tlsOfSsl(ssl as *ssl_st);
+    let state = tlsOf(own);
+    if (state.alpnAsked.get()) {
+        let list: Slice<u8> = unsafe { Slice.fromRaw(offered, length as usize) };
+        let at = tlsAsk(borrow tlsQuestion(own, ssl, ASK_ALPN, list, -1));
+        if (at < 0) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
+        let start = truncate<u32>(at) as usize;
+        if (start >= list.length || start + 1 + list[start] as usize > list.length) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
+        unsafe {
+            outLength.write(list[start]);
+            out.write(offered.add(start + 1));
+        }
+        return SSL_TLSEXT_ERR_OK;
+    }
+    let guard = state.alpn.read();
+    let known = guard.data();
+    if (known.length == 0) { return SSL_TLSEXT_ERR_NOACK; }
+    let chosen = unsafe { SSL_select_next_proto(out as *mut *mut u8, outLength, known.view().ptr, truncate<u32>(known.length), offered, length) };
+    return if (chosen == OPENSSL_NPN_NEGOTIATED) SSL_TLSEXT_ERR_OK else SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/// The answer is where in the list the protocol is; -1 for none.
+fn tlsAskAlpn(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let answer = tlsCall(env, asked.own, "ALPNCallback", [env.buffer(asked.bytes)?][..])? ?? { return Ok(); };
+    if (answer.kind()? != Kind.Number) { return Ok(); }
+    asked.answer.set(checkedTruncate<i32>(answer.asNumber()?) ?? -1);
+    return Ok();
+}
+
+/// A key that both sides had before, on the server: JavaScript has the client's name for it.
+/// Safety: `identity` is a C string; `key` has room for `room` bytes.
+@callback
+fn tlsOnPskServer(ssl: *mut ssl_st, identity: *CChar, key: *mut u8, room: u32) -> u32 {
+    var asked = tlsQuestion(tlsOfSsl(ssl as *ssl_st), ssl, ASK_PSK_SERVER, unsafe { cText(identity) }, 0);
+    asked.key = key;
+    asked.keyRoom = room as usize;
+    return truncate<u32>(tlsAsk(borrow asked));
+}
+
+fn tlsPskSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> => bindingOf(env, "symbols")?.get(c"onpskexchange");
+
+fn tlsAskPskServer(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let identity = env.decoded(asked.bytes)?;
+    // A name that is no UTF-8 is not one that JavaScript could know.
+    let again = identity.utf8()?;
+    if (!tlsSame(again.view(), asked.bytes)) { return Ok(); }
+    let arguments = [identity, env.uint32(truncate<u32>(asked.keyRoom))?];
+    let key = tlsCallKey(env, asked.own, tlsPskSymbol(env)?, arguments[..])? ?? { return Ok(); };
+    return tlsPskKey(asked, key);
+}
+
+fn tlsSame(one: Slice<u8>, other: Slice<u8>) -> bool {
+    if (one.length != other.length) { return false; }
+    for (i in 0..one.length) { if (one[i] != other[i]) { return false; } }
+    return true;
+}
+
+/// The answer's key, when it is a view that fits.
+/// Safety: the room is OpenSSL's, of `keyRoom` bytes, and the view's memory is read before any JavaScript runs.
+fn tlsPskKey(asked: borrow TlsAsked, key: Value) -> Result<void, Failure> {
+    if (!key.isArrayBufferView()?) { return Ok(); }
+    let bytes = (unsafe { key.anyContents()? }) ?? { return Ok(); };
+    if (bytes.length > asked.keyRoom) { return Ok(); }
+    if (bytes.length != 0) { unsafe { let _ = memmove(asked.key as *mut void, bytes.ptr as *void, bytes.length); } }
+    asked.answer.set(truncate<i32>(bytes.length));
+    return Ok();
+}
+
+/// On the client: JavaScript has the server's hint, or null, and gives the key and its name.
+/// Safety: `hint` is a C string or null; `identity` and `key` have room for the bytes that come after each.
+@callback
+fn tlsOnPskClient(ssl: *mut ssl_st, hint: *CChar, identity: *mut CChar, identityRoom: u32, key: *mut u8, room: u32) -> u32 {
+    var asked = tlsQuestion(tlsOfSsl(ssl as *ssl_st), ssl, ASK_PSK_CLIENT, unsafe { cText(hint) }, 0);
+    asked.session = if (hint.isNull()) 0 as *mut ssl_session_st else hint as *mut ssl_session_st;
+    asked.key = key;
+    asked.keyRoom = room as usize;
+    asked.name = identity as *mut u8;
+    asked.nameRoom = identityRoom as usize;
+    return truncate<u32>(tlsAsk(borrow asked));
+}
+
+/// Safety: as tlsPskKey, for the name's room, which OpenSSL has zeroed.
+fn tlsAskPskClient(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let hint = if (asked.session.isNull()) env.null_()? else env.decoded(asked.bytes)?;
+    let arguments = [hint, env.uint32(truncate<u32>(asked.keyRoom))?, env.uint32(truncate<u32>(asked.nameRoom))?];
+    let answer = tlsCallKey(env, asked.own, tlsPskSymbol(env)?, arguments[..])? ?? { return Ok(); };
+    if (!objectLike(answer)?) { return Ok(); }
+    let key = answer.get(c"psk")?;
+    if (!key.isArrayBufferView()?) { return Ok(); }
+    let identity = answer.get(c"identity")?;
+    if (identity.kind()? != Kind.String) { return Ok(); }
+    let name = identity.utf8()?;
+    if (name.length > asked.nameRoom) { return Ok(); }
+    tlsPskKey(asked, key)?;
+    if (asked.answer.get() != 0 && name.length != 0) { unsafe { let _ = memmove(asked.name as *mut void, name.view().ptr as *void, name.length); } }
+    return Ok();
+}
+
+// wrap(), and the TLSWrap it makes.
+
+/// The env's TLSWrap class, and the private symbols under which an object holds its SecureContext and the one that a
+/// name chose.
+struct TlsClassKey {}
+struct TlsContextKey {}
+struct TlsSniKey {}
+
+fn tlsKept<region s, K: Any>(env: Env<s>) -> Result<Value<s>, Failure> {
+    return Ok(kept<K>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The TLSWrap class is not made")); });
+}
+
+fn tlsContextSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> => tlsKept<TlsContextKey>(env);
+
+fn tlsSniSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> => tlsKept<TlsSniKey>(env);
+
+/// wrap(handle, secureContext, isServer, hasActiveWrite): a TLSWrap over the handle's stream.
+/// Safety: the stream under this is alive when it is asked for, after the last JavaScript that this runs, and has the
+/// listener from then on. The state has its boxes once they are made, and they are freed with it.
+fn tlsWrapOver(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let handle = call.argument(0);
+    let context = call.argument(1);
+    if (!objectLike(handle)? || streamFound(handle)? is null) { return Err(streamMisuse(env, "The \"handle\" argument must be a stream's handle")); }
+    if (!unsafe { EdgeCeeIsSecureContext(env.raw(), context.handle()) }) { return Err(streamMisuse(env, "The \"context\" argument must be a SecureContext")); }
+    if (call.argument(2).kind()? != Kind.Boolean) { return Err(streamMisuse(env, "The \"isServer\" argument must be of type boolean")); }
+    if (call.argument(3).kind()? != Kind.Boolean) { return Err(streamMisuse(env, "The \"hasActiveWrite\" argument must be of type boolean")); }
+    let object = tlsKept<TlsClassKey>(env)?.construct([])?;
+    let own = streamFound(object)? ?? { return Err(env.throwPlainTypeError("Illegal invocation")); };
+    streamResource(env, own, object)?;
+    let under = streamFound(handle)? ?? { return Err(env.throwPlainTypeError("Illegal invocation")); };
+    if (!streamAlive(under)) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: The stream under a TLS connection is closed")); }
+    let ctx = unsafe { EdgeCeeSecureContext(env.raw(), context.handle()) };
+    if (ctx.isNull()) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: The SecureContext is closed")); }
+    object.setProperty(tlsContextSymbol(env)?, context)?;
+    let ssl = unsafe { tlsMade(own, ctx) };
+    if (ssl.isNull()) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("SSL_new")) }); }
+    var heard = streamListenerOf(unsafe { env.raw() }, own as *LibuvStream as *mut void);
+    heard.onAlloc = tlsRoom;
+    heard.onRead = tlsRead;
+    heard.onAfterWrite = tlsWriteOver;
+    heard.onClose = tlsUnderGone;
+    let listener = match (Box.create(heard)) {
+        Ok(made) => Box.intoRaw(made),
+        Err(failure) => {
+            unsafe { SSL_free(ssl); }
+            return Err(Failure.OutOfMemory(failure));
+        }
+    };
+    let state = TlsState {
+        server: call.argument(2).asBool()?,
+        ssl: Cell.create(0 as *mut ssl_st),
+        encIn: Cell.create(0 as *mut bio_st),
+        encOut: Cell.create(0 as *mut bio_st),
+        ctx: Cell.create(0 as *mut ssl_ctx_st),
+        trace: Cell.create(0 as *mut bio_st),
+        under: Cell.create(0 as *mut LibuvStream),
+        listener: listener,
+        hello: HelloParser.idle(),
+        inside: Cell<u32>.create(0),
+        doomed: Cell.create(0 as *mut ssl_st),
+        busy: Cell<u32>.create(0),
+        again: Cell.create(false),
+        depth: Cell<u32>.create(0),
+        started: Cell.create(false),
+        established: Cell.create(false),
+        eof: Cell.create(false),
+        shut: Cell.create(false),
+        sessions: Cell.create(false),
+        sessionWaits: Cell.create(false),
+        writesBefore: Cell.create(call.argument(3).asBool()?),
+        certWanted: Cell.create(false),
+        certRunning: Cell.create(false),
+        alpnAsked: Cell.create(false),
+        scheduled: Cell.create(false),
+        inWrite: Cell.create(false),
+        writing: Cell<usize>.create(0),
+        current: RefCell<Reference?>.create(null),
+        currentId: Cell<f64>.create(-1.0),
+        empty: RefCell<Reference?>.create(null),
+        emptyId: Cell<f64>.create(-1.0),
+        emptyDue: Cell.create(false),
+        waiting: RefCell<Vector<u8>>.create(Vector<u8>.create()),
+        session: Cell.create(0 as *mut ssl_session_st),
+        ocsp: RefCell<Reference?>.create(null),
+        alpn: RefCell<Vector<u8>>.create(Vector<u8>.create()),
+        thrown: RefCell<Reference?>.create(null),
+        hooked: Cell.create(false),
+    };
+    let raw = match (Box.create(state)) {
+        Ok(made) => Box.intoRaw(made),
+        Err(failure) => {
+            unsafe { SSL_free(ssl); }
+            return Err(Failure.OutOfMemory(failure));
+        }
+    };
+    own.tls.set(raw);
+    tlsBeginOver(own, under, ssl, ctx);
+    unsafe { own.host.addCleanup(tlsEnvGone, own as *LibuvStream as *mut void)?; }
+    tlsOf(own).hooked.set(true);
+    own.phase.set(STREAM_OPEN);
+    return Ok(object);
+}
+
+/// A connection of the context, with its BIOs; null when there is no memory.
+/// Safety: the context is live. The BIOs are the connection's once it has them, which frees them.
+unsafe fn tlsMade(own: borrow LibuvStream, ctx: *mut ssl_ctx_st) -> *mut ssl_st {
+    let ssl = SSL_new(ctx);
+    if (ssl.isNull()) { return ssl; }
+    let encIn = tlsBioNew();
+    let encOut = tlsBioNew();
+    if (encIn.isNull() || encOut.isNull() || SSL_set_ex_data(ssl, 0, own as *LibuvStream as *mut void) != 1) {
+        if (!encIn.isNull()) { let _ = BIO_free(encIn); }
+        if (!encOut.isNull()) { let _ = BIO_free(encOut); }
+        SSL_free(ssl);
+        return 0 as *mut ssl_st;
+    }
+    SSL_set_bio(ssl, encIn, encOut);
+    return ssl;
+}
+
+/// The connection begins, over the stream: as Node's TLSWrap::InitSSL, whose settings these are.
+/// Safety: all are live; the functions are this file's, for connections that this file makes, with their state.
+fn tlsBeginOver(own: borrow LibuvStream, under: borrow LibuvStream, ssl: *mut ssl_st, ctx: *mut ssl_ctx_st) {
+    let state = tlsOf(own);
+    unsafe {
+        let _ = SSL_CTX_up_ref(ctx);
+        own.host.adjustMemory(TLS_MEMORY);
+        streamListenerPut(streamListeners(under), state.listener);
+        state.under.set(under as *LibuvStream as *mut LibuvStream);
+        state.ctx.set(ctx);
+        state.ssl.set(ssl);
+        state.encIn.set(SSL_get_rbio(ssl as *ssl_st));
+        state.encOut.set(SSL_get_wbio(ssl as *ssl_st));
+        SSL_CTX_sess_set_get_cb(ctx, tlsOnGetSession);
+        SSL_CTX_sess_set_new_cb(ctx, tlsOnNewSession);
+        SSL_set_verify(ssl, SSL_VERIFY_NONE, tlsOnVerify);
+        sslSetMode(ssl, SSL_MODE_RELEASE_BUFFERS);
+        sslSetMode(ssl, SSL_MODE_AUTO_RETRY);
+        SSL_set_info_callback(ssl, tlsOnInfo);
+        if (state.server) { tlsNamesOn(ctx); }
+        tlsStatusOn(ctx);
+        SSL_set_cert_cb(ssl, tlsOnCertificate, 0 as *mut void);
+        if (state.server) {
+            SSL_set_accept_state(ssl);
+        } else {
+            tlsBioOf(state.encIn.get()).initial = TLS_CLIENT_ROOM;
+            SSL_set_connect_state(ssl);
+        }
+    }
+}
+
+// The methods.
+
+/// A method that takes steps, for JavaScript: undefined, or what a callback threw.
+fn tlsStepped<region s>(env: Env<s>, own: borrow LibuvStream, turn: TlsTurn, result: Result<void, Failure>) -> Result<Value<s>, Failure> {
+    tlsEnd(env, own, turn, result)?;
+    return env.undefined();
+}
+
+/// start(): a client says hello.
+fn tlsStart(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = tlsHere(call)? ?? { return env.undefined(); };
+    let state = tlsOf(own);
+    if (state.server || state.started.get()) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: Only a client's TLS connection can be started, and once")); }
+    state.started.set(true);
+    let turn = tlsBegin(own, false);
+    // OpenSSL makes the hello of a read, as there is no connection yet to read.
+    return tlsStepped(env, own, turn, match (tlsClearOut(env, own)) {
+        Ok(_) => tlsEncOut(env, own),
+        other => other,
+    });
+}
+
+/// receive(view): what the socket had read before there was a TLSWrap, which comes in now as if just read.
+/// Safety: the view's memory is asked of V8 again before each copy, which no JavaScript interrupts.
+fn tlsReceive(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = tlsHere(call)? ?? { return env.undefined(); };
+    let view = call.argument(0);
+    if (!view.isArrayBufferView()?) { return Err(streamMisuse(env, "The \"buffer\" argument must be a Buffer, a TypedArray or a DataView")); }
+    let state = tlsOf(own);
+    let turn = tlsBegin(own, false);
+    var at: usize = 0;
+    var result: Result<void, Failure> = Ok();
+    while (!(result is Err(_)) && tlsAlive(own) && !tlsUnderClosing(own)) {
+        let bytes = jsBytesFrom(view, at)?;
+        if (bytes.length == 0) { break; }
+        let bio = unsafe { tlsBioOf(state.encIn.get()) };
+        let room = bio.room(bytes.length);
+        if (room.base.isNull()) { break; }
+        let count = least(room.len, bytes.length);
+        unsafe { let _ = memmove(room.base as *mut void, bytes.ptr as *void, count); }
+        if (!state.eof.get()) { bio.commit(count); }
+        result = tlsArrived(env, own, truncate<isize>(count));
+        at += count;
+    }
+    return tlsStepped(env, own, turn, result);
+}
+
+/// Whether the stream under this is closing. One in JavaScript says so itself.
+fn tlsUnderClosing(own: borrow LibuvStream) -> bool {
+    let at = tlsBottom(own) ?? { return true; };
+    if (at.kind == STREAM_JS) { return jsAsk(at, c"isClosing", 0 as *mut void, 0 as *mut void) != 0; }
+    return streamState(at) != STREAM_OPEN;
+}
+
+/// destroySSL().
+fn tlsDestroySsl(call: Call) -> Result<Value, Failure> {
+    let own = tlsHere(call)? ?? { return call.env().undefined(); };
+    let turn = tlsBegin(own, false);
+    return tlsStepped(call.env(), own, turn, tlsDestroy(call.env(), own));
+}
+
+/// certCbDone(): the certificate that oncertcb asked for is the object's `sni_context`, when it has one, and the
+/// handshake goes on.
+/// Safety: the context is its object's, which this object holds from now.
+fn tlsCertDone(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = tlsHere(call)? ?? { return env.undefined(); };
+    let state = tlsOf(own);
+    if (!state.certWanted.get() || !state.certRunning.get()) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: No certificate was asked for")); }
+    let object = call.receiver();
+    let context = object.get(c"sni_context")?;
+    let turn = tlsBegin(own, false);
+    if (unsafe { EdgeCeeIsSecureContext(env.raw(), context.handle()) }) {
+        let ctx = unsafe { EdgeCeeSecureContext(env.raw(), context.handle()) };
+        let ssl = state.ssl.get();
+        if (!ssl.isNull() && !ctx.isNull()) {
+            object.setProperty(tlsSniSymbol(env)?, context)?;
+            if (unsafe { tlsIdentity(ssl, ctx) && !tlsTrust(ssl, ctx) }) {
+                return tlsStepped(env, own, turn, Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("CertCbDone")) }));
+            }
+        }
+    } else if (objectLike(context)?) {
+        return tlsStepped(env, own, turn, tlsSniWrong(env, own));
+    }
+    state.certRunning.set(false);
+    state.certWanted.set(false);
+    return tlsStepped(env, own, turn, tlsCycle(env, own));
+}
+
+/// enableCertCb(): oncertcb is asked for a certificate.
+fn tlsEnableCert(call: Call) -> Result<Value, Failure> {
+    if (tlsHere(call)? is Some(own)) { tlsOf(own).certWanted.set(true); }
+    return call.env().undefined();
+}
+
+/// enableALPNCb(): ALPNCallback chooses the protocol.
+/// Safety: the context is the connection's, live with it.
+fn tlsEnableAlpn(call: Call) -> Result<Value, Failure> {
+    let ssl = tlsConnected(call)?;
+    if (!ssl.isNull()) {
+        tlsOf(tlsIn(call)?).alpnAsked.set(true);
+        unsafe { SSL_CTX_set_alpn_select_cb(SSL_get_SSL_CTX(ssl as *ssl_st), tlsOnAlpn, 0 as *mut void); }
+    }
+    return call.env().undefined();
+}
+
+/// endParser(): the ClientHello is OpenSSL's.
+fn tlsEndParser(call: Call) -> Result<Value, Failure> {
+    let own = tlsHere(call)? ?? { return call.env().undefined(); };
+    let turn = tlsBegin(own, false);
+    return tlsStepped(call.env(), own, turn, tlsHelloOver(call.env(), own));
+}
+
+/// enableKeylogCallback(): onkeylog has each line.
+/// Safety: the context is one that this holds.
+fn tlsEnableKeylog(call: Call) -> Result<Value, Failure> {
+    let ssl = tlsConnected(call)?;
+    if (!ssl.isNull()) { unsafe { SSL_CTX_set_keylog_callback(tlsOf(tlsIn(call)?).ctx.get(), tlsOnKeylog); } }
+    return call.env().undefined();
+}
+
+/// enableSessionCallbacks(): onnewsession has each session, and on a server onclienthello what each client says.
+/// Safety: the BIO is live with the connection.
+fn tlsEnableSessions(call: Call) -> Result<Value, Failure> {
+    let ssl = tlsConnected(call)?;
+    if (!ssl.isNull()) {
+        let state = tlsOf(tlsIn(call)?);
+        state.sessions.set(true);
+        if (state.server) {
+            unsafe { tlsBioOf(state.encIn.get()).initial = TLS_HELLO; }
+            state.hello.begin();
+        }
+    }
+    return call.env().undefined();
+}
+
+/// Each message, printed.
+/// Safety: OpenSSL gives what it takes. What it cannot print is no error of the connection's.
+@callback
+fn tlsOnMessage(sent: i32, version: i32, kind: i32, buffer: *void, length: usize, ssl: *mut ssl_st, bio: *mut void) {
+    unsafe {
+        let _ = ERR_set_mark();
+        SSL_trace(sent, version, kind, buffer, length, ssl, bio);
+        let _ = ERR_pop_to_mark();
+    }
+}
+
+/// enableTrace(): what the two sides say goes to stderr.
+/// Safety: the BIO outlives the connection that writes to it.
+fn tlsEnableTrace(call: Call) -> Result<Value, Failure> {
+    if (tlsHere(call)? is Some(own)) {
+        let state = tlsOf(own);
+        if (!state.ssl.get().isNull() && state.trace.get().isNull()) {
+            let bio = unsafe { BIO_new_fd(2, BIO_NOCLOSE) };
+            state.trace.set(bio);
+            unsafe {
+                let _ = SSL_ctrl(state.ssl.get(), SSL_CTRL_SET_MSG_CALLBACK_ARG, 0, bio as *mut void);
+                SSL_set_msg_callback(state.ssl.get(), tlsOnMessage);
+            }
+        }
+    }
+    return call.env().undefined();
+}
+
+/// getServername(): the host that the client named, or false.
+/// Safety: the name is the connection's.
+fn tlsGetServername(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    let name = unsafe { SSL_get_servername(ssl as *ssl_st, TLSEXT_NAMETYPE_host_name) };
+    return if (name.isNull()) env.boolean(false) else env.latin1(unsafe { cText(name) });
+}
+
+/// A string for C, ended with a zero.
+fn tlsCString(text: Value) -> Result<Vector<u8>, Failure> {
+    var bytes = text.utf8()?;
+    bytes.push(0)?;
+    return Ok(bytes);
+}
+
+/// setServername(name): the host that a client asks for.
+/// Safety: OpenSSL copies the name.
+fn tlsSetServername(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    let state = tlsOf(tlsIn(call)?);
+    if (call.argument(0).kind()? != Kind.String) { return Err(streamMisuse(env, "The \"servername\" argument must be of type string")); }
+    if (state.server || state.started.get()) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: Only a client that has not started can name its server")); }
+    let name = tlsCString(call.argument(0))?;
+    unsafe { let _ = SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name as i64, name.view().ptr as *mut void); }
+    return env.undefined();
+}
+
+/// loadSession(session): the one for the client that said hello.
+/// Safety: OpenSSL reads the view's bytes in this call; the session that it makes is this's until OpenSSL asks for it.
+fn tlsLoadSession(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = tlsHere(call)? ?? { return env.undefined(); };
+    if (!call.argument(0).isArrayBufferView()?) { return env.undefined(); }
+    let session = unsafe { tlsSessionOf(call.argument(0))? };
+    let before = tlsOf(own).session.get();
+    tlsOf(own).session.set(session);
+    if (!before.isNull()) { unsafe { SSL_SESSION_free(before); } }
+    return env.undefined();
+}
+
+/// The session of these bytes; null for none.
+/// Safety: the view's memory is read before any JavaScript runs; the session is the caller's.
+unsafe fn tlsSessionOf(view: Value) -> Result<*mut ssl_session_st, Failure> {
+    let bytes = view.anyContents()? ?? { return Ok(0 as *mut ssl_session_st); };
+    var at = bytes.ptr as *u8;
+    return Ok(d2i_SSL_SESSION(0 as *mut *mut ssl_session_st, borrow mut at as *mut *u8, truncate<i64>(bytes.length)));
+}
+
+/// newSessionDone(): JavaScript has kept the session.
+fn tlsSessionDone(call: Call) -> Result<Value, Failure> {
+    let own = tlsHere(call)? ?? { return call.env().undefined(); };
+    tlsOf(own).sessionWaits.set(false);
+    let turn = tlsBegin(own, false);
+    return tlsStepped(call.env(), own, turn, tlsCycle(call.env(), own));
+}
+
+/// renegotiate(): a new handshake, with the next write. TLS 1.3 has none.
+/// Safety: OpenSSL's queue is this thread's.
+fn tlsRenegotiate(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    let failed = unsafe { SSL_renegotiate(ssl) } != 1;
+    if (failed) {
+        let failure = unsafe { cryptoFailure(env, ERR_get_error(), null) };
+        return Err(failure);
+    }
+    unsafe { ERR_clear_error(); }
+    return env.undefined();
+}
+
+/// requestOCSP(): the server is asked for its certificate's status.
+/// Safety: the connection is live.
+fn tlsRequestOcsp(call: Call) -> Result<Value, Failure> {
+    let ssl = tlsConnected(call)?;
+    if (!ssl.isNull()) { unsafe { let _ = SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE, TLSEXT_STATUSTYPE_ocsp, 0 as *mut void); } }
+    return call.env().undefined();
+}
+
+/// setALPNProtocols(list): what a client offers, or what a server takes.
+/// Safety: OpenSSL copies the client's list.
+fn tlsSetAlpn(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!call.argument(0).isArrayBufferView()?) { return Err(env.throwPlainTypeError("Must give a Buffer as first argument")); }
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    let state = tlsOf(tlsIn(call)?);
+    var list = Vector<u8>.create();
+    if (unsafe { call.argument(0).anyContents()? } is Some(bytes)) { list.extend(bytes)?; }
+    if (state.server) {
+        let _ = state.alpn.replace(list);
+        unsafe { SSL_CTX_set_alpn_select_cb(SSL_get_SSL_CTX(ssl as *ssl_st), tlsOnAlpn, 0 as *mut void); }
+        return env.undefined();
+    }
+    if (unsafe { SSL_set_alpn_protos(ssl, list.view().ptr, truncate<u32>(list.length)) } != 0) {
+        unsafe { ERR_clear_error(); }
+        return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The ALPN protocols are not a list of names, each after its length"));
+    }
+    return env.undefined();
+}
+
+/// setKeyCert(context): a server's certificate is the context's.
+/// Safety: the context is its object's, live in this call.
+fn tlsSetKeyCert(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = tlsHere(call)? ?? { return env.undefined(); };
+    if (!tlsOf(own).server) { return env.undefined(); }
+    let context = call.argument(0);
+    let ctx = unsafe { EdgeCeeSecureContext(env.raw(), context.handle()) };
+    if (!unsafe { EdgeCeeIsSecureContext(env.raw(), context.handle()) }) { return Err(env.throwPlainTypeError("Must give a SecureContext as first argument")); }
+    let ssl = tlsConnected(call)?;
+    if (ctx.isNull() || unsafe { !tlsIdentity(ssl, ctx) || !tlsTrust(ssl, ctx) }) {
+        return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("SetKeyCert")) });
+    }
+    return env.undefined();
+}
+
+/// setOCSPResponse(view): what a server answers a client that asks.
+fn tlsSetOcsp(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = tlsHere(call)? ?? { return env.undefined(); };
+    if (call.count() < 1) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "OCSP response argument is mandatory")); }
+    if (!call.argument(0).isArrayBufferView()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "OCSP response must be a buffer")); }
+    let _ = tlsOf(own).ocsp.replace(Some(Reference.of(call.argument(0))?));
+    return env.undefined();
+}
+
+/// setSession(session): the one that a client would resume.
+/// Safety: OpenSSL takes a count of the session, and this gives its own back.
+fn tlsSetSession(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (tlsHere(call)? is null) { return env.undefined(); }
+    if (call.count() < 1) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "Session argument is mandatory")); }
+    if (!call.argument(0).isArrayBufferView()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Session must be a buffer")); }
+    let session = unsafe { tlsSessionOf(call.argument(0))? };
+    if (session.isNull()) { return env.undefined(); }
+    let ssl = tlsOf(tlsIn(call)?).ssl.get();
+    let set = !ssl.isNull() && unsafe { SSL_set_session(ssl, session) } == 1;
+    unsafe { SSL_SESSION_free(session); }
+    if (!set) { return Err(env.throw_(env.error("SSL_set_session error")?)); }
+    return env.undefined();
+}
+
+/// setVerifyMode(requestCert, rejectUnauthorized): whether a server asks its clients for certificates. None ends a
+/// handshake but that of a client that has none and must.
+/// Safety: the connection is live.
+fn tlsSetVerify(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    if (call.argument(0).kind()? != Kind.Boolean || call.argument(1).kind()? != Kind.Boolean) {
+        return Err(streamMisuse(env, "The \"requestCert\" and \"rejectUnauthorized\" arguments must be of type boolean"));
+    }
+    var mode = SSL_VERIFY_NONE;
+    if (tlsOf(tlsIn(call)?).server && call.argument(0).asBool()?) {
+        mode = if (call.argument(1).asBool()?) SSL_VERIFY_PEER + SSL_VERIFY_FAIL_IF_NO_PEER_CERT else SSL_VERIFY_PEER;
+    }
+    unsafe { SSL_set_verify(ssl, mode, tlsOnVerify); }
+    return env.undefined();
+}
+
+/// writesIssuedByPrevListenerDone(): what the stream under this had to write before is written.
+fn tlsWritesDone(call: Call) -> Result<Value, Failure> {
+    let own = tlsHere(call)? ?? { return call.env().undefined(); };
+    tlsOf(own).writesBefore.set(false);
+    let turn = tlsBegin(own, false);
+    return tlsStepped(call.env(), own, turn, tlsEncOut(call.env(), own));
+}
+
+/// exportKeyingMaterial(length, label, context): bytes that both sides can make of the connection's keys.
+/// Safety: OpenSSL writes `length` bytes into room of that size, and reads the label and the context in this call.
+fn tlsExportKeying(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    let given = call.argument(0);
+    let number = if (given.kind()? == Kind.Number) given.asNumber()? else -1.0;
+    if (number < 0.0 || number != round<f64>(status32(number))) { return Err(streamMisuse(env, "The \"length\" argument must be a 32-bit integer")); }
+    if (call.argument(1).kind()? != Kind.String) { return Err(streamMisuse(env, "The \"label\" argument must be of type string")); }
+    let withContext = call.argument(2).kind()? != Kind.Undefined;
+    if (withContext && !call.argument(2).isArrayBufferView()?) { return Err(streamMisuse(env, "The \"context\" argument must be a Buffer, a TypedArray or a DataView")); }
+    let length = truncate<u32>(status32(number)) as usize;
+    let label = tlsCString(call.argument(1))?;
+    var context = Vector<u8>.create();
+    if (withContext) { if (unsafe { call.argument(2).anyContents()? } is Some(bytes)) { context.extend(bytes)?; } }
+    let made = unsafe { env.bufferOf(length)? };
+    let done = unsafe { SSL_export_keying_material(
+        ssl,
+        // None for no bytes, as Node has, for which OpenSSL may have an error.
+        if (length == 0) 0 as *mut u8 else made.bytes.ptr,
+        length,
+        label.view().ptr as *CChar,
+        label.length - 1,
+        context.view().ptr,
+        context.length,
+        if (withContext) 1 else 0,
+    ) };
+    if (done != 1) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("SSL_export_keying_material")) }); }
+    return Ok(made.view);
+}
+
+/// Safety: the connection is live, here and in the getters after this.
+fn tlsReused(call: Call) -> Result<Value, Failure> {
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return call.env().undefined(); }
+    return call.env().boolean(unsafe { SSL_session_reused(ssl as *ssl_st) } != 0);
+}
+
+/// getALPNNegotiatedProtocol(): the protocol, or false.
+/// Safety: the name is the connection's.
+fn tlsGetAlpn(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    var name = 0 as *u8;
+    var length: u32 = 0;
+    unsafe { SSL_get0_alpn_selected(ssl as *ssl_st, borrow mut name as *mut *u8, borrow mut length as *mut u32); }
+    if (length == 0) { return env.boolean(false); }
+    return env.latin1(unsafe { Slice.fromRaw(name, length as usize) });
+}
+
+/// The connection for a getter that has an answer without one: null when it is destroyed. The second is false for a
+/// TLSWrap that is none.
+struct TlsAny { ssl: *mut ssl_st; made: bool; server: bool; }
+
+fn tlsAny(call: Call) -> Result<TlsAny, Failure> {
+    let own = tlsHere(call)? ?? { return Ok(TlsAny { ssl: 0 as *mut ssl_st, made: false, server: false }); };
+    return Ok(TlsAny { ssl: tlsOf(own).ssl.get(), made: true, server: tlsOf(own).server });
+}
+
+/// getCertificate(): this side's, as a plain object.
+/// Safety: the certificate is the connection's, held while its object is made.
+fn tlsGetCertificate(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let any = tlsAny(call)?;
+    let cert = if (any.ssl.isNull()) 0 as *mut x509_st else unsafe { SSL_get_certificate(any.ssl as *ssl_st) };
+    if (cert.isNull()) { return env.undefined(); }
+    let held = unsafe { certificateOf(cert) };
+    return unsafe { certificateObject(env, held.raw) };
+}
+
+/// getX509Certificate(): this side's, as a handle.
+/// Safety: as tlsGetCertificate.
+fn tlsGetX509(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let any = tlsAny(call)?;
+    let cert = if (any.ssl.isNull()) 0 as *mut x509_st else unsafe { SSL_get_certificate(any.ssl as *ssl_st) };
+    if (cert.isNull()) { return env.undefined(); }
+    let held = unsafe { certificateOf(cert) };
+    return unsafe { certificateHandle(env, held.raw, 0 as *mut x509_st) };
+}
+
+/// Safety: as peerCertificate, here and in the next.
+fn tlsGetPeerCertificate(call: Call) -> Result<Value, Failure> {
+    let any = tlsAny(call)?;
+    if (any.ssl.isNull()) { return call.env().undefined(); }
+    return unsafe { peerCertificate(call.env(), any.ssl, streamTrue(call.argument(0))?, any.server) };
+}
+
+/// Safety: as peerCertificateHandle.
+fn tlsGetPeerX509(call: Call) -> Result<Value, Failure> {
+    let any = tlsAny(call)?;
+    if (any.ssl.isNull()) { return call.env().undefined(); }
+    return unsafe { peerCertificateHandle(call.env(), any.ssl, any.server) };
+}
+
+/// Safety: the connection is null or live, here and in the next.
+fn tlsGetCipher(call: Call) -> Result<Value, Failure> => unsafe { cipherInfo(call.env(), tlsAny(call)?.ssl) };
+
+/// Safety: as tlsGetCipher.
+fn tlsVerifyError(call: Call) -> Result<Value, Failure> {
+    let any = tlsAny(call)?;
+    if (!any.made) { return call.env().undefined(); }
+    return unsafe { verifyErrorOf(call.env(), any.ssl) };
+}
+
+/// getEphemeralKeyInfo(): null for a server.
+/// Safety: the connection is live.
+fn tlsGetEphemeral(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    if (tlsOf(tlsIn(call)?).server) { return env.null_(); }
+    return unsafe { ephemeralKey(env, ssl) };
+}
+
+/// getFinished() and getPeerFinished(): the last Finished message of this side, or the other; undefined for none yet.
+/// Safety: OpenSSL writes no more than the room it is given, and says how much there is.
+fn tlsFinishedOf<region s>(call: Call<s>, peer: bool) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    let ssl = tlsAny(call)?.ssl;
+    if (ssl.isNull()) { return env.undefined(); }
+    var message = [0u8; 128];
+    let room = borrow mut message[0] as *mut u8 as *mut void;
+    let length = unsafe { if (peer) SSL_get_peer_finished(ssl as *ssl_st, room, 128) else SSL_get_finished(ssl as *ssl_st, room, 128) };
+    if (length == 0) { return env.undefined(); }
+    return env.buffer(message[0..least(length, 128)]);
+}
+
+fn tlsGetFinished(call: Call) -> Result<Value, Failure> => tlsFinishedOf(call, false);
+
+fn tlsGetPeerFinished(call: Call) -> Result<Value, Failure> => tlsFinishedOf(call, true);
+
+/// getProtocol(): `TLSv1.3`, say.
+/// Safety: the name is a constant.
+fn tlsGetProtocol(call: Call) -> Result<Value, Failure> {
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return call.env().undefined(); }
+    return call.env().latin1(unsafe { cText(SSL_get_version(ssl as *ssl_st)) });
+}
+
+/// getSession(): the session as bytes; undefined for none.
+/// Safety: the session is the connection's.
+fn tlsGetSession(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    let session = unsafe { SSL_get_session(ssl as *ssl_st) };
+    if (session.isNull()) { return env.undefined(); }
+    let bytes = (unsafe { tlsSessionBytes(session)? }) ?? { return env.undefined(); };
+    return env.buffer(bytes.view());
+}
+
+/// Safety: the connection is live.
+fn tlsGetSigalgs(call: Call) -> Result<Value, Failure> {
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return call.env().undefined(); }
+    return unsafe { sharedSignatures(call.env(), ssl) };
+}
+
+/// getTLSTicket(): the session's ticket; undefined for none.
+/// Safety: the ticket is the session's.
+fn tlsGetTicket(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    let session = unsafe { SSL_get_session(ssl as *ssl_st) };
+    if (session.isNull()) { return env.undefined(); }
+    var ticket = 0 as *u8;
+    var length: usize = 0;
+    unsafe { SSL_SESSION_get0_ticket(session as *ssl_session_st, borrow mut ticket as *mut *u8, borrow mut length as *mut usize); }
+    if (ticket.isNull()) { return env.undefined(); }
+    return env.buffer(unsafe { Slice.fromRaw(ticket, length) });
+}
+
+/// setMaxSendFragment(size): 1, or 0 for a size that TLS does not have.
+/// Safety: the connection is live.
+fn tlsSetFragment(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.argument(0).kind()? != Kind.Number) { return Err(streamMisuse(env, "The \"size\" argument must be of type number")); }
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    let set = unsafe { SSL_ctrl(ssl, SSL_CTRL_SET_MAX_SEND_FRAGMENT, call.argument(0).toInt32()? as i64, 0 as *mut void) };
+    return env.int32(truncate<i32>(set));
+}
+
+/// enablePskCallback(): the key that both sides had before is asked of JavaScript.
+/// Safety: the connection is live.
+fn tlsEnablePsk(call: Call) -> Result<Value, Failure> {
+    let ssl = tlsConnected(call)?;
+    if (!ssl.isNull()) {
+        unsafe {
+            SSL_set_psk_server_callback(ssl, tlsOnPskServer);
+            SSL_set_psk_client_callback(ssl, tlsOnPskClient);
+        }
+    }
+    return call.env().undefined();
+}
+
+/// setPskIdentityHint(hint): what a server tells its clients of it. One that OpenSSL does not take is onerror's.
+/// Safety: OpenSSL copies the hint.
+fn tlsSetPskHint(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let ssl = tlsConnected(call)?;
+    if (ssl.isNull()) { return env.undefined(); }
+    if (call.argument(0).kind()? != Kind.String) { return Err(streamMisuse(env, "The \"hint\" argument must be of type string")); }
+    let hint = tlsCString(call.argument(0))?;
+    if (unsafe { SSL_use_psk_identity_hint(ssl, hint.view().ptr as *CChar) } != 0) { return env.undefined(); }
+    unsafe { ERR_clear_error(); }
+    let own = tlsIn(call)?;
+    let _ = env.throwError("ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED", "Failed to set PSK identity hint");
+    let error = env.takePending()?;
+    let turn = tlsBegin(own, false);
+    let told: Result<void, Failure> = match (tlsCall(env, own, "onerror", [error][..])) {
+        Ok(_) => Ok(),
+        Err(failure) => Err(failure),
+    };
+    return tlsStepped(env, own, turn, told);
+}
+
+/// writeQueueSize: the bytes that OpenSSL has encrypted and are not written.
+fn tlsQueueSize(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = tlsHere(call)? ?? { return env.undefined(); };
+    return env.uint32(truncate<u32>(tlsPending(tlsOf(own))));
+}
+
+// The stream base's methods, for TLS.
+
+fn tlsReadStart(call: Call) -> Result<Value, Failure> => tlsReading(call, true);
+
+fn tlsReadStop(call: Call) -> Result<Value, Failure> => tlsReading(call, false);
+
+fn tlsReading<region s>(call: Call<s>, start: bool) -> Result<Value<s>, Failure> {
+    let own = tlsIn(call)?;
+    if (streamUnusable(call.env(), own)? is Some(answer)) { return Ok(answer); }
+    return call.env().int32(if (start) streamReadBegin(own) else streamReadEnd(own));
+}
+
+fn tlsShutdown(call: Call) -> Result<Value, Failure> => streamShutdownOf(call, tlsIn(call)?);
+
+fn tlsUseUserBuffer(call: Call) -> Result<Value, Failure> => streamUseUserBufferOf(call, tlsIn(call)?);
+
+fn tlsWritev(call: Call) -> Result<Value, Failure> => streamWritevOf(call, tlsIn(call)?);
+
+fn tlsWriteBuffer(call: Call) -> Result<Value, Failure> => streamWriteBufferOf(call, tlsIn(call)?);
+
+fn tlsWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, tlsIn(call)?, BUF_ASCII);
+
+fn tlsWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, tlsIn(call)?, BUF_UTF8);
+
+fn tlsWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, tlsIn(call)?, BUF_UCS2);
+
+fn tlsWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, tlsIn(call)?, BUF_LATIN1);
+
+/// fd: that of the stream under this.
+fn tlsFd(call: Call) -> Result<Value, Failure> => call.env().int32(streamDescriptor(tlsIn(call)?));
+
+fn tlsExternal(call: Call) -> Result<Value, Failure> => streamExternalOf(call, tlsIn(call)?);
+
+fn tlsBytesRead(call: Call) -> Result<Value, Failure> => call.env().number(tlsIn(call)?.bytesRead.get());
+
+fn tlsBytesWritten(call: Call) -> Result<Value, Failure> => call.env().number(tlsIn(call)?.bytesWritten.get());
+
+fn tlsGetOnRead(call: Call) -> Result<Value, Failure> {
+    let _ = tlsIn(call)?;
+    return streamOnRead(call);
+}
+
+fn tlsSetOnRead(call: Call) -> Result<Value, Failure> {
+    let _ = tlsIn(call)?;
+    return streamOnReadPut(call);
+}
+
+// The class.
+
+struct TlsWrapClass {}
+
+impl Methods for TlsWrapClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for TlsWrapClass {
+    fn name() -> CStr<static> => c"TLSWrap";
+
+    /// new TLSWrap() is a TLSWrap over nothing, whose methods do nothing; wrap() makes the others of one.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let _ = streamNew(call.env(), call.receiver(), STREAM_TLS)?;
+        return Ok();
+    }
+}
+
+/// TLSWrap.prototype's methods: its own, and from TLS_STREAM on the stream base's.
+struct TlsWrapMethods {}
+
+const TLS_STREAM: usize = 41;
+
+impl Methods for TlsWrapMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"certCbDone", call: tlsCertDone },
+        1 => Method { name: c"destroySSL", call: tlsDestroySsl },
+        2 => Method { name: c"enableCertCb", call: tlsEnableCert },
+        3 => Method { name: c"enableALPNCb", call: tlsEnableAlpn },
+        4 => Method { name: c"endParser", call: tlsEndParser },
+        5 => Method { name: c"enableKeylogCallback", call: tlsEnableKeylog },
+        6 => Method { name: c"enableSessionCallbacks", call: tlsEnableSessions },
+        7 => Method { name: c"enableTrace", call: tlsEnableTrace },
+        8 => Method { name: c"getServername", call: tlsGetServername },
+        9 => Method { name: c"loadSession", call: tlsLoadSession },
+        10 => Method { name: c"newSessionDone", call: tlsSessionDone },
+        11 => Method { name: c"receive", call: tlsReceive },
+        12 => Method { name: c"renegotiate", call: tlsRenegotiate },
+        13 => Method { name: c"requestOCSP", call: tlsRequestOcsp },
+        14 => Method { name: c"setALPNProtocols", call: tlsSetAlpn },
+        15 => Method { name: c"setKeyCert", call: tlsSetKeyCert },
+        16 => Method { name: c"setOCSPResponse", call: tlsSetOcsp },
+        17 => Method { name: c"setServername", call: tlsSetServername },
+        18 => Method { name: c"setSession", call: tlsSetSession },
+        19 => Method { name: c"setVerifyMode", call: tlsSetVerify },
+        20 => Method { name: c"start", call: tlsStart },
+        21 => Method { name: c"writesIssuedByPrevListenerDone", call: tlsWritesDone },
+        22 => Method { name: c"exportKeyingMaterial", call: tlsExportKeying },
+        23 => Method { name: c"isSessionReused", call: tlsReused },
+        24 => Method { name: c"getALPNNegotiatedProtocol", call: tlsGetAlpn },
+        25 => Method { name: c"getCertificate", call: tlsGetCertificate },
+        26 => Method { name: c"getX509Certificate", call: tlsGetX509 },
+        27 => Method { name: c"getCipher", call: tlsGetCipher },
+        28 => Method { name: c"getEphemeralKeyInfo", call: tlsGetEphemeral },
+        29 => Method { name: c"getFinished", call: tlsGetFinished },
+        30 => Method { name: c"getPeerCertificate", call: tlsGetPeerCertificate },
+        31 => Method { name: c"getPeerX509Certificate", call: tlsGetPeerX509 },
+        32 => Method { name: c"getPeerFinished", call: tlsGetPeerFinished },
+        33 => Method { name: c"getProtocol", call: tlsGetProtocol },
+        34 => Method { name: c"getSession", call: tlsGetSession },
+        35 => Method { name: c"getSharedSigalgs", call: tlsGetSigalgs },
+        36 => Method { name: c"getTLSTicket", call: tlsGetTicket },
+        37 => Method { name: c"verifyError", call: tlsVerifyError },
+        38 => Method { name: c"setMaxSendFragment", call: tlsSetFragment },
+        39 => Method { name: c"enablePskCallback", call: tlsEnablePsk },
+        40 => Method { name: c"setPskIdentityHint", call: tlsSetPskHint },
+        TLS_STREAM => Method { name: c"readStart", call: tlsReadStart },
+        42 => Method { name: c"readStop", call: tlsReadStop },
+        43 => Method { name: c"shutdown", call: tlsShutdown },
+        44 => Method { name: c"useUserBuffer", call: tlsUseUserBuffer },
+        45 => Method { name: c"writev", call: tlsWritev },
+        46 => Method { name: c"writeBuffer", call: tlsWriteBuffer },
+        47 => Method { name: c"writeAsciiString", call: tlsWriteAscii },
+        48 => Method { name: c"writeUtf8String", call: tlsWriteUtf8 },
+        49 => Method { name: c"writeUcs2String", call: tlsWriteUcs2 },
+        50 => Method { name: c"writeLatin1String", call: tlsWriteLatin1 },
+        _ => null,
+    };
+}
+
+/// TLSWrap.prototype's accessors: each getter under its property's name, and onread's setter last.
+struct TlsWrapGetters {}
+
+impl Methods for TlsWrapGetters {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"fd", call: tlsFd },
+        1 => Method { name: c"_externalStream", call: tlsExternal },
+        2 => Method { name: c"bytesRead", call: tlsBytesRead },
+        3 => Method { name: c"bytesWritten", call: tlsBytesWritten },
+        4 => Method { name: c"onread", call: tlsGetOnRead },
+        5 => Method { name: c"onread", call: tlsSetOnRead },
+        6 => Method { name: c"writeQueueSize", call: tlsQueueSize },
+        _ => null,
+    };
+}
+
+struct TlsBinding {}
+
+impl Methods for TlsBinding {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"wrap", call: tlsWrapOver },
+        _ => null,
+    };
+}
+
+/// A private symbol, kept for the env under K.
+/// Safety: the description is a constant C string, and the symbol a value of the env's, in the call's scope.
+fn tlsSymbolKept<K: Any>(env: Env, description: CStr) -> Result<void, Failure> {
+    let symbol = unsafe { EdgeCeePrivateSymbol(env.raw(), description.ptr()) };
+    if (symbol.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No private symbol")); }
+    return keep<K>(unsafe { env.adopt(symbol) });
+}
+
+/// The binding, with TLSWrap.prototype as Node's template makes it, over AsyncWrap.prototype.
+fn tlsWrap(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let class_ = classOf<TlsWrapClass>(env)?;
+    let prototype = class_.get(c"prototype")?;
+    let _ = prototype.remove(c"constructor")?;
+    prototype.accessor<TlsWrapGetters>(6, null, true, false)?;
+    var index: usize = 0;
+    while (TlsWrapMethods.method(index) is Some(method)) {
+        if (index == TLS_STREAM) { for (getter in 0..4) { prototype.accessor<TlsWrapGetters>(getter, null, false, false)?; } }
+        let _ = prototype.methodAs<TlsWrapMethods>(index, method.name)?;
+        index += 1;
+    }
+    prototype.set(c"isStreamBase", env.boolean(true)?)?;
+    prototype.accessor<TlsWrapGetters>(4, Some(5), false, false)?;
+    prototype.define(c"constructor", class_, true, false, true)?;
+    requestInherit(env, class_)?;
+    tlsSymbolKept<TlsContextKey>(env, c"ceesafe:tlscontext")?;
+    tlsSymbolKept<TlsSniKey>(env, c"ceesafe:tlssni")?;
+    keep<TlsClassKey>(class_)?;
+    binding.methods<TlsBinding>()?;
+    binding.define(c"HAVE_SSL_TRACE", env.int32(1)?, false, true, false)?;
+    binding.set(c"TLSWrap", class_)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallTlsWrapBinding")
+unsafe fn installTlsWrap(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, tlsWrap) as *mut napi_value__;

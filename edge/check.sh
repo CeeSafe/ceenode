@@ -44,6 +44,7 @@ same "a handle's life" "$N" handle-life-dump.js
 same js_stream "$N" js-stream-dump.js
 same stream_pipe "$N" stream-pipe-dump.js
 same FileHandle "$N" file-handle-dump.js
+same tls_wrap "$N" tls-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -88,6 +89,7 @@ misuse stream-read-misuse.js
 misuse handle-life-misuse.js
 misuse stream-pipe-misuse.js
 misuse file-handle-misuse.js
+misuse tls-misuse.js
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -153,7 +155,8 @@ misuse file-handle-misuse.js
 # is HTTP/2 over a pipe, which Edge.js's C++ reads through the stream base.
 # The tcp_wrap binding's are net's again, and what runs over its sockets: http and https, which are above, tls and
 # http2, with the async hooks of the handles, their connections and their requests. Of them four fail on both builds:
-# test-http2-client-destroy, test-http2-createwritereq, test-tls-cnnic-whitelist and test-tls-connect-abort-controller.
+# test-http2-client-destroy, test-http2-createwritereq, test-tls-cnnic-whitelist and, at times, test-tls-connect-abort-controller.
+# Those of tls_wrap are tls's, https's and http2's again.
 # The stream_wrap binding's, with the writing of the handles, are those of writes, ends and shutdowns over net, tls,
 # http and http2, which are above, of streams wrapped in JavaScript, and the async hooks of the two requests. Those
 # of the handles' reading are the same tests: every one that reads a socket, a pipe or a terminal, net's and tls's

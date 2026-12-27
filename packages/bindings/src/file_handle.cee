@@ -28,8 +28,6 @@ struct FileState {
     busy: Cell<bool>;
     /// The requests that libuv has, each of which has the state's address.
     pending: Cell<u32>;
-    /// A request of the file's is over, and not JavaScript is what calls: streamNested.
-    looped: Cell<bool>;
     reads: Cell<*mut FileReads>;
 }
 
@@ -40,7 +38,6 @@ impl FileState {
         length: Cell<i64>.create(-1),
         busy: Cell.create(false),
         pending: Cell<u32>.create(0),
-        looped: Cell.create(false),
         reads: Cell.create(0 as *mut FileReads),
     };
 }
@@ -418,13 +415,13 @@ fn fileReadDone(fs: *mut uv_fs_s) {
     if (count == 0) { count = UV_EOF as i32 as isize; }
     if (count > 0) { own.bytesRead.set(own.bytesRead.get() + round<f64>(count)); }
     own.roomFrom.set(from);
-    own.file.looped.set(true);
+    own.looped.set(true);
     unsafe { own.host.enter(borrow FileGiven { own: own, count: count, room: room }); }
     if (own.reading.get() && !fileMute(own)) {
-        own.file.looped.set(true);
+        own.looped.set(true);
         unsafe { own.host.enter(borrow FileReading { own: own, answer: Cell.create(0) }); }
     }
-    own.file.looped.set(false);
+    own.looped.set(false);
 }
 
 /// What was read, for the file's listeners.
@@ -542,13 +539,13 @@ fn fileClosed(fs: *mut uv_fs_s) {
         fileSettled(state);
         return;
     }
-    own.file.looped.set(true);
+    own.looped.set(true);
     unsafe { own.host.enter(borrow FileOver { own: own }); }
     if (!fileMute(own)) {
-        own.file.looped.set(true);
+        own.looped.set(true);
         unsafe { own.host.enter(borrow FileTold { own: own, closing: closing, result: result }); }
     }
-    own.file.looped.set(false);
+    own.looped.set(false);
     if (!closing.teardown.get()) { unsafe { closing.host.removeCleanup(fileCloseGone, raw as *mut void); } }
     fileCloseLetGo(closing);
     let freed: Box<FileClosing> = unsafe { Box.fromRaw(raw) };
@@ -669,7 +666,7 @@ fn fileShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value
 }
 
 /// A write, which a file does not take: the bytes are counted, and a request is made and ended, as Node's are.
-fn fileWriteOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s>?, total: usize) -> Result<Value<s>, Failure> {
+fn fileWriteOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s>?, total: usize) -> Result<StreamWritten, Failure> {
     streamWrote(own, total);
     let object = match (request) {
         Some(given) => given,
@@ -678,8 +675,7 @@ fn fileWriteOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s
     let req = streamIdleRequest(env, object)?;
     streamReqStart(object, req, PROVIDER_WRITEWRAP, own.asyncId.get())?;
     streamReqEnd(req);
-    streamWriteResult(env, total, false)?;
-    return env.int32(UV_ENOSYS as i32);
+    return Ok(StreamWritten { error: UV_ENOSYS as i32, bytes: total, waits: false });
 }
 
 // The stream base's methods, for a file.

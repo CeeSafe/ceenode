@@ -1,0 +1,457 @@
+import napi;
+
+// What tls_wrap.cee tells JavaScript of certificates, ciphers, keys and OpenSSL's errors, as Node's crypto_common.cc and
+// crypto_util.cc. A certificate becomes an object through the crypto binding, which is Edge.js's C++ still: its
+// parseX509() makes the handle that lib/'s X509Certificate has, and the handle's toLegacy() the plain object that
+// getPeerCertificate() gives.
+
+/// A certificate that this holds.
+struct Certificate {
+    raw: *mut x509_st;
+
+    /// Safety: one count of the certificate is this one's.
+    drop { unsafe { X509_free(this.raw); } }
+}
+
+/// Another holder of a certificate that is someone's.
+/// Safety: `raw` is live now, and its count goes up with this one.
+unsafe fn certificateOf(raw: *mut x509_st) -> Certificate {
+    let _ = X509_up_ref(raw);
+    return Certificate { raw: raw };
+}
+
+/// The crypto binding.
+/// Safety: Edge.js gives its internalBinding function, live in the env, or null.
+fn cryptoBinding<region s>(env: Env<s>) -> Result<Value<s>, Failure> => bindingOf(env, "crypto");
+
+/// Safety: as cryptoBinding.
+fn bindingOf<region s>(env: Env<s>, name: StringView) -> Result<Value<s>, Failure> {
+    let raw = unsafe { EdgeGetInternalBinding(env.raw()) };
+    if (raw.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No internalBinding")); }
+    let internalBinding = unsafe { env.adopt(raw) };
+    return internalBinding.call(env.undefined()?, [env.string(name)?][..]);
+}
+
+/// The certificate in DER, as a Buffer.
+/// Safety: OpenSSL writes as many bytes as it said into the vector's room, which has them.
+unsafe fn certificateDer<region s>(env: Env<s>, cert: *mut x509_st) -> Result<Value<s>, Failure> {
+    let size = i2d_X509(cert as *x509_st, 0 as *mut *mut u8);
+    if (size <= 0) { return Err(cryptoFailure(env, ERR_get_error(), Some("i2d_X509"))); }
+    let length = truncate<u32>(size) as usize;
+    var bytes = Vector<u8>.withCapacity(length)?;
+    var at = bytes.viewMut().ptr;
+    if (i2d_X509(cert as *x509_st, borrow mut at as *mut *mut u8) != size) { return Err(cryptoFailure(env, ERR_get_error(), Some("i2d_X509"))); }
+    bytes.setLength(length);
+    return env.buffer(bytes.view());
+}
+
+/// The handle of an X509Certificate, with its issuer's when that came along.
+/// Safety: the certificates are live, or null for no issuer.
+unsafe fn certificateHandle<region s>(env: Env<s>, cert: *mut x509_st, issuer: *mut x509_st) -> Result<Value<s>, Failure> {
+    let crypto = cryptoBinding(env)?;
+    let parse = crypto.get(c"parseX509")?;
+    let der = certificateDer(env, cert)?;
+    if (issuer.isNull()) { return parse.call(crypto, [der][..]); }
+    return parse.call(crypto, [der, certificateDer(env, issuer)?][..]);
+}
+
+/// The plain object of a certificate.
+/// Safety: as certificateHandle.
+unsafe fn certificateObject<region s>(env: Env<s>, cert: *mut x509_st) -> Result<Value<s>, Failure> {
+    let handle = certificateHandle(env, cert, 0 as *mut x509_st)?;
+    return handle.get(c"toLegacy")?.call(handle, []);
+}
+
+/// Safety: both are live. What OpenSSL has against it is no error of anybody's.
+unsafe fn certificateIssued(cert: *mut x509_st, by: *mut x509_st) -> bool {
+    let issued = X509_check_issued(by, cert) == X509_V_OK;
+    ERR_clear_error();
+    return issued;
+}
+
+/// The issuer of `cert` that the context trusts, or null.
+/// Safety: the context and the certificate are live; the store's own context is freed here.
+unsafe fn certificateIssuer(ctx: *mut ssl_ctx_st, cert: *mut x509_st) -> Certificate? {
+    let looking = X509_STORE_CTX_new();
+    if (looking.isNull()) { return null; }
+    var issuer = 0 as *mut x509_st;
+    let found = X509_STORE_CTX_init(looking, SSL_CTX_get_cert_store(ctx as *ssl_ctx_st), 0 as *mut x509_st, 0 as *mut stack_st_X509) == 1 &&
+        X509_STORE_CTX_get1_issuer(borrow mut issuer as *mut *mut x509_st, looking, cert) == 1;
+    X509_STORE_CTX_free(looking);
+    if (!found || issuer.isNull()) { return null; }
+    return Some(Certificate { raw: issuer });
+}
+
+/// How many certificates a stack has; none for null.
+/// Safety: the stack is null or live: OpenSSL's stacks of a kind are its stack_st.
+unsafe fn certificateCount(stack: *mut stack_st_X509) -> i32 => if (stack.isNull()) 0 else OPENSSL_sk_num(stack as *stack_st);
+
+/// Safety: as certificateCount, for an index in it; the certificate stays the stack's.
+unsafe fn certificateAt(stack: *mut stack_st_X509, index: i32) -> *mut x509_st => OPENSSL_sk_value(stack as *stack_st, index) as *mut x509_st;
+
+/// getPeerCertificate(detailed): the other side's certificate, undefined when it gave none; `whole` with its issuers
+/// as each other's issuerCertificate, those it sent and then those that the context trusts, up to one that is its own.
+/// Safety: the connection is live, and stays so while the crypto binding makes objects, which runs none of the
+/// program's JavaScript; each certificate used after a call is held.
+unsafe fn peerCertificate<region s>(env: Env<s>, ssl: *mut ssl_st, whole: bool, server: bool) -> Result<Value<s>, Failure> {
+    let made = peerCertificateIn(env, ssl, whole, server);
+    ERR_clear_error();
+    return made;
+}
+
+/// Safety: as peerCertificate.
+unsafe fn peerCertificateIn<region s>(env: Env<s>, ssl: *mut ssl_st, whole: bool, server: bool) -> Result<Value<s>, Failure> {
+    // A server's chain is without the certificate itself.
+    var held = Vector<Certificate>.create();
+    if (server) {
+        let own = SSL_get1_peer_certificate(ssl as *ssl_st);
+        if (!own.isNull()) { held.push(Certificate { raw: own })?; }
+    }
+    let chain = SSL_get_peer_cert_chain(ssl as *ssl_st);
+    for (i in 0..certificateCount(chain)) { held.push(certificateOf(certificateAt(chain, i)))?; }
+    if (held.length == 0) { return env.undefined(); }
+    var cert = held.remove(0);
+    let result = certificateObject(env, cert.raw)?;
+    if (!whole) { return Ok(result); }
+    var last = result;
+    var at: usize = 0;
+    while (at < held.length) {
+        if (!certificateIssued(cert.raw, held[at].raw)) {
+            at += 1;
+            continue;
+        }
+        cert = held.remove(at);
+        let next = certificateObject(env, cert.raw)?;
+        last.set(c"issuerCertificate", next)?;
+        last = next;
+        at = 0;
+    }
+    while (!certificateIssued(cert.raw, cert.raw)) {
+        let issuer = certificateIssuer(SSL_get_SSL_CTX(ssl as *ssl_st), cert.raw) ?? { break; };
+        let next = certificateObject(env, issuer.raw)?;
+        last.set(c"issuerCertificate", next)?;
+        last = next;
+        // One that may not sign certificates is its own issuer to the store, and not to the check above.
+        let same = issuer.raw == cert.raw;
+        cert = issuer;
+        if (same) { break; }
+    }
+    if (certificateIssued(cert.raw, cert.raw)) { last.set(c"issuerCertificate", last)?; }
+    return Ok(result);
+}
+
+/// getPeerX509Certificate(): the handle of the other side's certificate, with the one that comes after it in what it
+/// sent as its issuer.
+/// Safety: as peerCertificate.
+unsafe fn peerCertificateHandle<region s>(env: Env<s>, ssl: *mut ssl_st, server: bool) -> Result<Value<s>, Failure> {
+    let own = if (server) SSL_get1_peer_certificate(ssl as *ssl_st) else 0 as *mut x509_st;
+    let chain = SSL_get_peer_cert_chain(ssl as *ssl_st);
+    let count = certificateCount(chain);
+    if (!own.isNull()) {
+        let cert = Certificate { raw: own };
+        let issuer = if (count > 0) certificateAt(chain, 0) else 0 as *mut x509_st;
+        return certificateHandle(env, cert.raw, issuer);
+    }
+    if (count == 0) { return env.undefined(); }
+    return certificateHandle(env, certificateAt(chain, 0), if (count > 1) certificateAt(chain, 1) else 0 as *mut x509_st);
+}
+
+// How a certificate did.
+
+/// Whether --use-system-ca was given.
+fn systemCa(env: Env) -> Result<bool, Failure> {
+    let options = bindingOf(env, "options")?;
+    let values = options.get(c"getCLIOptionsValues")?.call(options, [])?;
+    let option = values.get(c"--use-system-ca")?;
+    return Ok(option.kind()? == Kind.Boolean && option.asBool()?);
+}
+
+/// The name of a verification's error that Node has one for; "UNSPECIFIED" for the others.
+fn verifyCode(error: i64) -> StringView<static> => match (error) {
+    2 => "UNABLE_TO_GET_ISSUER_CERT",
+    3 => "UNABLE_TO_GET_CRL",
+    4 => "UNABLE_TO_DECRYPT_CERT_SIGNATURE",
+    5 => "UNABLE_TO_DECRYPT_CRL_SIGNATURE",
+    6 => "UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY",
+    7 => "CERT_SIGNATURE_FAILURE",
+    8 => "CRL_SIGNATURE_FAILURE",
+    9 => "CERT_NOT_YET_VALID",
+    10 => "CERT_HAS_EXPIRED",
+    11 => "CRL_NOT_YET_VALID",
+    12 => "CRL_HAS_EXPIRED",
+    13 => "ERROR_IN_CERT_NOT_BEFORE_FIELD",
+    14 => "ERROR_IN_CERT_NOT_AFTER_FIELD",
+    15 => "ERROR_IN_CRL_LAST_UPDATE_FIELD",
+    16 => "ERROR_IN_CRL_NEXT_UPDATE_FIELD",
+    17 => "OUT_OF_MEM",
+    18 => "DEPTH_ZERO_SELF_SIGNED_CERT",
+    19 => "SELF_SIGNED_CERT_IN_CHAIN",
+    20 => "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+    21 => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    22 => "CERT_CHAIN_TOO_LONG",
+    23 => "CERT_REVOKED",
+    25 => "PATH_LENGTH_EXCEEDED",
+    26 => "INVALID_PURPOSE",
+    27 => "CERT_UNTRUSTED",
+    28 => "CERT_REJECTED",
+    62 => "HOSTNAME_MISMATCH",
+    79 => "INVALID_CA",
+    _ => "UNSPECIFIED",
+};
+
+/// The result of the other side's verification. Without a certificate it is that its issuer is not known, unless a key
+/// that both had before stands for one, which in TLS 1.3 looks like a session that is resumed.
+/// Safety: the connection is null or live.
+unsafe fn verifyResult(ssl: *mut ssl_st) -> i64 {
+    let missing = X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT as i64;
+    if (ssl.isNull()) { return missing; }
+    let cert = SSL_get1_peer_certificate(ssl as *ssl_st);
+    if (!cert.isNull()) {
+        X509_free(cert);
+        return SSL_get_verify_result(ssl as *ssl_st);
+    }
+    let cipher = SSL_get_current_cipher(ssl as *ssl_st);
+    if (!cipher.isNull() && SSL_CIPHER_get_auth_nid(cipher) == NID_auth_psk) { return X509_V_OK as i64; }
+    let session = SSL_get_session(ssl as *ssl_st);
+    if (!session.isNull() && SSL_SESSION_get_protocol_version(session as *ssl_session_st) as i64 == TLS1_3_VERSION &&
+        SSL_session_reused(ssl as *ssl_st) != 0) {
+        return X509_V_OK as i64;
+    }
+    return missing;
+}
+
+/// verifyError(): null when the other side is who it says, or an Error with the reason and its code.
+/// Safety: as verifyResult; OpenSSL's reasons are constants, but for one that it does not know.
+unsafe fn verifyErrorOf<region s>(env: Env<s>, ssl: *mut ssl_st) -> Result<Value<s>, Failure> {
+    let result = verifyResult(ssl);
+    if (result == X509_V_OK as i64) { return env.null_(); }
+    var reason = Vector<u8>.create();
+    reason.extend(cText(X509_verify_cert_error_string(result)))?;
+    if (result == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE as i64 || result == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT as i64 ||
+        (result == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT as i64 && !systemCa(env)?)) {
+        reason.extend("; if the root CA is installed locally, try running Node.js with --use-system-ca".bytes())?;
+    }
+    let error = env.errorWith(env.latin1(reason.view())?)?;
+    error.set(c"code", env.string(verifyCode(result))?)?;
+    return Ok(error);
+}
+
+// The connection's cipher and keys.
+
+/// A constant name of OpenSSL's, or undefined for none.
+/// Safety: as cText.
+unsafe fn nameValue<region s>(env: Env<s>, name: *CChar) -> Result<Value<s>, Failure> => if (name.isNull()) env.undefined() else env.latin1(cText(name));
+
+/// getCipher(): undefined while there is none.
+/// Safety: the connection is null or live.
+unsafe fn cipherInfo<region s>(env: Env<s>, ssl: *mut ssl_st) -> Result<Value<s>, Failure> {
+    let cipher = if (ssl.isNull()) 0 as *ssl_cipher_st else SSL_get_current_cipher(ssl as *ssl_st);
+    if (cipher.isNull()) { return env.undefined(); }
+    let info = env.object()?;
+    info.set(c"name", nameValue(env, SSL_CIPHER_get_name(cipher))?)?;
+    info.set(c"standardName", nameValue(env, SSL_CIPHER_standard_name(cipher))?)?;
+    info.set(c"version", nameValue(env, SSL_CIPHER_get_version(cipher))?)?;
+    return Ok(info);
+}
+
+/// getEphemeralKeyInfo(), for a client: the kind, name and size of the key that the server made for the exchange.
+/// Safety: the connection is live; the key that it gives is freed here, and its group is the key's.
+unsafe fn ephemeralKey<region s>(env: Env<s>, ssl: *mut ssl_st) -> Result<Value<s>, Failure> {
+    var key = 0 as *mut evp_pkey_st;
+    var type_ = env.undefined()?;
+    var name = env.undefined()?;
+    var size = env.undefined()?;
+    if (SSL_ctrl(ssl, SSL_CTRL_GET_PEER_TMP_KEY, 0, borrow mut key as *mut *mut evp_pkey_st as *mut void) != 0 && !key.isNull()) {
+        let id = EVP_PKEY_get_id(key as *evp_pkey_st);
+        let bits = EVP_PKEY_get_bits(key as *evp_pkey_st);
+        var curve = id;
+        if (id == EVP_PKEY_EC) {
+            let ec = EVP_PKEY_get0_EC_KEY(key as *evp_pkey_st);
+            let group = if (ec.isNull()) 0 as *ec_group_st else EC_KEY_get0_group(ec);
+            curve = if (group.isNull()) 0 else EC_GROUP_get_curve_name(group);
+        }
+        EVP_PKEY_free(key);
+        if (id == EVP_PKEY_DH) {
+            type_ = env.string("DH")?;
+            size = env.int32(bits)?;
+        } else if (id == EVP_PKEY_EC || id == EVP_PKEY_X25519 || id == EVP_PKEY_X448) {
+            type_ = env.string("ECDH")?;
+            name = nameValue(env, OBJ_nid2sn(curve))?;
+            size = env.int32(bits)?;
+        }
+    }
+    let info = env.object()?;
+    info.set(c"type", type_)?;
+    info.set(c"name", name)?;
+    info.set(c"size", size)?;
+    return Ok(info);
+}
+
+/// The name of a signature's algorithm, as Node has them; OpenSSL's short name for the others.
+/// Safety: OpenSSL's names are constants.
+unsafe fn signatureName(nid: i32) -> Slice<static, u8> => match (nid) {
+    EVP_PKEY_RSA => "RSA".bytes(),
+    EVP_PKEY_RSA_PSS => "RSA-PSS".bytes(),
+    EVP_PKEY_DSA => "DSA".bytes(),
+    EVP_PKEY_EC => "ECDSA".bytes(),
+    NID_ED25519 => "Ed25519".bytes(),
+    NID_ED448 => "Ed448".bytes(),
+    NID_id_GostR3410_2001 => "gost2001".bytes(),
+    NID_id_GostR3410_2012_256 => "gost2012_256".bytes(),
+    NID_id_GostR3410_2012_512 => "gost2012_512".bytes(),
+    _ => knownName(nid),
+};
+
+/// Safety: as signatureName.
+unsafe fn knownName(nid: i32) -> Slice<static, u8> {
+    let name = OBJ_nid2sn(nid);
+    return if (name.isNull()) "UNDEF".bytes() else cText(name);
+}
+
+/// getSharedSigalgs(): the signatures that both sides know, each with its hash.
+/// Safety: the connection is live.
+unsafe fn sharedSignatures<region s>(env: Env<s>, ssl: *mut ssl_st) -> Result<Value<s>, Failure> {
+    let none = 0 as *mut i32;
+    let raw = 0 as *mut u8;
+    let count = SSL_get_shared_sigalgs(ssl, 0, none, none, none, raw, raw);
+    let list = env.array(0)?;
+    for (i in 0..count) {
+        var sign: i32 = 0;
+        var hash: i32 = 0;
+        let _ = SSL_get_shared_sigalgs(ssl, i, borrow mut sign as *mut i32, borrow mut hash as *mut i32, none, raw, raw);
+        var name = Vector<u8>.create();
+        name.extend(signatureName(sign))?;
+        name.extend("+".bytes())?;
+        name.extend(knownName(hash))?;
+        list.setAt(truncate<u32>(i), env.latin1(name.view())?)?;
+    }
+    return Ok(list);
+}
+
+// OpenSSL's errors.
+
+/// The library's part of an error's code, as Node spells it.
+fn errorPrefix(library: i32) -> StringView<static> => match (library) {
+    2 => "OSSL_SYS_",
+    3 => "OSSL_BN_",
+    4 => "OSSL_RSA_",
+    5 => "OSSL_DH_",
+    6 => "OSSL_EVP_",
+    7 => "OSSL_BUF_",
+    8 => "OSSL_OBJ_",
+    9 => "OSSL_PEM_",
+    10 => "OSSL_DSA_",
+    11 => "OSSL_X509_",
+    13 => "OSSL_ASN1_",
+    14 => "OSSL_CONF_",
+    15 => "OSSL_CRYPTO_",
+    16 => "OSSL_EC_",
+    ERR_LIB_SSL => "SSL_",
+    32 => "OSSL_BIO_",
+    33 => "OSSL_PKCS7_",
+    34 => "OSSL_X509V3_",
+    35 => "OSSL_PKCS12_",
+    36 => "OSSL_RAND_",
+    37 => "OSSL_DSO_",
+    38 => "OSSL_ENGINE_",
+    39 => "OSSL_OCSP_",
+    40 => "OSSL_UI_",
+    41 => "OSSL_COMP_",
+    42 => "OSSL_ECDSA_",
+    43 => "OSSL_ECDH_",
+    44 => "OSSL_OSSL_STORE_",
+    45 => "OSSL_FIPS_",
+    46 => "OSSL_CMS_",
+    47 => "OSSL_TS_",
+    48 => "OSSL_HMAC_",
+    50 => "OSSL_CT_",
+    51 => "OSSL_ASYNC_",
+    52 => "OSSL_KDF_",
+    53 => "OSSL_SM2_",
+    128 => "OSSL_USER_",
+    _ => "OSSL_",
+};
+
+/// A code as Node makes one: ERR_, the prefix, and the reason in capitals with underscores.
+fn opensslCode<region s>(env: Env<s>, prefix: StringView, reason: Slice<u8>) -> Result<Value<s>, Failure> {
+    var code = Vector<u8>.create();
+    code.extend("ERR_".bytes())?;
+    code.extend(prefix.bytes())?;
+    for (byte in reason) { code.push(if (byte == 32) 95 else if (byte >= 97 && byte <= 122) byte - 32 else byte)?; }
+    return env.latin1(code.view());
+}
+
+/// An error of OpenSSL's as text: `error:0A000102:SSL routines::unsupported protocol`.
+/// Safety: OpenSSL writes at most the buffer's bytes, with a zero at the end.
+unsafe fn errorText<region s>(env: Env<s>, error: u64) -> Result<Value<s>, Failure> {
+    var buffer = [0u8; 256];
+    ERR_error_string_n(error, borrow mut buffer[0] as *mut u8 as *mut CChar, 256);
+    return env.latin1(cText(borrow buffer[0] as *u8 as *CChar));
+}
+
+/// Throws OpenSSL's `error`, or `message` when that is 0, with what else is in OpenSSL's queue as opensslErrorStack, and
+/// library, reason and code, as Node's ThrowCryptoError.
+/// Safety: OpenSSL's queue is this thread's.
+unsafe fn cryptoFailure(env: Env, error: u64, message: StringView?) -> Failure => match (cryptoError(env, error, message)) {
+    Ok(value) => env.throw_(value),
+    Err(failure) => failure,
+};
+
+/// Safety: as cryptoFailure; OpenSSL's names are constants.
+unsafe fn cryptoError<region s>(env: Env<s>, error: u64, message: StringView?) -> Result<Value<s>, Failure> {
+    let text = if (error == 0 && message is Some(given)) env.string(given)? else errorText(env, error)?;
+    let made = env.errorWith(text)?;
+    var rest = Vector<u64>.create();
+    var next = ERR_get_error();
+    while (next != 0) {
+        rest.push(next)?;
+        next = ERR_get_error();
+    }
+    if (rest.length != 0) {
+        let stack = env.array(0)?;
+        for (i in 0..rest.length) { stack.setAt(truncate<u32>(i), errorText(env, rest[rest.length - 1 - i])?)?; }
+        made.set(c"opensslErrorStack", stack)?;
+    }
+    if (error == 0) { return Ok(made); }
+    let library = ERR_lib_error_string(error);
+    if (!library.isNull()) { made.set(c"library", env.latin1(cText(library))?)?; }
+    let reason = ERR_reason_error_string(error);
+    if (!reason.isNull()) {
+        made.set(c"reason", env.latin1(cText(reason))?)?;
+        made.set(c"code", opensslCode(env, errorPrefix(errorLibrary(error)), cText(reason))?)?;
+    }
+    return Ok(made);
+}
+
+/// The last line that OpenSSL prints of its errors, which are then gone.
+/// Safety: OpenSSL calls back in this call alone, with the vector.
+unsafe fn errorLine() -> Vector<u8> {
+    var line = Vector<u8>.create();
+    ERR_print_errors_cb(errorPrinted, borrow mut line as *mut Vector<u8> as *mut void);
+    return line;
+}
+
+/// Safety: `data` is errorLine's vector, and `length` bytes at `text` are the line.
+@callback
+fn errorPrinted(text: *CChar, length: usize, data: *mut void) -> i32 {
+    let line = unsafe { Ptr.toBorrowMut(data as *mut Vector<u8>) };
+    line.clear();
+    let _ = line.extend(unsafe { Slice.fromRaw(text as *u8, length) });
+    return 0;
+}
+
+/// The Error of a connection that failed, which onerror is given, for the first error in OpenSSL's queue; null, as in
+/// Node, when there is none that it has a reason for.
+/// Safety: as cryptoFailure.
+unsafe fn connectionError<region s>(env: Env<s>) -> Result<Value<s>?, Failure> {
+    let error = ERR_peek_error();
+    let line = errorLine();
+    let made = env.errorWith(env.latin1(line.view())?)?;
+    let library = ERR_lib_error_string(error);
+    if (!library.isNull()) { made.set(c"library", env.latin1(cText(library))?)?; }
+    let reason = ERR_reason_error_string(error);
+    if (reason.isNull()) { return Ok(null); }
+    made.set(c"reason", env.latin1(cText(reason))?)?;
+    made.set(c"code", opensslCode(env, "SSL_", cText(reason))?)?;
+    return Ok(Some(made));
+}

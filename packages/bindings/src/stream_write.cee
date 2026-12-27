@@ -10,7 +10,7 @@ import napi;
 // WriteWrap or ShutdownWrap, or is one that has not finished, throws once a request is needed, where Node stops the
 // process.
 //
-// When libuv is done the stream's listeners are told, which are what has been put over the stream (Edge.js's TLS and
+// When libuv is done the stream's listeners are told, which are what has been put over the stream (TLS, Edge.js's
 // HTTP/2, a pipe to another stream) and, last, the stream's own, which is
 // stream_read.cee's and calls the request's oncomplete(status, handle, error) in the request's async context. Then
 // the object is no request, whatever they did.
@@ -71,15 +71,11 @@ fn streamIdleRequest<region s>(env: Env<s>, request: Value<s>) -> Result<borrow(
     return Ok(req);
 }
 
-/// Gives libuv the pieces, which are `bufs`: what it takes at once, and the rest as a request made of `request`. The
-/// answer is libuv's error, or 0, with streamBaseState set. `kept` is what keeps the memory of the pieces that are
-/// not in `owned`; `target` is the handle to send, of the object `sent`, and then nothing is tried first. With
-/// `shortcut` the bytes are counted only once libuv has not refused them, as Node counts a short string's. Without a
-/// request (a write of Edge.js's C++ that gave none) a WriteWrap is made when one is needed.
-/// Safety: the stream is alive. Each piece is `len` bytes at `base`, in memory that `kept` or `owned` keeps: no
-/// JavaScript runs from where the caller took the addresses to where libuv has them or has written them, and libuv
-/// reads them until `streamWritten`, when the box that holds `kept` and `owned` is freed. libuv copies the list
-/// itself. The box is libuv's from uv_write to `streamWritten`; when uv_write fails it is freed here.
+/// What a write came to: libuv's error, or 0; the bytes it was given; and whether some are still to be written, which the
+/// stream's listeners are told of when they are.
+struct StreamWritten { error: i32; bytes: usize; waits: bool; }
+
+/// A write that JavaScript makes: as streamWriteTo, whose answer goes to it, and to streamBaseState.
 fn streamWriteOut<region s>(
     env: Env<s>,
     own: borrow LibuvStream,
@@ -92,21 +88,47 @@ fn streamWriteOut<region s>(
     target: *mut uv_stream_s,
     shortcut: bool,
 ) -> Result<Value<s>, Failure> {
+    let written = streamWriteTo(env, own, handle, request, bufs, kept, owned, sent, target, shortcut)?;
+    streamWriteResult(env, written.bytes, written.waits)?;
+    return env.int32(written.error);
+}
+
+/// Gives libuv the pieces, which are `bufs`: what it takes at once, and the rest as a request made of `request`. `kept`
+/// is what keeps the memory of the pieces that are
+/// not in `owned`; `target` is the handle to send, of the object `sent`, and then nothing is tried first. With
+/// `shortcut` the bytes are counted only once libuv has not refused them, as Node counts a short string's. Without a
+/// request (a write of TLS's, or one of Edge.js's C++ that gave none) a WriteWrap is made when one is needed. Without
+/// `kept`, and with nothing in `owned`, the pieces are the caller's for this call only: what is left of them is copied.
+/// Safety: the stream is alive. Each piece is `len` bytes at `base`, in memory that `kept` or `owned` keeps: no
+/// JavaScript runs from where the caller took the addresses to where libuv has them or has written them, and libuv
+/// reads them until `streamWritten`, when the box that holds `kept` and `owned` is freed. libuv copies the list
+/// itself. The box is libuv's from uv_write to `streamWritten`; when uv_write fails it is freed here.
+fn streamWriteTo<region s>(
+    env: Env<s>,
+    own: borrow LibuvStream,
+    handle: Value<s>,
+    request: Value<s>?,
+    bufs: SliceMut<UvBuf>,
+    kept: Value<s>?,
+    owned: Vector<u8>,
+    sent: Value<s>?,
+    target: *mut uv_stream_s,
+    shortcut: bool,
+) -> Result<StreamWritten, Failure> {
     var total: usize = 0;
     for (i in 0..bufs.length) { total += bufs[i].len; }
     if (own.kind == STREAM_JS) { return jsWriteOut(env, own, handle, request, bufs, total); }
     if (own.kind == STREAM_FILE) { return fileWriteOut(env, own, request, total); }
+    if (own.kind == STREAM_TLS) { return tlsWriteOut(env, own, request, bufs, total); }
     if (!shortcut) { streamWrote(own, total); }
     var first: usize = 0;
     if (target.isNull()) {
         if (bufs.length == 0) {
-            streamWriteResult(env, 0, false)?;
-            return env.int32(0);
+            return Ok(StreamWritten { error: 0, bytes: 0, waits: false });
         }
         let tried = unsafe { uv_try_write(streamHandle(own), bufs.ptr as *uv_buf_t, truncate<u32>(least(bufs.length, 0x7fffffff))) };
         if (tried < 0 && tried != UV_EAGAIN as i32 && tried != UV_ENOSYS as i32) {
-            streamWriteResult(env, total, false)?;
-            return env.int32(tried);
+            return Ok(StreamWritten { error: tried, bytes: total, waits: false });
         }
         if (shortcut) { streamWrote(own, total); }
         var written: usize = if (tried > 0) truncate<u32>(tried) as usize else 0;
@@ -120,20 +142,29 @@ fn streamWriteOut<region s>(
             first += 1;
         }
         if (first == bufs.length) {
-            streamWriteResult(env, total, false)?;
-            return env.int32(0);
+            return Ok(StreamWritten { error: 0, bytes: total, waits: false });
         }
     } else if (shortcut) {
         streamWrote(own, total);
     }
 
+    var bytes = owned;
+    if (kept is null && bytes.length == 0) {
+        for (i in first..bufs.length) {
+            if (bufs[i].len != 0) { bytes.extend(unsafe { Slice.fromRaw(bufs[i].base as *u8, bufs[i].len) })?; }
+        }
+        if (bytes.length != 0) {
+            first = bufs.length - 1;
+            bufs[first] = UvBuf { base: bytes.view().ptr as *mut CChar, len: bytes.length };
+        }
+    }
     let object = match (request) {
         Some(given) => given,
         null => streamReqMade(env)?,
     };
     let req = streamIdleRequest(env, object)?;
     streamReqStart(object, req, PROVIDER_WRITEWRAP, own.asyncId.get())?;
-    let boxed = streamWriting(env, handle, object, kept, sent, owned, req.id.get());
+    let boxed = streamWriting(env, handle, object, kept, sent, bytes, req.id.get());
     let raw = match (boxed) {
         Ok(made) => made,
         Err(failure) => {
@@ -153,12 +184,10 @@ fn streamWriteOut<region s>(
     if (error != 0) {
         let freed: Box<Writing> = unsafe { Box.fromRaw(raw) };
         streamReqEnd(req);
-        streamWriteResult(env, total, false)?;
-        return env.int32(error);
+        return Ok(StreamWritten { error: error, bytes: total, waits: false });
     }
     writing.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), object.handle(), c"SimpleWriteWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
-    streamWriteResult(env, total, true)?;
-    return env.int32(0);
+    return Ok(StreamWritten { error: 0, bytes: total, waits: true });
 }
 
 /// The box of a write that waits.
@@ -280,14 +309,22 @@ fn streamShutdownOf<region s>(call: Call<s>, own: borrow LibuvStream) -> Result<
     return env.int32(streamShutdownOut(env, own, call.receiver(), streamRequest(call)?)?);
 }
 
-/// Shuts the stream's writing side down, with a request made of `request`: libuv's error, or 0.
-/// Safety: the stream is alive; the box is libuv's from uv_shutdown to `streamShutDown`, and freed here when
-/// uv_shutdown fails.
+/// Shuts the stream's writing side down, with a request made of `request`: libuv's error, or 0. For TLS the request is
+/// one of the stream under it, whose listeners hear when it is over; TLS says goodbye first, once async_hooks knows of
+/// the request.
 fn streamShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value<s>, request: Value<s>) -> Result<i32, Failure> {
     let req = streamIdleRequest(env, request)?;
-    if (own.kind == STREAM_JS) { return jsShutdownOut(env, own, handle, request, req); }
     if (own.kind == STREAM_FILE) { return fileShutdownOut(env, own, handle, request, req); }
     streamReqStart(request, req, PROVIDER_SHUTDOWNWRAP, own.asyncId.get())?;
+    if (own.kind == STREAM_TLS) { return tlsShutdownOut(env, own, request, req); }
+    if (own.kind == STREAM_JS) { return jsShutdownOut(own, handle, request, req); }
+    return streamShutdownOn(env, own, handle, request, req);
+}
+
+/// Has libuv shut the stream down, for a request that runs.
+/// Safety: the stream is alive; the box is libuv's from uv_shutdown to `streamShutDown`, and freed here when
+/// uv_shutdown fails.
+fn streamShutdownOn<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value<s>, request: Value<s>, req: borrow StreamReq) -> Result<i32, Failure> {
     let boxed = streamShutting(env, handle, request, req.id.get());
     let raw = match (boxed) {
         Ok(made) => made,
@@ -514,15 +551,15 @@ impl Entry for DirectWrite {
             if (Native.find<StreamReq>(given)? is Some(_)) { request = Some(given); }
         }
         var bufs = [streamPiece(payload)?];
-        let answer = streamWriteOut(env, own, handle, request, mut bufs[..], Some(payload), Vector<u8>.create(), null, 0 as *mut uv_stream_s, false)?;
-        this.answer.set(answer.asInt32()?);
-        let fields = streamStateIn(env)?;
-        if (!fields.isNull()) { this.waits.set(unsafe { fields.add(STATE_LAST_WRITE_WAS_ASYNC as usize).read() } != 0); }
+        let written = streamWriteTo(env, own, handle, request, mut bufs[..], Some(payload), Vector<u8>.create(), null, 0 as *mut uv_stream_s, false)?;
+        streamWriteResult(env, written.bytes, written.waits)?;
+        this.answer.set(written.error);
+        this.waits.set(written.waits);
         return Ok();
     }
 }
 
-/// A stream of Edge.js's C++ (TLS, HTTP/2, a pipe from another stream) writes a buffer to the stream under it, with
+/// A stream of Edge.js's C++ (HTTP/2's) writes a buffer to the stream under it, with
 /// the request it made or none. The answer is libuv's error or 0; `waits` says whether libuv has some still to write,
 /// which the stream's listeners are told of when it is done. UV_EBADF for a handle that is not open.
 /// Safety: the env is live and this its thread, in a handle scope; `handle` and `payload` are values of it, `request`

@@ -990,8 +990,8 @@ extern "C" int32_t EdgeCeeStreamShutdownDirect(napi_env env, napi_value wrapper,
 
 namespace {
 
-// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or a stream in JavaScript (kind 6) or a file (7),
-// which have none.
+// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or without one: a stream in JavaScript (kind 6), a
+// file (7), or TLS over another of these (8).
 // The base is first, so the stream and its base are one address.
 struct CeeSafeStream {
   EdgeStreamBase base{};
@@ -1009,6 +1009,7 @@ struct CeeSafeStream {
 
 constexpr int32_t kCeeSafeStreamInJs = 6;
 constexpr int32_t kCeeSafeStreamFile = 7;
+constexpr int32_t kCeeSafeStreamTls = 8;
 
 CeeSafeStream* CeeSafeStreamOf(void* stream) {
   return static_cast<CeeSafeStream*>(stream);
@@ -1029,7 +1030,7 @@ uv_stream_t* CeeSafeStreamGetStream(EdgeStreamBase* base) {
   return stream != nullptr && stream->open ? &stream->uv.stream : nullptr;
 }
 
-// Reading that Edge.js's C++ starts and stops on a stream it consumes (HTTP/2, a stream pipe): CeeSafe's, where a
+// Reading that Edge.js's C++ starts and stops on a stream it consumes (HTTP/2's): CeeSafe's, where a
 // stream that reads already is no error to it, as with the C++ handles.
 int CeeSafeStreamOpRead(EdgeStreamBase* base, int32_t how) {
   auto* self = CeeSafeStreamOfBase(base);
@@ -1048,7 +1049,7 @@ int CeeSafeStreamOpReadStop(EdgeStreamBase* base) {
   return CeeSafeStreamOpRead(base, 0);
 }
 
-// A write that Edge.js's C++ makes to a stream under it (TLS, HTTP/2, a pipe from another stream): CeeSafe's, as the
+// A write that Edge.js's C++ makes to a stream under it (HTTP/2's): CeeSafe's, as the
 // handle's own writeBuffer.
 int CeeSafeStreamOpWriteBuffer(EdgeStreamBase* base, napi_value req_obj, napi_value payload, bool* async_out) {
   if (async_out != nullptr) *async_out = false;
@@ -1084,11 +1085,11 @@ uv_stream_t* CeeSafeStreamSendHandle(napi_env env, napi_value value) {
 }  // namespace
 
 // Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC, 4 a TCP
-// socket, 5 a TCP server, 6 a stream in JavaScript, 7 a file. Its handle's memory is zeroed, for CeeSafe to make the
+// socket, 5 a TCP server, 6 a stream in JavaScript, 7 a file, 8 TLS. Its handle's memory is zeroed, for CeeSafe to make the
 // handle in, and its list of listeners is CeeSafe's to make. The base is set up here
 // and not by EdgeStreamBaseInit, which takes an async id: the handle's async resource is CeeSafe's.
 extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
-  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamFile) return nullptr;
+  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamTls) return nullptr;
   auto* stream = new (std::nothrow) CeeSafeStream();
   if (stream == nullptr) return nullptr;
   std::memset(&stream->uv, 0, sizeof(stream->uv));
@@ -1102,6 +1103,7 @@ extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
       : kind == 5 ? kEdgeProviderTcpServerWrap
       : kind == kCeeSafeStreamInJs ? kEdgeProviderJsStream
       : kind == kCeeSafeStreamFile ? kEdgeProviderNone
+      : kind == kCeeSafeStreamTls ? kEdgeProviderTlsWrap
       : kEdgeProviderPipeWrap;
   return stream;
 }
@@ -1140,6 +1142,12 @@ extern "C" napi_value EdgeCeePrivateSymbol(napi_env env, const char* description
 // are finalized.
 extern "C" bool EdgeCeeEnvCleanupStarted(napi_env env) {
   return EdgeEnvironmentGet(env) == nullptr || EdgeStreamBaseEnvCleanupStarted(env);
+}
+
+// The event loop's time in milliseconds from the env's beginning, as Node's Environment::GetNow.
+extern "C" double EdgeCeeEnvNow(napi_env env) {
+  auto* environment = EdgeEnvironmentGet(env);
+  return environment != nullptr ? environment->GetNowMs() : 0;
 }
 
 extern "C" uv_stream_t* EdgeCeeStreamHandle(void* stream) {
@@ -1303,10 +1311,6 @@ sub("src/edge_stream_base.cc", """  if (handle == nullptr) {
     StreamBaseDetach(base);
     if (base->active_handle_token != nullptr) {
 """)
-# A TLS wrap keeps its parent by `_parent`, as Node's, and its own reference is weak: a handle keeps its last close
-# callback, which for a TLS socket's has the wrap, so a strong one would keep all of them for good.
-sub("src/edge_tls_wrap.cc", "  napi_create_reference(env, argv[0], 1, &wrap->parent_ref);\n",
-    "  napi_create_reference(env, argv[0], 0, &wrap->parent_ref);\n")
 # An HTTP/2 stream has what it is given to write until its session has sent it: the write runs until then, and its end
 # goes to the stream's listeners, a pipe's among them, as Node's, and not past them to the request's oncomplete.
 sub("src/internal_binding/binding_http2.cc", "  std::deque<napi_ref> pending_parent_write_req_refs;\n", """  struct WrittenReq {
@@ -1406,19 +1410,50 @@ void EdgeStreamReqActivate(napi_env env,
 void EdgeStreamReqMarkDone(napi_env env, napi_value req_obj);
 }
 """)
-# Edge.js's TLS reads the stream under it by the handle's own readStart() and readStop(), called by name, as its
-# HTTP/2 did: for a handle whose class is CeeSafe's it goes through the stream base, as Node's TLSWrap reads the
-# stream under it, and JavaScript's own readStart() of that handle is then its first.
-TLS = "src/edge_tls_wrap.cc"
-sub(TLS, """  int32_t rc = CallParentMethodInt(wrap, "readStart", 0, nullptr, nullptr);
-""", """  int32_t rc = EdgeCeeStreamBaseReading(wrap->parent_stream_base) >= 0
-      ? EdgeStreamBaseReadStart(wrap->parent_stream_base)
-      : CallParentMethodInt(wrap, "readStart", 0, nullptr, nullptr);
+# TLS is CeeSafe's; the secure contexts it is given are Edge.js's still. An object that is one is tagged, to know it by.
+sub("src/edge_tls_wrap.h", "napi_value EdgeInstallTlsWrapBinding(napi_env env);\n",
+    "extern \"C\" napi_value EdgeInstallTlsWrapBinding(napi_env env);  // C, for CeeSafe\n")
+sub("src/internal_binding/binding_crypto.cc", """napi_value SecureContextCtor(napi_env env, napi_callback_info info) {
+""", """constexpr napi_type_tag kSecureContextTag = {0x5c8d1f0a3b7e4296, 0x9a41e6d27c03b58f};
+
+napi_value SecureContextCtor(napi_env env, napi_callback_info info) {
 """)
-sub(TLS, """  int32_t rc = CallParentMethodInt(wrap, "readStop", 0, nullptr, nullptr);
-""", """  int32_t rc = EdgeCeeStreamBaseReading(wrap->parent_stream_base) >= 0
-      ? EdgeStreamBaseReadStop(wrap->parent_stream_base)
-      : CallParentMethodInt(wrap, "readStop", 0, nullptr, nullptr);
+sub("src/internal_binding/binding_crypto.cc", """  napi_wrap(env, this_arg, wrap, SecureContextFinalize, nullptr, &wrap->wrapper_ref);
+  return this_arg;
+""", """  napi_wrap(env, this_arg, wrap, SecureContextFinalize, nullptr, &wrap->wrapper_ref);
+  napi_type_tag_object(env, this_arg, &kSecureContextTag);
+  return this_arg;
+""")
+sub("src/internal_binding/binding_crypto.cc", """napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
+""", """// For CeeSafe's TLS: whether a value is a SecureContext, and its SSL_CTX, which stays its own; null for any other value.
+extern "C" bool EdgeCeeIsSecureContext(napi_env env, napi_value value) {
+  napi_valuetype type = napi_undefined;
+  bool tagged = false;
+  return value != nullptr && napi_typeof(env, value, &type) == napi_ok && type == napi_object &&
+      napi_check_object_type_tag(env, value, &kSecureContextTag, &tagged) == napi_ok && tagged;
+}
+
+extern "C" SSL_CTX* EdgeCeeSecureContext(napi_env env, napi_value value) {
+  edge::crypto::SecureContextHolder* holder = nullptr;
+  if (!EdgeCeeIsSecureContext(env, value) || !EdgeCryptoGetSecureContextHolderFromObject(env, value, &holder)) {
+    return nullptr;
+  }
+  return holder->ctx;
+}
+
+napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
+""")
+# The queues run as a callback scope closes, and within it still: what a tick or a microtask calls back is not the
+# outermost callback, and does not run the queues again in the middle of that tick, as in Node.
+sub("src/edge_runtime.cc", """napi_status DrainProcessTickCallback(napi_env env) {
+""", """napi_status DrainProcessTickCallback(napi_env env) {
+  edge::CallbackScopeDepthGuard within(EdgeEnvironmentGet(env));
+""")
+sub("src/edge_runtime.cc", """  EdgeCallbackTrace(env, "scope.checkpoint.begin");
+  edge::HandleScope scope(env);
+""", """  EdgeCallbackTrace(env, "scope.checkpoint.begin");
+  edge::CallbackScopeDepthGuard within(EdgeEnvironmentGet(env));
+  edge::HandleScope scope(env);
 """)
 sub("src/edge_tty_wrap.h", """napi_value EdgeInstallTtyWrapBinding(napi_env env);
 uv_stream_t* EdgeTtyWrapGetStream(napi_env env, napi_value value);
@@ -1612,6 +1647,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_stream_wrap.cc"
     "${EDGE_ROOT}/src/edge_stream_listener.cc"
     "${EDGE_ROOT}/src/edge_js_stream.cc"
+    "${EDGE_ROOT}/src/edge_tls_wrap.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
@@ -1642,8 +1678,8 @@ if(EDGE_CEESAFE_BINDINGS)
   else()
     target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
   endif()
-  # zlib's binding, icu's and cares_wrap call the libraries Edge.js builds.
-  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares)
+  # zlib's binding, icu's, cares_wrap and tls_wrap call the libraries Edge.js builds.
+  target_link_libraries(ceesafe_bindings INTERFACE OpenSSL::SSL OpenSSL::Crypto zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares)
   target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
   # The bindings in the module loader's file that CeeSafe has.
   target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)

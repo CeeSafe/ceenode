@@ -57,6 +57,7 @@ const STREAM_TCP: i32 = 4;
 const STREAM_TCP_SERVER: i32 = 5;
 const STREAM_JS: i32 = 6;
 const STREAM_FILE: i32 = 7;
+const STREAM_TLS: i32 = 8;
 
 /// EdgeCeeStreamPart's.
 const PART_LISTENERS: i32 = 0;
@@ -80,6 +81,7 @@ const PROVIDER_PIPEWRAP: i32 = 25;
 const PROVIDER_TCPSERVERWRAP: i32 = 40;
 const PROVIDER_TCPWRAP: i32 = 41;
 const PROVIDER_TTYWRAP: i32 = 42;
+const PROVIDER_TLSWRAP: i32 = 55;
 
 /// An async resource that a callback which runs in it holds too, so that one that asyncReset or the close replaces
 /// meanwhile ends when the callback has: each holder has one of these, and the last to go ends the resource.
@@ -154,8 +156,12 @@ struct LibuvStream {
     roomFrom: Cell<*mut StreamListener>;
     /// The listener for a buffer of the user's is in the list.
     userListening: Cell<bool>;
+    /// What the stream tells now comes from the event loop, and not from a call of JavaScript's: streamNested.
+    looped: Cell<bool>;
     /// The file of a file handle; none for any other kind.
     file: FileState;
+    /// The connection of a TLS stream; null for any other kind, and once it is gone.
+    tls: Cell<*mut TlsState>;
 
     /// Safety: the stream is the one this was made with, which nothing uses after its state.
     drop {
@@ -175,7 +181,8 @@ struct StreamOwner {
         let own = unsafe { Ptr.toBorrow(this.state as *LibuvStream) };
         unsafe { EdgeCeeStreamForgot(own.stream); }
         let phase = own.phase.get();
-        if (own.kind == STREAM_JS) {
+        if (own.kind == STREAM_JS || own.kind == STREAM_TLS) {
+            if (own.kind == STREAM_TLS) { tlsDropped(own); }
             // No handle to wait for: whoever listens still hears of the end, but not when the env goes with all of them.
             own.phase.set(STREAM_GONE);
             if (!unsafe { EdgeCeeEnvCleanupStarted(own.env) }) { unsafe { EdgeCeeStreamClosed(own.stream); } }
@@ -228,8 +235,9 @@ fn streamState(own: borrow LibuvStream) -> i32 => own.phase.get();
 /// methods do nothing. In the callback the wrap is still there, and not alive.
 fn streamGone(own: borrow LibuvStream) -> bool => streamState(own) == STREAM_GONE;
 
-/// Made and not closed, as Node's HandleWrap::IsAlive: closing counts.
-fn streamAlive(own: borrow LibuvStream) -> bool => streamState(own) == STREAM_OPEN || streamState(own) == STREAM_CLOSING;
+/// Made and not closed, as Node's HandleWrap::IsAlive: closing counts. TLS is while its connection and the stream under
+/// it are.
+fn streamAlive(own: borrow LibuvStream) -> bool => if (own.kind == STREAM_TLS) tlsAlive(own) else streamState(own) == STREAM_OPEN || streamState(own) == STREAM_CLOSING;
 
 /// The handle was made and its memory is still a handle's, open or closed: until its close callback has run. Node's
 /// TTY methods ask libuv in all that time, and libuv answers for a closed handle with an error.
@@ -254,6 +262,7 @@ fn streamType(kind: i32) -> StringView {
     if (kind == STREAM_TCP_SERVER) { return "TCPSERVERWRAP"; }
     if (kind == STREAM_JS) { return "JSSTREAM"; }
     if (kind == STREAM_FILE) { return "FILEHANDLE"; }
+    if (kind == STREAM_TLS) { return "TLSWRAP"; }
     return "PIPEWRAP";
 }
 
@@ -264,6 +273,7 @@ fn streamProviderOf(kind: i32) -> i32 {
     if (kind == STREAM_TCP_SERVER) { return PROVIDER_TCPSERVERWRAP; }
     if (kind == STREAM_JS) { return PROVIDER_JSSTREAM; }
     if (kind == STREAM_FILE) { return PROVIDER_FILEHANDLE; }
+    if (kind == STREAM_TLS) { return PROVIDER_TLSWRAP; }
     return PROVIDER_PIPEWRAP;
 }
 
@@ -305,7 +315,9 @@ fn streamNew<region s>(env: Env<s>, object: Value<s>, kind: i32) -> Result<borro
         bytesRead: Cell<f64>.create(0.0),
         roomFrom: Cell.create(0 as *mut StreamListener),
         userListening: Cell.create(false),
+        looped: Cell.create(false),
         file: FileState.none(),
+        tls: Cell.create(0 as *mut TlsState),
     })?);
     unsafe { streamListenersBegin(env.raw(), stream, raw as *mut void); }
     Native.attach(object, StreamOwner { state: raw })?;
@@ -497,14 +509,20 @@ fn streamResourceKept<region s>(env: Env<s>, object: Value<s>, resource: Value<s
 }
 
 /// Whether what the stream tells JavaScript now it tells from within a call of JavaScript's, which then has what that
-/// throws: always for a stream in JavaScript, for a file unless a request of its own is over, and never for a handle.
-fn streamNested(own: borrow LibuvStream) -> bool => own.kind == STREAM_JS || (own.kind == STREAM_FILE && !own.file.looped.get());
+/// throws: always for a stream in JavaScript, for a file or TLS unless the event loop is what called, and never for a
+/// handle.
+fn streamNested(own: borrow LibuvStream) -> bool => own.kind == STREAM_JS || (own.kind >= STREAM_FILE && !own.looped.get());
 
-/// As streamNested, for the one callback that follows: what that does in turn to a file is within JavaScript.
+/// As streamNested, for the one callback that follows: what that does in turn to a file or TLS is within JavaScript.
 fn streamNestedOnce(own: borrow LibuvStream) -> bool {
     let nested = streamNested(own);
-    own.file.looped.set(false);
+    own.looped.set(false);
     return nested;
+}
+
+/// That callback is over: TLS goes on with what it does, which the event loop had begun. A file has done.
+fn streamNestedOver(own: borrow LibuvStream, nested: bool) {
+    if (own.kind == STREAM_TLS && !nested) { own.looped.set(true); }
 }
 
 /// Calls `function` on the handle's object in the handle's async context, as Node's MakeCallback of a handle: what it
@@ -515,7 +533,12 @@ fn streamCall<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, 
         Some(context) => Some(context.again()),
         null => null,
     }) ?? { return function.call(object, arguments); };
-    if (!streamNestedOnce(own)) { return function.makeCallback(held.context(), object, arguments); }
+    let nested = streamNestedOnce(own);
+    if (!nested) {
+        let answer = function.makeCallback(held.context(), object, arguments);
+        streamNestedOver(own, nested);
+        return answer;
+    }
     return match (function.callIn(held.context(), object, arguments, null, Thrown.Pending)?) {
         Some(answer) => Ok(answer),
         null => env.undefined(),
@@ -537,6 +560,10 @@ fn streamMisuse(env: Env, message: StringView) -> Failure => env.throwTypeError(
 /// What a method of the stream base gives without a live handle: undefined once the wrap is gone, UV_EINVAL when the
 /// handle was never made or has closed.
 fn streamUnusable<region s>(env: Env<s>, own: borrow LibuvStream) -> Result<Value<s>?, Failure> {
+    if (own.kind == STREAM_TLS) {
+        if (tlsAlive(own)) { return Ok(null); }
+        return Ok(Some(if (own.tls.get().isNull()) env.undefined()? else env.int32(UV_EINVAL as i32)?));
+    }
     let state = streamState(own);
     if (state == STREAM_GONE) { return Ok(Some(env.undefined()?)); }
     if (state == STREAM_UNMADE || state == STREAM_CLOSED) { return Ok(Some(env.int32(UV_EINVAL as i32)?)); }
@@ -572,10 +599,21 @@ fn streamSetBlocking(call: Call) -> Result<Value, Failure> {
 fn streamFd(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamIn(call)?;
-    if (!streamAlive(own)) { return env.int32(UV_EINVAL as i32); }
+    return env.int32(streamDescriptor(own));
+}
+
+/// The descriptor of a stream: the handle's, a file's, or that of the stream under TLS; -1 for none, and UV_EINVAL for a
+/// stream that is not alive.
+/// Safety: as writeQueueSize; the stream under TLS is live while TLS is alive.
+fn streamDescriptor(own: borrow LibuvStream) -> i32 {
+    if (own.kind == STREAM_TLS && !tlsAlive(own)) { return UV_EINVAL as i32; }
+    let at = tlsBottom(own) ?? { return UV_EINVAL as i32; };
+    if (at.kind == STREAM_JS) { return -1; }
+    if (at.kind == STREAM_FILE) { return at.file.fd.get(); }
+    if (!streamAlive(at)) { return UV_EINVAL as i32; }
     var fd: i32 = -1;
-    if (unsafe { uv_fileno(streamHandle(own) as *uv_handle_s, borrow mut fd as *mut i32) } != 0) { fd = -1; }
-    return env.int32(fd);
+    if (unsafe { uv_fileno(streamHandle(at) as *uv_handle_s, borrow mut fd as *mut i32) } != 0) { fd = -1; }
+    return fd;
 }
 
 /// _externalStream: the stream base, for Edge.js's C++ that reads from it or writes to it.
@@ -687,12 +725,12 @@ fn streamAsyncId(call: Call) -> Result<Value, Failure> {
     return env.number(Native.of<ConnectState>(call.receiver())?.current.get());
 }
 
-/// getProviderType(): async_wrap's Providers number; 0, Providers.NONE, once the handle has closed or while there is
-/// no request.
+/// getProviderType(): async_wrap's Providers number; 0, Providers.NONE, once the handle has closed, for a TLSWrap over
+/// nothing, or while there is no request.
 fn streamProvider(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     if (streamFound(call.receiver())? is Some(own)) {
-        return env.int32(if (streamGone(own)) 0 else streamProviderOf(own.kind));
+        return env.int32(if (streamGone(own) || (own.kind == STREAM_TLS && own.tls.get().isNull())) 0 else streamProviderOf(own.kind));
     }
     if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.int32(req.provider.get()); }
     if (Native.find<PipeOwner>(call.receiver())? is Some(_)) { return env.int32(PROVIDER_STREAMPIPE); }

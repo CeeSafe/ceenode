@@ -1,0 +1,122 @@
+import napi;
+
+// The ClientHello of a TLS connection, read before OpenSSL has it, as Node's crypto_clienthello.cc: a server with
+// session listeners asks JavaScript for the session that the client names, which OpenSSL can only be given beforehand.
+// What the message says is only found here, never believed: whatever does not fit ends the reading, and OpenSSL sees to
+// it. A TLS 1.3 client names a session that never was, which JavaScript then does not find.
+
+const HELLO_WAITING: i32 = 0;
+const HELLO_HEADER: i32 = 1;
+const HELLO_PAUSED: i32 = 2;
+const HELLO_ENDED: i32 = 3;
+
+/// Where the reading is: of a frame's header, or of its body of `length` bytes; paused while JavaScript looks for the
+/// session; ended, as it is for a connection that has no use for this.
+struct HelloParser {
+    state: Cell<i32>;
+    length: Cell<usize>;
+}
+
+/// What the ClientHello says, as slices of its bytes.
+struct Hello<region b> {
+    session: Slice<b, u8>;
+    servername: Slice<b, u8>;
+    ticket: bool;
+}
+
+/// What the bytes so far come to: too few, nothing that this reads, or a ClientHello.
+enum HelloFound<region b> { More, Ended, Found(Hello<b>) }
+
+const HELLO_FRAME_HEADER: usize = 5;
+const HELLO_FRAME_MOST: usize = 16 * 1024 + 5;
+
+impl HelloParser {
+    fn idle() -> HelloParser => HelloParser { state: Cell.create(HELLO_ENDED), length: Cell<usize>.create(0) };
+
+    fn ended(borrow this) -> bool => this.state.get() == HELLO_ENDED;
+
+    /// Begins, when it is not under way.
+    fn begin(borrow this) {
+        if (!this.ended()) { return; }
+        this.state.set(HELLO_WAITING);
+        this.length.set(0);
+    }
+
+    /// Looks at all the bytes that the connection has got. After `Ended` the caller sets the state itself, as it does
+    /// what comes after the end.
+    fn parse<region b>(borrow this, data: Slice<b, u8>) -> HelloFound<b> {
+        let state = this.state.get();
+        if (state != HELLO_WAITING && state != HELLO_HEADER) { return HelloFound.More; }
+        if (state == HELLO_WAITING) {
+            if (data.length < HELLO_FRAME_HEADER) { return HelloFound.More; }
+            // A change of ciphers, an alert, a handshake or application data; anything else is no TLS frame.
+            if (data[0] < 20 || data[0] > 23) { return HelloFound.Ended; }
+            this.length.set(helloPair(data, 3));
+            this.state.set(HELLO_HEADER);
+            if (this.length.get() >= HELLO_FRAME_MOST) { return HelloFound.Ended; }
+        }
+        let length = this.length.get();
+        if (length < 6) { return HelloFound.Ended; }
+        if (HELLO_FRAME_HEADER + length > data.length) { return HelloFound.More; }
+        // TLS 1.0 to 1.2, which 1.3 calls itself here too.
+        let body = HELLO_FRAME_HEADER;
+        if (data[body + 4] != 3 || data[body + 5] < 1 || data[body + 5] > 3) { return HelloFound.Ended; }
+        let none = Hello { session: data.slice(0, 0), servername: data.slice(0, 0), ticket: false };
+        let hello = if (data[body] == 1) (helloRead(data) ?? { return HelloFound.Ended; }) else none;
+        this.state.set(HELLO_PAUSED);
+        return HelloFound.Found(hello);
+    }
+}
+
+/// Two bytes as a number, which the caller has seen are there.
+fn helloPair(data: Slice<u8>, at: usize) -> usize => (data[at] as usize) * 256 + data[at + 1] as usize;
+
+/// The ClientHello in the frame at the start of `data`; null for one that does not fit in it.
+fn helloRead<region b>(data: Slice<b, u8>) -> Hello<b>? {
+    // After the frame's header: the message's, the version and the random bytes.
+    let sessionAt = HELLO_FRAME_HEADER + 4 + 2 + 32;
+    if (sessionAt + 1 >= data.length) { return null; }
+    let sessionLength = data[sessionAt] as usize;
+    let ciphersAt = sessionAt + 1 + sessionLength;
+    if (ciphersAt + 1 >= data.length) { return null; }
+    let compressionAt = ciphersAt + 2 + helloPair(data, ciphersAt);
+    if (compressionAt >= data.length) { return null; }
+    let extensionsAt = compressionAt + 1 + data[compressionAt] as usize;
+    if (extensionsAt > data.length || sessionLength > 32) { return null; }
+    var servername = data.slice(0, 0);
+    var ticket = false;
+    if (extensionsAt < data.length) {
+        var at = extensionsAt + 2;
+        while (at < data.length) {
+            if (at + 4 > data.length) { return null; }
+            let kind = helloPair(data, at);
+            let length = helloPair(data, at + 2);
+            at += 4;
+            if (at + length > data.length) { return null; }
+            if (kind == 0) { servername = helloServername(data.slice(at, at + length)) ?? servername; }
+            if (kind == 35) { ticket = length != 0; }
+            at += length;
+        }
+        if (at > data.length) { return null; }
+    }
+    return Some(Hello { session: data.slice(sessionAt + 1, ciphersAt), servername: servername, ticket: ticket });
+}
+
+/// The last host name of a server_name extension, up to the first entry that is none or does not fit; null for no name.
+/// As Node, which keeps its length in a byte, it is cut to its length's low byte.
+fn helloServername<region b>(data: Slice<b, u8>) -> Slice<b, u8>? {
+    if (data.length < 2) { return null; }
+    let end = 2 + helloPair(data, 0);
+    if (end > data.length) { return null; }
+    var found: Slice<b, u8>? = null;
+    var at: usize = 2;
+    while (at < end) {
+        if (at + 3 > data.length || data[at] != 0) { return found; }
+        let length = helloPair(data, at + 1);
+        at += 3;
+        if (at + length > data.length) { return found; }
+        found = Some(data.slice(at, at + (length & 0xff)));
+        at += length;
+    }
+    return found;
+}

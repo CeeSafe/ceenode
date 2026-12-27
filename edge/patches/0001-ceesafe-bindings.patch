@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58d164cc..7d158a10 100644
+index 58d164cc..88403f00 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -325,6 +325,21 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
@@ -15,8 +15,8 @@ index 58d164cc..7d158a10 100644
 +  else()
 +    target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
 +  endif()
-+  # zlib's binding, icu's and cares_wrap call the libraries Edge.js builds.
-+  target_link_libraries(ceesafe_bindings INTERFACE zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares)
++  # zlib's binding, icu's, cares_wrap and tls_wrap call the libraries Edge.js builds.
++  target_link_libraries(ceesafe_bindings INTERFACE OpenSSL::SSL OpenSSL::Crypto zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares)
 +  target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
 +  # The bindings in the module loader's file that CeeSafe has.
 +  target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
@@ -38,10 +38,10 @@ index ac9f331d..46abb4f7 100644
                if (this.pendingPulls.length !== 0) {
                  // A case of waiting pull finished (= not yet canceled)
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..ecddcc78 100644
+index d6364884..ea439bdd 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,47 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,48 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -73,6 +73,7 @@ index d6364884..ecddcc78 100644
 +    "${EDGE_ROOT}/src/edge_stream_wrap.cc"
 +    "${EDGE_ROOT}/src/edge_stream_listener.cc"
 +    "${EDGE_ROOT}/src/edge_js_stream.cc"
++    "${EDGE_ROOT}/src/edge_tls_wrap.cc"
 +  )
 +  list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
 +    "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
@@ -692,7 +693,7 @@ index d3d7e0e3..fe3791fd 100644
  
  #endif  // EDGE_PROCESS_WRAP_H_
 diff --git a/src/edge_runtime.cc b/src/edge_runtime.cc
-index a1793128..74d1996f 100644
+index a1793128..657e773f 100644
 --- a/src/edge_runtime.cc
 +++ b/src/edge_runtime.cc
 @@ -29,6 +29,15 @@
@@ -711,7 +712,15 @@ index a1793128..74d1996f 100644
  #include "ncrypto.h"
  
  #if defined(_WIN32)
-@@ -1883,6 +1892,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
+@@ -1446,6 +1455,7 @@ int HandlePendingExceptionAfterLoopStep(napi_env env, std::string* error_out) {
+ // Mirrors Node's InternalCallbackScope by invoking the callback retained by
+ // task_queue.setTickCallback() during bootstrap.
+ napi_status DrainProcessTickCallback(napi_env env) {
++  edge::CallbackScopeDepthGuard within(EdgeEnvironmentGet(env));
+   EdgeCallbackTrace(env, "tick.drain.begin");
+   const napi_status status = EdgeRunTaskQueueTickCallback(env);
+   EdgeCallbackTrace(env, "tick.drain.end", status, 1);
+@@ -1883,6 +1893,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
    return -1;
  }
  
@@ -730,7 +739,7 @@ index a1793128..74d1996f 100644
  int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
    uv_loop_t* loop = EdgeGetEnvLoop(env);
    if (loop == nullptr) {
-@@ -1891,6 +1912,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -1891,6 +1913,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
      return 1;
    }
@@ -738,7 +747,7 @@ index a1793128..74d1996f 100644
    int64_t loop_timeout_ms = 0;
    if (const char* timeout_env = std::getenv("EDGE_LOOP_TIMEOUT_MS")) {
      char* end = nullptr;
-@@ -2116,6 +2138,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2116,6 +2139,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
              remaining_ms = std::max<int64_t>(1, loop_timeout_ms - elapsed_ms);
            }
            (void)RunUvOnceWithDeadline(loop, remaining_ms);
@@ -749,7 +758,7 @@ index a1793128..74d1996f 100644
          } else if (has_pending_provider_work) {
            if (error_out != nullptr) {
              *error_out = "Provider reported pending work without admitting a host task";
-@@ -2160,6 +2186,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2160,6 +2187,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
          // window with libuv itself so background platform work gets a real
          // scheduling interval without a CPU polling loop.
          (void)RunUvOnceWithDeadline(loop, 1);
@@ -760,7 +769,7 @@ index a1793128..74d1996f 100644
        }
        if (uv_loop_alive(loop) != 0 ||
            has_pending_idle_provider_work ||
-@@ -2207,6 +2237,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2207,6 +2238,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
    }
  
@@ -768,7 +777,7 @@ index a1793128..74d1996f 100644
    if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
      (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
      EmitProcessLifecycleEvent(env, "exit", GetProcessExitCodeOrZero(env), true);
-@@ -3328,6 +3359,11 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3328,6 +3360,11 @@ int RunScriptWithGlobals(napi_env env,
    // Keep it open while the entry source runs so a nested napi_make_callback()
    // cannot drain nextTick or microtasks in the middle of that source.
    edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
@@ -780,7 +789,7 @@ index a1793128..74d1996f 100644
    if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\0') {
      if (EdgeExecuteBuiltin(env, selected_main_builtin_id, &result)) {
        status = napi_ok;
-@@ -3353,6 +3389,7 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3353,6 +3390,7 @@ int RunScriptWithGlobals(napi_env env,
      }
      status = napi_run_script(env, script, &result);
    }
@@ -788,6 +797,14 @@ index a1793128..74d1996f 100644
    entry_callback_scope.Close();
    if (status == napi_ok) {
      napi_value wait_target = result;
+@@ -3667,6 +3705,7 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
+   }
+ 
+   EdgeCallbackTrace(env, "scope.checkpoint.begin");
++  edge::CallbackScopeDepthGuard within(EdgeEnvironmentGet(env));
+   edge::HandleScope scope(env);
+   if (!scope.is_open()) {
+     return scope.status();
 diff --git a/src/edge_runtime.h b/src/edge_runtime.h
 index e0666b27..1ff041a9 100644
 --- a/src/edge_runtime.h
@@ -826,7 +843,7 @@ index b6ab6df6..d3ed58f2 100644
  
  #endif  // EDGE_SPAWN_SYNC_H_
 diff --git a/src/edge_stream_base.cc b/src/edge_stream_base.cc
-index 3139f190..3d3e9e41 100644
+index 3139f190..7a55f0b0 100644
 --- a/src/edge_stream_base.cc
 +++ b/src/edge_stream_base.cc
 @@ -109,11 +109,13 @@ const char* ActiveResourceNameForProvider(int32_t provider_type) {
@@ -910,7 +927,7 @@ index 3139f190..3d3e9e41 100644
    napi_value status_value = EdgeLibuvStreamWriteBuffer(base, req_obj, payload, nullptr, nullptr);
    int32_t status = UV_EINVAL;
    if (status_value == nullptr || napi_get_value_int32(base->env, status_value, &status) != napi_ok) {
-@@ -2023,3 +2020,348 @@ napi_value EdgeLibuvStreamShutdown(EdgeStreamBase* base, napi_value req_obj) {
+@@ -2023,3 +2020,356 @@ napi_value EdgeLibuvStreamShutdown(EdgeStreamBase* base, napi_value req_obj) {
    }
    return EdgeStreamBaseMakeInt32(base->env, rc);
  }
@@ -1036,8 +1053,8 @@ index 3139f190..3d3e9e41 100644
 +
 +namespace {
 +
-+// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or a stream in JavaScript (kind 6) or a file (7),
-+// which have none.
++// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or without one: a stream in JavaScript (kind 6), a
++// file (7), or TLS over another of these (8).
 +// The base is first, so the stream and its base are one address.
 +struct CeeSafeStream {
 +  EdgeStreamBase base{};
@@ -1055,6 +1072,7 @@ index 3139f190..3d3e9e41 100644
 +
 +constexpr int32_t kCeeSafeStreamInJs = 6;
 +constexpr int32_t kCeeSafeStreamFile = 7;
++constexpr int32_t kCeeSafeStreamTls = 8;
 +
 +CeeSafeStream* CeeSafeStreamOf(void* stream) {
 +  return static_cast<CeeSafeStream*>(stream);
@@ -1075,7 +1093,7 @@ index 3139f190..3d3e9e41 100644
 +  return stream != nullptr && stream->open ? &stream->uv.stream : nullptr;
 +}
 +
-+// Reading that Edge.js's C++ starts and stops on a stream it consumes (HTTP/2, a stream pipe): CeeSafe's, where a
++// Reading that Edge.js's C++ starts and stops on a stream it consumes (HTTP/2's): CeeSafe's, where a
 +// stream that reads already is no error to it, as with the C++ handles.
 +int CeeSafeStreamOpRead(EdgeStreamBase* base, int32_t how) {
 +  auto* self = CeeSafeStreamOfBase(base);
@@ -1094,7 +1112,7 @@ index 3139f190..3d3e9e41 100644
 +  return CeeSafeStreamOpRead(base, 0);
 +}
 +
-+// A write that Edge.js's C++ makes to a stream under it (TLS, HTTP/2, a pipe from another stream): CeeSafe's, as the
++// A write that Edge.js's C++ makes to a stream under it (HTTP/2's): CeeSafe's, as the
 +// handle's own writeBuffer.
 +int CeeSafeStreamOpWriteBuffer(EdgeStreamBase* base, napi_value req_obj, napi_value payload, bool* async_out) {
 +  if (async_out != nullptr) *async_out = false;
@@ -1130,11 +1148,11 @@ index 3139f190..3d3e9e41 100644
 +}  // namespace
 +
 +// Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC, 4 a TCP
-+// socket, 5 a TCP server, 6 a stream in JavaScript, 7 a file. Its handle's memory is zeroed, for CeeSafe to make the
++// socket, 5 a TCP server, 6 a stream in JavaScript, 7 a file, 8 TLS. Its handle's memory is zeroed, for CeeSafe to make the
 +// handle in, and its list of listeners is CeeSafe's to make. The base is set up here
 +// and not by EdgeStreamBaseInit, which takes an async id: the handle's async resource is CeeSafe's.
 +extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
-+  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamFile) return nullptr;
++  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamTls) return nullptr;
 +  auto* stream = new (std::nothrow) CeeSafeStream();
 +  if (stream == nullptr) return nullptr;
 +  std::memset(&stream->uv, 0, sizeof(stream->uv));
@@ -1148,6 +1166,7 @@ index 3139f190..3d3e9e41 100644
 +      : kind == 5 ? kEdgeProviderTcpServerWrap
 +      : kind == kCeeSafeStreamInJs ? kEdgeProviderJsStream
 +      : kind == kCeeSafeStreamFile ? kEdgeProviderNone
++      : kind == kCeeSafeStreamTls ? kEdgeProviderTlsWrap
 +      : kEdgeProviderPipeWrap;
 +  return stream;
 +}
@@ -1186,6 +1205,12 @@ index 3139f190..3d3e9e41 100644
 +// are finalized.
 +extern "C" bool EdgeCeeEnvCleanupStarted(napi_env env) {
 +  return EdgeEnvironmentGet(env) == nullptr || EdgeStreamBaseEnvCleanupStarted(env);
++}
++
++// The event loop's time in milliseconds from the env's beginning, as Node's Environment::GetNow.
++extern "C" double EdgeCeeEnvNow(napi_env env) {
++  auto* environment = EdgeEnvironmentGet(env);
++  return environment != nullptr ? environment->GetNowMs() : 0;
 +}
 +
 +extern "C" uv_stream_t* EdgeCeeStreamHandle(void* stream) {
@@ -1373,41 +1398,18 @@ index 2162f240..40d4ce73 100644
 +extern "C" EdgeStreamBase* EdgeTcpWrapGetStreamBase(napi_env env, napi_value value);
  
  #endif  // EDGE_TCP_WRAP_H_
-diff --git a/src/edge_tls_wrap.cc b/src/edge_tls_wrap.cc
-index e41631ce..c2908555 100644
---- a/src/edge_tls_wrap.cc
-+++ b/src/edge_tls_wrap.cc
-@@ -2390,7 +2390,9 @@ napi_value TlsWrapCtor(napi_env env, napi_callback_info info) {
- napi_value TlsWrapReadStart(napi_env env, napi_callback_info info) {
-   TlsWrap* wrap = UnwrapThis(env, info, nullptr, nullptr, nullptr);
-   if (wrap == nullptr) return MakeInt32(env, UV_EINVAL);
--  int32_t rc = CallParentMethodInt(wrap, "readStart", 0, nullptr, nullptr);
-+  int32_t rc = EdgeCeeStreamBaseReading(wrap->parent_stream_base) >= 0
-+      ? EdgeStreamBaseReadStart(wrap->parent_stream_base)
-+      : CallParentMethodInt(wrap, "readStart", 0, nullptr, nullptr);
-   if (rc == UV_EALREADY) rc = 0;
-   EdgeStreamBaseSetReading(&wrap->base, rc == 0);
-   return MakeInt32(env, rc);
-@@ -2399,7 +2401,9 @@ napi_value TlsWrapReadStart(napi_env env, napi_callback_info info) {
- napi_value TlsWrapReadStop(napi_env env, napi_callback_info info) {
-   TlsWrap* wrap = UnwrapThis(env, info, nullptr, nullptr, nullptr);
-   if (wrap == nullptr) return MakeInt32(env, UV_EINVAL);
--  int32_t rc = CallParentMethodInt(wrap, "readStop", 0, nullptr, nullptr);
-+  int32_t rc = EdgeCeeStreamBaseReading(wrap->parent_stream_base) >= 0
-+      ? EdgeStreamBaseReadStop(wrap->parent_stream_base)
-+      : CallParentMethodInt(wrap, "readStop", 0, nullptr, nullptr);
-   if (rc == UV_EALREADY) rc = 0;
-   EdgeStreamBaseSetReading(&wrap->base, false);
-   return MakeInt32(env, rc);
-@@ -3676,7 +3680,7 @@ napi_value TlsWrapWrap(napi_env env, napi_callback_info info) {
-     napi_throw_type_error(env, nullptr, "handle must be a StreamBase");
-     return nullptr;
-   }
--  napi_create_reference(env, argv[0], 1, &wrap->parent_ref);
-+  napi_create_reference(env, argv[0], 0, &wrap->parent_ref);
-   napi_create_reference(env, argv[1], 1, &wrap->context_ref);
-   wrap->parent_stream_base = parent_stream_base;
-   wrap->secure_context = holder;
+diff --git a/src/edge_tls_wrap.h b/src/edge_tls_wrap.h
+index 078b82c6..33d57f04 100644
+--- a/src/edge_tls_wrap.h
++++ b/src/edge_tls_wrap.h
+@@ -3,6 +3,6 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallTlsWrapBinding(napi_env env);
++extern "C" napi_value EdgeInstallTlsWrapBinding(napi_env env);  // C, for CeeSafe
+ 
+ #endif  // EDGE_TLS_WRAP_H_
 diff --git a/src/edge_tty_wrap.h b/src/edge_tty_wrap.h
 index 2499071c..cada8d54 100644
 --- a/src/edge_tty_wrap.h
@@ -1624,7 +1626,7 @@ index bf6ed0a6..e787815e 100644
                                           napi_value value,
                                           uint32_t filter_bits,
 diff --git a/src/internal_binding/binding_crypto.cc b/src/internal_binding/binding_crypto.cc
-index 005b5431..8504ba89 100644
+index 005b5431..4c7716dd 100644
 --- a/src/internal_binding/binding_crypto.cc
 +++ b/src/internal_binding/binding_crypto.cc
 @@ -2770,6 +2770,20 @@ napi_value CipherBaseCtor(napi_env env, napi_callback_info info) {
@@ -1664,6 +1666,46 @@ index 005b5431..8504ba89 100644
      if (wrap->ccm_mode) {
        const size_t next_size = wrap->input.size() + bytes.size();
        if (next_size > static_cast<size_t>(wrap->max_message_size) ||
+@@ -4510,6 +4526,8 @@ napi_value CallSecureContextBindingMethodReturningValue(napi_env env,
+   return out;
+ }
+ 
++constexpr napi_type_tag kSecureContextTag = {0x5c8d1f0a3b7e4296, 0x9a41e6d27c03b58f};
++
+ napi_value SecureContextCtor(napi_env env, napi_callback_info info) {
+   napi_value this_arg = nullptr;
+   size_t argc = 0;
+@@ -4517,6 +4535,7 @@ napi_value SecureContextCtor(napi_env env, napi_callback_info info) {
+   if (this_arg == nullptr) return nullptr;
+   auto* wrap = new SecureContextWrap();
+   napi_wrap(env, this_arg, wrap, SecureContextFinalize, nullptr, &wrap->wrapper_ref);
++  napi_type_tag_object(env, this_arg, &kSecureContextTag);
+   return this_arg;
+ }
+ 
+@@ -9602,6 +9621,22 @@ bool EdgeCryptoGetSecureContextHolderFromObject(napi_env env,
+   return *out != nullptr;
+ }
+ 
++// For CeeSafe's TLS: whether a value is a SecureContext, and its SSL_CTX, which stays its own; null for any other value.
++extern "C" bool EdgeCeeIsSecureContext(napi_env env, napi_value value) {
++  napi_valuetype type = napi_undefined;
++  bool tagged = false;
++  return value != nullptr && napi_typeof(env, value, &type) == napi_ok && type == napi_object &&
++      napi_check_object_type_tag(env, value, &kSecureContextTag, &tagged) == napi_ok && tagged;
++}
++
++extern "C" SSL_CTX* EdgeCeeSecureContext(napi_env env, napi_value value) {
++  edge::crypto::SecureContextHolder* holder = nullptr;
++  if (!EdgeCeeIsSecureContext(env, value) || !EdgeCryptoGetSecureContextHolderFromObject(env, value, &holder)) {
++    return nullptr;
++  }
++  return holder->ctx;
++}
++
+ napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
+   NativeKeyObjectWrap* wrap = UnwrapNativeKeyObject(env, value);
+   if (wrap == nullptr) return nullptr;
 diff --git a/src/internal_binding/binding_fs.cc b/src/internal_binding/binding_fs.cc
 index 8de9dae0..f3b38165 100644
 --- a/src/internal_binding/binding_fs.cc

@@ -71,7 +71,7 @@ fn jsRequestStart<region s>(own: borrow LibuvStream, handle: Value<s>, object: V
 }
 
 /// Gives the object the pieces, which are `bufs`, `total` bytes of them, as new Buffers, for this is all the time that
-/// the memory of the pieces is given for. The answer is the object's, with streamBaseState set: a 0 leaves the request
+/// the memory of the pieces is given for. The answer is the object's: a 0 leaves the request
 /// running, and anything else ends it.
 /// Safety: each piece is `len` bytes at `base`, live until JavaScript runs, by when each is copied.
 fn jsWriteOut<region s>(
@@ -81,7 +81,7 @@ fn jsWriteOut<region s>(
     request: Value<s>?,
     bufs: SliceMut<UvBuf>,
     total: usize,
-) -> Result<Value<s>, Failure> {
+) -> Result<StreamWritten, Failure> {
     let copies = env.array(0)?;
     for (i in 0..bufs.length) {
         let empty = bufs[i].base.isNull() || bufs[i].len == 0;
@@ -97,14 +97,14 @@ fn jsWriteOut<region s>(
     let id = jsRequestStart(own, handle, object, req, PROVIDER_WRITEWRAP)?;
     let error = jsAsk(own, c"onwrite", unsafe { object.handle() }, unsafe { copies.handle() });
     if (error != 0 && req.id.get() == id) { streamReqEnd(req); }
-    streamWriteResult(env, total, error == 0)?;
-    return env.int32(error);
+    return Ok(StreamWritten { error: error, bytes: total, waits: error == 0 });
 }
 
-/// Has the object shut its writing side down; as jsWriteOut.
+/// Has the object shut its writing side down; as jsWriteOut, for a request that runs.
 /// Safety: the request's object is a value of this call.
-fn jsShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value<s>, object: Value<s>, req: borrow StreamReq) -> Result<i32, Failure> {
-    let id = jsRequestStart(own, handle, object, req, PROVIDER_SHUTDOWNWRAP)?;
+fn jsShutdownOut<region s>(own: borrow LibuvStream, handle: Value<s>, object: Value<s>, req: borrow StreamReq) -> Result<i32, Failure> {
+    let id = req.id.get();
+    let _ = req.stream.replace(Some(Reference.weak(handle)?));
     let error = jsAsk(own, c"onshutdown", unsafe { object.handle() }, 0 as *mut void);
     if (error != 0 && req.id.get() == id) { streamReqEnd(req); }
     return Ok(error);

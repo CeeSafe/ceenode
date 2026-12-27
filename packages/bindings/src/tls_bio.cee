@@ -1,0 +1,278 @@
+import napi;
+
+// The memory between a TLS connection's OpenSSL and the stream under it, as Node's crypto_bio.cc: an OpenSSL BIO, one
+// for what has come and one for what is to go, that is a list of pieces. The stream reads into the last piece and
+// writes from the first ones without a copy, and a piece that is empty is filled again.
+
+/// Memory of `size` bytes, of which those from `read` to `write` are still to be read.
+struct BioPiece {
+    memory: *mut u8;
+    size: usize;
+    read: usize;
+    write: usize;
+
+    /// Safety: the memory is this piece's own, from malloc.
+    drop { unsafe { free(this.memory as *mut void); } }
+}
+
+/// How much a BIO's first piece takes, unless its owner says otherwise, and each after it.
+const BIO_INITIAL: usize = 1024;
+const BIO_PIECE: usize = 16384;
+
+/// The most pieces that are written at once.
+const BIO_PIECES_OUT: usize = 10;
+
+/// A BIO's pieces, from the one that is read; `filling` is the one that is written, and those after it are empty.
+struct TlsBio {
+    pieces: Vector<BioPiece>;
+    filling: usize;
+    length: usize;
+    initial: usize;
+    /// What the next piece takes, once, for a write whose size is known.
+    hint: usize;
+}
+
+impl TlsBio {
+    /// Room for a write: a new piece when the one that is written is full and none is after it, or there is none yet.
+    /// False when there is no memory.
+    /// Safety: the piece owns what malloc gave.
+    fn grow(borrow mut this, wanted: usize) -> bool {
+        let first = this.pieces.length == 0;
+        if (!first) {
+            if (this.pieces[this.filling].write < this.pieces[this.filling].size) { return true; }
+            if (this.filling + 1 < this.pieces.length) { return true; }
+        }
+        var size = if (first) this.initial else BIO_PIECE;
+        if (size < wanted) { size = wanted; }
+        if (this.hint > size) {
+            size = this.hint;
+            this.hint = 0;
+        }
+        let memory = unsafe { malloc(size) } as *mut u8;
+        if (memory.isNull()) { return false; }
+        let piece = BioPiece { memory: memory, size: size, read: 0, write: 0 };
+        return !(this.pieces.push(piece) is Err(_));
+    }
+
+    /// The first piece has been read when all that was written to it has: it is emptied, and goes to the end unless it is
+    /// the one that is written. False when there is no memory, which a list that keeps its length never wants.
+    fn settle(borrow mut this) {
+        while (this.pieces.length != 0 && this.pieces[0].read != 0 && this.pieces[0].read == this.pieces[0].write) {
+            this.pieces[0].read = 0;
+            this.pieces[0].write = 0;
+            if (this.filling == 0) { return; }
+            let piece = this.pieces.remove(0);
+            this.filling -= 1;
+            let _ = this.pieces.push(piece);
+        }
+    }
+
+    /// Reads up to `size` bytes, into `out` unless it is null: how many.
+    /// Safety: `out` is null or has room for `size` bytes; each piece's bytes from `read` to `write` have been written.
+    unsafe fn take(borrow mut this, out: *mut u8, size: usize) -> usize {
+        let count = least(size, this.length);
+        var done: usize = 0;
+        while (done < count) {
+            let piece = borrow mut this.pieces[0];
+            let step = least(piece.write - piece.read, count - done);
+            if (!out.isNull()) { let _ = memmove(out.add(done) as *mut void, piece.memory.add(piece.read) as *void, step); }
+            piece.read += step;
+            done += step;
+            this.settle();
+        }
+        this.length -= count;
+        // One empty piece is kept after the one that is written.
+        while (this.pieces.length > this.filling + 2) { let _ = this.pieces.pop(); }
+        return count;
+    }
+
+    /// Writes `size` bytes: how many, fewer only when there is no memory.
+    /// Safety: `size` bytes at `from` can be read.
+    unsafe fn put(borrow mut this, from: *u8, size: usize) -> usize {
+        var done: usize = 0;
+        while (done < size) {
+            if (!this.grow(size - done)) { return done; }
+            let piece = borrow mut this.pieces[this.filling];
+            let step = least(piece.size - piece.write, size - done);
+            let _ = memmove(piece.memory.add(piece.write) as *mut void, from.add(done) as *void, step);
+            piece.write += step;
+            done += step;
+            this.length += step;
+            if (done < size) { this.advance(size - done); }
+        }
+        return done;
+    }
+
+    /// The piece that is written may be full: then the next one is, a new one for `wanted` bytes when there is none.
+    fn advance(borrow mut this, wanted: usize) {
+        if (this.filling >= this.pieces.length || this.pieces[this.filling].write < this.pieces[this.filling].size) { return; }
+        if (!this.grow(wanted) || this.filling + 1 >= this.pieces.length) { return; }
+        this.filling += 1;
+        this.settle();
+    }
+
+    /// Room to write about `size` bytes without a copy, which `commit` then counts; none when there is no memory.
+    /// Safety: the room is the piece's, which stays where it is until something else is done here.
+    fn room(borrow mut this, size: usize) -> UvBuf {
+        this.advance(size);
+        if (!this.grow(size)) { return UvBuf { base: 0 as *mut CChar, len: 0 }; }
+        let piece = borrow mut this.pieces[this.filling];
+        let free = piece.size - piece.write;
+        return UvBuf { base: unsafe { piece.memory.add(piece.write) } as *mut CChar, len: if (size == 0 || free < size) free else size };
+    }
+
+    /// `size` bytes have been written into the room.
+    fn commit(borrow mut this, size: usize) {
+        if (this.pieces.length == 0 || size == 0) { return; }
+        let piece = borrow mut this.pieces[this.filling];
+        let step = least(size, piece.size - piece.write);
+        piece.write += step;
+        this.length += step;
+        this.advance(0);
+    }
+
+    /// The bytes still to be read of the first piece.
+    /// Safety: they have been written, and stay until something else is done here.
+    unsafe fn first<region b>(borrow this) -> Slice<b, u8> {
+        if (this.pieces.length == 0) { return "".bytes(); }
+        let piece = borrow this.pieces[0];
+        return Slice.fromRaw(piece.memory.add(piece.read) as *u8, piece.write - piece.read);
+    }
+
+    /// The bytes still to be read, into `bufs`, as many pieces as there is room for: how many pieces and bytes.
+    /// Safety: as first.
+    fn pending(borrow this, bufs: SliceMut<UvBuf>) -> BioPending {
+        var found = BioPending { pieces: 0, bytes: 0 };
+        while (found.pieces < bufs.length && found.pieces < this.pieces.length && found.pieces <= this.filling) {
+            let piece = borrow this.pieces[found.pieces];
+            let size = piece.write - piece.read;
+            if (size == 0) { break; }
+            bufs[found.pieces] = UvBuf { base: unsafe { piece.memory.add(piece.read) } as *mut CChar, len: size };
+            found.bytes += size;
+            found.pieces += 1;
+        }
+        return found;
+    }
+
+    /// A write of `size` bytes comes: the next piece takes them as TLS records, when they are many.
+    fn expect(borrow mut this, size: usize) {
+        if (size >= BIO_PIECE) { this.hint = (size / BIO_PIECE + 1) * (BIO_PIECE + 5 + 32); }
+    }
+}
+
+struct BioPending { pieces: usize; bytes: usize; }
+
+/// The BIO's TlsBio, to change.
+/// Safety: the BIO is one of tlsBioNew's, live; its state is used by one call at a time, on the connection's thread, none
+/// of which runs JavaScript.
+unsafe fn tlsBioOf<region h>(bio: *mut bio_st) -> borrow mut(h) TlsBio => Ptr.toBorrowMut(BIO_get_data(bio) as *mut TlsBio);
+
+/// The kind of BIO, made once for the process: its address, or 0.
+static BIO_KIND: Mutex<BioKind> = Mutex<BioKind>.constant(BioKind { address: 0 });
+
+struct BioKind { address: usize; }
+
+/// Safety: the functions are this file's, for the process's life; OpenSSL keeps the method, which is never freed.
+fn tlsBioKind() -> *bio_method_st {
+    var guard = BIO_KIND.lock();
+    let kept = guard.data();
+    if (kept.address == 0) {
+        let made = unsafe { BIO_meth_new(BIO_TYPE_MEM, c"ceenode TLS buffer".ptr()) };
+        if (made.isNull()) { return 0 as *bio_method_st; }
+        unsafe {
+            let _ = BIO_meth_set_write(made, tlsBioWrite);
+            let _ = BIO_meth_set_read(made, tlsBioRead);
+            let _ = BIO_meth_set_ctrl(made, tlsBioControl);
+            let _ = BIO_meth_set_create(made, tlsBioCreate);
+            let _ = BIO_meth_set_destroy(made, tlsBioDestroy);
+        }
+        kept.address = made as usize;
+    }
+    return kept.address as *bio_method_st;
+}
+
+/// A new BIO; null when there is no memory.
+/// Safety: the method is OpenSSL's own object, live for good.
+fn tlsBioNew() -> *mut bio_st {
+    let kind = tlsBioKind();
+    if (kind.isNull()) { return 0 as *mut bio_st; }
+    return unsafe { BIO_new(kind) };
+}
+
+/// Safety: OpenSSL calls this for a new BIO, which has the box until tlsBioDestroy.
+@callback
+fn tlsBioCreate(bio: *mut bio_st) -> i32 {
+    let made = Box.create(TlsBio { pieces: Vector<BioPiece>.create(), filling: 0, length: 0, initial: BIO_INITIAL, hint: 0 });
+    match (made) {
+        Ok(state) => {
+            unsafe {
+                BIO_set_data(bio, Box.intoRaw(state) as *mut void);
+                BIO_set_init(bio, 1);
+            }
+            return 1;
+        }
+        Err(_) => { return 0; }
+    }
+}
+
+/// Safety: OpenSSL calls this once for a BIO that nothing uses any more.
+@callback
+fn tlsBioDestroy(bio: *mut bio_st) -> i32 {
+    if (bio.isNull()) { return 0; }
+    let raw = unsafe { BIO_get_data(bio) } as *mut TlsBio;
+    if (!raw.isNull()) {
+        unsafe { BIO_set_data(bio, 0 as *mut void); }
+        let freed: Box<TlsBio> = unsafe { Box.fromRaw(raw) };
+    }
+    return 1;
+}
+
+/// Safety: OpenSSL gives room for `size` bytes. Nothing to read is no end: more may come.
+@callback
+fn tlsBioRead(bio: *mut bio_st, out: *mut CChar, size: i32) -> i32 {
+    unsafe { BIO_clear_flags(bio, BIO_FLAGS_RWS + BIO_FLAGS_SHOULD_RETRY); }
+    if (size <= 0) { return 0; }
+    let state = unsafe { tlsBioOf(bio) };
+    let count = unsafe { state.take(out as *mut u8, truncate<u32>(size) as usize) };
+    if (count == 0) {
+        unsafe { BIO_set_flags(bio, BIO_FLAGS_READ + BIO_FLAGS_SHOULD_RETRY); }
+        return -1;
+    }
+    return truncate<i32>(count);
+}
+
+/// Safety: OpenSSL gives `size` bytes at `from`.
+@callback
+fn tlsBioWrite(bio: *mut bio_st, from: *CChar, size: i32) -> i32 {
+    unsafe { BIO_clear_flags(bio, BIO_FLAGS_RWS + BIO_FLAGS_SHOULD_RETRY); }
+    if (size <= 0) { return 0; }
+    let state = unsafe { tlsBioOf(bio) };
+    let count = unsafe { state.put(from as *u8, truncate<u32>(size) as usize) };
+    return if (count == 0) -1 else truncate<i32>(count);
+}
+
+/// Safety: `pointer` is null or, for BIO_CTRL_INFO, a pointer to write.
+@callback
+fn tlsBioControl(bio: *mut bio_st, command: i32, number: i64, pointer: *mut void) -> i64 {
+    let state = unsafe { tlsBioOf(bio) };
+    return match (command) {
+        BIO_CTRL_RESET => {
+            let _ = unsafe { state.take(0 as *mut u8, state.length) };
+            1
+        }
+        BIO_CTRL_EOF => if (state.length == 0) 1 else 0,
+        BIO_CTRL_INFO => {
+            if (!pointer.isNull()) { unsafe { (pointer as *mut *mut void).write(0 as *mut void); } }
+            truncate<i64>(state.length)
+        }
+        BIO_CTRL_PENDING => truncate<i64>(state.length),
+        BIO_CTRL_GET_CLOSE => unsafe { BIO_get_shutdown(bio) } as i64,
+        BIO_CTRL_SET_CLOSE => {
+            unsafe { BIO_set_shutdown(bio, truncate<i32>(number)); }
+            1
+        }
+        BIO_CTRL_FLUSH => 1,
+        BIO_CTRL_DUP => 1,
+        _ => 0,
+    };
+}

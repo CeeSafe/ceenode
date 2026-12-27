@@ -1,0 +1,249 @@
+import napi;
+
+// What tls_wrap.cee, tls_bio.cee and tls_cert.cee call of OpenSSL, which Edge.js builds: the functions as its headers
+// declare them, which the C compiler checks, and its macros as the functions they are made of (SSL_ctrl and the others),
+// each under its own name here in lower case.
+
+@header("openssl/ssl.h", "openssl/err.h", "openssl/x509v3.h", "openssl/ec.h", "openssl/evp.h", "openssl/bio.h", "openssl/objects.h")
+extern "C" {
+    struct ssl_st;
+    struct ssl_ctx_st;
+    struct ssl_session_st;
+    struct ssl_cipher_st;
+    struct bio_st;
+    struct bio_method_st;
+    struct x509_st;
+    struct x509_store_st;
+    struct x509_store_ctx_st;
+    struct evp_pkey_st;
+    struct ec_key_st;
+    struct ec_group_st;
+    struct stack_st;
+    struct stack_st_X509;
+    struct stack_st_X509_NAME;
+
+    fn SSL_new(ctx: *mut ssl_ctx_st) -> *mut ssl_st;
+    fn SSL_free(ssl: *mut ssl_st);
+    fn SSL_ctrl(ssl: *mut ssl_st, command: i32, number: i64, pointer: *mut void) -> i64;
+    fn SSL_CTX_ctrl(ctx: *mut ssl_ctx_st, command: i32, number: i64, pointer: *mut void) -> i64;
+    fn SSL_CTX_callback_ctrl(ctx: *mut ssl_ctx_st, command: i32, callback: extern "C" fn()) -> i64;
+    fn SSL_CTX_up_ref(ctx: *mut ssl_ctx_st) -> i32;
+    fn SSL_CTX_free(ctx: *mut ssl_ctx_st);
+    fn SSL_set_bio(ssl: *mut ssl_st, input: *mut bio_st, output: *mut bio_st);
+    fn SSL_get_rbio(ssl: *ssl_st) -> *mut bio_st;
+    fn SSL_get_wbio(ssl: *ssl_st) -> *mut bio_st;
+    fn SSL_set_verify(ssl: *mut ssl_st, mode: i32, callback: extern "C" fn(i32, *mut x509_store_ctx_st) -> i32);
+    fn SSL_set_ex_data(ssl: *mut ssl_st, index: i32, data: *mut void) -> i32;
+    fn SSL_get_ex_data(ssl: *ssl_st, index: i32) -> *mut void;
+    fn SSL_set_info_callback(ssl: *mut ssl_st, callback: extern "C" fn(*ssl_st, i32, i32));
+    fn SSL_set_cert_cb(ssl: *mut ssl_st, callback: extern "C" fn(*mut ssl_st, *mut void) -> i32, data: *mut void);
+    fn SSL_set_accept_state(ssl: *mut ssl_st);
+    fn SSL_set_connect_state(ssl: *mut ssl_st);
+    fn SSL_read(ssl: *mut ssl_st, buffer: *mut void, size: i32) -> i32;
+    fn SSL_write(ssl: *mut ssl_st, buffer: *void, size: i32) -> i32;
+    fn SSL_get_error(ssl: *ssl_st, result: i32) -> i32;
+    fn SSL_shutdown(ssl: *mut ssl_st) -> i32;
+    fn SSL_in_init(ssl: *ssl_st) -> i32;
+    fn SSL_renegotiate(ssl: *mut ssl_st) -> i32;
+    fn SSL_renegotiate_pending(ssl: *ssl_st) -> i32;
+    fn SSL_CTX_sess_set_get_cb(ctx: *mut ssl_ctx_st, callback: extern "C" fn(*mut ssl_st, *u8, i32, *mut i32) -> *mut ssl_session_st);
+    fn SSL_CTX_sess_set_new_cb(ctx: *mut ssl_ctx_st, callback: extern "C" fn(*mut ssl_st, *mut ssl_session_st) -> i32);
+    fn SSL_CTX_set_keylog_callback(ctx: *mut ssl_ctx_st, callback: extern "C" fn(*ssl_st, *CChar));
+    fn SSL_CTX_set_alpn_select_cb(
+        ctx: *mut ssl_ctx_st,
+        callback: extern "C" fn(*mut ssl_st, *mut *u8, *mut u8, *u8, u32, *mut void) -> i32,
+        data: *mut void,
+    );
+    fn SSL_select_next_proto(out: *mut *mut u8, length: *mut u8, server: *u8, serverLength: u32, client: *u8, clientLength: u32) -> i32;
+    fn SSL_set_alpn_protos(ssl: *mut ssl_st, protocols: *u8, length: u32) -> i32;
+    fn SSL_get0_alpn_selected(ssl: *ssl_st, data: *mut *u8, length: *mut u32);
+    fn SSL_get_servername(ssl: *ssl_st, kind: i32) -> *CChar;
+    fn SSL_get_SSL_CTX(ssl: *ssl_st) -> *mut ssl_ctx_st;
+    fn SSL_set_SSL_CTX(ssl: *mut ssl_st, ctx: *mut ssl_ctx_st) -> *mut ssl_ctx_st;
+    fn SSL_CTX_get_cert_store(ctx: *ssl_ctx_st) -> *mut x509_store_st;
+    fn SSL_CTX_get_client_CA_list(ctx: *ssl_ctx_st) -> *mut stack_st_X509_NAME;
+    fn SSL_dup_CA_list(list: *stack_st_X509_NAME) -> *mut stack_st_X509_NAME;
+    fn SSL_set_client_CA_list(ssl: *mut ssl_st, list: *mut stack_st_X509_NAME);
+    fn SSL_use_psk_identity_hint(ssl: *mut ssl_st, hint: *CChar) -> i32;
+    fn SSL_set_psk_server_callback(ssl: *mut ssl_st, callback: extern "C" fn(*mut ssl_st, *CChar, *mut u8, u32) -> u32);
+    fn SSL_set_psk_client_callback(ssl: *mut ssl_st, callback: extern "C" fn(*mut ssl_st, *CChar, *mut CChar, u32, *mut u8, u32) -> u32);
+    fn SSL_CTX_get0_certificate(ctx: *ssl_ctx_st) -> *mut x509_st;
+    fn SSL_CTX_get0_privatekey(ctx: *ssl_ctx_st) -> *mut evp_pkey_st;
+    fn SSL_use_certificate(ssl: *mut ssl_st, cert: *mut x509_st) -> i32;
+    fn SSL_use_PrivateKey(ssl: *mut ssl_st, key: *mut evp_pkey_st) -> i32;
+    fn SSL_get_certificate(ssl: *ssl_st) -> *mut x509_st;
+    fn SSL_get1_peer_certificate(ssl: *ssl_st) -> *mut x509_st;
+    fn SSL_get_peer_cert_chain(ssl: *ssl_st) -> *mut stack_st_X509;
+    fn SSL_get_finished(ssl: *ssl_st, buffer: *mut void, size: usize) -> usize;
+    fn SSL_get_peer_finished(ssl: *ssl_st, buffer: *mut void, size: usize) -> usize;
+    fn SSL_get_session(ssl: *ssl_st) -> *mut ssl_session_st;
+    fn SSL_set_session(ssl: *mut ssl_st, session: *mut ssl_session_st) -> i32;
+    fn SSL_session_reused(ssl: *ssl_st) -> i32;
+    fn SSL_SESSION_free(session: *mut ssl_session_st);
+    fn SSL_SESSION_get_id(session: *ssl_session_st, length: *mut u32) -> *u8;
+    fn SSL_SESSION_get0_ticket(session: *ssl_session_st, ticket: *mut *u8, length: *mut usize);
+    fn SSL_SESSION_get_protocol_version(session: *ssl_session_st) -> i32;
+    fn i2d_SSL_SESSION(session: *ssl_session_st, out: *mut *mut u8) -> i32;
+    fn d2i_SSL_SESSION(session: *mut *mut ssl_session_st, data: *mut *u8, length: i64) -> *mut ssl_session_st;
+    fn SSL_get_verify_result(ssl: *ssl_st) -> i64;
+    fn SSL_get_current_cipher(ssl: *ssl_st) -> *ssl_cipher_st;
+    fn SSL_CIPHER_get_name(cipher: *ssl_cipher_st) -> *CChar;
+    fn SSL_CIPHER_standard_name(cipher: *ssl_cipher_st) -> *CChar;
+    fn SSL_CIPHER_get_version(cipher: *ssl_cipher_st) -> *CChar;
+    fn SSL_CIPHER_get_auth_nid(cipher: *ssl_cipher_st) -> i32;
+    fn SSL_get_shared_sigalgs(ssl: *mut ssl_st, index: i32, sign: *mut i32, hash: *mut i32, both: *mut i32, rawSign: *mut u8, rawHash: *mut u8) -> i32;
+    fn SSL_export_keying_material(
+        ssl: *mut ssl_st,
+        out: *mut u8,
+        size: usize,
+        label: *CChar,
+        labelLength: usize,
+        context: *u8,
+        contextLength: usize,
+        useContext: i32,
+    ) -> i32;
+    fn SSL_get_version(ssl: *ssl_st) -> *CChar;
+    fn SSL_set_msg_callback(ssl: *mut ssl_st, callback: extern "C" fn(i32, i32, i32, *void, usize, *mut ssl_st, *mut void));
+    fn SSL_trace(sent: i32, version: i32, kind: i32, buffer: *void, length: usize, ssl: *mut ssl_st, bio: *mut void);
+
+    fn BIO_new_fd(fd: i32, close: i32) -> *mut bio_st;
+    fn BIO_new(method: *bio_method_st) -> *mut bio_st;
+    fn BIO_free(bio: *mut bio_st) -> i32;
+    fn BIO_get_data(bio: *mut bio_st) -> *mut void;
+    fn BIO_set_data(bio: *mut bio_st, data: *mut void);
+    fn BIO_set_init(bio: *mut bio_st, made: i32);
+    fn BIO_get_shutdown(bio: *mut bio_st) -> i32;
+    fn BIO_set_shutdown(bio: *mut bio_st, close: i32);
+    fn BIO_clear_flags(bio: *mut bio_st, flags: i32);
+    fn BIO_set_flags(bio: *mut bio_st, flags: i32);
+    fn BIO_meth_new(kind: i32, name: *CChar) -> *mut bio_method_st;
+    fn BIO_meth_set_write(method: *mut bio_method_st, write: extern "C" fn(*mut bio_st, *CChar, i32) -> i32) -> i32;
+    fn BIO_meth_set_read(method: *mut bio_method_st, read: extern "C" fn(*mut bio_st, *mut CChar, i32) -> i32) -> i32;
+    fn BIO_meth_set_ctrl(method: *mut bio_method_st, control: extern "C" fn(*mut bio_st, i32, i64, *mut void) -> i64) -> i32;
+    fn BIO_meth_set_create(method: *mut bio_method_st, create: extern "C" fn(*mut bio_st) -> i32) -> i32;
+    fn BIO_meth_set_destroy(method: *mut bio_method_st, destroy: extern "C" fn(*mut bio_st) -> i32) -> i32;
+
+    fn ERR_get_error() -> u64;
+    fn ERR_peek_error() -> u64;
+    fn ERR_error_string_n(error: u64, buffer: *mut CChar, size: usize);
+    fn ERR_lib_error_string(error: u64) -> *CChar;
+    fn ERR_reason_error_string(error: u64) -> *CChar;
+    fn ERR_print_errors_cb(print: extern "C" fn(*CChar, usize, *mut void) -> i32, data: *mut void);
+    fn ERR_set_mark() -> i32;
+    fn ERR_pop_to_mark() -> i32;
+    fn ERR_clear_error();
+
+    fn OBJ_nid2sn(nid: i32) -> *CChar;
+    fn X509_free(cert: *mut x509_st);
+    fn X509_up_ref(cert: *mut x509_st) -> i32;
+    fn X509_check_issued(issuer: *mut x509_st, subject: *mut x509_st) -> i32;
+    fn i2d_X509(cert: *x509_st, out: *mut *mut u8) -> i32;
+    fn X509_verify_cert_error_string(code: i64) -> *CChar;
+    fn X509_STORE_CTX_new() -> *mut x509_store_ctx_st;
+    fn X509_STORE_CTX_free(ctx: *mut x509_store_ctx_st);
+    fn X509_STORE_CTX_init(ctx: *mut x509_store_ctx_st, store: *mut x509_store_st, target: *mut x509_st, untrusted: *mut stack_st_X509) -> i32;
+    fn X509_STORE_CTX_get1_issuer(issuer: *mut *mut x509_st, ctx: *mut x509_store_ctx_st, cert: *mut x509_st) -> i32;
+    fn OPENSSL_sk_num(stack: *stack_st) -> i32;
+    fn OPENSSL_sk_value(stack: *stack_st, index: i32) -> *mut void;
+    fn EVP_PKEY_free(key: *mut evp_pkey_st);
+    fn EVP_PKEY_get_id(key: *evp_pkey_st) -> i32;
+    fn EVP_PKEY_get_bits(key: *evp_pkey_st) -> i32;
+    fn EVP_PKEY_get0_EC_KEY(key: *evp_pkey_st) -> *ec_key_st;
+    fn EC_KEY_get0_group(key: *ec_key_st) -> *ec_group_st;
+    fn EC_GROUP_get_curve_name(group: *ec_group_st) -> i32;
+    fn CRYPTO_malloc(size: usize, file: *CChar, line: i32) -> *mut void;
+    fn CRYPTO_free(pointer: *mut void, file: *CChar, line: i32);
+
+    const SSL_CTRL_SET_MSG_CALLBACK_ARG: i32 = 16;
+    const SSL_CTRL_MODE: i32 = 33;
+    const SSL_CTRL_SET_MAX_SEND_FRAGMENT: i32 = 52;
+    const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB: i32 = 53;
+    const SSL_CTRL_SET_TLSEXT_HOSTNAME: i32 = 55;
+    const SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB: i32 = 63;
+    const SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE: i32 = 65;
+    const SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP: i32 = 70;
+    const SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP: i32 = 71;
+    const SSL_CTRL_CHAIN: i32 = 88;
+    const SSL_CTRL_SET_VERIFY_CERT_STORE: i32 = 106;
+    const SSL_CTRL_GET_PEER_TMP_KEY: i32 = 109;
+    const SSL_CTRL_GET_CHAIN_CERTS: i32 = 115;
+    const SSL_CTRL_GET_TLSEXT_STATUS_REQ_TYPE: i32 = 127;
+    const SSL_MODE_RELEASE_BUFFERS: i64 = 16;
+    const SSL_MODE_AUTO_RETRY: i64 = 4;
+    const TLSEXT_NAMETYPE_host_name: i32 = 0;
+    const TLSEXT_STATUSTYPE_ocsp: i64 = 1;
+    const SSL_VERIFY_NONE: i32 = 0;
+    const SSL_VERIFY_PEER: i32 = 1;
+    const SSL_VERIFY_FAIL_IF_NO_PEER_CERT: i32 = 2;
+    const SSL_ERROR_SSL: i32 = 1;
+    const SSL_ERROR_SYSCALL: i32 = 5;
+    const SSL_ERROR_ZERO_RETURN: i32 = 6;
+    const SSL_CB_HANDSHAKE_START: i32 = 16;
+    const SSL_CB_HANDSHAKE_DONE: i32 = 32;
+    const SSL_TLSEXT_ERR_OK: i32 = 0;
+    const SSL_TLSEXT_ERR_ALERT_FATAL: i32 = 2;
+    const SSL_TLSEXT_ERR_NOACK: i32 = 3;
+    const OPENSSL_NPN_NEGOTIATED: i32 = 1;
+    const NID_auth_psk: i32 = 1048;
+
+    const BIO_TYPE_MEM: i32 = 1025;
+    const BIO_CTRL_RESET: i32 = 1;
+    const BIO_CTRL_EOF: i32 = 2;
+    const BIO_CTRL_INFO: i32 = 3;
+    const BIO_CTRL_GET_CLOSE: i32 = 8;
+    const BIO_CTRL_SET_CLOSE: i32 = 9;
+    const BIO_CTRL_PENDING: i32 = 10;
+    const BIO_CTRL_FLUSH: i32 = 11;
+    const BIO_CTRL_DUP: i32 = 12;
+    const BIO_CTRL_WPENDING: i32 = 13;
+    const BIO_FLAGS_READ: i32 = 1;
+    const BIO_FLAGS_RWS: i32 = 7;
+    const BIO_FLAGS_SHOULD_RETRY: i32 = 8;
+    const BIO_NOCLOSE: i32 = 0;
+
+    const EVP_PKEY_RSA: i32 = 6;
+    const EVP_PKEY_DH: i32 = 28;
+    const EVP_PKEY_DSA: i32 = 116;
+    const EVP_PKEY_EC: i32 = 408;
+    const EVP_PKEY_RSA_PSS: i32 = 912;
+    const EVP_PKEY_X25519: i32 = 1034;
+    const EVP_PKEY_X448: i32 = 1035;
+    const NID_ED25519: i32 = 1087;
+    const NID_ED448: i32 = 1088;
+    const NID_id_GostR3410_2001: i32 = 811;
+    const NID_id_GostR3410_2012_256: i32 = 979;
+    const NID_id_GostR3410_2012_512: i32 = 980;
+
+    const ERR_LIB_SYS: i32 = 2;
+    const ERR_LIB_SSL: i32 = 20;
+    const X509_V_OK: i32 = 0;
+    const X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT: i32 = 2;
+    const X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: i32 = 18;
+    const X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE: i32 = 21;
+}
+
+/// SSL_set_mode and SSL_CTX_get0_chain_certs and the others are macros.
+/// Safety: as SSL_ctrl, for a live connection.
+unsafe fn sslSetMode(ssl: *mut ssl_st, mode: i64) { let _ = SSL_ctrl(ssl, SSL_CTRL_MODE, mode, 0 as *mut void); }
+
+/// The chain that goes with the context's certificate, which stays the context's; null for none.
+/// Safety: the context is live; OpenSSL writes one pointer.
+unsafe fn sslContextChain(ctx: *mut ssl_ctx_st) -> *mut stack_st_X509 {
+    var chain = 0 as *mut stack_st_X509;
+    let _ = SSL_CTX_ctrl(ctx, SSL_CTRL_GET_CHAIN_CERTS, 0, borrow mut chain as *mut *mut stack_st_X509 as *mut void);
+    return chain;
+}
+
+/// The bytes of a C string that OpenSSL gave, without its end; none for null.
+/// Safety: `text` is null or ends with a zero, and lives as long as the caller's region: OpenSSL's names are constants,
+/// and what is a connection's own is used at once.
+unsafe fn cText<region s>(text: *CChar) -> Slice<s, u8> {
+    if (text.isNull()) { return "".bytes(); }
+    let bytes = text as *u8;
+    var length: usize = 0;
+    while (bytes.add(length).read() != 0) { length += 1; }
+    return Slice.fromRaw(bytes, length);
+}
+
+/// The library that an error's number names, as ERR_GET_LIB.
+fn errorLibrary(error: u64) -> i32 => if ((error & 0x80000000) != 0) ERR_LIB_SYS else truncate<i32>((error >> 23) & 0xff);

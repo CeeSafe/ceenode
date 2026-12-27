@@ -6,7 +6,7 @@ import napi;
 // and the stream's own listeners, which are Node's EmitToJSStreamListener, CustomBufferJSListener and
 // ReportWritesToJSStreamListener.
 //
-// What is read goes to the stream's listeners (stream_listener.cee), where Edge.js's TLS and HTTP/2, a stream pipe, and
+// What is read goes to the stream's listeners (stream_listener.cee), where TLS, Edge.js's HTTP/2, a stream pipe, and
 // the HTTP parser's consume() put theirs before the stream's own; the last of the list is the stream's own, which is
 // here. It gives room for a read, copies what was read into an ArrayBuffer of exactly that length and calls the
 // handle's onread with it, in the handle's async context, with the count in streamBaseState; and it calls a finished
@@ -55,12 +55,14 @@ fn streamAsk(own: borrow LibuvStream, size: usize) -> UvBuf {
 }
 
 /// Gives the stream's listeners what was read into the room, or an error. When none of them takes it (the env has
-/// stopped since the room was given) the room goes back to where it came from: the user's buffer is the user's.
+/// stopped since the room was given) the room goes back to where it came from: the user's buffer is the user's,
+/// and what TLS lent of a BIO is the BIO's.
 /// Safety: as streamAsk; the room is what that gave, or malloc's.
 fn streamHand(own: borrow LibuvStream, nread: isize, room: UvBuf) {
     let from = own.roomFrom.get();
     own.roomFrom.set(0 as *mut StreamListener);
     if (unsafe { streamGiveRead(streamListeners(own), nread, borrow room as *UvBuf as *uv_buf_t) }) { return; }
+    if (tlsLent(own, from)) { return; }
     if (room.base.isNull() || from == unsafe { EdgeCeeStreamPart(own.stream, PART_USER_LISTENER) } as *mut StreamListener) { return; }
     unsafe { EdgeCeeStreamRoomBack(from as *mut void, room.base); }
 }
@@ -78,10 +80,17 @@ fn streamUserBufferSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
 fn streamReadBegin(own: borrow LibuvStream) -> i32 {
     if (own.kind == STREAM_JS) { return jsReadAsk(own, true); }
     if (own.kind == STREAM_FILE) { return fileReadAsk(own); }
+    if (own.kind == STREAM_TLS) { return tlsReadAsk(own, true); }
     let error = unsafe { uv_read_start(streamHandle(own), streamRoom, streamArrived) };
     if (error == 0 || error == UV_EALREADY as i32) { own.reading.set(true); }
     return error;
 }
+
+/// Whether the stream is read: TLS is when the stream under it is.
+fn streamReads(own: borrow LibuvStream) -> bool => match (tlsBottom(own)) {
+    Some(at) => at.reading.get(),
+    null => false,
+};
 
 /// Safety: as streamReadBegin.
 fn streamReadEnd(own: borrow LibuvStream) -> i32 {
@@ -89,6 +98,7 @@ fn streamReadEnd(own: borrow LibuvStream) -> i32 {
     own.reading.set(false);
     if (own.kind == STREAM_JS) { return jsReadAsk(own, false); }
     if (own.kind == STREAM_FILE) { return 0; }
+    if (own.kind == STREAM_TLS) { return tlsReadAsk(own, false); }
     return unsafe { uv_read_stop(streamHandle(own)) };
 }
 
@@ -406,13 +416,15 @@ impl<region h> Entry for Completed<h> {
         let arguments = [env.int32(this.status)?, handle, env.undefined()?];
         let id = req.id.get();
         let context = req.context.replace(null) ?? { return Ok(); };
-        let result: Result<void, Failure> = if (streamNestedOnce(this.own)) match (function.callIn(borrow context, request, arguments[..], null, Thrown.Pending)) {
+        let nested = streamNestedOnce(this.own);
+        let result: Result<void, Failure> = if (nested) match (function.callIn(borrow context, request, arguments[..], null, Thrown.Pending)) {
             Ok(_) => Ok(),
             Err(failure) => Err(failure),
         } else match (function.makeCallback(borrow context, request, arguments[..])) {
             Ok(_) => Ok(),
             Err(failure) => Err(failure),
         };
+        streamNestedOver(this.own, nested);
         if (req.id.get() == id) { let _ = req.context.replace(Some(context)); }
         return result;
     }
@@ -429,7 +441,7 @@ fn streamRequestOver(listener: *mut StreamListener, request: *mut void, status: 
     return true;
 }
 
-// For Edge.js's C++ that reads a stream it listens to (TLS, HTTP/2, a stream pipe, the HTTP parser).
+// For Edge.js's C++ that reads a stream it listens to (HTTP/2).
 
 const READ_STOP: i32 = 0;
 const READ_START: i32 = 1;
@@ -442,7 +454,7 @@ impl Entry for ReadAsked {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         let own = streamFound(unsafe { env.adopt(this.wrapper) })? ?? { return Ok(); };
         if (this.how == READ_ASK) {
-            this.answer.set(if (own.reading.get()) 1 else 0);
+            this.answer.set(if (streamReads(own)) 1 else 0);
             return Ok();
         }
         // A file that is not open says so itself: to a consumer it has ended.
