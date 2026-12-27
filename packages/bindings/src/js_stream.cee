@@ -1,0 +1,320 @@
+import napi;
+
+// internalBinding('js_stream'): JSStream, a stream whose reading, writing and shutdown are functions of its object, as
+// Node's js_stream.cc has it: lib/'s JSStreamSocket puts one under TLS and HTTP/2 when what they run over is no libuv
+// handle but any Duplex.
+//
+// A JSStream is a stream as a TCP socket is one (libuv_stream.cee), of a kind with no handle. Asked to read, stop, write
+// or shut down, it calls onreadstart, onreadstop, onwrite(req, buffers) or onshutdown(req) on its object, in its async
+// context, whose number is the answer: an error of libuv's, or 0. One that is not there answers 0, and one that throws
+// UV_EPROTO, the exception going to the process. JavaScript then says when a request is over, with finishWrite and
+// finishShutdown, and what was read, with readBuffer and emitEOF, and what the callbacks of those throw is theirs.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+extern "C" {
+    fn memmove(to: *mut void, from: *void, size: usize) -> *mut void;
+}
+
+/// The stream in JavaScript that the call is on; V8's TypeError for any other receiver.
+fn jsStreamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => streamOfClass(call, true);
+
+// What the object is asked.
+
+/// One question to the stream's object: the function `name` with up to two arguments, which are the caller's values.
+struct JsAsked<region h> {
+    own: borrow(h) LibuvStream;
+    name: CStr<h>;
+    first: *mut void;
+    second: *mut void;
+    answer: Cell<i32>;
+}
+
+impl<region h> Entry for JsAsked<h> {
+    /// Safety: the arguments are null or values live in the caller's handle scope, which is open around this one.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = streamObject(env, this.own) ?? { return Ok(); };
+        let function = object.get(this.name)?;
+        if (function.kind()? != Kind.Function) {
+            this.answer.set(0);
+            return Ok();
+        }
+        let answer = if (this.first.isNull()) streamCall(env, this.own, object, function, [])?
+            else if (this.second.isNull()) streamCall(env, this.own, object, function, [unsafe { env.adopt(this.first) }][..])?
+            else streamCall(env, this.own, object, function, [unsafe { env.adopt(this.first) }, unsafe { env.adopt(this.second) }][..])?;
+        this.answer.set(answer.toInt32()?);
+        return Ok();
+    }
+}
+
+/// The object's answer, as `n | 0` makes it; UV_EPROTO when it threw, which the process is told, and when no JavaScript
+/// can run now.
+/// Safety: the stream's env is live and this its thread; the arguments are null or values of the caller's scope.
+fn jsAsk<region h>(own: borrow(h) LibuvStream, name: CStr<h>, first: *mut void, second: *mut void) -> i32 {
+    let asked = JsAsked { own: own, name: name, first: first, second: second, answer: Cell.create(UV_EPROTO as i32) };
+    if (unsafe { EdgeCeeEnvCleanupStarted(own.env) } || unsafe { own.host.unwinding() }) { return UV_EPROTO as i32; }
+    unsafe { own.host.enter(borrow asked); }
+    return asked.answer.get();
+}
+
+/// Has the object start giving what it reads, or stop.
+fn jsReadAsk(own: borrow LibuvStream, start: bool) -> i32 {
+    let answer = jsAsk(own, if (start) c"onreadstart" else c"onreadstop", 0 as *mut void, 0 as *mut void);
+    if (start && answer == 0) { own.reading.set(true); }
+    return answer;
+}
+
+/// Makes `object` the request of a write or a shutdown of this stream's, which finishWrite or finishShutdown ends.
+fn jsRequestStart<region s>(own: borrow LibuvStream, handle: Value<s>, object: Value<s>, req: borrow StreamReq, provider: i32) -> Result<f64, Failure> {
+    streamReqStart(object, req, provider, own.asyncId.get())?;
+    let _ = req.stream.replace(Some(Reference.weak(handle)?));
+    return Ok(req.id.get());
+}
+
+/// Gives the object the pieces, which are `bufs`, `total` bytes of them, as new Buffers, for this is all the time that
+/// the memory of the pieces is given for. The answer is the object's, with streamBaseState set: a 0 leaves the request
+/// running, and anything else ends it.
+/// Safety: each piece is `len` bytes at `base`, live until JavaScript runs, by when each is copied.
+fn jsWriteOut<region s>(
+    env: Env<s>,
+    own: borrow LibuvStream,
+    handle: Value<s>,
+    request: Value<s>?,
+    bufs: SliceMut<UvBuf>,
+    total: usize,
+) -> Result<Value<s>, Failure> {
+    let copies = env.array(0)?;
+    for (i in 0..bufs.length) {
+        let empty = bufs[i].base.isNull() || bufs[i].len == 0;
+        let copy = if (empty) env.buffer("".bytes())? else env.buffer(unsafe { Slice.fromRaw(bufs[i].base as *u8, bufs[i].len) })?;
+        copies.setAt(truncate<u32>(i), copy)?;
+    }
+    streamWrote(own, total);
+    let object = match (request) {
+        Some(given) => given,
+        null => streamReqMade(env)?,
+    };
+    let req = streamIdleRequest(env, object)?;
+    let id = jsRequestStart(own, handle, object, req, PROVIDER_WRITEWRAP)?;
+    let error = jsAsk(own, c"onwrite", unsafe { object.handle() }, unsafe { copies.handle() });
+    if (error != 0 && req.id.get() == id) { streamReqEnd(req); }
+    streamWriteResult(env, total, error == 0)?;
+    return env.int32(error);
+}
+
+/// Has the object shut its writing side down; as jsWriteOut.
+/// Safety: the request's object is a value of this call.
+fn jsShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value<s>, object: Value<s>, req: borrow StreamReq) -> Result<i32, Failure> {
+    let id = jsRequestStart(own, handle, object, req, PROVIDER_SHUTDOWNWRAP)?;
+    let error = jsAsk(own, c"onshutdown", unsafe { object.handle() }, 0 as *mut void);
+    if (error != 0 && req.id.get() == id) { streamReqEnd(req); }
+    return Ok(error);
+}
+
+// What JavaScript says.
+
+/// finishWrite(req, status) and finishShutdown(req, status), which are one, as in Node: the request, of whichever
+/// stream in JavaScript, is over. Its stream's listeners hear of it, and then the object is no request.
+/// Safety: the env is the call's own.
+fn jsFinish(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _ = jsStreamIn(call)?;
+    let request = streamRequest(call)?;
+    let status = call.argument(1);
+    let number = if (status.kind()? == Kind.Number) status.asNumber()? else 0.5;
+    if (number != round<f64>(status32(number))) { return Err(streamMisuse(env, "The \"status\" argument must be a 32-bit integer")); }
+    let req = Native.find<StreamReq>(request)? ?? {
+        return Err(streamMisuse(env, "The \"req\" argument must be a WriteWrap or a ShutdownWrap"));
+    };
+    let stream = (match (req.stream.read().data()) {
+        Some(held) => Some(held.alive(env)?),
+        null => null,
+    }) ?? { return Err(streamMisuse(env, "The \"req\" argument must be a request that this stream was given and has not finished")); };
+    let id = req.id.get();
+    let handle = stream ?? {
+        streamReqEnd(req);
+        return env.undefined();
+    };
+    if (streamFound(handle)? is Some(own)) {
+        streamTellOver(own, request, req.provider.get() == PROVIDER_SHUTDOWNWRAP, status32(number));
+    }
+    if (req.id.get() == id) { streamReqEnd(req); }
+    if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
+    return env.undefined();
+}
+
+/// The number as an i32; 0 for one that is none.
+fn status32(number: f64) -> i32 => checkedTruncate<i32>(number) ?? 0;
+
+/// readBuffer(view): the stream has read these bytes. Its listeners give the room they go to, as often as it takes.
+/// Safety: the view's memory is asked of V8 again before each copy, which no JavaScript interrupts; the room is of
+/// `room.len` bytes, a listener's, and may be the view's own memory, so the copy is memmove's.
+fn jsReadBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = jsStreamIn(call)?;
+    let view = call.argument(0);
+    if (!view.isArrayBufferView()?) { return Err(streamMisuse(env, "The \"buffer\" argument must be a Buffer, a TypedArray or a DataView")); }
+    var at: usize = 0;
+    while (true) {
+        let left = jsBytesFrom(view, at)?.length;
+        if (left == 0) { break; }
+        let room = streamAsk(own, left);
+        if (room.base.isNull() || room.len == 0) {
+            streamHand(own, UV_ENOBUFS as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+            break;
+        }
+        let bytes = jsBytesFrom(view, at)?;
+        let count = least(bytes.length, room.len);
+        unsafe { let _ = memmove(room.base as *mut void, bytes.ptr as *void, count); }
+        own.bytesRead.set(own.bytesRead.get() + round<f64>(count));
+        streamHand(own, truncate<isize>(count), room);
+        if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
+        at += count;
+    }
+    if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
+    return env.undefined();
+}
+
+/// The view's bytes from `at` on, as V8 has them now; none past their end.
+/// Safety: the slice is read before any JavaScript runs, which could move or free the memory.
+fn jsBytesFrom<region s>(view: Value<s>, at: usize) -> Result<Slice<s, u8>, Failure> {
+    let bytes = unsafe { view.contents()? } ?? { return Ok("".bytes()); };
+    if (at >= bytes.length) { return Ok("".bytes()); }
+    return Ok(unsafe { Slice.fromRaw(bytes.ptr.add(at) as *u8, bytes.length - at) });
+}
+
+/// emitEOF(): there is no more to read.
+/// Safety: the env is the call's own.
+fn jsEmitEof(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = jsStreamIn(call)?;
+    streamHand(own, UV_EOF as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+    if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
+    return env.undefined();
+}
+
+// The stream base's methods, for a stream in JavaScript.
+
+fn jsReadStart(call: Call) -> Result<Value, Failure> => call.env().int32(streamReadBegin(jsStreamIn(call)?));
+
+fn jsReadStop(call: Call) -> Result<Value, Failure> => call.env().int32(streamReadEnd(jsStreamIn(call)?));
+
+fn jsShutdown(call: Call) -> Result<Value, Failure> => streamShutdownOf(call, jsStreamIn(call)?);
+
+fn jsUseUserBuffer(call: Call) -> Result<Value, Failure> => streamUseUserBufferOf(call, jsStreamIn(call)?);
+
+fn jsWritev(call: Call) -> Result<Value, Failure> => streamWritevOf(call, jsStreamIn(call)?);
+
+fn jsWriteBuffer(call: Call) -> Result<Value, Failure> => streamWriteBufferOf(call, jsStreamIn(call)?);
+
+fn jsWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, jsStreamIn(call)?, BUF_ASCII);
+
+fn jsWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, jsStreamIn(call)?, BUF_UTF8);
+
+fn jsWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, jsStreamIn(call)?, BUF_UCS2);
+
+fn jsWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, jsStreamIn(call)?, BUF_LATIN1);
+
+/// fd: there is none.
+fn jsFd(call: Call) -> Result<Value, Failure> {
+    let _ = jsStreamIn(call)?;
+    return call.env().int32(-1);
+}
+
+fn jsExternal(call: Call) -> Result<Value, Failure> => streamExternalOf(call, jsStreamIn(call)?);
+
+fn jsBytesRead(call: Call) -> Result<Value, Failure> => call.env().number(jsStreamIn(call)?.bytesRead.get());
+
+fn jsBytesWritten(call: Call) -> Result<Value, Failure> => call.env().number(jsStreamIn(call)?.bytesWritten.get());
+
+fn jsGetOnRead(call: Call) -> Result<Value, Failure> {
+    let _ = jsStreamIn(call)?;
+    return streamOnRead(call);
+}
+
+fn jsSetOnRead(call: Call) -> Result<Value, Failure> {
+    let _ = jsStreamIn(call)?;
+    return streamOnReadPut(call);
+}
+
+// The class.
+
+struct JsStreamClass {}
+
+impl Methods for JsStreamClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for JsStreamClass {
+    fn name() -> CStr<static> => c"JSStream";
+
+    /// new JSStream(): open from now, until the object goes.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let own = streamNew(env, call.receiver(), STREAM_JS)?;
+        own.phase.set(STREAM_OPEN);
+        return streamResource(env, own, call.receiver());
+    }
+}
+
+/// JSStream.prototype's methods: its own four, and the stream base's.
+struct JsStreamMethods {}
+
+impl Methods for JsStreamMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"finishWrite", call: jsFinish },
+        1 => Method { name: c"finishShutdown", call: jsFinish },
+        2 => Method { name: c"readBuffer", call: jsReadBuffer },
+        3 => Method { name: c"emitEOF", call: jsEmitEof },
+        4 => Method { name: c"readStart", call: jsReadStart },
+        5 => Method { name: c"readStop", call: jsReadStop },
+        6 => Method { name: c"shutdown", call: jsShutdown },
+        7 => Method { name: c"useUserBuffer", call: jsUseUserBuffer },
+        8 => Method { name: c"writev", call: jsWritev },
+        9 => Method { name: c"writeBuffer", call: jsWriteBuffer },
+        10 => Method { name: c"writeAsciiString", call: jsWriteAscii },
+        11 => Method { name: c"writeUtf8String", call: jsWriteUtf8 },
+        12 => Method { name: c"writeUcs2String", call: jsWriteUcs2 },
+        13 => Method { name: c"writeLatin1String", call: jsWriteLatin1 },
+        _ => null,
+    };
+}
+
+/// JSStream.prototype's accessors: each getter under its property's name, and onread's setter last.
+struct JsStreamGetters {}
+
+impl Methods for JsStreamGetters {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"fd", call: jsFd },
+        1 => Method { name: c"_externalStream", call: jsExternal },
+        2 => Method { name: c"bytesRead", call: jsBytesRead },
+        3 => Method { name: c"bytesWritten", call: jsBytesWritten },
+        4 => Method { name: c"onread", call: jsGetOnRead },
+        5 => Method { name: c"onread", call: jsSetOnRead },
+        _ => null,
+    };
+}
+
+/// The binding, with JSStream.prototype as Node's template makes it, over AsyncWrap.prototype.
+fn jsStream(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let class_ = classOf<JsStreamClass>(env)?;
+    let prototype = class_.get(c"prototype")?;
+    let _ = prototype.remove(c"constructor")?;
+    var index: usize = 0;
+    while (JsStreamMethods.method(index) is Some(method)) {
+        if (index == 4) { for (getter in 0..4) { prototype.accessor<JsStreamGetters>(getter, null, false, false)?; } }
+        let _ = prototype.methodAs<JsStreamMethods>(index, method.name)?;
+        index += 1;
+    }
+    prototype.set(c"isStreamBase", env.boolean(true)?)?;
+    prototype.accessor<JsStreamGetters>(4, Some(5), false, false)?;
+    prototype.define(c"constructor", class_, true, false, true)?;
+    requestInherit(env, class_)?;
+    binding.set(c"JSStream", class_)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallJsStreamBinding")
+unsafe fn installJsStream(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, jsStream) as *mut napi_value__;

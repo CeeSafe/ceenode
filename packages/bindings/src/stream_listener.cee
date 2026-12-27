@@ -1,0 +1,371 @@
+import napi;
+
+// The list of a stream's listeners, as Node's StreamResource and StreamListener have it: whoever wants a stream's reads,
+// the ends of its writes and its close puts a listener before the others, and each event goes to the last one put. That
+// is how TLS, HTTP/2, a pipe between two streams and the HTTP parser's consume() get what would else go to JavaScript;
+// the last of the list is the stream's own, which is stream_read.cee's.
+//
+// Where a listener of Node's calls the one before it to pass an event on, one here answers false for "not mine", and
+// the event goes to the next; one that has done something with it and passes it on itself uses the three functions named
+// Pass. A read's room that a listener gave comes back to it with the read: whoever answers true for the read has it.
+//
+// A list and its listeners are in the memory of their streams and consumers, in C++ for those that are Edge.js's still.
+// Those add, remove and call through the functions exported here, by the names that Edge.js gave them.
+
+extern "C" {
+    /// Whether JavaScript may run in the env: not once it stops or is torn down.
+    fn EdgeEnvironmentCanCallIntoJs(env: *mut void) -> bool;
+}
+
+/// A listener: Edge.js's EdgeStreamListener as C lays it out. A function that is null is one it does not have, which
+/// StreamListenerParts tells.
+@repr(C)
+struct StreamListener {
+    /// The listener put before this one, which has the events that this one does not take; null for the first.
+    previous: *mut StreamListener;
+    env: *mut void;
+    /// Room for a read of about `size` bytes.
+    onAlloc: extern "C" fn(*mut StreamListener, usize, *mut uv_buf_t) -> bool;
+    /// `nread` bytes read into the room, or an error.
+    onRead: extern "C" fn(*mut StreamListener, isize, *uv_buf_t) -> bool;
+    /// The request, a napi_value, is over: a write, and a shutdown.
+    onAfterWrite: extern "C" fn(*mut StreamListener, *mut void, i32) -> bool;
+    onAfterShutdown: extern "C" fn(*mut StreamListener, *mut void, i32) -> bool;
+    /// The stream could take about `size` bytes to write.
+    onWantsWrite: extern "C" fn(*mut StreamListener, usize) -> bool;
+    /// The stream is gone, and the listener is in no list.
+    onClose: extern "C" fn(*mut StreamListener);
+    /// Whose listener it is.
+    data: *mut void;
+}
+
+/// A StreamListener with its functions as addresses, to see which it has.
+@repr(C)
+struct StreamListenerParts {
+    previous: *mut StreamListener;
+    env: *mut void;
+    onAlloc: usize;
+    onRead: usize;
+    onAfterWrite: usize;
+    onAfterShutdown: usize;
+    onWantsWrite: usize;
+    onClose: usize;
+    data: *mut void;
+}
+
+/// A stream's list: Edge.js's EdgeStreamListenerState.
+@repr(C)
+struct StreamListeners {
+    /// The listener that was put last, which hears first.
+    current: *mut StreamListener;
+    env: *mut void;
+}
+
+/// A listener with no functions, for `data`: its maker fills in those it has.
+fn streamListenerOf(env: *mut void, data: *mut void) -> StreamListener => StreamListener {
+    previous: 0 as *mut StreamListener,
+    env: env,
+    onAlloc: 0 as extern "C" fn(*mut StreamListener, usize, *mut uv_buf_t) -> bool,
+    onRead: 0 as extern "C" fn(*mut StreamListener, isize, *uv_buf_t) -> bool,
+    onAfterWrite: 0 as extern "C" fn(*mut StreamListener, *mut void, i32) -> bool,
+    onAfterShutdown: 0 as extern "C" fn(*mut StreamListener, *mut void, i32) -> bool,
+    onWantsWrite: 0 as extern "C" fn(*mut StreamListener, usize) -> bool,
+    onClose: 0 as extern "C" fn(*mut StreamListener),
+    data: data,
+};
+
+/// Safety: the listener is live, which each caller answers for; the parts are read one at a time, never kept.
+unsafe fn listenerParts(listener: *mut StreamListener) -> StreamListenerParts => (listener as *StreamListenerParts).read();
+
+/// Safety: as listenerParts.
+unsafe fn listenerBefore(listener: *mut StreamListener) -> *mut StreamListener => listenerParts(listener).previous;
+
+/// Safety: as listenerParts; the one field is written through the pointer, whoever's memory it is.
+unsafe fn listenerPutBefore(listener: *mut StreamListener, previous: *mut StreamListener) {
+    let field = listener as *mut *mut StreamListener;
+    field.write(previous);
+}
+
+/// The env of the first listener from this one that has one; null for none.
+/// Safety: the listener is null or live, and so are those before it.
+unsafe fn listenerEnv(listener: *mut StreamListener) -> *mut void {
+    var at = listener;
+    while (!at.isNull()) {
+        let parts = listenerParts(at);
+        if (!parts.env.isNull()) { return parts.env; }
+        at = parts.previous;
+    }
+    return 0 as *mut void;
+}
+
+/// Safety: the list is live, with its listeners.
+unsafe fn listenersEnv(list: *mut StreamListeners) -> *mut void {
+    let held = (list as *StreamListeners).read();
+    return if (held.env.isNull()) listenerEnv(held.current) else held.env;
+}
+
+const HEARS_ALLOC: i32 = 0;
+const HEARS_READ: i32 = 1;
+const HEARS_AFTER_WRITE: i32 = 2;
+const HEARS_AFTER_SHUTDOWN: i32 = 3;
+const HEARS_WANTS_WRITE: i32 = 4;
+const HEARS_CLOSE: i32 = 5;
+
+/// An event for a listener: which it is, with what it brings.
+struct StreamEvent {
+    what: i32;
+    size: usize;
+    room: *mut uv_buf_t;
+    nread: isize;
+    buf: *uv_buf_t;
+    request: *mut void;
+    status: i32;
+}
+
+fn streamEvent(what: i32) -> StreamEvent => StreamEvent {
+    what: what,
+    size: 0,
+    room: 0 as *mut uv_buf_t,
+    nread: 0,
+    buf: 0 as *uv_buf_t,
+    request: 0 as *mut void,
+    status: 0,
+};
+
+/// Whether the listener has a function for the event.
+/// Safety: as listenerParts.
+unsafe fn listenerHears(listener: *mut StreamListener, what: i32) -> bool {
+    let parts = listenerParts(listener);
+    let function = match (what) {
+        HEARS_ALLOC => parts.onAlloc,
+        HEARS_READ => parts.onRead,
+        HEARS_AFTER_WRITE => parts.onAfterWrite,
+        HEARS_AFTER_SHUTDOWN => parts.onAfterShutdown,
+        HEARS_WANTS_WRITE => parts.onWantsWrite,
+        _ => parts.onClose,
+    };
+    return function != 0;
+}
+
+/// One listener's function for one event, in a handle scope of its own; what it throws is left pending.
+struct Hearing<region h> { listener: *mut StreamListener; event: borrow(h) StreamEvent; took: Cell<bool>; }
+
+impl<region h> Entry for Hearing<h> {
+    /// Safety: the listener is live as its function is called, which it has, with what the event's sender gave.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let listener = this.listener;
+        let event = this.event;
+        let functions = unsafe { (listener as *StreamListener).read() };
+        let took = unsafe { match (event.what) {
+            HEARS_ALLOC => (functions.onAlloc)(listener, event.size, event.room),
+            HEARS_READ => (functions.onRead)(listener, event.nread, event.buf),
+            HEARS_AFTER_WRITE => (functions.onAfterWrite)(listener, event.request, event.status),
+            HEARS_AFTER_SHUTDOWN => (functions.onAfterShutdown)(listener, event.request, event.status),
+            HEARS_WANTS_WRITE => (functions.onWantsWrite)(listener, event.size),
+            _ => {
+                (functions.onClose)(listener);
+                true
+            }
+        } };
+        this.took.set(took);
+        return Ok();
+    }
+}
+
+/// Gives the listener the event: whether it took it. Not in an env where no JavaScript may run any more, which each
+/// listener is asked about anew, as the one before may have stopped it.
+/// Safety: the env is live and this its thread; the listener is live and has a function for the event.
+unsafe fn listenerTold(env: *mut void, listener: *mut StreamListener, event: borrow StreamEvent) -> bool {
+    if (env.isNull() || !EdgeEnvironmentCanCallIntoJs(env)) { return false; }
+    let hearing = Hearing { listener: listener, event: event, took: Cell.create(false) };
+    let _ = Host.of(env).reenter(borrow hearing);
+    return hearing.took.get();
+}
+
+/// Gives the event to the listeners from this one on until one takes it, which is the answer; null when none does.
+/// `ahead` finds the next listener before one is called, for the ends of requests, after which a listener may be in no
+/// list any more; a read's next is asked after, as a listener that has left the list ends the read there.
+/// Safety: listenerTold's, for the env and each listener of the list, whose owners take one out before it goes.
+unsafe fn listenersTold(env: *mut void, first: *mut StreamListener, event: borrow StreamEvent, ahead: bool) -> *mut StreamListener {
+    var listener = first;
+    while (!listener.isNull()) {
+        let next = listenerBefore(listener);
+        if (listenerHears(listener, event.what) && listenerTold(env, listener, event)) { return listener; }
+        listener = if (ahead) next else listenerBefore(listener);
+    }
+    return 0 as *mut StreamListener;
+}
+
+/// Asks the listeners for room for a read; the one that gave it, or null.
+/// Safety: the list is live, on its env's thread; `out` is a uv_buf_t to write.
+unsafe fn streamAskRoom(list: *mut StreamListeners, size: usize, out: *mut uv_buf_t) -> *mut StreamListener {
+    if (list.isNull() || out.isNull()) { return 0 as *mut StreamListener; }
+    var event = streamEvent(HEARS_ALLOC);
+    event.size = size;
+    event.room = out;
+    return listenersTold(listenersEnv(list), (list as *StreamListeners).read().current, borrow event, false);
+}
+
+/// Gives the listeners a read, `nread` bytes in the room at `buf` or an error; whether one took it. An error's room is
+/// the first listener's that hears of it: those after it are given none.
+/// Safety: as streamAskRoom; `buf` is null or a uv_buf_t with the room that a listener of this list gave.
+unsafe fn streamGiveRead(list: *mut StreamListeners, nread: isize, buf: *uv_buf_t) -> bool {
+    if (list.isNull()) { return false; }
+    let env = listenersEnv(list);
+    let none = UvBuf { base: 0 as *mut CChar, len: 0 };
+    let empty = borrow none as *UvBuf as *uv_buf_t;
+    var event = streamEvent(HEARS_READ);
+    event.nread = nread;
+    event.buf = if (buf.isNull()) empty else buf;
+    var listener = (list as *StreamListeners).read().current;
+    while (!listener.isNull()) {
+        if (listenerHears(listener, HEARS_READ)) {
+            if (listenerTold(env, listener, borrow event)) { return true; }
+            if (nread < 0) { event.buf = empty; }
+        }
+        listener = listenerBefore(listener);
+    }
+    return false;
+}
+
+/// Tells the listeners from this one on that a request is over; whether one took it.
+/// Safety: listenersTold's; the request is a napi_value of the caller's scope.
+unsafe fn streamGiveOver(env: *mut void, first: *mut StreamListener, what: i32, request: *mut void, status: i32) -> bool {
+    var event = streamEvent(what);
+    event.request = request;
+    event.status = status;
+    return !listenersTold(env, first, borrow event, true).isNull();
+}
+
+/// The listener before this one, for an event that it passes on, and the env: that one's, or else this one's.
+/// Safety: the listener is null or live, with those before it.
+unsafe fn listenerPassing(listener: *mut StreamListener) -> StreamListeners {
+    if (listener.isNull()) { return StreamListeners { current: listener, env: 0 as *mut void }; }
+    let parts = listenerParts(listener);
+    let before = listenerEnv(parts.previous);
+    return StreamListeners { current: parts.previous, env: if (before.isNull()) parts.env else before };
+}
+
+/// Gives the listeners of `rest`, which are those before one that passes it on, a read's error.
+/// Safety: listenersTold's.
+unsafe fn streamPassRead(rest: StreamListeners, error: i32) {
+    let none = UvBuf { base: 0 as *mut CChar, len: 0 };
+    var event = streamEvent(HEARS_READ);
+    event.nread = error as isize;
+    event.buf = borrow none as *UvBuf as *uv_buf_t;
+    let _ = listenersTold(rest.env, rest.current, borrow event, false);
+}
+
+// By the names that Edge.js's C++ calls. Each is called on the env's thread with a list and listeners that are live, or
+// null; the list and its listeners are their owners', who take a listener out before it goes.
+
+/// Makes the list one of `initial` alone, or of none.
+/// Safety: as above.
+@export("EdgeInitStreamListenerState")
+unsafe fn streamListenersMake(list: *mut StreamListeners, initial: *mut StreamListener) {
+    if (list.isNull()) { return; }
+    let env = if (initial.isNull()) 0 as *mut void else listenerParts(initial).env;
+    list.write(StreamListeners { current: initial, env: env });
+    if (!initial.isNull()) { listenerPutBefore(initial, 0 as *mut StreamListener); }
+}
+
+/// Puts the listener before the others; nothing when it is there already. One with no env takes the list's.
+/// Safety: as above.
+@export("EdgePushStreamListener")
+unsafe fn streamListenerPut(list: *mut StreamListeners, listener: *mut StreamListener) {
+    if (list.isNull() || listener.isNull()) { return; }
+    let held = (list as *StreamListeners).read();
+    if (held.current == listener) { return; }
+    var own = listenerParts(listener);
+    if (own.env.isNull()) { own.env = listenersEnv(list); }
+    own.previous = held.current;
+    (listener as *mut StreamListenerParts).write(own);
+    list.write(StreamListeners { current: listener, env: if (held.env.isNull()) own.env else held.env });
+}
+
+/// Takes the listener out of the list, wherever in it it is; false when it is not in it.
+/// Safety: as above.
+@export("EdgeRemoveStreamListener")
+unsafe fn streamListenerTake(list: *mut StreamListeners, listener: *mut StreamListener) -> bool {
+    if (list.isNull() || listener.isNull()) { return false; }
+    let held = (list as *StreamListeners).read();
+    var after = 0 as *mut StreamListener;
+    var at = held.current;
+    while (!at.isNull() && at != listener) {
+        after = at;
+        at = listenerBefore(at);
+    }
+    if (at.isNull()) { return false; }
+    let before = listenerBefore(listener);
+    if (after.isNull()) { list.write(StreamListeners { current: before, env: held.env }); }
+    else { listenerPutBefore(after, before); }
+    listenerPutBefore(listener, 0 as *mut StreamListener);
+    return true;
+}
+
+/// Safety: as above, and streamAskRoom's.
+@export("EdgeStreamEmitAlloc")
+unsafe fn streamListenersAlloc(list: *mut StreamListeners, size: usize, out: *mut uv_buf_t) -> bool =>
+    !streamAskRoom(list, size, out).isNull();
+
+/// Safety: as above, and streamGiveRead's.
+@export("EdgeStreamEmitRead")
+unsafe fn streamListenersRead(list: *mut StreamListeners, nread: isize, buf: *uv_buf_t) -> bool => streamGiveRead(list, nread, buf);
+
+/// Safety: as above, and streamGiveOver's.
+@export("EdgeStreamEmitAfterWrite")
+unsafe fn streamListenersAfterWrite(list: *mut StreamListeners, request: *mut napi_value__, status: i32) -> bool {
+    if (list.isNull()) { return false; }
+    return streamGiveOver(listenersEnv(list), (list as *StreamListeners).read().current, HEARS_AFTER_WRITE, request as *mut void, status);
+}
+
+/// With the env to call back in, when it is not the list's.
+/// Safety: as above, and streamGiveOver's.
+@export("EdgeStreamEmitAfterShutdown")
+unsafe fn streamListenersAfterShutdown(list: *mut StreamListeners, request: *mut napi_value__, status: i32, env: *mut napi_env__) -> bool {
+    if (list.isNull()) { return false; }
+    let called = if (env.isNull()) listenersEnv(list) else env as *mut void;
+    return streamGiveOver(called, (list as *StreamListeners).read().current, HEARS_AFTER_SHUTDOWN, request as *mut void, status);
+}
+
+/// Safety: as above.
+@export("EdgeStreamEmitWantsWrite")
+unsafe fn streamListenersWantWrite(list: *mut StreamListeners, size: usize) -> bool {
+    if (list.isNull()) { return false; }
+    var event = streamEvent(HEARS_WANTS_WRITE);
+    event.size = size;
+    return !listenersTold(listenersEnv(list), (list as *StreamListeners).read().current, borrow event, true).isNull();
+}
+
+/// Safety: as above, and streamGiveOver's.
+@export("EdgeStreamPassAfterWrite")
+unsafe fn streamPassAfterWrite(listener: *mut StreamListener, request: *mut napi_value__, status: i32) -> bool {
+    let rest = listenerPassing(listener);
+    return streamGiveOver(rest.env, rest.current, HEARS_AFTER_WRITE, request as *mut void, status);
+}
+
+/// Safety: as above, and streamGiveOver's.
+@export("EdgeStreamPassAfterShutdown")
+unsafe fn streamPassAfterShutdown(listener: *mut StreamListener, request: *mut napi_value__, status: i32) -> bool {
+    let rest = listenerPassing(listener);
+    return streamGiveOver(rest.env, rest.current, HEARS_AFTER_SHUTDOWN, request as *mut void, status);
+}
+
+/// The stream is gone: its list is empty from now, and each listener that wants to know is told, still with the one
+/// before it, for the last that it passes on.
+/// Safety: as above; a listener does not go while it is told.
+@export("EdgeStreamNotifyClosed")
+unsafe fn streamListenersClosed(list: *mut StreamListeners) {
+    if (list.isNull()) { return; }
+    let env = listenersEnv(list);
+    let held = (list as *StreamListeners).read();
+    list.write(StreamListeners { current: 0 as *mut StreamListener, env: held.env });
+    let event = streamEvent(HEARS_CLOSE);
+    var listener = held.current;
+    while (!listener.isNull()) {
+        let next = listenerBefore(listener);
+        if (listenerHears(listener, HEARS_CLOSE)) { let _ = listenerTold(env, listener, borrow event); }
+        listenerPutBefore(listener, 0 as *mut StreamListener);
+        listener = next;
+    }
+}

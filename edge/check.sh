@@ -41,6 +41,8 @@ same tcp_wrap "$N" tcp-dump.js
 same stream_wrap "$N" stream-dump.js
 same "a stream's reading" "$N" stream-read-dump.js
 same "a handle's life" "$N" handle-life-dump.js
+same js_stream "$N" js-stream-dump.js
+same stream_pipe "$N" stream-pipe-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -83,6 +85,7 @@ misuse tcp-misuse.js
 misuse stream-misuse.js
 misuse stream-read-misuse.js
 misuse handle-life-misuse.js
+misuse stream-pipe-misuse.js
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -193,7 +196,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/async-hooks | sed -nE 's/^(test-net.*)\.(js|mjs)$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(tls|http2|tcp-wrap|handle-wrap)[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(tls|graph\.tls).*)\.(js|mjs)$/async-hooks\/\1/p'
-  ls test/parallel | sed -nE 's/^(test-(stream-wrap|stream-base|stream-pipe|wrap-js-stream|net-(write|end|socket-write|bytes|buffersize|connect-buffer)|http-(write|outgoing-(end|write|finish))).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(stream-wrap|stream-base|stream-pipe|js-stream|wrap-js-stream|net-(write|end|socket-write|bytes|buffersize|connect-buffer)|http-(write|outgoing-(end|write|finish))).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(writewrap|shutdownwrap|graph\.shutdown|graph\.tls-write).*)\.(js|mjs)$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-async-wrap[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'

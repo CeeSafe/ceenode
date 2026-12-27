@@ -10,15 +10,12 @@ import napi;
 // WriteWrap or ShutdownWrap, or is one that has not finished, throws once a request is needed, where Node stops the
 // process.
 //
-// When libuv is done, Edge.js's stream base, in C++, is told: it tells the stream's listeners, which are what Edge.js
-// has put over the stream (TLS, HTTP/2, a pipe to another stream) and, last, the stream's own, which is
+// When libuv is done the stream's listeners are told, which are what has been put over the stream (Edge.js's TLS and
+// HTTP/2, a pipe to another stream) and, last, the stream's own, which is
 // stream_read.cee's and calls the request's oncomplete(status, handle, error) in the request's async context. Then
 // the object is no request, whatever they did.
 
 extern "C" {
-    /// Tells Edge.js's stream base that a write is over, or a shutdown.
-    fn EdgeCeeStreamAfterWrite(stream: *mut void, request: *mut void, status: i32);
-    fn EdgeCeeStreamAfterShutdown(stream: *mut void, request: *mut void, status: i32);
     /// The libuv handle of a handle's object, to send over a pipe made for IPC; null when it is no open handle.
     fn EdgeCeeStreamSendHandle(env: *mut void, value: *mut void) -> *mut uv_stream_s;
 }
@@ -97,6 +94,7 @@ fn streamWriteOut<region s>(
 ) -> Result<Value<s>, Failure> {
     var total: usize = 0;
     for (i in 0..bufs.length) { total += bufs[i].len; }
+    if (own.kind == STREAM_JS) { return jsWriteOut(env, own, handle, request, bufs, total); }
     if (!shortcut) { streamWrote(own, total); }
     var first: usize = 0;
     if (target.isNull()) {
@@ -250,10 +248,7 @@ impl<region h> Entry for Finished<h> {
         match (streamFound(handle)?) {
             Some(own) => {
                 if (streamKept(own)) {
-                    unsafe {
-                        if (this.shutdown) { EdgeCeeStreamAfterShutdown(own.stream, request.handle(), this.status); }
-                        else { EdgeCeeStreamAfterWrite(own.stream, request.handle(), this.status); }
-                    }
+                    streamTellOver(own, request, this.shutdown, this.status);
                 }
             }
             null => {}
@@ -267,17 +262,31 @@ impl<region h> Entry for Finished<h> {
     }
 }
 
+/// Tells the stream's listeners that a request is over; the last of them, the stream's own, calls its oncomplete.
+/// Safety: the stream and the request's object are live, on the env's thread.
+fn streamTellOver(own: borrow LibuvStream, request: Value, shutdown: bool, status: i32) {
+    let list = streamListeners(own);
+    let what = if (shutdown) HEARS_AFTER_SHUTDOWN else HEARS_AFTER_WRITE;
+    let _ = unsafe { streamGiveOver(listenersEnv(list), (list as *StreamListeners).read().current, what, request.handle(), status) };
+}
+
 /// shutdown(req): the writing side closes once what is queued is written; req.oncomplete runs then.
+fn streamShutdown(call: Call) -> Result<Value, Failure> => streamShutdownOf(call, streamIn(call)?);
+
+fn streamShutdownOf<region s>(call: Call<s>, own: borrow LibuvStream) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    return env.int32(streamShutdownOut(env, own, call.receiver(), streamRequest(call)?)?);
+}
+
+/// Shuts the stream's writing side down, with a request made of `request`: libuv's error, or 0.
 /// Safety: the stream is alive; the box is libuv's from uv_shutdown to `streamShutDown`, and freed here when
 /// uv_shutdown fails.
-fn streamShutdown(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let request = streamRequest(call)?;
+fn streamShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value<s>, request: Value<s>) -> Result<i32, Failure> {
     let req = streamIdleRequest(env, request)?;
+    if (own.kind == STREAM_JS) { return jsShutdownOut(env, own, handle, request, req); }
     streamReqStart(request, req, PROVIDER_SHUTDOWNWRAP, own.asyncId.get())?;
-    let boxed = streamShutting(env, call.receiver(), request, req.id.get());
+    let boxed = streamShutting(env, handle, request, req.id.get());
     let raw = match (boxed) {
         Ok(made) => made,
         Err(failure) => {
@@ -292,10 +301,10 @@ fn streamShutdown(call: Call) -> Result<Value, Failure> {
     if (error != 0) {
         let freed: Box<Shutting> = unsafe { Box.fromRaw(raw) };
         streamReqEnd(req);
-        return env.int32(error);
+        return Ok(error);
     }
     shutting.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), c"ShutdownWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
-    return env.int32(0);
+    return Ok(0);
 }
 
 /// The box of a shutdown.
@@ -338,10 +347,11 @@ fn streamPiece(view: Value) -> Result<UvBuf, Failure> {
 }
 
 /// writeBuffer(req, buffer, handle).
+fn streamWriteBuffer(call: Call) -> Result<Value, Failure> => streamWriteBufferOf(call, streamIn(call)?);
+
 /// Safety: streamWriteOut's; the piece is the buffer's, which the write keeps.
-fn streamWriteBuffer(call: Call) -> Result<Value, Failure> {
+fn streamWriteBufferOf<region s>(call: Call<s>, own: borrow LibuvStream) -> Result<Value<s>, Failure> {
     let env = call.env();
-    let own = streamIn(call)?;
     if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
     let request = streamRequest(call)?;
     let payload = call.argument(1);
@@ -398,9 +408,8 @@ fn streamShortcut(text: Value, encoding: i32, bytes: usize) -> Result<bool, Fail
 
 /// write<Encoding>String(req, string, handle).
 /// Safety: streamWriteOut's; the piece is the encoded bytes, which the write owns.
-fn streamWriteString<region s>(call: Call<s>, encoding: i32) -> Result<Value<s>, Failure> {
+fn streamWriteString<region s>(call: Call<s>, own: borrow LibuvStream, encoding: i32) -> Result<Value<s>, Failure> {
     let env = call.env();
-    let own = streamIn(call)?;
     if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
     let request = streamRequest(call)?;
     let text = call.argument(1);
@@ -417,13 +426,13 @@ fn streamWriteString<region s>(call: Call<s>, encoding: i32) -> Result<Value<s>,
     return streamWriteOut(env, own, call.receiver(), Some(request), mut bufs[..], null, owned, sent, target, shortcut);
 }
 
-fn streamWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, BUF_ASCII);
+fn streamWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, streamIn(call)?, BUF_ASCII);
 
-fn streamWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, BUF_UTF8);
+fn streamWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, streamIn(call)?, BUF_UTF8);
 
-fn streamWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, BUF_UCS2);
+fn streamWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, streamIn(call)?, BUF_UCS2);
 
-fn streamWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, BUF_LATIN1);
+fn streamWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, streamIn(call)?, BUF_LATIN1);
 
 /// One chunk of a writev: a view at `at` of the values kept, or `length` bytes from `at` of the bytes encoded.
 struct WrittenChunk { encoded: bool; at: usize; length: usize; }
@@ -432,11 +441,12 @@ struct WrittenChunk { encoded: bool; at: usize; length: usize; }
 /// encoding, where what is no view is written as a string in it (in Latin-1 when it names none). Everything that can
 /// run JavaScript, an element's getter or a chunk's toString, runs before any address is taken; a handle that it
 /// closed answers as a closed one.
+fn streamWritev(call: Call) -> Result<Value, Failure> => streamWritevOf(call, streamIn(call)?);
+
 /// Safety: streamWriteOut's; the pieces are the views', which the write keeps in an array, and of the encoded bytes,
 /// which it owns and which are complete before their addresses are taken.
-fn streamWritev(call: Call) -> Result<Value, Failure> {
+fn streamWritevOf<region s>(call: Call<s>, own: borrow LibuvStream) -> Result<Value<s>, Failure> {
     let env = call.env();
-    let own = streamIn(call)?;
     if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
     let request = streamRequest(call)?;
     let chunks = call.argument(1);
@@ -528,5 +538,39 @@ unsafe fn streamWriteDirect(env: *mut napi_env__, handle: *mut napi_value__, req
     };
     if (Host.of(env as *mut void).reenter(borrow asked) is Err(_)) { return UV_EPROTO as i32; }
     if (!waits.isNull()) { waits.write(asked.waits.get()); }
+    return asked.answer.get();
+}
+
+/// What a shutdown of a stream's consumer asks: the handle's object, and a request's or null.
+struct DirectShutdown { handle: *mut void; request: *mut void; answer: Cell<i32>; }
+
+impl Entry for DirectShutdown {
+    /// Safety: as DirectWrite.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let handle = unsafe { env.adopt(this.handle) };
+        let own = streamFound(handle)? ?? { return Ok(); };
+        if (!streamAlive(own)) { return Ok(); }
+        var request: Value<s>? = null;
+        if (!this.request.isNull()) {
+            let given = unsafe { env.adopt(this.request) };
+            if (Native.find<StreamReq>(given)? is Some(_)) { request = Some(given); }
+        }
+        let made = match (request) {
+            Some(given) => given,
+            null => shutdownReqMade(env)?,
+        };
+        this.answer.set(streamShutdownOut(env, own, handle, made)?);
+        return Ok();
+    }
+}
+
+/// A consumer of the stream (a stream pipe) shuts it down, with the request it made or none. The answer is libuv's error
+/// or 0; UV_EBADF for a handle that is not open.
+/// Safety: as streamWriteDirect.
+@export("EdgeCeeStreamShutdownDirect")
+unsafe fn streamShutdownDirect(env: *mut napi_env__, handle: *mut napi_value__, request: *mut napi_value__) -> i32 {
+    if (handle.isNull()) { return UV_EBADF as i32; }
+    let asked = DirectShutdown { handle: handle as *mut void, request: request as *mut void, answer: Cell.create(UV_EBADF as i32) };
+    if (Host.of(env as *mut void).reenter(borrow asked) is Err(_)) { return UV_EPROTO as i32; }
     return asked.answer.get();
 }

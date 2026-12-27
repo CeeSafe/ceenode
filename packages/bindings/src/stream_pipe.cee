@@ -1,0 +1,562 @@
+import napi;
+
+// internalBinding('stream_pipe'): StreamPipe, which moves what one stream reads into another without JavaScript, as
+// Node's stream_pipe.cc has it: lib/ sends a file over an HTTP/2 stream so.
+//
+// A pipe is a listener of each of its two streams (stream_listener.cee). The source reads once the sink could write;
+// what it read is written to the sink, and the source stops until that is done, unless the sink says itself when it
+// wants more, as an HTTP/2 stream does. At the source's end, or its error, which the source's other listeners hear of
+// too, the sink is shut down once it has written everything, and the pipe ends: it leaves both streams, one that still
+// writes only when that is over, and onunpipe() runs in the check phase after, on the pipe's object. The object and the
+// streams' refer to each other until then (source, sink, pipeTarget, pipeSource), and are null after.
+//
+// The two are any streams: CeeSafe's, or those that are Edge.js's C++ still (a file's, HTTP/2's, TLS's), which its
+// stream base reaches. A pipe is not in a stream's list any more once the stream is gone, and leaves the lists before it
+// goes itself; at the env's teardown a cleanup hook has it leave them while the streams are there.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+extern "C" {
+    /// Edge.js's stream base of a stream's object; null for any other value.
+    fn EdgeStreamBaseFromValue(env: *mut void, value: *mut void) -> *mut void;
+    fn EdgeStreamBasePushListener(base: *mut void, listener: *mut StreamListener) -> bool;
+    fn EdgeStreamBaseRemoveListener(base: *mut void, listener: *mut StreamListener) -> bool;
+    fn EdgeStreamBaseReadStart(base: *mut void) -> i32;
+    fn EdgeStreamBaseReadStop(base: *mut void) -> i32;
+    fn EdgeStreamBaseShutdownDirect(base: *mut void, request: *mut void) -> i32;
+    /// Writes a view's bytes, with a request; `waits` says whether that runs still, and its end is told to the listeners.
+    fn EdgeStreamBaseWriteBufferDirect(base: *mut void, request: *mut void, payload: *mut void, waits: *mut bool) -> i32;
+    /// Whether the stream says itself when it wants more to write: an HTTP/2 stream.
+    fn EdgeCeeStreamBaseWantsWrite(base: *mut void) -> bool;
+}
+
+const PROVIDER_STREAMPIPE: i32 = 38;
+
+/// The most a pipe reads at a time, unless the sink asks for less.
+const PIPE_READ: usize = 65536;
+
+/// A pipe's state: a box of its own, whose address its two listeners have as their data. Its object's owner frees it.
+struct StreamPipe {
+    host: Host;
+    env: *mut void;
+    /// The pipe's object, which this does not keep.
+    object: RefCell<Reference?>;
+    context: RefCell<StreamContext?>;
+    asyncId: Cell<f64>;
+    source: *mut void;
+    sink: *mut void;
+    /// The listeners, boxes too: the lists write to them.
+    readable: *mut StreamListener;
+    writable: *mut StreamListener;
+    wantsWrite: bool;
+    /// The sink is a stream in JavaScript, so that what the end of a write throws is JavaScript's below.
+    jsSink: bool;
+    closed: Cell<bool>;
+    reading: Cell<bool>;
+    ended: Cell<bool>;
+    sourceGone: Cell<bool>;
+    sinkGone: Cell<bool>;
+    pending: Cell<u32>;
+    wanted: Cell<usize>;
+    hooked: Cell<bool>;
+
+    /// Safety: the pipe has left both lists by now, so nothing else has the listeners.
+    drop {
+        let first: Box<StreamListener> = unsafe { Box.fromRaw(this.readable) };
+        let second: Box<StreamListener> = unsafe { Box.fromRaw(this.writable) };
+    }
+}
+
+/// What a pipe's object owns.
+struct PipeOwner {
+    state: *mut StreamPipe;
+
+    /// The object is gone: the pipe leaves the streams' lists, and goes.
+    /// Safety: the box is live until here; the hook is removed before it is freed.
+    drop {
+        let pipe = unsafe { Ptr.toBorrow(this.state as *StreamPipe) };
+        if (pipe.hooked.get()) { unsafe { pipe.host.removeCleanup(pipeEnvGone, this.state as *mut void); } }
+        pipeLeave(pipe);
+        let freed: Box<StreamPipe> = unsafe { Box.fromRaw(this.state) };
+    }
+}
+
+/// Safety: the owner's box is live as long as the owner.
+fn pipeIn<region h>(owner: borrow(h) PipeOwner) -> borrow(h) StreamPipe => unsafe { Ptr.toBorrow(owner.state as *StreamPipe) };
+
+/// The pipe that the call is on; V8's TypeError for any other receiver.
+fn pipeHere<region s>(call: Call<s>) -> Result<borrow(s) StreamPipe, Failure> => Ok(pipeIn(Native.of<PipeOwner>(call.receiver())?));
+
+/// The pipe of one of its listeners.
+/// Safety: the listener's data is its pipe's box, which outlives its place in a list.
+fn pipeListening<region h>(listener: *mut StreamListener) -> borrow(h) StreamPipe =>
+    unsafe { Ptr.toBorrow(Ptr.toBorrow(listener as *StreamListener).data as *StreamPipe) };
+
+/// Whether the listener is in a stream's list: a stream's own is always before it there, and a list that it leaves, or
+/// that ends with its stream, clears that. A pipe asks nothing of a stream whose list it is not in.
+/// Safety: the listener is the pipe's box.
+fn pipeListed(listener: *mut StreamListener) -> bool => !unsafe { listenerBefore(listener) }.isNull();
+
+/// Leaves both lists, whatever is still written.
+/// Safety: a stream is live while the pipe is in its list.
+fn pipeLeave(pipe: borrow StreamPipe) {
+    if (pipeListed(pipe.readable)) { let _ = unsafe { EdgeStreamBaseRemoveListener(pipe.source, pipe.readable) }; }
+    if (pipeListed(pipe.writable)) { let _ = unsafe { EdgeStreamBaseRemoveListener(pipe.sink, pipe.writable) }; }
+}
+
+/// The env is being torn down: the streams go in any order after this.
+/// Safety: `data` is the pipe that added this hook, removed before the box is freed.
+@callback
+fn pipeEnvGone(data: *mut void) {
+    let pipe = unsafe { Ptr.toBorrow(data as *StreamPipe) };
+    pipe.hooked.set(false);
+    pipe.closed.set(true);
+    pipeLeave(pipe);
+}
+
+/// The pipe's object; null once that is being collected.
+fn pipeObject<region s>(env: Env<s>, pipe: borrow StreamPipe) -> Result<Value<s>?, Failure> => match (pipe.object.read().data()) {
+    Some(held) => held.alive(env),
+    null => Ok(null),
+};
+
+/// Begins an async resource for the pipe, which is `resource` to async_hooks, and ends the one it had.
+/// Safety: the context is live when its id is read.
+fn pipeResource(pipe: borrow StreamPipe, resource: Value) -> Result<void, Failure> {
+    let context = AsyncContext.of(resource, "STREAMPIPE")?;
+    pipe.asyncId.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+    let _ = pipe.context.replace(Some(StreamContext.of(context)?));
+    return Ok();
+}
+
+fn pipeContext(pipe: borrow StreamPipe) -> StreamContext? => match (pipe.context.read().data()) {
+    Some(held) => Some(held.again()),
+    null => null,
+};
+
+/// Runs `entry` in the pipe's async context, as Node's InternalCallbackScope with kSkipTaskQueues.
+fn pipeWithin<region s, E: Entry>(env: Env<s>, pipe: borrow StreamPipe, entry: borrow E) -> Result<void, Failure> {
+    let object = pipeObject(env, pipe)? ?? { return Ok(); };
+    let context = pipeContext(pipe) ?? { return Ok(); };
+    return context.context().within(object, Some(EdgeCloseCallbackScopeSkipTaskQueues), entry);
+}
+
+// The pipe's end.
+
+/// Ends the pipe: the source stops, the pipe leaves its list, and the sink's when nothing is still written, and
+/// onunpipe comes in the check phase after.
+/// Safety: a stream is live while the pipe is in its list. What waits for the check phase keeps the object.
+fn pipeEnd<region s>(env: Env<s>, pipe: borrow StreamPipe) -> Result<void, Failure> {
+    if (pipe.closed.get()) { return Ok(); }
+    if (!pipe.sourceGone.get() && pipeListed(pipe.readable)) { let _ = unsafe { EdgeStreamBaseReadStop(pipe.source) }; }
+    if (pipe.closed.get()) { return Ok(); }
+    pipe.closed.set(true);
+    pipe.reading.set(false);
+    if (pipeListed(pipe.readable)) { let _ = unsafe { EdgeStreamBaseRemoveListener(pipe.source, pipe.readable) }; }
+    if (pipe.pending.get() == 0 && pipeListed(pipe.writable)) { let _ = unsafe { EdgeStreamBaseRemoveListener(pipe.sink, pipe.writable) }; }
+    let object = pipeObject(env, pipe)? ?? { return Ok(); };
+    let queue = immediatesFor(env)?;
+    let ending = Box.intoRaw(Box.create(PipeEnding { object: Reference.of(object)? })?);
+    immediatesAdd(queue, ending as *mut void, pipeEnded);
+    return Ok();
+}
+
+/// A pipe that has ended, whose object is told in the check phase.
+struct PipeEnding { object: Reference; }
+
+/// Safety: `data` is a PipeEnding's box, freed here, once.
+fn pipeEnded(host: Host, data: *mut void, live: bool) {
+    let ending: Box<PipeEnding> = unsafe { Box.fromRaw(data as *mut PipeEnding) };
+    if (live) { unsafe { host.enter(borrow PipeUnpiped { ending: borrow ending }); } }
+}
+
+struct PipeUnpiped<region h> { ending: borrow(h) PipeEnding; }
+
+impl<region h> Entry for PipeUnpiped<h> {
+    /// onunpipe(), and then the four links become null; they stay when it threw.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = this.ending.object.value(env)?;
+        let function = object.get(c"onunpipe")?;
+        if (function.kind()? == Kind.Function) {
+            let context = pipeContext(pipeIn(Native.of<PipeOwner>(object)?)) ?? { return Ok(); };
+            if (function.callIn(context.context(), object, [], Some(EdgeCloseCallbackScopeSkipTaskQueues), Thrown.Reported)? is null) { return Ok(); }
+        }
+        let source = object.get(c"source")?;
+        let sink = object.get(c"sink")?;
+        if (!objectLike(source)? || !objectLike(sink)?) { return Ok(); }
+        let none = env.null_()?;
+        pipeLink(object, c"source", none)?;
+        pipeLink(object, c"sink", none)?;
+        pipeLink(source, c"pipeTarget", none)?;
+        return pipeLink(sink, c"pipeSource", none);
+    }
+}
+
+/// Sets a link; an object that takes no property keeps what it has.
+fn pipeLink(object: Value, name: CStr, value: Value) -> Result<void, Failure> => match (object.set(name, value)) {
+    Err(Failure.Refused(_)) => Ok(),
+    other => other,
+};
+
+/// Shuts the sink down, with a request that nobody waits for.
+/// Safety: the caller has seen that the sink is not gone.
+fn pipeShutSink(env: Env, pipe: borrow StreamPipe) -> Result<void, Failure> {
+    let request = shutdownReqMade(env)?;
+    let _ = unsafe { EdgeStreamBaseShutdownDirect(pipe.sink, request.handle()) };
+    return Ok();
+}
+
+/// The sink is shut down and the pipe ends: in the pipe's context when it is a write's end that does it.
+struct PipeOver<region h> { pipe: borrow(h) StreamPipe; }
+
+impl<region h> Entry for PipeOver<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let shut = pipeShutSink(env, this.pipe);
+        pipeEnd(env, this.pipe)?;
+        return shut;
+    }
+}
+
+// The sink could take more, so the source reads.
+
+struct PipeReading<region h> { pipe: borrow(h) StreamPipe; }
+
+impl<region h> Entry for PipeReading<h> {
+    /// Safety: the source is live while the pipe is in its list. What it answers says nothing that its listeners are not
+    /// told, and Node does not look at it.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        this.pipe.reading.set(true);
+        let _ = unsafe { EdgeStreamBaseReadStart(this.pipe.source) };
+        return Ok();
+    }
+}
+
+fn pipeWanted<region s>(env: Env<s>, pipe: borrow StreamPipe, size: usize) -> Result<void, Failure> {
+    pipe.wanted.set(size);
+    if (pipe.reading.get() || pipe.closed.get() || !pipeListed(pipe.readable)) { return Ok(); }
+    return pipeWithin(env, pipe, borrow PipeReading { pipe: pipe });
+}
+
+// What the streams tell the pipe.
+
+const PIPE_READ_DATA: i32 = 0;
+const PIPE_WRITTEN: i32 = 1;
+const PIPE_SHUT: i32 = 2;
+const PIPE_WANTS: i32 = 3;
+const PIPE_SOURCE_GONE: i32 = 4;
+const PIPE_SINK_GONE: i32 = 5;
+
+/// One of those: a read's bytes or its error, a request that is over with its status, or how much the sink wants.
+struct PipeTold<region h> {
+    pipe: borrow(h) StreamPipe;
+    what: i32;
+    number: isize;
+    bytes: *u8;
+    request: *mut void;
+}
+
+impl<region h> Entry for PipeTold<h> {
+    /// Safety: `number` bytes at `bytes` are the room's that the source read into, live until this returns; the request
+    /// is a value of the caller's scope, which is open around this one.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let pipe = this.pipe;
+        return match (this.what) {
+            PIPE_READ_DATA => {
+                if (this.number < 0) pipeReadOver(env, pipe, truncate<i32>(this.number))
+                else pipeMove(env, pipe, unsafe { Slice.fromRaw(this.bytes, truncate<usize>(this.number)) })
+            }
+            PIPE_WRITTEN => pipeWritten(env, pipe, if (this.request.isNull()) null else Some(unsafe { env.adopt(this.request) }), truncate<i32>(this.number)),
+            PIPE_SHUT => pipeSinkShut(env, pipe, unsafe { env.adopt(this.request) }, truncate<i32>(this.number)),
+            PIPE_WANTS => pipeWanted(env, pipe, truncate<usize>(this.number)),
+            PIPE_SOURCE_GONE => {
+                pipe.sourceGone.set(true);
+                if (pipe.ended.get()) Ok() else pipeReadOver(env, pipe, UV_EPIPE as i32)
+            }
+            _ => {
+                pipe.sinkGone.set(true);
+                pipe.ended.set(true);
+                pipe.pending.set(0);
+                pipeEnd(env, pipe)
+            }
+        };
+    }
+}
+
+/// Tells the pipe. What JavaScript throws meanwhile stays pending, for whoever called the stream.
+/// Safety: the lists call the listeners on the env's thread, in a handle scope.
+unsafe fn pipeTell(listener: *mut StreamListener, what: i32, number: isize, bytes: *u8, request: *mut void) {
+    let pipe: borrow StreamPipe = pipeListening(listener);
+    let _ = pipe.host.reenter(borrow PipeTold { pipe: pipe, what: what, number: number, bytes: bytes, request: request });
+}
+
+/// The source has no more to read, or cannot: it stops, and its other listeners hear of it as the pipe has. The sink is
+/// shut down, now or when it has written what it has, and the pipe ends.
+/// Safety: the source is live while the pipe is in its list, but for one that is going, which is not asked to stop. The
+/// sink may go while the others are told, which the pipe hears of only while it is in its list; so the sink is found
+/// anew, by its object, when the pipe has left it meanwhile.
+fn pipeReadOver<region s>(env: Env<s>, pipe: borrow StreamPipe, error: i32) -> Result<void, Failure> {
+    pipe.ended.set(true);
+    let before = unsafe { listenerPassing(pipe.readable) };
+    if (!pipe.sourceGone.get() && pipeListed(pipe.readable)) { let _ = unsafe { EdgeStreamBaseReadStop(pipe.source) }; }
+    let object = pipeObject(env, pipe)?;
+    let sink = if (object is Some(held)) Some(held.get(c"sink")?) else null;
+    unsafe { streamPassRead(before, error); }
+    if (pipe.pending.get() != 0 || pipe.sinkGone.get()) { return Ok(); }
+    if (!pipeListed(pipe.writable)) {
+        let given = sink ?? { return Ok(); };
+        if (unsafe { env.host().unwinding() } || unsafe { EdgeStreamBaseFromValue(env.raw(), given.handle()) } != pipe.sink) { return Ok(); }
+    }
+    let shut = pipeShutSink(env, pipe);
+    pipeEnd(env, pipe)?;
+    return shut;
+}
+
+/// Writes what the source read to the sink. The source stops while that is under way.
+/// Safety: each stream is live while the pipe is in its list, which is asked again after the sink has had its say.
+fn pipeMove<region s>(env: Env<s>, pipe: borrow StreamPipe, bytes: Slice<u8>) -> Result<void, Failure> {
+    if (bytes.length == 0 || pipe.closed.get() || !pipeListed(pipe.writable)) { return Ok(); }
+    let payload = env.buffer(bytes)?;
+    let request = streamReqMade(env)?;
+    pipe.pending.set(pipe.pending.get() + 1);
+    var waits = false;
+    let error = unsafe { EdgeStreamBaseWriteBufferDirect(pipe.sink, request.handle(), payload.handle(), borrow mut waits as *mut bool) };
+    if (!waits) { return pipeWritten(env, pipe, null, error); }
+    pipe.reading.set(false);
+    if (!pipe.sourceGone.get() && pipeListed(pipe.readable)) { let _ = unsafe { EdgeStreamBaseReadStop(pipe.source) }; }
+    return Ok();
+}
+
+/// A write to the sink is over; of the pipe's, or of whoever else writes to the sink, as Node counts both. `request` is
+/// null for one that was over at once.
+/// Safety: the sink is live, as it tells of this; the request is one that the pipe takes, or passes on.
+fn pipeWritten<region s>(env: Env<s>, pipe: borrow StreamPipe, request: Value<s>?, status: i32) -> Result<void, Failure> {
+    if (pipe.pending.get() > 0) { pipe.pending.set(pipe.pending.get() - 1); }
+    if (pipe.closed.get()) {
+        pipeRequestEnd(request)?;
+        if (pipe.pending.get() != 0) { return Ok(); }
+        let told = pipeComplete(env, pipe);
+        if (pipeListed(pipe.writable)) { let _ = unsafe { EdgeStreamBaseRemoveListener(pipe.sink, pipe.writable) }; }
+        return told;
+    }
+    if (pipe.ended.get()) {
+        pipeRequestEnd(request)?;
+        return pipeWithin(env, pipe, borrow PipeOver { pipe: pipe });
+    }
+    if (status != 0) {
+        let before = unsafe { listenerPassing(pipe.writable) };
+        pipeEnd(env, pipe)?;
+        if (request is Some(given)) { let _ = unsafe { streamGiveOver(before.env, before.current, HEARS_AFTER_WRITE, given.handle(), status) }; }
+        return Ok();
+    }
+    pipeRequestEnd(request)?;
+    if (pipe.wantsWrite) { return Ok(); }
+    return pipeWanted(env, pipe, PIPE_READ);
+}
+
+/// The request that the pipe has taken is none any more: its stream only tells of its end.
+fn pipeRequestEnd(request: Value?) -> Result<void, Failure> {
+    let given = request ?? { return Ok(); };
+    if (Native.find<StreamReq>(given)? is Some(req)) { streamReqEnd(req); }
+    return Ok();
+}
+
+/// oncomplete(), on a pipe that ended while the sink wrote, now that it has written.
+fn pipeComplete<region s>(env: Env<s>, pipe: borrow StreamPipe) -> Result<void, Failure> {
+    let object = pipeObject(env, pipe)? ?? { return Ok(); };
+    let function = object.get(c"oncomplete")?;
+    if (function.kind()? != Kind.Function) { return Ok(); }
+    let context = pipeContext(pipe) ?? { return Ok(); };
+    if (pipe.jsSink) { let _ = function.callIn(context.context(), object, [], null, Thrown.Pending)?; }
+    else { let _ = function.makeCallback(context.context(), object, [])?; }
+    return Ok();
+}
+
+/// The sink is shut down, by someone else, as the pipe has left it when it shuts it down itself.
+/// Safety: as pipeWritten.
+fn pipeSinkShut<region s>(env: Env<s>, pipe: borrow StreamPipe, request: Value<s>, status: i32) -> Result<void, Failure> {
+    let before = unsafe { listenerPassing(pipe.writable) };
+    pipeEnd(env, pipe)?;
+    let _ = unsafe { streamGiveOver(before.env, before.current, HEARS_AFTER_SHUTDOWN, request.handle(), status) };
+    return Ok();
+}
+
+// The listeners.
+
+/// Room for a read: what the source suggests, or less when the sink wants less.
+/// Safety: the list calls this with a uv_buf_t to fill; the room comes back with the read.
+@callback
+fn pipeRoom(listener: *mut StreamListener, suggested: usize, out: *mut uv_buf_t) -> bool {
+    let pipe: borrow StreamPipe = pipeListening(listener);
+    let size = least(suggested, if (pipe.wanted.get() == 0) PIPE_READ else pipe.wanted.get());
+    let room = unsafe { malloc(size) };
+    if (room.isNull()) { return false; }
+    unsafe { (out as *mut UvBuf).write(UvBuf { base: room as *mut CChar, len: size }); }
+    return true;
+}
+
+/// Safety: the room is malloc's, the pipe's or that of a stream of Edge.js's C++, and is the pipe's to free.
+@callback
+fn pipeRead(listener: *mut StreamListener, nread: isize, buf: *uv_buf_t) -> bool {
+    let room = if (buf.isNull()) UvBuf { base: 0 as *mut CChar, len: 0 } else unsafe { (buf as *UvBuf).read() };
+    if (nread < 0 || (nread > 0 && !room.base.isNull())) { unsafe { pipeTell(listener, PIPE_READ_DATA, nread, room.base as *u8, 0 as *mut void); } }
+    unsafe { free(room.base as *mut void); }
+    return true;
+}
+
+/// Safety: pipeTell's, as in the rest.
+@callback
+fn pipeSourceClosed(listener: *mut StreamListener) { unsafe { pipeTell(listener, PIPE_SOURCE_GONE, 0, 0 as *u8, 0 as *mut void); } }
+
+/// Safety: pipeTell's.
+@callback
+fn pipeAfterWrite(listener: *mut StreamListener, request: *mut void, status: i32) -> bool {
+    unsafe { pipeTell(listener, PIPE_WRITTEN, status as isize, 0 as *u8, request); }
+    return true;
+}
+
+/// Safety: pipeTell's.
+@callback
+fn pipeAfterShutdown(listener: *mut StreamListener, request: *mut void, status: i32) -> bool {
+    if (request.isNull()) { return true; }
+    unsafe { pipeTell(listener, PIPE_SHUT, status as isize, 0 as *u8, request); }
+    return true;
+}
+
+/// Safety: pipeTell's.
+@callback
+fn pipeWantsWrite(listener: *mut StreamListener, size: usize) -> bool {
+    unsafe { pipeTell(listener, PIPE_WANTS, truncate<isize>(size), 0 as *u8, 0 as *mut void); }
+    return true;
+}
+
+/// Safety: pipeTell's.
+@callback
+fn pipeSinkClosed(listener: *mut StreamListener) { unsafe { pipeTell(listener, PIPE_SINK_GONE, 0, 0 as *u8, 0 as *mut void); } }
+
+// The class.
+
+/// start(): the source reads from now. A pipe that has ended is none any more, and does not start again.
+fn pipeStart(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let pipe = pipeHere(call)?;
+    if (!pipeListed(pipe.readable) || !pipeListed(pipe.writable)) {
+        return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: The pipe has ended"));
+    }
+    pipe.closed.set(false);
+    pipeWanted(env, pipe, PIPE_READ)?;
+    return env.undefined();
+}
+
+fn pipeUnpipe(call: Call) -> Result<Value, Failure> {
+    pipeEnd(call.env(), pipeHere(call)?)?;
+    return call.env().undefined();
+}
+
+fn pipeIsClosed(call: Call) -> Result<Value, Failure> => call.env().boolean(pipeHere(call)?.closed.get());
+
+fn pipePendingWrites(call: Call) -> Result<Value, Failure> => call.env().uint32(pipeHere(call)?.pending.get());
+
+struct StreamPipeClass {}
+
+impl Methods for StreamPipeClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"unpipe", call: pipeUnpipe },
+        1 => Method { name: c"start", call: pipeStart },
+        2 => Method { name: c"isClosed", call: pipeIsClosed },
+        3 => Method { name: c"pendingWrites", call: pipePendingWrites },
+        _ => null,
+    };
+}
+
+impl Class for StreamPipeClass {
+    fn name() -> CStr<static> => c"StreamPipe";
+
+    /// new StreamPipe(source, sink): it listens to both from now, and moves nothing until start().
+    /// Safety: the streams are live, as their objects are the call's, and the pipe leaves their lists before it is
+    /// freed; the object owns the box once it is attached, which its own drop frees before.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let object = call.receiver();
+        let source = pipeSide(call, 0)?;
+        let sink = pipeSide(call, 1)?;
+        let jsSink = match (streamFound(call.argument(1))?) {
+            Some(own) => own.kind == STREAM_JS,
+            null => false,
+        };
+        let raw = Box.intoRaw(Box.create(StreamPipe {
+            host: env.host(),
+            env: unsafe { env.raw() },
+            object: RefCell<Reference?>.create(Some(Reference.weak(object)?)),
+            context: RefCell<StreamContext?>.create(null),
+            asyncId: Cell<f64>.create(-1.0),
+            source: source,
+            sink: sink,
+            readable: Box.intoRaw(Box.create(streamListenerOf(unsafe { env.raw() }, 0 as *mut void))?),
+            writable: Box.intoRaw(Box.create(streamListenerOf(unsafe { env.raw() }, 0 as *mut void))?),
+            wantsWrite: unsafe { EdgeCeeStreamBaseWantsWrite(sink) },
+            jsSink: jsSink,
+            closed: Cell.create(true),
+            reading: Cell.create(false),
+            ended: Cell.create(false),
+            sourceGone: Cell.create(false),
+            sinkGone: Cell.create(false),
+            pending: Cell<u32>.create(0),
+            wanted: Cell<usize>.create(0),
+            hooked: Cell.create(false),
+        })?);
+        Native.attach(object, PipeOwner { state: raw })?;
+        let pipe = unsafe { Ptr.toBorrow(raw as *StreamPipe) };
+        var readable = streamListenerOf(pipe.env, raw as *mut void);
+        readable.onAlloc = pipeRoom;
+        readable.onRead = pipeRead;
+        readable.onClose = pipeSourceClosed;
+        var writable = streamListenerOf(pipe.env, raw as *mut void);
+        writable.onAfterWrite = pipeAfterWrite;
+        writable.onAfterShutdown = pipeAfterShutdown;
+        writable.onWantsWrite = pipeWantsWrite;
+        writable.onClose = pipeSinkClosed;
+        unsafe {
+            pipe.readable.write(readable);
+            pipe.writable.write(writable);
+        }
+        pipeResource(pipe, object)?;
+        unsafe { pipe.host.addCleanup(pipeEnvGone, raw as *mut void)?; }
+        pipe.hooked.set(true);
+        unsafe {
+            let _ = EdgeStreamBasePushListener(source, pipe.readable);
+            let _ = EdgeStreamBasePushListener(sink, pipe.writable);
+        }
+        // The links have the objects collected together, as streams that hold no handle are.
+        pipeLink(object, c"source", call.argument(0))?;
+        pipeLink(call.argument(0), c"pipeTarget", object)?;
+        pipeLink(object, c"sink", call.argument(1))?;
+        return pipeLink(call.argument(1), c"pipeSource", object);
+    }
+}
+
+/// The stream that an argument of the constructor is.
+/// Safety: the argument is a value of the call's.
+fn pipeSide(call: Call, index: usize) -> Result<*mut void, Failure> {
+    let env = call.env();
+    let value = call.argument(index);
+    if (!objectLike(value)?) { return Err(streamMisuse(env, "The \"source\" and \"sink\" arguments must be streams")); }
+    let base = unsafe { EdgeStreamBaseFromValue(env.raw(), value.handle()) };
+    if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
+    if (base.isNull()) { return Err(streamMisuse(env, "The \"source\" and \"sink\" arguments must be streams")); }
+    return Ok(base);
+}
+
+fn streamPipe(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let class_ = classOf<StreamPipeClass>(env)?;
+    requestInherit(env, class_)?;
+    let prototype = class_.get(c"prototype")?;
+    let _ = prototype.remove(c"constructor")?;
+    prototype.define(c"constructor", class_, true, false, true)?;
+    binding.set(c"StreamPipe", class_)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitStreamPipe")
+unsafe fn installStreamPipe(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, streamPipe) as *mut napi_value__;

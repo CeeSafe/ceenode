@@ -315,187 +315,13 @@ fn dnsTrack(env: Env, object: Value, names: bool) -> *mut void {
     return unsafe { EdgeRegisterActiveRequest(env.raw(), object.handle(), name.ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) };
 }
 
-// The check phase's queue, as Node's native SetImmediate.
+// A query's answer waits for the check phase, as Node's SetImmediate has it: immediates.cee.
 
-/// The env's answers waiting for the check phase, oldest first: c-ares answers from the poll or from a call, and
-/// oncomplete runs from the check after, as Node runs its native immediates, those added meanwhile too, and then
-/// process.nextTick's queue and the microtasks, once, as Node runs them after its immediates: an answer that those add
-/// waits for the next check, after the JavaScript immediates. While answers wait the check runs, with an idle handle so
-/// that the poll does not block. A box of its own, freed once both handles
-/// have closed at the env's teardown.
-struct DnsQueue {
-    check: uv_check_s;
-    idle: uv_idle_s;
-    host: Host;
-    /// Query boxes.
-    due: RefCell<Vector<usize>>;
-    started: Cell<bool>;
-    teardown: Cell<bool>;
-    /// The handles not yet closed.
-    open: Cell<u32>;
-}
-
-static DNS_QUEUES: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
-
-/// The env's queue, made the first time.
-/// Safety: a registered address is a DnsQueue's box, which only its teardown frees, on the env's thread, the only one that
-/// looks it up. libuv has the handles from their init until their close callbacks, which the teardown asks for.
-fn dnsQueueFor(env: Env) -> Result<*mut DnsQueue, Failure> {
-    {
-        var guard = DNS_QUEUES.lock();
-        let list = guard.data();
-        for (i in 0..list.length) {
-            if (list[i].env == env.id()) { return Ok(list[i].state as *mut DnsQueue); }
-        }
-    }
-    let host = env.host();
-    let loop_ = host.eventLoop()? as *mut uv_loop_s;
-    let raw = Box.intoRaw(Box.create(DnsQueue {
-        host: host,
-        due: RefCell<Vector<usize>>.create(Vector<usize>.create()),
-        started: Cell.create(false),
-        teardown: Cell.create(false),
-        open: Cell<u32>.create(0),
-    })?);
-    let queue = unsafe { Ptr.toBorrowMut(raw) };
-    let check = borrow mut queue.check as *mut uv_check_s;
-    let idle = borrow mut queue.idle as *mut uv_idle_s;
-    let checked = unsafe { uv_check_init(loop_, check) };
-    if (checked != 0) {
-        let freed: Box<DnsQueue> = unsafe { Box.fromRaw(raw) };
-        return Err(env.throw_(uvException(env, checked, "uv_check_init", null, null)?));
-    }
-    unsafe {
-        uv_handle_set_data(check as *mut uv_handle_s, raw as *mut void);
-        uv_unref(check as *mut uv_handle_s);
-    }
-    queue.open.set(1);
-    let idled = unsafe { uv_idle_init(loop_, idle) };
-    if (idled != 0) {
-        unsafe { uv_close(check as *mut uv_handle_s, dnsQueueClosed); }
-        return Err(env.throw_(uvException(env, idled, "uv_idle_init", null, null)?));
-    }
-    unsafe { uv_handle_set_data(idle as *mut uv_handle_s, raw as *mut void); }
-    queue.open.set(2);
-    if (unsafe { host.addCleanup(dnsQueueTornDown, raw as *mut void) } is Err(e)) {
-        dnsQueueClose(raw);
-        return Err(e);
-    }
-    var guard = DNS_QUEUES.lock();
-    if (guard.data().push(Registered { env: env.id(), state: raw as usize }) is Err(e)) {
-        unsafe { host.removeCleanup(dnsQueueTornDown, raw as *mut void); }
-        dnsQueueClose(raw);
-        return Err(Failure.OutOfMemory(e));
-    }
-    return Ok(raw);
-}
-
-/// Safety: the queue is live until its handles have closed, which only its teardown asks for.
-fn dnsQueueOf<region h>(raw: *mut DnsQueue) -> borrow(h) DnsQueue => unsafe { Ptr.toBorrow(raw as *DnsQueue) };
-
-/// Queues a query's answer for the check phase. Once the env is torn down there is none: the query goes.
-/// Safety: `query` is a Query box that c-ares has given back, which the queue owns from here; the handles are open
-/// until the teardown, which drops what waits and sets `teardown`.
-fn dnsQueuePush(raw: *mut DnsQueue, query: *mut Query) {
-    let queue = dnsQueueOf(raw);
-    if (queue.teardown.get() || queue.due.write().data().push(query as usize) is Err(_)) {
-        let freed: Box<Query> = unsafe { Box.fromRaw(query) };
-        return;
-    }
-    if (!queue.started.get()) {
-        queue.started.set(true);
-        let writable = unsafe { Ptr.toBorrowMut(raw) };
-        unsafe {
-            let _ = uv_check_start(borrow mut writable.check as *mut uv_check_s, dnsQueueDue);
-            let _ = uv_idle_start(borrow mut writable.idle as *mut uv_idle_s, dnsQueueIdle);
-        }
-    }
-}
-
-/// The check phase: each answer in turn, those queued meanwhile too, then the tick queue and the microtasks; the
-/// handles stop unless those queued more.
-/// Safety: libuv calls this on the loop's thread with the started check, whose data is its queue; each box taken is a
-/// Query the queue owned.
-@callback
-fn dnsQueueDue(check: *mut uv_check_s) {
-    let raw = unsafe { uv_handle_get_data(check as *uv_handle_s) } as *mut DnsQueue;
-    let queue = dnsQueueOf(raw);
-    var ran = false;
-    while (dnsQueueNext(queue) is Some(next)) {
-        let query: Box<Query> = unsafe { Box.fromRaw(next as *mut Query) };
-        if (!queue.teardown.get()) {
-            unsafe { queue.host.enter(borrow QueryAnswer { query: borrow query }); }
-            ran = true;
-        }
-    }
-    if (ran && !queue.teardown.get()) { unsafe { queue.host.enter(borrow DnsTicks {}); } }
-    if (queue.due.read().data().length != 0) { return; }
-    queue.started.set(false);
-    let writable = unsafe { Ptr.toBorrowMut(raw) };
-    unsafe {
-        let _ = uv_check_stop(borrow mut writable.check as *mut uv_check_s);
-        let _ = uv_idle_stop(borrow mut writable.idle as *mut uv_idle_s);
-    }
-}
-
-/// The oldest answer waiting, taken from the queue.
-fn dnsQueueNext(queue: borrow DnsQueue) -> usize? {
-    var guard = queue.due.write();
-    let due = guard.data();
-    if (due.length == 0) { return null; }
-    return Some(due.remove(0));
-}
-
-/// The end of Node's RunAndClearNativeImmediates: process.nextTick's queue and the microtasks.
-struct DnsTicks {}
-
-impl Entry for DnsTicks {
-    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => env.drainTicks();
-}
-
-/// Keeps the poll from blocking while answers wait.
-@callback
-fn dnsQueueIdle(idle: *mut uv_idle_s) {}
-
-/// The env is being torn down: what waits goes, without JavaScript, and the handles close.
-/// Safety: `data` is the queue that added this hook, taken out of the registry here.
-@callback
-fn dnsQueueTornDown(data: *mut void) {
-    let raw = data as *mut DnsQueue;
-    {
-        var guard = DNS_QUEUES.lock();
-        let list = guard.data();
-        for (i in 0..list.length) {
-            if (list[i].state == raw as usize) {
-                let _ = list.swapRemove(i);
-                break;
-            }
-        }
-    }
-    let queue = dnsQueueOf(raw);
-    queue.teardown.set(true);
-    let due = queue.due.replace(Vector<usize>.create());
-    for (entry in due.view()) { let freed: Box<Query> = unsafe { Box.fromRaw(entry as *mut Query) }; }
-    dnsQueueClose(raw);
-}
-
-/// Closes both handles; the second close callback frees the queue.
-/// Safety: the handles were initialised and are closed once, here.
-fn dnsQueueClose(raw: *mut DnsQueue) {
-    let writable = unsafe { Ptr.toBorrowMut(raw) };
-    unsafe {
-        uv_close(borrow mut writable.check as *mut uv_check_s as *mut uv_handle_s, dnsQueueClosed);
-        if (writable.open.get() == 2) { uv_close(borrow mut writable.idle as *mut uv_idle_s as *mut uv_handle_s, dnsQueueClosed); }
-    }
-}
-
-/// Safety: libuv is done with one of the queue's handles; the last one frees it, once.
-@callback
-fn dnsQueueClosed(handle: *mut uv_handle_s) {
-    let raw = unsafe { uv_handle_get_data(handle as *uv_handle_s) } as *mut DnsQueue;
-    let queue = dnsQueueOf(raw);
-    queue.open.set(queue.open.get() - 1);
-    if (queue.open.get() == 0) { let freed: Box<DnsQueue> = unsafe { Box.fromRaw(raw) }; }
+/// Runs a query's answer that the check phase has come to, or lets it go at the env's teardown.
+/// Safety: `data` is a Query box that c-ares has given back, which is freed here, once.
+fn queryDue(host: Host, data: *mut void, live: bool) {
+    let query: Box<Query> = unsafe { Box.fromRaw(data as *mut Query) };
+    if (live) { unsafe { host.enter(borrow QueryAnswer { query: borrow query }); } }
 }
 
 // Channels.
@@ -506,7 +332,7 @@ fn dnsQueueClosed(handle: *mut uv_handle_s) {
 struct Channel {
     host: Host;
     loop_: *mut uv_loop_s;
-    queue: *mut DnsQueue;
+    queue: *mut Immediates;
     /// The channel; null once it is destroyed, or when it could not be made again.
     ares: Cell<*mut ares_channeldata>;
     timeout: i32;
@@ -869,7 +695,7 @@ fn queryAnswered(raw: *mut Query, status: i32) {
     let queue = channel.queue;
     channel.lastOk.set(status != aresStatus(ARES_ECONNREFUSED));
     channel.active.set(channel.active.get() - 1);
-    dnsQueuePush(queue, raw);
+    immediatesAdd(queue, raw as *mut void, queryDue);
 }
 
 /// The answer's JavaScript, from the check phase: Node's AfterResponse.
@@ -1799,7 +1625,7 @@ impl Class for ChannelClass {
         }
         let context = AsyncContext.of(call.receiver(), "DNSCHANNEL")?;
         let host = env.host();
-        let queue = dnsQueueFor(env)?;
+        let queue = immediatesFor(env)?;
         let raw = Box.intoRaw(Box.create(Channel {
             host: host,
             loop_: host.eventLoop()? as *mut uv_loop_s,

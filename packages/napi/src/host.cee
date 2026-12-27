@@ -114,6 +114,26 @@ public struct AsyncContext {
         return Ok(AsyncContext { env: resource.scope.env, raw: raw });
     }
 
+    /// Runs `entry` in this context, as Node's native code in an InternalCallbackScope: async_hooks' before, what it does,
+    /// and after, which `skipQueues` closes when given (see Value.callIn). What it fails with is left to the caller.
+    /// Safety: the context is live, and its env is the receiver's, or N-API refuses it; the callback scope is closed once,
+    /// on every path.
+    public fn within<E: Entry>(
+        borrow this,
+        receiver: Value,
+        skipQueues: (extern "C" fn(*mut void, *mut void) -> i32)?,
+        entry: borrow E,
+    ) -> Result<void, Failure> {
+        let env = receiver.scope.env;
+        if (this.env != env) { return Err(Failure.Refused(napi_invalid_arg)); }
+        var scope = 0 as *mut napi_callback_scope__;
+        check(unsafe { napi_open_callback_scope(env, receiver.raw, this.raw, borrow mut scope as *mut *mut napi_callback_scope__) })?;
+        let result = entry.run(receiver.env());
+        unsafe { closeScope(env, scope, skipQueues); }
+        if (skipQueues is null && !(result is Err(Failure.Pending))) { receiver.env().settleQueues()?; }
+        return result;
+    }
+
     /// The context as N-API has it, for a host's own calls about it, which a package declares.
     /// Safety: it is live for as long as this value.
     public unsafe fn pointer(borrow this) -> *mut void => this.raw as *mut void;

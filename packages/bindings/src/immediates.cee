@@ -1,0 +1,185 @@
+import napi;
+
+// Node's native immediates, Environment::SetImmediate: what a binding has to tell JavaScript, but not from where it
+// learnt it, waits for the check phase. All that wait run there, those added meanwhile too, and then process.nextTick's
+// queue and the microtasks, once: an immediate that those add waits for the next check, after the JavaScript ones.
+// While any waits the check runs, with an idle handle so that the poll does not block. cares_wrap's answers and a
+// stream pipe's onunpipe come so.
+
+/// One of them: what to run, with what. `run` is called once: in the check phase, live, or at the env's teardown, when
+/// it lets `data` go without JavaScript.
+struct Immediate {
+    data: *mut void;
+    run: fn(Host, *mut void, bool);
+}
+
+/// The env's immediates, oldest first. A box of its own, freed once both handles have closed at the env's teardown.
+struct Immediates {
+    check: uv_check_s;
+    idle: uv_idle_s;
+    host: Host;
+    due: RefCell<Vector<Immediate>>;
+    started: Cell<bool>;
+    teardown: Cell<bool>;
+    /// The handles not yet closed.
+    open: Cell<u32>;
+}
+
+static IMMEDIATES: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
+
+/// The env's queue, made the first time.
+/// Safety: a registered address is a Immediates's box, which only its teardown frees, on the env's thread, the only one that
+/// looks it up. libuv has the handles from their init until their close callbacks, which the teardown asks for.
+fn immediatesFor(env: Env) -> Result<*mut Immediates, Failure> {
+    {
+        var guard = IMMEDIATES.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].env == env.id()) { return Ok(list[i].state as *mut Immediates); }
+        }
+    }
+    let host = env.host();
+    let loop_ = host.eventLoop()? as *mut uv_loop_s;
+    let raw = Box.intoRaw(Box.create(Immediates {
+        host: host,
+        due: RefCell<Vector<Immediate>>.create(Vector<Immediate>.create()),
+        started: Cell.create(false),
+        teardown: Cell.create(false),
+        open: Cell<u32>.create(0),
+    })?);
+    let queue = unsafe { Ptr.toBorrowMut(raw) };
+    let check = borrow mut queue.check as *mut uv_check_s;
+    let idle = borrow mut queue.idle as *mut uv_idle_s;
+    let checked = unsafe { uv_check_init(loop_, check) };
+    if (checked != 0) {
+        let freed: Box<Immediates> = unsafe { Box.fromRaw(raw) };
+        return Err(env.throw_(uvException(env, checked, "uv_check_init", null, null)?));
+    }
+    unsafe {
+        uv_handle_set_data(check as *mut uv_handle_s, raw as *mut void);
+        uv_unref(check as *mut uv_handle_s);
+    }
+    queue.open.set(1);
+    let idled = unsafe { uv_idle_init(loop_, idle) };
+    if (idled != 0) {
+        unsafe { uv_close(check as *mut uv_handle_s, immediatesClosed); }
+        return Err(env.throw_(uvException(env, idled, "uv_idle_init", null, null)?));
+    }
+    unsafe { uv_handle_set_data(idle as *mut uv_handle_s, raw as *mut void); }
+    queue.open.set(2);
+    if (unsafe { host.addCleanup(immediatesTornDown, raw as *mut void) } is Err(e)) {
+        immediatesClose(raw);
+        return Err(e);
+    }
+    var guard = IMMEDIATES.lock();
+    if (guard.data().push(Registered { env: env.id(), state: raw as usize }) is Err(e)) {
+        unsafe { host.removeCleanup(immediatesTornDown, raw as *mut void); }
+        immediatesClose(raw);
+        return Err(Failure.OutOfMemory(e));
+    }
+    return Ok(raw);
+}
+
+/// Safety: the queue is live until its handles have closed, which only its teardown asks for.
+fn immediatesOf<region h>(raw: *mut Immediates) -> borrow(h) Immediates => unsafe { Ptr.toBorrow(raw as *Immediates) };
+
+/// Has `run(host, data, true)` called in the check phase. Once the env is torn down it is let go at once.
+/// Safety: the handles are open until the teardown, which lets go of what waits and sets `teardown`.
+fn immediatesAdd(raw: *mut Immediates, data: *mut void, run: fn(Host, *mut void, bool)) {
+    let queue = immediatesOf(raw);
+    if (queue.teardown.get() || queue.due.write().data().push(Immediate { data: data, run: run }) is Err(_)) {
+        run(queue.host, data, false);
+        return;
+    }
+    if (!queue.started.get()) {
+        queue.started.set(true);
+        let writable = unsafe { Ptr.toBorrowMut(raw) };
+        unsafe {
+            let _ = uv_check_start(borrow mut writable.check as *mut uv_check_s, immediatesDue);
+            let _ = uv_idle_start(borrow mut writable.idle as *mut uv_idle_s, immediatesIdle);
+        }
+    }
+}
+
+/// The check phase: each immediate in turn, those queued meanwhile too, then the tick queue and the microtasks; the
+/// handles stop unless those queued more.
+/// Safety: libuv calls this on the loop's thread with the started check, whose data is its queue.
+@callback
+fn immediatesDue(check: *mut uv_check_s) {
+    let raw = unsafe { uv_handle_get_data(check as *uv_handle_s) } as *mut Immediates;
+    let queue = immediatesOf(raw);
+    var ran = false;
+    while (immediatesNext(queue) is Some(next)) {
+        let live = !queue.teardown.get();
+        (next.run)(queue.host, next.data, live);
+        if (live) { ran = true; }
+    }
+    if (ran && !queue.teardown.get()) { unsafe { queue.host.enter(borrow ImmediateTicks {}); } }
+    if (queue.due.read().data().length != 0) { return; }
+    queue.started.set(false);
+    let writable = unsafe { Ptr.toBorrowMut(raw) };
+    unsafe {
+        let _ = uv_check_stop(borrow mut writable.check as *mut uv_check_s);
+        let _ = uv_idle_stop(borrow mut writable.idle as *mut uv_idle_s);
+    }
+}
+
+/// The oldest immediate waiting, taken from the queue.
+fn immediatesNext(queue: borrow Immediates) -> Immediate? {
+    var guard = queue.due.write();
+    let due = guard.data();
+    if (due.length == 0) { return null; }
+    return Some(due.remove(0));
+}
+
+/// The end of Node's RunAndClearNativeImmediates: process.nextTick's queue and the microtasks.
+struct ImmediateTicks {}
+
+impl Entry for ImmediateTicks {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => env.drainTicks();
+}
+
+/// Keeps the poll from blocking while immediates wait.
+@callback
+fn immediatesIdle(idle: *mut uv_idle_s) {}
+
+/// The env is being torn down: what waits goes, without JavaScript, and the handles close.
+/// Safety: `data` is the queue that added this hook, taken out of the registry here.
+@callback
+fn immediatesTornDown(data: *mut void) {
+    let raw = data as *mut Immediates;
+    {
+        var guard = IMMEDIATES.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].state == raw as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let queue = immediatesOf(raw);
+    queue.teardown.set(true);
+    let due = queue.due.replace(Vector<Immediate>.create());
+    for (entry in due.view()) { (entry.run)(queue.host, entry.data, false); }
+    immediatesClose(raw);
+}
+
+/// Closes both handles; the second close callback frees the queue.
+/// Safety: the handles were initialised and are closed once, here.
+fn immediatesClose(raw: *mut Immediates) {
+    let writable = unsafe { Ptr.toBorrowMut(raw) };
+    unsafe {
+        uv_close(borrow mut writable.check as *mut uv_check_s as *mut uv_handle_s, immediatesClosed);
+        if (writable.open.get() == 2) { uv_close(borrow mut writable.idle as *mut uv_idle_s as *mut uv_handle_s, immediatesClosed); }
+    }
+}
+
+/// Safety: libuv is done with one of the queue's handles; the last one frees it, once.
+@callback
+fn immediatesClosed(handle: *mut uv_handle_s) {
+    let raw = unsafe { uv_handle_get_data(handle as *uv_handle_s) } as *mut Immediates;
+    let queue = immediatesOf(raw);
+    queue.open.set(queue.open.get() - 1);
+    if (queue.open.get() == 0) { let freed: Box<Immediates> = unsafe { Box.fromRaw(raw) }; }
+}

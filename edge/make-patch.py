@@ -985,18 +985,13 @@ extern "C" int32_t EdgeCeeStreamWriteDirect(napi_env env, napi_value handle, nap
 // CeeSafe's reading of the stream whose object is `wrapper`: stops it (0) or starts it (1), with libuv's answer, or
 // asks whether libuv reads it (2).
 extern "C" int32_t EdgeCeeStreamReadFor(napi_env env, napi_value wrapper, int32_t how);
-// A stream's own listeners, which are CeeSafe's: what is read goes to onread, into a new ArrayBuffer or into a buffer
-// of the user's, and a request that is over to its oncomplete.
-extern "C" bool EdgeCeeStreamDefaultAlloc(EdgeStreamListener* listener, size_t suggested_size, uv_buf_t* out);
-extern "C" bool EdgeCeeStreamDefaultRead(EdgeStreamListener* listener, ssize_t nread, const uv_buf_t* buf);
-extern "C" bool EdgeCeeStreamDefaultAfterWrite(EdgeStreamListener* listener, napi_value req, int status);
-extern "C" bool EdgeCeeStreamDefaultAfterShutdown(EdgeStreamListener* listener, napi_value req, int status);
-extern "C" bool EdgeCeeStreamUserAlloc(EdgeStreamListener* listener, size_t suggested_size, uv_buf_t* out);
-extern "C" bool EdgeCeeStreamUserRead(EdgeStreamListener* listener, ssize_t nread, const uv_buf_t* buf);
+// CeeSafe's shutdown, for one of a consumer of the stream.
+extern "C" int32_t EdgeCeeStreamShutdownDirect(napi_env env, napi_value wrapper, napi_value req);
 
 namespace {
 
-// A libuv stream whose JavaScript class is CeeSafe's. The base is first, so the stream and its base are one address.
+// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or a stream in JavaScript (kind 6), which has none.
+// The base is first, so the stream and its base are one address.
 struct CeeSafeStream {
   EdgeStreamBase base{};
   union {
@@ -1009,9 +1004,9 @@ struct CeeSafeStream {
   int32_t kind = 0;
   // CeeSafe says the handle is made and open, until it has closed.
   bool open = false;
-  // The listener that gave the room of the read libuv is in; null when none did, and between reads.
-  EdgeStreamListener* room_from = nullptr;
 };
+
+constexpr int32_t kCeeSafeStreamInJs = 6;
 
 CeeSafeStream* CeeSafeStreamOf(void* stream) {
   return static_cast<CeeSafeStream*>(stream);
@@ -1036,7 +1031,8 @@ uv_stream_t* CeeSafeStreamGetStream(EdgeStreamBase* base) {
 // stream that reads already is no error to it, as with the C++ handles.
 int CeeSafeStreamOpRead(EdgeStreamBase* base, int32_t how) {
   auto* self = CeeSafeStreamOfBase(base);
-  if (self == nullptr || !self->open || base->env == nullptr || base->closing || base->closed) return UV_EINVAL;
+  if (self == nullptr || base->env == nullptr || base->closing || base->closed) return UV_EINVAL;
+  if (!self->open && self->kind != kCeeSafeStreamInJs) return UV_EINVAL;
   edge::HandleScope scope(base->env);
   if (!scope.is_open()) return UV_EINVAL;
   return EdgeCeeStreamReadFor(base->env, EdgeStreamBaseGetWrapper(base), how);
@@ -1058,6 +1054,11 @@ int CeeSafeStreamOpWriteBuffer(EdgeStreamBase* base, napi_value req_obj, napi_va
   return EdgeCeeStreamWriteDirect(base->env, EdgeStreamBaseGetWrapper(base), req_obj, payload, async_out);
 }
 
+int CeeSafeStreamOpShutdown(EdgeStreamBase* base, napi_value req_obj) {
+  if (base == nullptr || base->env == nullptr) return UV_EBADF;
+  return EdgeCeeStreamShutdownDirect(base->env, EdgeStreamBaseGetWrapper(base), req_obj);
+}
+
 // No close and no destroy: the base does not close these streams, nor free them.
 const EdgeStreamBaseOps kCeeSafeStreamOps = {
     CeeSafeStreamGetHandle,
@@ -1067,7 +1068,7 @@ const EdgeStreamBaseOps kCeeSafeStreamOps = {
     nullptr,
     CeeSafeStreamOpReadStart,
     CeeSafeStreamOpReadStop,
-    nullptr,
+    CeeSafeStreamOpShutdown,
     CeeSafeStreamOpWriteBuffer,
 };
 
@@ -1081,10 +1082,11 @@ uv_stream_t* CeeSafeStreamSendHandle(napi_env env, napi_value value) {
 }  // namespace
 
 // Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC, 4 a TCP
-// socket, 5 a TCP server. Its handle's memory is zeroed, for CeeSafe to make the handle in. The base is set up here
+// socket, 5 a TCP server, 6 a stream in JavaScript. Its handle's memory is zeroed, for CeeSafe to make the handle in, and
+// its list of listeners is CeeSafe's to make. The base is set up here
 // and not by EdgeStreamBaseInit, which takes an async id: the handle's async resource is CeeSafe's.
 extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
-  if (env == nullptr || kind < 0 || kind > 5) return nullptr;
+  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamInJs) return nullptr;
   auto* stream = new (std::nothrow) CeeSafeStream();
   if (stream == nullptr) return nullptr;
   std::memset(&stream->uv, 0, sizeof(stream->uv));
@@ -1096,25 +1098,18 @@ extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
       : kind == 2 ? kEdgeProviderPipeServerWrap
       : kind == 4 ? kEdgeProviderTcpWrap
       : kind == 5 ? kEdgeProviderTcpServerWrap
+      : kind == kCeeSafeStreamInJs ? kEdgeProviderJsStream
       : kEdgeProviderPipeWrap;
-  base->default_listener.env = env;
-  base->default_listener.on_alloc = EdgeCeeStreamDefaultAlloc;
-  base->default_listener.on_read = EdgeCeeStreamDefaultRead;
-  base->default_listener.on_after_write = EdgeCeeStreamDefaultAfterWrite;
-  base->default_listener.on_after_shutdown = EdgeCeeStreamDefaultAfterShutdown;
-  base->user_buffer_listener.env = env;
-  base->user_buffer_listener.on_alloc = EdgeCeeStreamUserAlloc;
-  base->user_buffer_listener.on_read = EdgeCeeStreamUserRead;
-  EdgeInitStreamListenerState(&base->listener_state, &base->default_listener);
   return stream;
 }
 
-// CeeSafe's state of the stream's handle, which the stream's own listeners are called with.
-extern "C" void EdgeCeeStreamOwner(void* stream, void* owner) {
+// The stream's list of listeners (0), its own listener, last in the list (1), and its listener for a buffer of the user's
+// (2), for CeeSafe, whose they are.
+extern "C" void* EdgeCeeStreamPart(void* stream, int32_t part) {
   auto* self = CeeSafeStreamOf(stream);
-  if (self == nullptr) return;
-  self->base.default_listener.data = owner;
-  self->base.user_buffer_listener.data = owner;
+  if (self == nullptr) return nullptr;
+  if (part == 0) return &self->base.listener_state;
+  return part == 1 ? &self->base.default_listener : &self->base.user_buffer_listener;
 }
 
 // The stream's object; null once it is being collected.
@@ -1122,51 +1117,14 @@ extern "C" napi_value EdgeCeeStreamWrapper(void* stream) {
   return stream != nullptr ? EdgeStreamBaseGetWrapper(&CeeSafeStreamOf(stream)->base) : nullptr;
 }
 
-// The stream's listeners, the last pushed first, are asked for room for a read, as by EdgeStreamEmitAlloc; false when
-// none gave any. The stream notes which of them did, for a read that none of them takes.
-extern "C" bool EdgeCeeStreamEmitAlloc(void* stream, size_t suggested_size, uv_buf_t* out) {
-  auto* self = CeeSafeStreamOf(stream);
-  if (self == nullptr || out == nullptr) return false;
-  self->room_from = nullptr;
-  napi_env env = self->base.env;
-  if (env == nullptr || !EdgeEnvironmentCanCallIntoJs(env)) return false;
-  edge::HandleScope scope(env);
-  if (!scope.is_open()) return false;
-  for (EdgeStreamListener* listener = self->base.listener_state.current; listener != nullptr;
-       listener = listener->previous) {
-    if (listener->on_alloc == nullptr) continue;
-    if (listener->on_alloc(listener, suggested_size, out)) {
-      self->room_from = listener;
-      return true;
-    }
-  }
-  return false;
-}
-
-// The stream's listeners are given what was read. When none of them takes it (the env has stopped since the room was
-// given), the room goes back to where it came from: the user's buffer is the user's, the parsers' shared buffer is
-// theirs, and any other room is malloc's, a listener's or the caller's own.
-extern "C" void EdgeCeeStreamEmitRead(void* stream, ssize_t nread, const uv_buf_t* buf) {
-  auto* self = CeeSafeStreamOf(stream);
-  if (self == nullptr) return;
-  EdgeStreamListener* from = self->room_from;
-  self->room_from = nullptr;
-  if (self->base.env != nullptr && EdgeStreamEmitRead(&self->base.listener_state, nread, buf)) return;
-  if (buf == nullptr || buf->base == nullptr) return;
-  if (from == &self->base.user_buffer_listener) return;
+// The room of a read that no listener took goes back to where it came from: the parsers' shared buffer is theirs, and any
+// other room is malloc's, a listener's or the caller's own.
+extern "C" void EdgeCeeStreamRoomBack(EdgeStreamListener* from, char* room) {
   if (from != nullptr && from->on_alloc == CeeSafeConsumerAlloc) {
-    CeeSafeReleaseReadBuffer(buf->base);
+    CeeSafeReleaseReadBuffer(room);
     return;
   }
-  free(buf->base);
-}
-
-// Puts the stream's listener for a buffer of the user's before the others, once.
-extern "C" void EdgeCeeStreamUserListener(void* stream) {
-  auto* self = CeeSafeStreamOf(stream);
-  if (self == nullptr || self->base.user_buffer_listener_active) return;
-  EdgePushStreamListener(&self->base.listener_state, &self->base.user_buffer_listener);
-  self->base.user_buffer_listener_active = true;
+  free(room);
 }
 
 extern "C" napi_value EdgeCeePrivateSymbol(napi_env env, const char* description) {
@@ -1175,8 +1133,10 @@ extern "C" napi_value EdgeCeePrivateSymbol(napi_env env, const char* description
   return symbol;
 }
 
+// Whether the env is going: its cleanup has started, or is over and its environment gone, when the last of its objects
+// are finalized.
 extern "C" bool EdgeCeeEnvCleanupStarted(napi_env env) {
-  return EdgeStreamBaseEnvCleanupStarted(env);
+  return EdgeEnvironmentGet(env) == nullptr || EdgeStreamBaseEnvCleanupStarted(env);
 }
 
 extern "C" uv_stream_t* EdgeCeeStreamHandle(void* stream) {
@@ -1215,7 +1175,6 @@ extern "C" void EdgeCeeStreamClosed(void* stream) {
   auto* self = CeeSafeStreamOf(stream);
   if (self == nullptr) return;
   self->open = false;
-  self->room_from = nullptr;
   self->base.closing = false;
   self->base.closed = true;
   EdgeStreamNotifyClosed(&self->base.listener_state);
@@ -1243,16 +1202,7 @@ extern "C" int32_t EdgeCeeStreamBaseReading(EdgeStreamBase* base) {
   return EdgeCeeStreamReadFor(base->env, EdgeStreamBaseGetWrapper(base), 2);
 }
 
-// The writing is CeeSafe's. It tells the base when libuv is done with a request, so that the stream's listeners hear
-// of it, and asks for the libuv handle of an object to send.
-extern "C" void EdgeCeeStreamAfterWrite(void* stream, napi_value req, int32_t status) {
-  EdgeStreamBaseEmitAfterWrite(EdgeCeeStreamBase(stream), req, status);
-}
-
-extern "C" void EdgeCeeStreamAfterShutdown(void* stream, napi_value req, int32_t status) {
-  EdgeStreamBaseEmitAfterShutdown(EdgeCeeStreamBase(stream), req, status);
-}
-
+// The writing is CeeSafe's. It asks for the libuv handle of an object to send.
 extern "C" uv_stream_t* EdgeCeeStreamSendHandle(napi_env env, napi_value value) {
   return env != nullptr && value != nullptr ? CeeSafeStreamSendHandle(env, value) : nullptr;
 }
@@ -1261,6 +1211,102 @@ extern "C" napi_value EdgeCeeStreamExternal(void* stream) {
   return EdgeStreamBaseGetExternal(EdgeCeeStreamBase(stream));
 }
 """, encoding="utf8")
+# The list of a stream's listeners is CeeSafe's, with js_stream and stream_pipe, by these names.
+p = root / "src/edge_stream_listener.h"
+text = p.read_text(encoding="utf8")
+a, b = "void EdgeInitStreamListenerState(", "\n#endif  // EDGE_STREAM_LISTENER_H_"
+assert text.count(a) == 1 and text.count(b) == 1
+text = text.replace(a, 'extern "C" {  // C, for CeeSafe\n' + a).replace(b, "}  // extern \"C\"\n" + b)
+p.write_text(text, encoding="utf8")
+sub("src/edge_environment.h", """bool EdgeEnvironmentCanCallIntoJs(napi_env env);
+""", """extern "C" bool EdgeEnvironmentCanCallIntoJs(napi_env env);  // C, for CeeSafe
+""")
+for line in ("bool EdgeStreamBasePushListener(EdgeStreamBase* base, EdgeStreamListener* listener);\n",
+             "bool EdgeStreamBaseRemoveListener(EdgeStreamBase* base, EdgeStreamListener* listener);\n",
+             "EdgeStreamBase* EdgeStreamBaseFromValue(napi_env env, napi_value value);\n",
+             "int EdgeStreamBaseReadStart(EdgeStreamBase* base);\n",
+             "int EdgeStreamBaseReadStop(EdgeStreamBase* base);\n",
+             "int EdgeStreamBaseShutdownDirect(EdgeStreamBase* base, napi_value req_obj);\n",
+             "int EdgeStreamBaseWriteBufferDirect(EdgeStreamBase* base,\n"):
+    sub("src/edge_stream_base.h", line, 'extern "C" ' + line)
+sub("src/edge_js_stream.h", """napi_value EdgeInstallJsStreamBinding(napi_env env);
+int EdgeJsStreamWriteBuffer(EdgeStreamBase* base,
+                           napi_value req_obj,
+                           napi_value payload,
+                           bool* async_out);
+""", """extern "C" napi_value EdgeInstallJsStreamBinding(napi_env env);  // C, for CeeSafe
+""")
+sub("src/edge_stream_base.cc", """  if (base->provider_type == kEdgeProviderJsStream) {
+    return EdgeJsStreamWriteBuffer(base, req_obj, payload, async_out);
+  }
+
+""", "")
+# A stream that goes with its object says so to its listeners, which would go on with it otherwise; not at the env's
+# teardown, when some of them are gone.
+sub("src/edge_stream_base.cc", """  if (handle == nullptr) {
+    StreamBaseDetach(base);
+    if (base->active_handle_token != nullptr) {
+""", """  if (handle == nullptr) {
+    if (EdgeEnvironmentGet(base->env) != nullptr && !EdgeEnvironmentCleanupStarted(base->env)) {
+      EdgeStreamNotifyClosed(&base->listener_state);
+    }
+    StreamBaseDetach(base);
+    if (base->active_handle_token != nullptr) {
+""")
+# A TLS wrap keeps its parent by `_parent`, as Node's, and its own reference is weak: a handle keeps its last close
+# callback, which for a TLS socket's has the wrap, so a strong one would keep all of them for good.
+sub("src/edge_tls_wrap.cc", "  napi_create_reference(env, argv[0], 1, &wrap->parent_ref);\n",
+    "  napi_create_reference(env, argv[0], 0, &wrap->parent_ref);\n")
+# An HTTP/2 stream has what it is given to write until its session has sent it: the write runs until then, and its end
+# goes to the stream's listeners, a pipe's among them, as Node's, and not past them to the request's oncomplete.
+sub("src/internal_binding/binding_http2.cc", "  std::deque<napi_ref> pending_parent_write_req_refs;\n", """  struct WrittenReq {
+    napi_ref ref = nullptr;
+    int32_t stream_id = 0;
+    bool shutdown = false;
+  };
+  std::deque<WrittenReq> pending_parent_write_req_refs;
+""")
+sub("src/internal_binding/binding_http2.cc", """    napi_ref req_ref = session->pending_parent_write_req_refs.front();
+    session->pending_parent_write_req_refs.pop_front();
+""", """    Http2SessionWrap::WrittenReq written = session->pending_parent_write_req_refs.front();
+    session->pending_parent_write_req_refs.pop_front();
+""")
+sub("src/internal_binding/binding_http2.cc", """    CompleteReqRef(session->env, &req_ref, 0);
+  }
+""", """    auto stream = session->streams.find(written.stream_id);
+    if (stream != session->streams.end() && stream->second != nullptr) {
+      CompleteStreamReq(stream->second, &written.ref, 0, written.shutdown);
+    } else {
+      CompleteReqRef(session->env, &written.ref, 0);
+    }
+  }
+""")
+sub("src/internal_binding/binding_http2.cc", "        session->pending_parent_write_req_refs.push_back(chunk.req_ref);\n",
+    "        session->pending_parent_write_req_refs.push_back({chunk.req_ref, stream->id, false});\n")
+sub("src/internal_binding/binding_http2.cc", "    session->pending_parent_write_req_refs.push_back(stream->shutdown_req_ref);\n",
+    "    session->pending_parent_write_req_refs.push_back({stream->shutdown_req_ref, stream->id, true});\n")
+sub("src/internal_binding/binding_http2.cc", """  (void)nghttp2_session_resume_data(wrap->session->session, wrap->id);
+  MaybeScheduleSessionFlush(wrap->session);
+  return 0;
+}
+
+const EdgeStreamBaseOps kHttp2StreamOps""", """  (void)nghttp2_session_resume_data(wrap->session->session, wrap->id);
+  MaybeScheduleSessionFlush(wrap->session);
+  if (async_out != nullptr) *async_out = req_obj != nullptr;
+  return 0;
+}
+
+const EdgeStreamBaseOps kHttp2StreamOps""")
+p = root / "src/internal_binding/binding_http2.cc"
+p.write_text(p.read_text(encoding="utf8").rstrip("\n") + """
+
+// For CeeSafe's stream_pipe: whether the stream says itself when it wants more to write (on_wants_write), as these do.
+extern "C" bool EdgeCeeStreamBaseWantsWrite(EdgeStreamBase* base) {
+  return base != nullptr && base->ops == &internal_binding::kHttp2StreamOps;
+}
+""", encoding="utf8")
+sub("src/internal_binding/binding_initializers.h", "napi_value InitStreamPipe(napi_env env);\n",
+    'extern "C" napi_value InitStreamPipe(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_pipe_wrap.h", """napi_value EdgeInstallPipeWrapBinding(napi_env env);
 uv_stream_t* EdgePipeWrapGetStream(napi_env env, napi_value value);
 EdgeStreamBase* EdgePipeWrapGetStreamBase(napi_env env, napi_value value);
@@ -1514,6 +1560,8 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_pipe_wrap.cc"
     "${EDGE_ROOT}/src/edge_tcp_wrap.cc"
     "${EDGE_ROOT}/src/edge_stream_wrap.cc"
+    "${EDGE_ROOT}/src/edge_stream_listener.cc"
+    "${EDGE_ROOT}/src/edge_js_stream.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
@@ -1525,6 +1573,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_stream_pipe.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
   )

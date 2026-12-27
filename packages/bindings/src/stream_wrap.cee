@@ -9,7 +9,7 @@ import napi;
 // stream triggered, and is kept alive; before and after, getAsyncId() answers -1 and getProviderType() 0. Their
 // prototypes are over AsyncWrap.prototype, the one a stream's and a connection's request share.
 //
-// Edge.js's C++ streams (TLS, HTTP/2, a stream in JavaScript, a file's, a pipe between two) make their requests
+// Edge.js's C++ streams (TLS, HTTP/2, a file's) make their requests
 // through the functions exported here. The array is the env's own and its memory V8's: its address is asked for each
 // time and never kept, so an array that JavaScript has detached is written by nobody.
 
@@ -30,6 +30,8 @@ struct StreamReq {
     id: Cell<f64>;
     provider: Cell<i32>;
     held: RefCell<Reference?>;
+    /// The stream in JavaScript that the request is of, which it does not keep: the one that hears when it is over.
+    stream: RefCell<Reference?>;
 }
 
 impl StreamReq {
@@ -38,6 +40,7 @@ impl StreamReq {
         id: Cell.create(-1.0),
         provider: Cell.create(0),
         held: RefCell<Reference?>.create(null),
+        stream: RefCell<Reference?>.create(null),
     };
 }
 
@@ -69,6 +72,7 @@ fn streamReqEnd(req: borrow StreamReq) {
     req.provider.set(0);
     let _ = req.context.replace(null);
     let _ = req.held.replace(null);
+    let _ = req.stream.replace(null);
 }
 
 /// WriteWrap: an object for a write to make a request of, with no methods of its own.
@@ -109,6 +113,7 @@ impl Class for ShutdownWrapClass {
 /// The env's binding, its WriteWrap class and its streamBaseState, kept under these.
 struct StreamWrapBindingKey {}
 struct WriteWrapKey {}
+struct ShutdownWrapKey {}
 struct StreamStateKey {}
 
 /// The binding, made once for an env: lib/ and Edge.js's C++ have the one array.
@@ -120,6 +125,7 @@ fn streamWrap(env: Env) -> Result<Value, Failure> {
     let writeWrap = classOf<WriteWrapClass>(env)?;
     requestInherit(env, writeWrap)?;
     keep<WriteWrapKey>(writeWrap)?;
+    keep<ShutdownWrapKey>(shutdownWrap)?;
     binding.set(c"ShutdownWrap", shutdownWrap)?;
     binding.set(c"WriteWrap", writeWrap)?;
     binding.define(c"kReadBytesOrError", env.uint32(STATE_READ_BYTES_OR_ERROR)?, false, true, false)?;
@@ -184,6 +190,13 @@ unsafe fn streamStateFields(env: *mut napi_env__) -> *mut i32 {
 fn streamReqMade(env: Env) -> Result<Value, Failure> {
     if (kept<WriteWrapKey>(env)? is null) { let _ = streamWrap(env)?; }
     let class_ = kept<WriteWrapKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No WriteWrap class")); };
+    return class_.construct([]);
+}
+
+/// A new ShutdownWrap, for a shutdown that JavaScript gave no request for.
+fn shutdownReqMade(env: Env) -> Result<Value, Failure> {
+    if (kept<ShutdownWrapKey>(env)? is null) { let _ = streamWrap(env)?; }
+    let class_ = kept<ShutdownWrapKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No ShutdownWrap class")); };
     return class_.construct([]);
 }
 
