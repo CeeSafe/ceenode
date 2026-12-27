@@ -16,7 +16,7 @@ extern "C" {
 }
 
 /// The stream in JavaScript that the call is on; V8's TypeError for any other receiver.
-fn jsStreamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => streamOfClass(call, true);
+fn jsStreamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => streamOfClass(call, STREAM_JS);
 
 // What the object is asked.
 

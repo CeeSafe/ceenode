@@ -990,7 +990,8 @@ extern "C" int32_t EdgeCeeStreamShutdownDirect(napi_env env, napi_value wrapper,
 
 namespace {
 
-// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or a stream in JavaScript (kind 6), which has none.
+// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or a stream in JavaScript (kind 6) or a file (7),
+// which have none.
 // The base is first, so the stream and its base are one address.
 struct CeeSafeStream {
   EdgeStreamBase base{};
@@ -1007,6 +1008,7 @@ struct CeeSafeStream {
 };
 
 constexpr int32_t kCeeSafeStreamInJs = 6;
+constexpr int32_t kCeeSafeStreamFile = 7;
 
 CeeSafeStream* CeeSafeStreamOf(void* stream) {
   return static_cast<CeeSafeStream*>(stream);
@@ -1032,7 +1034,7 @@ uv_stream_t* CeeSafeStreamGetStream(EdgeStreamBase* base) {
 int CeeSafeStreamOpRead(EdgeStreamBase* base, int32_t how) {
   auto* self = CeeSafeStreamOfBase(base);
   if (self == nullptr || base->env == nullptr || base->closing || base->closed) return UV_EINVAL;
-  if (!self->open && self->kind != kCeeSafeStreamInJs) return UV_EINVAL;
+  if (!self->open && self->kind < kCeeSafeStreamInJs) return UV_EINVAL;
   edge::HandleScope scope(base->env);
   if (!scope.is_open()) return UV_EINVAL;
   return EdgeCeeStreamReadFor(base->env, EdgeStreamBaseGetWrapper(base), how);
@@ -1082,11 +1084,11 @@ uv_stream_t* CeeSafeStreamSendHandle(napi_env env, napi_value value) {
 }  // namespace
 
 // Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC, 4 a TCP
-// socket, 5 a TCP server, 6 a stream in JavaScript. Its handle's memory is zeroed, for CeeSafe to make the handle in, and
-// its list of listeners is CeeSafe's to make. The base is set up here
+// socket, 5 a TCP server, 6 a stream in JavaScript, 7 a file. Its handle's memory is zeroed, for CeeSafe to make the
+// handle in, and its list of listeners is CeeSafe's to make. The base is set up here
 // and not by EdgeStreamBaseInit, which takes an async id: the handle's async resource is CeeSafe's.
 extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
-  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamInJs) return nullptr;
+  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamFile) return nullptr;
   auto* stream = new (std::nothrow) CeeSafeStream();
   if (stream == nullptr) return nullptr;
   std::memset(&stream->uv, 0, sizeof(stream->uv));
@@ -1099,6 +1101,7 @@ extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
       : kind == 4 ? kEdgeProviderTcpWrap
       : kind == 5 ? kEdgeProviderTcpServerWrap
       : kind == kCeeSafeStreamInJs ? kEdgeProviderJsStream
+      : kind == kCeeSafeStreamFile ? kEdgeProviderNone
       : kEdgeProviderPipeWrap;
   return stream;
 }
@@ -1211,6 +1214,53 @@ extern "C" napi_value EdgeCeeStreamExternal(void* stream) {
   return EdgeStreamBaseGetExternal(EdgeCeeStreamBase(stream));
 }
 """, encoding="utf8")
+# FileHandle is CeeSafe's: its C++ goes, and the class is asked for once FSReqCallback is there. A transfer takes the
+# descriptor out of the handle, and refuses one in use.
+p = root / "src/internal_binding/binding_fs.cc"
+text = p.read_text(encoding="utf8")
+def cut(start, end):
+    global text
+    assert text.count(start) == 1, start
+    a = text.index(start)
+    text = text[:a] + text[text.index(end, a):]
+cut("struct FileHandleReadReq;\n", "enum class AsyncFsResultKind {")
+cut("void HoldFileHandleRef(FileHandleWrap* wrap) {", "napi_value CreateUvExceptionValue(napi_env env, int errorno, const char* syscall);")
+cut("void FinishFileHandleClose(FileHandleCloseReq* close_req, int result) {", "struct StatWatcherWrap {")
+a = text.index('  EnsureClassProperty(env,\n                      binding,\n                      "FileHandle",')
+b = text.index("&state.file_handle_ctor_ref);\n", a) + len("&state.file_handle_ctor_ref);\n")
+text = text[:a] + """  if (state.file_handle_ctor_ref == nullptr) {
+    napi_value cls = EdgeCeeFileHandleClass(env, GetRefValue(env, state.fs_req_ctor_ref));
+    if (cls != nullptr) {
+      napi_set_named_property(env, binding, "FileHandle", cls);
+      napi_create_reference(env, cls, 1, &state.file_handle_ctor_ref);
+    }
+  }
+""" + text[b:]
+a = "enum class AsyncFsResultKind {"
+assert text.count(a) == 1 and text.count("\nnamespace {\n") == 1
+text = text.replace("\nnamespace {\n", """
+// CeeSafe's FileHandle class, given the binding's FSReqCallback.
+extern "C" napi_value EdgeCeeFileHandleClass(napi_env env, napi_value fs_req_callback);
+
+namespace {
+""")
+p.write_text(text, encoding="utf8")
+p = root / "src/internal_binding/binding_messaging.cc"
+text = p.read_text(encoding="utf8")
+a = text.index('  napi_value release_fd = GetNamed(env, handle, "releaseFD");')
+b = text.index('  return CreateHandleCloneMarker(env, "__ubiFileHandleCloneMarker", fd_value);')
+text = text[:a] + """  const int32_t fd = EdgeCeeFileHandleTake(env, handle);
+  napi_value fd_value = nullptr;
+  if (fd < 0 || napi_create_int32(env, fd, &fd_value) != napi_ok) return nullptr;
+""" + text[b:]
+assert text.count("\nnamespace {\n") == 1
+text = text.replace("\nnamespace {\n", """
+// The descriptor of a CeeSafe FileHandle that is transferred, whose it is no more; -1 for one in use.
+extern "C" int32_t EdgeCeeFileHandleTake(napi_env env, napi_value handle);
+
+namespace {
+""", 1)
+p.write_text(text, encoding="utf8")
 # The list of a stream's listeners is CeeSafe's, with js_stream and stream_pipe, by these names.
 p = root / "src/edge_stream_listener.h"
 text = p.read_text(encoding="utf8")

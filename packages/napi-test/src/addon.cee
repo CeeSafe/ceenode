@@ -502,8 +502,18 @@ impl Methods for Addon {
         57 => Method { name: c"weakTarget", call: weakTarget },
         58 => Method { name: c"reenterRaise", call: reenterRaise },
         59 => Method { name: c"toNumber", call: toNumber },
+        60 => Method { name: c"promised", call: promised },
         _ => null,
     };
+}
+
+/// promised(value, rejected): a promise settled with the value, twice, of which the first counts.
+fn promised(call: Call) -> Result<Value, Failure> {
+    let made = newPromise(call.env())?;
+    let value = call.argument(0);
+    if (call.argument(1).asBool()?) { made.deferred.reject(value)?; } else { made.deferred.resolve(value)?; }
+    made.deferred.resolve(call.env().undefined()?)?;
+    return Ok(made.promise);
 }
 
 fn addon(env: Env) -> Result<Value, Failure> {

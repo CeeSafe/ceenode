@@ -1,0 +1,40 @@
+/// A promise that native code settles, once, now or later. It holds raw pointers, so it is not Send: it stays on the env's
+/// thread. One that is never settled stays pending, and N-API's memory for it with it.
+public struct Deferred {
+    env: *mut napi_env__;
+    raw: Cell<*mut napi_deferred__>;
+
+    /// Resolves the promise with `value`; nothing when it was settled before.
+    public fn resolve(borrow this, value: Value) -> Result<void, Failure> => this.settle(value, false);
+
+    /// Rejects the promise with `reason`; nothing when it was settled before.
+    public fn reject(borrow this, reason: Value) -> Result<void, Failure> => this.settle(reason, true);
+
+    /// Safety: N-API frees the deferred when it settles it, so it is given to N-API once; the env is the one it was made
+    /// in, live, as `value` is.
+    fn settle(borrow this, value: Value, rejected: bool) -> Result<void, Failure> {
+        if (value.scope.env != this.env) { return Err(Failure.Refused(napi_invalid_arg)); }
+        let raw = this.raw.get();
+        if (raw.isNull()) { return Ok(); }
+        this.raw.set(0 as *mut napi_deferred__);
+        return check(unsafe {
+            if (rejected) napi_reject_deferred(this.env, raw, value.raw) else napi_resolve_deferred(this.env, raw, value.raw)
+        });
+    }
+}
+
+/// Env.promise's: the promise, and what settles it.
+public struct NewPromise<region s> {
+    public promise: Value<s>;
+    public deferred: Deferred;
+}
+
+/// A promise that is pending.
+/// Safety: the scope's env is live; N-API writes a handle and a deferred to locals.
+public fn newPromise<region s>(env: Env<s>) -> Result<NewPromise<s>, Failure> {
+    var raw = 0 as *mut napi_deferred__;
+    var promise = 0 as *mut napi_value__;
+    let status = unsafe { napi_create_promise(env.scope.env, borrow mut raw as *mut *mut napi_deferred__, borrow mut promise as *mut *mut napi_value__) };
+    let made = env.made(status, promise)?;
+    return Ok(NewPromise { promise: made, deferred: Deferred { env: env.scope.env, raw: Cell.create(raw) } });
+}

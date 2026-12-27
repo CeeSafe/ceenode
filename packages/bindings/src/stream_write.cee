@@ -95,6 +95,7 @@ fn streamWriteOut<region s>(
     var total: usize = 0;
     for (i in 0..bufs.length) { total += bufs[i].len; }
     if (own.kind == STREAM_JS) { return jsWriteOut(env, own, handle, request, bufs, total); }
+    if (own.kind == STREAM_FILE) { return fileWriteOut(env, own, request, total); }
     if (!shortcut) { streamWrote(own, total); }
     var first: usize = 0;
     if (target.isNull()) {
@@ -155,7 +156,7 @@ fn streamWriteOut<region s>(
         streamWriteResult(env, total, false)?;
         return env.int32(error);
     }
-    writing.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), object.handle(), c"WriteWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
+    writing.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), object.handle(), c"SimpleWriteWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
     streamWriteResult(env, total, true)?;
     return env.int32(0);
 }
@@ -285,6 +286,7 @@ fn streamShutdownOf<region s>(call: Call<s>, own: borrow LibuvStream) -> Result<
 fn streamShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value<s>, request: Value<s>) -> Result<i32, Failure> {
     let req = streamIdleRequest(env, request)?;
     if (own.kind == STREAM_JS) { return jsShutdownOut(env, own, handle, request, req); }
+    if (own.kind == STREAM_FILE) { return fileShutdownOut(env, own, handle, request, req); }
     streamReqStart(request, req, PROVIDER_SHUTDOWNWRAP, own.asyncId.get())?;
     let boxed = streamShutting(env, handle, request, req.id.get());
     let raw = match (boxed) {
@@ -303,7 +305,7 @@ fn streamShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Val
         streamReqEnd(req);
         return Ok(error);
     }
-    shutting.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), c"ShutdownWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
+    shutting.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), c"SimpleShutdownWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
     return Ok(0);
 }
 

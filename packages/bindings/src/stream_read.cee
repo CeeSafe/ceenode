@@ -77,6 +77,7 @@ fn streamUserBufferSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
 /// file's, and the handle's data is its state from when it is made.
 fn streamReadBegin(own: borrow LibuvStream) -> i32 {
     if (own.kind == STREAM_JS) { return jsReadAsk(own, true); }
+    if (own.kind == STREAM_FILE) { return fileReadAsk(own); }
     let error = unsafe { uv_read_start(streamHandle(own), streamRoom, streamArrived) };
     if (error == 0 || error == UV_EALREADY as i32) { own.reading.set(true); }
     return error;
@@ -87,6 +88,7 @@ fn streamReadEnd(own: borrow LibuvStream) -> i32 {
     own.started.set(false);
     own.reading.set(false);
     if (own.kind == STREAM_JS) { return jsReadAsk(own, false); }
+    if (own.kind == STREAM_FILE) { return 0; }
     return unsafe { uv_read_stop(streamHandle(own)) };
 }
 
@@ -404,7 +406,7 @@ impl<region h> Entry for Completed<h> {
         let arguments = [env.int32(this.status)?, handle, env.undefined()?];
         let id = req.id.get();
         let context = req.context.replace(null) ?? { return Ok(); };
-        let result: Result<void, Failure> = if (this.own.kind == STREAM_JS) match (function.callIn(borrow context, request, arguments[..], null, Thrown.Pending)) {
+        let result: Result<void, Failure> = if (streamNestedOnce(this.own)) match (function.callIn(borrow context, request, arguments[..], null, Thrown.Pending)) {
             Ok(_) => Ok(),
             Err(failure) => Err(failure),
         } else match (function.makeCallback(borrow context, request, arguments[..])) {
@@ -443,7 +445,8 @@ impl Entry for ReadAsked {
             this.answer.set(if (own.reading.get()) 1 else 0);
             return Ok();
         }
-        if (streamState(own) != STREAM_OPEN) { return Ok(); }
+        // A file that is not open says so itself: to a consumer it has ended.
+        if (streamState(own) != STREAM_OPEN && own.kind != STREAM_FILE) { return Ok(); }
         if (this.how == READ_START) {
             let error = streamReadBegin(own);
             this.answer.set(if (error == UV_EALREADY as i32) 0 else error);

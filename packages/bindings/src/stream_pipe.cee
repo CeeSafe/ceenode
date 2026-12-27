@@ -10,7 +10,7 @@ import napi;
 // writes only when that is over, and onunpipe() runs in the check phase after, on the pipe's object. The object and the
 // streams' refer to each other until then (source, sink, pipeTarget, pipeSource), and are null after.
 //
-// The two are any streams: CeeSafe's, or those that are Edge.js's C++ still (a file's, HTTP/2's, TLS's), which its
+// The two are any streams: CeeSafe's, or those that are Edge.js's C++ still (HTTP/2's, TLS's), which its
 // stream base reaches. A pipe is not in a stream's list any more once the stream is gone, and leaves the lists before it
 // goes itself; at the env's teardown a cleanup hook has it leave them while the streams are there.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.

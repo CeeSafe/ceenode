@@ -79,7 +79,7 @@ struct DirHandle {
         } else {
             let open = !dir.dir.get().isNull();
             let error = closeNow(dir);
-            if (open && !dir.teardown.get()) { notice(dir.host, dir.loop_, error); }
+            if (open && !dir.teardown.get()) { notice(dir.host, dir.loop_, error, -1); }
             freeDir(this.dir);
         }
     }
@@ -119,7 +119,7 @@ fn dirTornDown(data: *mut void) {
     if (!dir.busy.get()) { let _ = closeNow(dir); }
 }
 
-// What a DirHandle closed on garbage collection says: Node's SetImmediate, a check handle here, which runs the warning
+// What a DirHandle or a FileHandle (file_handle.cee) closed on garbage collection says: Node's SetImmediate, a check handle here, which runs the warning
 // (unreferenced, so that it does not keep the loop alive) or throws the close's error.
 
 /// A warning on its way: libuv has `uv` from uv_check_init until the close callback, which frees this.
@@ -127,12 +127,14 @@ struct Notice {
     uv: uv_check_s;
     host: Host;
     error: i32;
+    /// The descriptor that was a file's; -1 for a directory.
+    fd: i32;
 }
 
 /// Starts a notice. If libuv cannot, there is none, as nothing can say so.
 /// Safety: the box is libuv's from uv_check_init until `noticeClosed`; the data is set before the check can run.
-fn notice(host: Host, loop_: *mut uv_loop_s, error: i32) {
-    let made = Box.create(Notice { host: host, error: error });
+fn notice(host: Host, loop_: *mut uv_loop_s, error: i32, fd: i32) {
+    let made = Box.create(Notice { host: host, error: error, fd: fd });
     let boxed = match (made) { Ok(b) => b, Err(_) => { return; } };
     let raw = Box.intoRaw(boxed);
     let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_check_s };
@@ -185,18 +187,27 @@ struct NoticeSaid<region h> { notice: borrow(h) Notice; }
 
 impl<region h> Entry for NoticeSaid<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let what = if (this.notice.fd < 0) String.format("Closing directory handle on garbage collection")?
+            else String.format("Closing file descriptor {} on garbage collection", this.notice.fd)?;
         if (this.notice.error != 0) {
-            let message = "Closing directory handle on garbage collection failed".bytes();
-            return Err(env.throw_(uvException(env, this.notice.error, "close", Some(message), null)?));
+            let message = String.format("{} failed", what.view())?;
+            return Err(env.throw_(uvException(env, this.notice.error, "close", Some(message.view().bytes()), null)?));
         }
         let process = env.global()?.get(c"process")?;
         if (!process.isObject()) { return Ok(); }
         let emit = process.get(c"emitWarning")?;
         if (emit.kind()? != Kind.Function) { return Ok(); }
-        let _ = emit.call(process, [env.string("Closing directory handle on garbage collection")?][..])?;
+        let _ = emit.call(process, [env.string(what.view())?][..])?;
+        if (this.notice.fd < 0 || kept<FileNoticeKey>(env)? is Some(_)) { return Ok(); }
+        keep<FileNoticeKey>(env.object()?)?;
+        let warning = env.string("Closing a FileHandle object on garbage collection is deprecated. Please close FileHandle objects explicitly using FileHandle.prototype.close(). In the future, an error will be thrown if a file descriptor is closed during garbage collection.")?;
+        let _ = emit.call(process, [warning, env.string("DeprecationWarning")?, env.string("DEP0137")?][..])?;
         return Ok();
     }
 }
+
+/// The env has been told that closing a file so is deprecated, which it is once.
+struct FileNoticeKey {}
 
 // Errors.
 

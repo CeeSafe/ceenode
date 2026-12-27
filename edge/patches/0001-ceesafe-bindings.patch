@@ -826,7 +826,7 @@ index b6ab6df6..d3ed58f2 100644
  
  #endif  // EDGE_SPAWN_SYNC_H_
 diff --git a/src/edge_stream_base.cc b/src/edge_stream_base.cc
-index 3139f190..b75b9ff8 100644
+index 3139f190..3d3e9e41 100644
 --- a/src/edge_stream_base.cc
 +++ b/src/edge_stream_base.cc
 @@ -109,11 +109,13 @@ const char* ActiveResourceNameForProvider(int32_t provider_type) {
@@ -910,7 +910,7 @@ index 3139f190..b75b9ff8 100644
    napi_value status_value = EdgeLibuvStreamWriteBuffer(base, req_obj, payload, nullptr, nullptr);
    int32_t status = UV_EINVAL;
    if (status_value == nullptr || napi_get_value_int32(base->env, status_value, &status) != napi_ok) {
-@@ -2023,3 +2020,345 @@ napi_value EdgeLibuvStreamShutdown(EdgeStreamBase* base, napi_value req_obj) {
+@@ -2023,3 +2020,348 @@ napi_value EdgeLibuvStreamShutdown(EdgeStreamBase* base, napi_value req_obj) {
    }
    return EdgeStreamBaseMakeInt32(base->env, rc);
  }
@@ -1036,7 +1036,8 @@ index 3139f190..b75b9ff8 100644
 +
 +namespace {
 +
-+// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or a stream in JavaScript (kind 6), which has none.
++// A stream whose JavaScript class is CeeSafe's: with a libuv handle, or a stream in JavaScript (kind 6) or a file (7),
++// which have none.
 +// The base is first, so the stream and its base are one address.
 +struct CeeSafeStream {
 +  EdgeStreamBase base{};
@@ -1053,6 +1054,7 @@ index 3139f190..b75b9ff8 100644
 +};
 +
 +constexpr int32_t kCeeSafeStreamInJs = 6;
++constexpr int32_t kCeeSafeStreamFile = 7;
 +
 +CeeSafeStream* CeeSafeStreamOf(void* stream) {
 +  return static_cast<CeeSafeStream*>(stream);
@@ -1078,7 +1080,7 @@ index 3139f190..b75b9ff8 100644
 +int CeeSafeStreamOpRead(EdgeStreamBase* base, int32_t how) {
 +  auto* self = CeeSafeStreamOfBase(base);
 +  if (self == nullptr || base->env == nullptr || base->closing || base->closed) return UV_EINVAL;
-+  if (!self->open && self->kind != kCeeSafeStreamInJs) return UV_EINVAL;
++  if (!self->open && self->kind < kCeeSafeStreamInJs) return UV_EINVAL;
 +  edge::HandleScope scope(base->env);
 +  if (!scope.is_open()) return UV_EINVAL;
 +  return EdgeCeeStreamReadFor(base->env, EdgeStreamBaseGetWrapper(base), how);
@@ -1128,11 +1130,11 @@ index 3139f190..b75b9ff8 100644
 +}  // namespace
 +
 +// Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC, 4 a TCP
-+// socket, 5 a TCP server, 6 a stream in JavaScript. Its handle's memory is zeroed, for CeeSafe to make the handle in, and
-+// its list of listeners is CeeSafe's to make. The base is set up here
++// socket, 5 a TCP server, 6 a stream in JavaScript, 7 a file. Its handle's memory is zeroed, for CeeSafe to make the
++// handle in, and its list of listeners is CeeSafe's to make. The base is set up here
 +// and not by EdgeStreamBaseInit, which takes an async id: the handle's async resource is CeeSafe's.
 +extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
-+  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamInJs) return nullptr;
++  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamFile) return nullptr;
 +  auto* stream = new (std::nothrow) CeeSafeStream();
 +  if (stream == nullptr) return nullptr;
 +  std::memset(&stream->uv, 0, sizeof(stream->uv));
@@ -1145,6 +1147,7 @@ index 3139f190..b75b9ff8 100644
 +      : kind == 4 ? kEdgeProviderTcpWrap
 +      : kind == 5 ? kEdgeProviderTcpServerWrap
 +      : kind == kCeeSafeStreamInJs ? kEdgeProviderJsStream
++      : kind == kCeeSafeStreamFile ? kEdgeProviderNone
 +      : kEdgeProviderPipeWrap;
 +  return stream;
 +}
@@ -1662,10 +1665,20 @@ index 005b5431..8504ba89 100644
        const size_t next_size = wrap->input.size() + bytes.size();
        if (next_size > static_cast<size_t>(wrap->max_message_size) ||
 diff --git a/src/internal_binding/binding_fs.cc b/src/internal_binding/binding_fs.cc
-index 8de9dae0..18ff386c 100644
+index 8de9dae0..f3b38165 100644
 --- a/src/internal_binding/binding_fs.cc
 +++ b/src/internal_binding/binding_fs.cc
-@@ -678,6 +678,9 @@ struct FsReqCallbackWrap {
+@@ -43,6 +43,9 @@
+ 
+ namespace internal_binding {
+ 
++// CeeSafe's FileHandle class, given the binding's FSReqCallback.
++extern "C" napi_value EdgeCeeFileHandleClass(napi_env env, napi_value fs_req_callback);
++
+ namespace {
+ 
+ constexpr size_t kFsStatsLength = 18;
+@@ -678,6 +681,9 @@ struct FsReqCallbackWrap {
    bool destroy_queued = false;
  };
  
@@ -1675,7 +1688,768 @@ index 8de9dae0..18ff386c 100644
  void TrackActiveRequest(napi_env env, napi_value req) {
    if (req == nullptr || IsUndefined(env, req)) return;
    EdgeTrackActiveRequest(env, req, "FSReqCallback");
-@@ -2742,6 +2745,7 @@ napi_value FSReqCallbackCtor(napi_env env, napi_callback_info info) {
+@@ -1079,39 +1085,6 @@ napi_value CompleteVoidRawFsMethod(napi_env env,
+   return out != nullptr ? out : Undefined(env);
+ }
+ 
+-struct FileHandleReadReq;
+-
+-struct FileHandleWrap {
+-  napi_env env = nullptr;
+-  EdgeStreamBase base{};
+-  napi_ref closing_promise_ref = nullptr;
+-  napi_deferred closing_deferred = nullptr;
+-  int32_t fd = -1;
+-  int64_t read_offset = -1;
+-  int64_t read_length = -1;
+-  FileHandleReadReq* current_read = nullptr;
+-  bool reading = false;
+-  bool closing = false;
+-  bool closed = false;
+-};
+-
+-struct FileHandleReadReq {
+-  uv_fs_t req{};
+-  FileHandleWrap* wrap = nullptr;
+-  void* active_request_token = nullptr;
+-  char* storage = nullptr;
+-  uv_buf_t buf{};
+-};
+-
+-struct FileHandleCloseReq {
+-  napi_env env = nullptr;
+-  FileHandleWrap* wrap = nullptr;
+-  uv_fs_t req{};
+-  napi_ref req_ref = nullptr;
+-  void* active_request_token = nullptr;
+-  bool is_shutdown = false;
+-};
+-
+ enum class AsyncFsResultKind {
+   kUndefined,
+   kInt64,
+@@ -1186,47 +1159,6 @@ FsBindingState::~FsBindingState() {
+   ResetRef(env, &k_use_promises_symbol_ref);
+ }
+ 
+-void HoldFileHandleRef(FileHandleWrap* wrap) {
+-  if (wrap == nullptr || wrap->env == nullptr || wrap->base.wrapper_ref == nullptr) return;
+-  uint32_t ref_count = 0;
+-  (void)napi_reference_ref(wrap->env, wrap->base.wrapper_ref, &ref_count);
+-}
+-
+-void ReleaseFileHandleRef(FileHandleWrap* wrap) {
+-  if (wrap == nullptr || wrap->env == nullptr || wrap->base.wrapper_ref == nullptr) return;
+-  uint32_t ref_count = 0;
+-  (void)napi_reference_unref(wrap->env, wrap->base.wrapper_ref, &ref_count);
+-}
+-
+-napi_value GetFileHandleOwner(napi_env env, FileHandleWrap* wrap) {
+-  if (env == nullptr || wrap == nullptr) return nullptr;
+-  return EdgeStreamBaseGetWrapper(&wrap->base);
+-}
+-
+-napi_value GetFileHandleReadReqOwner(napi_env env, void* data) {
+-  auto* req = static_cast<FileHandleReadReq*>(data);
+-  return req != nullptr ? GetFileHandleOwner(env, req->wrap) : nullptr;
+-}
+-
+-void CancelFileHandleReadReq(void* data) {
+-  auto* req = static_cast<FileHandleReadReq*>(data);
+-  if (req == nullptr) return;
+-  (void)uv_cancel(reinterpret_cast<uv_req_t*>(&req->req));
+-}
+-
+-napi_value GetFileHandleCloseReqOwner(napi_env env, void* data) {
+-  auto* req = static_cast<FileHandleCloseReq*>(data);
+-  if (req == nullptr) return nullptr;
+-  napi_value owner = GetRefValue(env, req->req_ref);
+-  return owner != nullptr ? owner : GetFileHandleOwner(env, req->wrap);
+-}
+-
+-void CancelFileHandleCloseReq(void* data) {
+-  auto* req = static_cast<FileHandleCloseReq*>(data);
+-  if (req == nullptr) return;
+-  (void)uv_cancel(reinterpret_cast<uv_req_t*>(&req->req));
+-}
+-
+ napi_value CreateUvExceptionValue(napi_env env, int errorno, const char* syscall);
+ napi_value CreateUvExceptionValue(napi_env env, int errorno, const char* syscall, const char* path);
+ 
+@@ -1854,672 +1786,6 @@ napi_value CreateUvExceptionValue(napi_env env, int errorno, const char* syscall
+   return error;
+ }
+ 
+-void FinishFileHandleClose(FileHandleCloseReq* close_req, int result) {
+-  if (close_req == nullptr) return;
+-  FileHandleWrap* wrap = close_req->wrap;
+-  napi_env env = close_req->env;
+-  if (EDGE_TRACE_ENABLED("EDGE_TRACE_TTY")) {
+-    std::fprintf(stderr,
+-                 "EDGE_TRACE_TTY fs FileHandleClose finish fd=%d result=%d deferred=%p\n",
+-                 wrap != nullptr ? wrap->fd : -1,
+-                 result,
+-                 wrap != nullptr ? wrap->closing_deferred : nullptr);
+-  }
+-
+-  auto delete_close_req = [env](FileHandleCloseReq* req) {
+-    if (req == nullptr) return;
+-    if (env != nullptr && req->active_request_token != nullptr) {
+-      EdgeUnregisterActiveRequestToken(env, req->active_request_token);
+-      req->active_request_token = nullptr;
+-    }
+-    if (env != nullptr) ResetRef(env, &req->req_ref);
+-    uv_fs_req_cleanup(&req->req);
+-    delete req;
+-  };
+-
+-  auto after_close = [](FileHandleWrap* handle) {
+-    if (handle == nullptr) return;
+-    const bool emit_eof = handle->reading;
+-    handle->closing = false;
+-    handle->closed = true;
+-    handle->reading = false;
+-    handle->fd = -1;
+-    EdgeStreamBaseSetReading(&handle->base, false);
+-    if (emit_eof) {
+-      (void)EdgeStreamBaseEmitEOF(&handle->base);
+-    }
+-  };
+-
+-  if (env != nullptr && EdgeWorkerEnvStopRequested(env)) {
+-    if (wrap != nullptr) {
+-      after_close(wrap);
+-      wrap->closing_deferred = nullptr;
+-      ResetRef(env, &wrap->closing_promise_ref);
+-      ReleaseFileHandleRef(wrap);
+-    }
+-    delete_close_req(close_req);
+-    return;
+-  }
+-
+-  if (wrap != nullptr) {
+-    if (result >= 0) {
+-      after_close(wrap);
+-    } else {
+-      wrap->closing = false;
+-    }
+-  }
+-
+-  if (close_req->is_shutdown) {
+-    napi_value req_obj = env != nullptr ? GetRefValue(env, close_req->req_ref) : nullptr;
+-    if (wrap != nullptr && req_obj != nullptr) {
+-      EdgeStreamBaseEmitAfterShutdown(&wrap->base, req_obj, result);
+-    }
+-    if (wrap != nullptr) {
+-      ReleaseFileHandleRef(wrap);
+-    }
+-    delete_close_req(close_req);
+-    return;
+-  }
+-
+-  if (env != nullptr && wrap != nullptr && wrap->closing_deferred != nullptr) {
+-    if (result < 0) {
+-      napi_value err = CreateUvExceptionValue(env, result, "close");
+-      (void)napi_reject_deferred(env, wrap->closing_deferred, err);
+-    } else {
+-      (void)napi_resolve_deferred(env, wrap->closing_deferred, Undefined(env));
+-    }
+-    wrap->closing_deferred = nullptr;
+-    (void)EdgeRunCallbackScopeCheckpoint(env);
+-  }
+-
+-  if (env != nullptr && wrap != nullptr) {
+-    ResetRef(env, &wrap->closing_promise_ref);
+-    ReleaseFileHandleRef(wrap);
+-  }
+-
+-  delete_close_req(close_req);
+-}
+-
+-void AfterFileHandleClose(uv_fs_t* req) {
+-  auto* close_req = static_cast<FileHandleCloseReq*>(req != nullptr ? req->data : nullptr);
+-  if (close_req == nullptr) return;
+-  napi_env env = close_req->wrap != nullptr ? close_req->wrap->env : nullptr;
+-  if (env != nullptr) {
+-    edge::HandleScope scope(env);
+-    if (!scope.is_open()) {
+-      if (close_req->active_request_token != nullptr) {
+-        EdgeUnregisterActiveRequestToken(env, close_req->active_request_token);
+-        close_req->active_request_token = nullptr;
+-      }
+-      ResetRef(env, &close_req->req_ref);
+-      uv_fs_req_cleanup(&close_req->req);
+-      delete close_req;
+-      return;
+-    }
+-    if (EDGE_TRACE_ENABLED("EDGE_TRACE_TTY")) {
+-      auto* wrap = close_req->wrap;
+-      std::fprintf(stderr,
+-                   "EDGE_TRACE_TTY fs FileHandleClose after fd=%d result=%zd\n",
+-                   wrap != nullptr ? wrap->fd : -1,
+-                   req != nullptr ? req->result : -1);
+-    }
+-    FinishFileHandleClose(close_req, static_cast<int>(req->result));
+-    return;
+-  }
+-  if (EDGE_TRACE_ENABLED("EDGE_TRACE_TTY")) {
+-    auto* wrap = close_req->wrap;
+-    std::fprintf(stderr,
+-                 "EDGE_TRACE_TTY fs FileHandleClose after fd=%d result=%zd\n",
+-                 wrap != nullptr ? wrap->fd : -1,
+-                 req != nullptr ? req->result : -1);
+-  }
+-  FinishFileHandleClose(close_req, static_cast<int>(req->result));
+-}
+-
+-FileHandleWrap* FileHandleFromBase(EdgeStreamBase* base) {
+-  if (base == nullptr) return nullptr;
+-  return reinterpret_cast<FileHandleWrap*>(reinterpret_cast<char*>(base) - offsetof(FileHandleWrap, base));
+-}
+-
+-void DestroyFileHandleBase(EdgeStreamBase* base) {
+-  delete FileHandleFromBase(base);
+-}
+-
+-int FileHandleReadStopInternal(FileHandleWrap* wrap);
+-
+-void FinishFileHandleRead(FileHandleReadReq* read_req, uv_fs_t* req) {
+-  if (read_req == nullptr) return;
+-
+-  FileHandleWrap* wrap = read_req->wrap;
+-  if (wrap != nullptr && wrap->env != nullptr && read_req->active_request_token != nullptr) {
+-    EdgeUnregisterActiveRequestToken(wrap->env, read_req->active_request_token);
+-    read_req->active_request_token = nullptr;
+-  }
+-  ssize_t result = req->result;
+-  uv_fs_req_cleanup(req);
+-
+-  if (wrap != nullptr && wrap->current_read == read_req) {
+-    wrap->current_read = nullptr;
+-  }
+-
+-  uv_buf_t buf = uv_buf_init(read_req->storage, read_req->buf.len);
+-  read_req->storage = nullptr;
+-
+-  if (wrap != nullptr && result >= 0) {
+-    if (wrap->read_length >= 0 && static_cast<int64_t>(result) > wrap->read_length) {
+-      result = wrap->read_length;
+-    }
+-    if (wrap->read_length >= 0) {
+-      wrap->read_length -= result;
+-    }
+-    if (wrap->read_offset >= 0) {
+-      wrap->read_offset += result;
+-    }
+-  }
+-
+-  if (result == 0) result = UV_EOF;
+-
+-  if (wrap != nullptr) {
+-    if (result > 0) {
+-      buf.len = static_cast<unsigned int>(result);
+-      EdgeStreamBaseOnUvRead(&wrap->base, result, &buf);
+-    } else {
+-      if (buf.base != nullptr) free(buf.base);
+-      EdgeStreamBaseOnUvRead(&wrap->base, result, nullptr);
+-    }
+-    ReleaseFileHandleRef(wrap);
+-    if (result > 0 && wrap->reading && !wrap->closing && !wrap->closed) {
+-      (void)EdgeStreamBaseReadStart(&wrap->base);
+-    }
+-  } else if (buf.base != nullptr) {
+-    free(buf.base);
+-  }
+-
+-  delete read_req;
+-}
+-
+-void AfterFileHandleRead(uv_fs_t* req) {
+-  auto* read_req = static_cast<FileHandleReadReq*>(req != nullptr ? req->data : nullptr);
+-  if (read_req == nullptr) return;
+-
+-  napi_env env = read_req->wrap != nullptr ? read_req->wrap->env : nullptr;
+-  if (env == nullptr) {
+-    FinishFileHandleRead(read_req, req);
+-    return;
+-  }
+-
+-  edge::HandleScope scope(env);
+-  if (!scope.is_open()) {
+-    if (read_req->storage != nullptr) free(read_req->storage);
+-    uv_fs_req_cleanup(req);
+-    delete read_req;
+-    return;
+-  }
+-
+-  FinishFileHandleRead(read_req, req);
+-}
+-
+-int FileHandleReadStartInternal(FileHandleWrap* wrap) {
+-  if (wrap == nullptr) return UV_EBADF;
+-  if (wrap->fd < 0 || wrap->closed || wrap->closing) return UV_EOF;
+-
+-  wrap->reading = true;
+-  EdgeStreamBaseSetReading(&wrap->base, true);
+-
+-  if (wrap->current_read != nullptr) return 0;
+-
+-  if (wrap->read_length == 0) {
+-    (void)EdgeStreamBaseEmitEOF(&wrap->base);
+-    return 0;
+-  }
+-
+-  size_t suggested = 65536;
+-  if (wrap->read_length >= 0 && wrap->read_length < static_cast<int64_t>(suggested)) {
+-    suggested = static_cast<size_t>(wrap->read_length);
+-  }
+-  if (suggested == 0) suggested = 1;
+-
+-  auto* read_req = new FileHandleReadReq();
+-  read_req->wrap = wrap;
+-  read_req->storage = static_cast<char*>(malloc(suggested));
+-  if (read_req->storage == nullptr) {
+-    delete read_req;
+-    return UV_ENOMEM;
+-  }
+-  read_req->buf = uv_buf_init(read_req->storage, static_cast<unsigned int>(suggested));
+-  read_req->req.data = read_req;
+-
+-  uv_loop_t* loop = EdgeGetEnvLoop(wrap->env);
+-  if (loop == nullptr) {
+-    free(read_req->storage);
+-    delete read_req;
+-    return UV_EINVAL;
+-  }
+-
+-  wrap->current_read = read_req;
+-  napi_value owner = GetFileHandleOwner(wrap->env, wrap);
+-  if (owner != nullptr) {
+-    read_req->active_request_token =
+-        EdgeRegisterActiveRequest(wrap->env,
+-                                  owner,
+-                                  "FSReqCallback",
+-                                  read_req,
+-                                  CancelFileHandleReadReq,
+-                                  GetFileHandleReadReqOwner);
+-  }
+-  HoldFileHandleRef(wrap);
+-  const int rc = uv_fs_read(loop,
+-                            &read_req->req,
+-                            wrap->fd,
+-                            &read_req->buf,
+-                            1,
+-                            wrap->read_offset,
+-                            AfterFileHandleRead);
+-  if (rc < 0) {
+-    wrap->current_read = nullptr;
+-    if (read_req->active_request_token != nullptr) {
+-      EdgeUnregisterActiveRequestToken(wrap->env, read_req->active_request_token);
+-      read_req->active_request_token = nullptr;
+-    }
+-    ReleaseFileHandleRef(wrap);
+-    free(read_req->storage);
+-    delete read_req;
+-    return rc;
+-  }
+-
+-  return 0;
+-}
+-
+-int FileHandleReadStartOp(EdgeStreamBase* base) {
+-  return FileHandleReadStartInternal(FileHandleFromBase(base));
+-}
+-
+-int FileHandleReadStopInternal(FileHandleWrap* wrap) {
+-  if (wrap == nullptr) return UV_EBADF;
+-  wrap->reading = false;
+-  EdgeStreamBaseSetReading(&wrap->base, false);
+-  return 0;
+-}
+-
+-int FileHandleReadStopOp(EdgeStreamBase* base) {
+-  return FileHandleReadStopInternal(FileHandleFromBase(base));
+-}
+-
+-int FileHandleShutdownOp(EdgeStreamBase* base, napi_value req_obj) {
+-  FileHandleWrap* wrap = FileHandleFromBase(base);
+-  if (wrap == nullptr || req_obj == nullptr) return UV_EINVAL;
+-  if (wrap->closing || wrap->closed || wrap->fd < 0) {
+-    EdgeStreamBaseInvokeReqOnComplete(wrap->env, req_obj, 0, nullptr, 0);
+-    return 1;
+-  }
+-
+-  auto* close_req = new FileHandleCloseReq();
+-  close_req->env = wrap->env;
+-  close_req->wrap = wrap;
+-  close_req->is_shutdown = true;
+-  close_req->req.data = close_req;
+-  if (napi_create_reference(wrap->env, req_obj, 1, &close_req->req_ref) != napi_ok) {
+-    delete close_req;
+-    return UV_EINVAL;
+-  }
+-
+-  wrap->closing = true;
+-  EdgeStreamReqActivate(wrap->env, req_obj, kEdgeProviderShutdownWrap, wrap->base.async_id);
+-  HoldFileHandleRef(wrap);
+-  close_req->active_request_token =
+-      EdgeRegisterActiveRequest(wrap->env,
+-                                req_obj,
+-                                "FSReqCallback",
+-                                close_req,
+-                                CancelFileHandleCloseReq,
+-                                GetFileHandleCloseReqOwner);
+-
+-  uv_loop_t* loop = EdgeGetEnvLoop(wrap->env);
+-  const int rc = loop != nullptr ? uv_fs_close(loop, &close_req->req, wrap->fd, AfterFileHandleClose)
+-                                 : UV_EINVAL;
+-  if (rc < 0) {
+-    FinishFileHandleClose(close_req, rc);
+-  }
+-  return rc;
+-}
+-
+-const EdgeStreamBaseOps kFileHandleStreamOps = {
+-    nullptr,
+-    nullptr,
+-    nullptr,
+-    DestroyFileHandleBase,
+-    nullptr,
+-    FileHandleReadStartOp,
+-    FileHandleReadStopOp,
+-    FileHandleShutdownOp,
+-    nullptr,
+-};
+-
+-FileHandleWrap* UnwrapFileHandle(napi_env env, napi_value this_arg) {
+-  if (this_arg == nullptr) return nullptr;
+-  void* data = nullptr;
+-  if (napi_unwrap(env, this_arg, &data) != napi_ok || data == nullptr) return nullptr;
+-  return static_cast<FileHandleWrap*>(data);
+-}
+-
+-void FileHandleFinalize(napi_env env, void* data, void* /*hint*/) {
+-  auto* wrap = static_cast<FileHandleWrap*>(data);
+-  if (wrap == nullptr) return;
+-  if (wrap->fd >= 0 && !wrap->closed && !wrap->closing) {
+-    const int fd = wrap->fd;
+-    const int rc = ::close(fd);
+-    if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr) {
+-      const int close_status = rc == 0 ? 0 : -(errno != 0 ? errno : UV_EIO);
+-      environment->QueueFileHandleGcWarning(fd, close_status);
+-    }
+-    wrap->fd = -1;
+-    wrap->closed = (rc == 0);
+-  }
+-  ResetRef(env, &wrap->closing_promise_ref);
+-  EdgeStreamBaseFinalize(&wrap->base);
+-}
+-
+-napi_value FileHandleCtor(napi_env env, napi_callback_info info) {
+-  size_t argc = 3;
+-  napi_value argv[3] = {nullptr, nullptr, nullptr};
+-  napi_value this_arg = nullptr;
+-  napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr);
+-  if (this_arg == nullptr) return nullptr;
+-  auto* wrap = new FileHandleWrap();
+-  wrap->env = env;
+-  if (argc >= 1 && argv[0] != nullptr) napi_get_value_int32(env, argv[0], &wrap->fd);
+-  int64_t offset = -1;
+-  int64_t length = -1;
+-  if (argc >= 2 && argv[1] != nullptr) (void)napi_get_value_int64(env, argv[1], &offset);
+-  if (argc >= 3 && argv[2] != nullptr) (void)napi_get_value_int64(env, argv[2], &length);
+-  wrap->read_offset = offset;
+-  wrap->read_length = length;
+-  if (wrap->fd >= 0) {
+-    EdgeWorkerEnvRemoveUnmanagedFd(env, wrap->fd);
+-  }
+-  EdgeStreamBaseInit(&wrap->base, env, &kFileHandleStreamOps, kEdgeProviderNone);
+-  napi_value offset_value = nullptr;
+-  napi_value length_value = nullptr;
+-  napi_create_int64(env, offset, &offset_value);
+-  napi_create_int64(env, length, &length_value);
+-  if (napi_wrap(env, this_arg, wrap, FileHandleFinalize, nullptr, &wrap->base.wrapper_ref) != napi_ok) {
+-    delete wrap;
+-    return nullptr;
+-  }
+-  EdgeStreamBaseSetWrapperRef(&wrap->base, wrap->base.wrapper_ref);
+-  EdgeStreamBaseSetInitialStreamProperties(&wrap->base, false, false);
+-  if (offset_value != nullptr) napi_set_named_property(env, this_arg, "offset", offset_value);
+-  if (length_value != nullptr) napi_set_named_property(env, this_arg, "length", length_value);
+-  return this_arg;
+-}
+-
+-napi_value FileHandleGetFd(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  napi_value out = nullptr;
+-  napi_create_int32(env, wrap == nullptr ? -1 : wrap->fd, &out);
+-  return out != nullptr ? out : Undefined(env);
+-}
+-
+-napi_value FileHandleGetBytesRead(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return wrap != nullptr ? EdgeStreamBaseGetBytesRead(&wrap->base) : Undefined(env);
+-}
+-
+-napi_value FileHandleGetBytesWritten(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return wrap != nullptr ? EdgeStreamBaseGetBytesWritten(&wrap->base) : Undefined(env);
+-}
+-
+-napi_value FileHandleGetExternalStream(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return wrap != nullptr ? EdgeStreamBaseGetExternal(&wrap->base) : Undefined(env);
+-}
+-
+-napi_value FileHandleGetAsyncId(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return wrap != nullptr ? EdgeStreamBaseGetAsyncId(&wrap->base) : Undefined(env);
+-}
+-
+-napi_value FileHandleGetOnread(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return wrap != nullptr ? EdgeStreamBaseGetOnRead(&wrap->base) : Undefined(env);
+-}
+-
+-napi_value FileHandleSetOnread(napi_env env, napi_callback_info info) {
+-  size_t argc = 1;
+-  napi_value argv[1] = {nullptr};
+-  napi_value this_arg = nullptr;
+-  napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  if (wrap == nullptr) return Undefined(env);
+-  return EdgeStreamBaseSetOnRead(&wrap->base, argc >= 1 ? argv[0] : Undefined(env));
+-}
+-
+-napi_value FileHandleClose(napi_env env, napi_callback_info info) {
+-  size_t argc = 0;
+-  napi_value this_arg = nullptr;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  if (wrap == nullptr) return Undefined(env);
+-
+-  if (wrap->fd < 0 || wrap->closed) return MakeResolvedPromise(env, Undefined(env));
+-  if (wrap->current_read != nullptr) {
+-    return MakeRejectedPromise(env, CreateUvExceptionValue(env, UV_EBUSY, "close"));
+-  }
+-
+-  napi_value closing_promise = GetRefValue(env, wrap->closing_promise_ref);
+-  if (closing_promise != nullptr && wrap->closing) return closing_promise;
+-
+-  napi_deferred deferred = nullptr;
+-  napi_value promise = nullptr;
+-  if (napi_create_promise(env, &deferred, &promise) != napi_ok || promise == nullptr) return Undefined(env);
+-
+-  napi_create_reference(env, promise, 1, &wrap->closing_promise_ref);
+-  wrap->closing_deferred = deferred;
+-  wrap->closing = true;
+-  wrap->reading = false;
+-  EdgeStreamBaseSetReading(&wrap->base, false);
+-
+-  auto* close_req = new FileHandleCloseReq();
+-  close_req->env = env;
+-  close_req->wrap = wrap;
+-  close_req->req.data = close_req;
+-  close_req->active_request_token =
+-      EdgeRegisterActiveRequest(env,
+-                                this_arg,
+-                                "FSReqCallback",
+-                                close_req,
+-                                CancelFileHandleCloseReq,
+-                                GetFileHandleCloseReqOwner);
+-  HoldFileHandleRef(wrap);
+-
+-  uv_loop_t* loop = EdgeGetEnvLoop(env);
+-  const int rc = loop != nullptr ? uv_fs_close(loop, &close_req->req, wrap->fd, AfterFileHandleClose)
+-                                 : UV_EINVAL;
+-  if (EDGE_TRACE_ENABLED("EDGE_TRACE_TTY")) {
+-    std::fprintf(stderr,
+-                 "EDGE_TRACE_TTY fs FileHandleClose start fd=%d rc=%d loop=%p\n",
+-                 wrap->fd,
+-                 rc,
+-                 static_cast<void*>(loop));
+-  }
+-  if (rc < 0) {
+-    FinishFileHandleClose(close_req, rc);
+-  }
+-
+-  return promise;
+-}
+-
+-napi_value FileHandleReleaseFD(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  int32_t old_fd = wrap == nullptr ? -1 : wrap->fd;
+-  if (wrap != nullptr) {
+-    const bool emit_eof = wrap->reading;
+-    wrap->fd = -1;
+-    wrap->closing = false;
+-    wrap->closed = true;
+-    wrap->reading = false;
+-    EdgeStreamBaseSetReading(&wrap->base, false);
+-    if (emit_eof) {
+-      (void)EdgeStreamBaseEmitEOF(&wrap->base);
+-    }
+-  }
+-  napi_value out = nullptr;
+-  napi_create_int32(env, old_fd, &out);
+-  return out != nullptr ? out : Undefined(env);
+-}
+-
+-napi_value FileHandleReadStart(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return MakeInt32(env, FileHandleReadStartInternal(wrap));
+-}
+-
+-napi_value FileHandleReadStop(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return MakeInt32(env, FileHandleReadStopInternal(wrap));
+-}
+-
+-napi_value FileHandleShutdown(napi_env env, napi_callback_info info) {
+-  size_t argc = 1;
+-  napi_value argv[1] = {nullptr};
+-  napi_value this_arg = nullptr;
+-  napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return MakeInt32(env, wrap != nullptr ? FileHandleShutdownOp(&wrap->base, argc >= 1 ? argv[0] : nullptr)
+-                                        : UV_EINVAL);
+-}
+-
+-napi_value FileHandleUseUserBuffer(napi_env env, napi_callback_info info) {
+-  size_t argc = 1;
+-  napi_value argv[1] = {nullptr};
+-  napi_value this_arg = nullptr;
+-  napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return wrap != nullptr ? EdgeStreamBaseUseUserBuffer(&wrap->base, argc >= 1 ? argv[0] : Undefined(env))
+-                         : Undefined(env);
+-}
+-
+-napi_value CallBindingMethodByName(napi_env env, napi_value binding, const char* name, size_t argc, napi_value* argv) {
+-  napi_value fn = nullptr;
+-  napi_valuetype t = napi_undefined;
+-  if (napi_get_named_property(env, binding, name, &fn) != napi_ok ||
+-      fn == nullptr ||
+-      napi_typeof(env, fn, &t) != napi_ok ||
+-      t != napi_function) {
+-    return Undefined(env);
+-  }
+-  napi_value out = nullptr;
+-  if (napi_call_function(env, binding, fn, argc, argv, &out) != napi_ok || out == nullptr) return Undefined(env);
+-  return out;
+-}
+-
+-napi_value FileHandleWritev(napi_env env, napi_callback_info info) {
+-  size_t argc = 3;
+-  napi_value argv[3] = {nullptr, nullptr, nullptr};
+-  napi_value this_arg = nullptr;
+-  napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  if (wrap == nullptr) return Undefined(env);
+-  napi_value binding = GetBinding(env);
+-  if (binding == nullptr) return Undefined(env);
+-  napi_value fd_value = nullptr;
+-  napi_create_int32(env, wrap->fd, &fd_value);
+-  napi_value call_argv[4] = {fd_value, argc >= 1 ? argv[0] : Undefined(env), argc >= 2 ? argv[1] : Undefined(env),
+-                             argc >= 3 ? argv[2] : Undefined(env)};
+-  return CallBindingMethodByName(env, binding, "writeBuffers", 4, call_argv);
+-}
+-
+-napi_value FileHandleWriteBuffer(napi_env env, napi_callback_info info) {
+-  size_t argc = 5;
+-  napi_value argv[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+-  napi_value this_arg = nullptr;
+-  napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  if (wrap == nullptr) return Undefined(env);
+-  napi_value binding = GetBinding(env);
+-  if (binding == nullptr) return Undefined(env);
+-  napi_value fd_value = nullptr;
+-  napi_create_int32(env, wrap->fd, &fd_value);
+-  napi_value call_argv[6] = {fd_value,
+-                             argc >= 1 ? argv[0] : Undefined(env),
+-                             argc >= 2 ? argv[1] : Undefined(env),
+-                             argc >= 3 ? argv[2] : Undefined(env),
+-                             argc >= 4 ? argv[3] : Undefined(env),
+-                             argc >= 5 ? argv[4] : Undefined(env)};
+-  return CallBindingMethodByName(env, binding, "writeBuffer", 6, call_argv);
+-}
+-
+-napi_value FileHandleWriteStringWithEncoding(napi_env env,
+-                                             napi_callback_info info,
+-                                             const char* encoding) {
+-  size_t argc = 3;
+-  napi_value argv[3] = {nullptr, nullptr, nullptr};
+-  napi_value this_arg = nullptr;
+-  napi_get_cb_info(env, info, &argc, argv, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  if (wrap == nullptr) return Undefined(env);
+-  napi_value binding = GetBinding(env);
+-  if (binding == nullptr) return Undefined(env);
+-  napi_value fd_value = nullptr;
+-  napi_create_int32(env, wrap->fd, &fd_value);
+-  napi_value enc_value = nullptr;
+-  napi_create_string_utf8(env, encoding, NAPI_AUTO_LENGTH, &enc_value);
+-  napi_value call_argv[5] = {fd_value, argc >= 1 ? argv[0] : Undefined(env), argc >= 2 ? argv[1] : Undefined(env),
+-                             enc_value, argc >= 3 ? argv[2] : Undefined(env)};
+-  return CallBindingMethodByName(env, binding, "writeString", 5, call_argv);
+-}
+-
+-napi_value FileHandleWriteAsciiString(napi_env env, napi_callback_info info) {
+-  return FileHandleWriteStringWithEncoding(env, info, "ascii");
+-}
+-
+-napi_value FileHandleWriteUtf8String(napi_env env, napi_callback_info info) {
+-  return FileHandleWriteStringWithEncoding(env, info, "utf8");
+-}
+-
+-napi_value FileHandleWriteUcs2String(napi_env env, napi_callback_info info) {
+-  return FileHandleWriteStringWithEncoding(env, info, "ucs2");
+-}
+-
+-napi_value FileHandleWriteLatin1String(napi_env env, napi_callback_info info) {
+-  return FileHandleWriteStringWithEncoding(env, info, "latin1");
+-}
+-
+-napi_value FileHandleIsStreamBase(napi_env env, napi_callback_info info) {
+-  napi_value this_arg = nullptr;
+-  size_t argc = 0;
+-  napi_get_cb_info(env, info, &argc, nullptr, &this_arg, nullptr);
+-  FileHandleWrap* wrap = UnwrapFileHandle(env, this_arg);
+-  return wrap != nullptr ? EdgeStreamBaseMakeBool(env, true) : Undefined(env);
+-}
+-
+ struct StatWatcherWrap {
+   EdgeHandleWrap handle_wrap{};
+   uv_fs_poll_t handle{};
+@@ -2742,6 +2008,7 @@ napi_value FSReqCallbackCtor(napi_env env, napi_callback_info info) {
      delete wrap;
      return this_arg;
    }
@@ -1683,7 +2457,7 @@ index 8de9dae0..18ff386c 100644
    EdgeAsyncWrapEmitInitString(
        env, wrap->async_id, "FSREQCALLBACK", EdgeAsyncWrapExecutionAsyncId(env), this_arg);
    return this_arg != nullptr ? this_arg : Undefined(env);
-@@ -4787,6 +4791,30 @@ void EnsureClassProperty(napi_env env,
+@@ -4787,6 +4054,30 @@ void EnsureClassProperty(napi_env env,
  
  }  // namespace
  
@@ -1714,6 +2488,58 @@ index 8de9dae0..18ff386c 100644
  napi_value InitFs(napi_env env) {
    napi_value binding = EdgeInstallFsBinding(env);
    if (binding == nullptr || IsUndefined(env, binding)) return Undefined(env);
+@@ -4853,44 +4144,13 @@ napi_value InitFs(napi_env env) {
+                       },
+                       &state.stat_watcher_ctor_ref);
+ 
+-  EnsureClassProperty(env,
+-                      binding,
+-                      "FileHandle",
+-                      FileHandleCtor,
+-                      {
+-                          {"close", nullptr, FileHandleClose, nullptr, nullptr, nullptr, napi_default, nullptr},
+-                          {"releaseFD", nullptr, FileHandleReleaseFD, nullptr, nullptr, nullptr, napi_default, nullptr},
+-                          {"readStart", nullptr, FileHandleReadStart, nullptr, nullptr, nullptr, napi_default, nullptr},
+-                          {"readStop", nullptr, FileHandleReadStop, nullptr, nullptr, nullptr, napi_default, nullptr},
+-                          {"shutdown", nullptr, FileHandleShutdown, nullptr, nullptr, nullptr, napi_default, nullptr},
+-                          {"useUserBuffer", nullptr, FileHandleUseUserBuffer, nullptr, nullptr, nullptr, napi_default,
+-                           nullptr},
+-                          {"writev", nullptr, FileHandleWritev, nullptr, nullptr, nullptr, napi_default, nullptr},
+-                          {"writeBuffer", nullptr, FileHandleWriteBuffer, nullptr, nullptr, nullptr, napi_default,
+-                           nullptr},
+-                          {"writeAsciiString", nullptr, FileHandleWriteAsciiString, nullptr, nullptr, nullptr,
+-                           napi_default, nullptr},
+-                          {"writeUtf8String", nullptr, FileHandleWriteUtf8String, nullptr, nullptr, nullptr,
+-                           napi_default, nullptr},
+-                          {"writeUcs2String", nullptr, FileHandleWriteUcs2String, nullptr, nullptr, nullptr,
+-                           napi_default, nullptr},
+-                          {"writeLatin1String", nullptr, FileHandleWriteLatin1String, nullptr, nullptr, nullptr,
+-                           napi_default, nullptr},
+-                          {"getAsyncId", nullptr, FileHandleGetAsyncId, nullptr, nullptr, nullptr, napi_default,
+-                           nullptr},
+-                          {"isStreamBase", nullptr, nullptr, FileHandleIsStreamBase, nullptr, nullptr, napi_default,
+-                           nullptr},
+-                          {"fd", nullptr, nullptr, FileHandleGetFd, nullptr, nullptr, napi_default, nullptr},
+-                          {"_externalStream", nullptr, nullptr, FileHandleGetExternalStream, nullptr, nullptr,
+-                           napi_default, nullptr},
+-                          {"bytesRead", nullptr, nullptr, FileHandleGetBytesRead, nullptr, nullptr, napi_default,
+-                           nullptr},
+-                          {"bytesWritten", nullptr, nullptr, FileHandleGetBytesWritten, nullptr, nullptr,
+-                           napi_default, nullptr},
+-                          {"onread", nullptr, nullptr, FileHandleGetOnread, FileHandleSetOnread, nullptr,
+-                           napi_default, nullptr},
+-                      },
+-                      &state.file_handle_ctor_ref);
++  if (state.file_handle_ctor_ref == nullptr) {
++    napi_value cls = EdgeCeeFileHandleClass(env, GetRefValue(env, state.fs_req_ctor_ref));
++    if (cls != nullptr) {
++      napi_set_named_property(env, binding, "FileHandle", cls);
++      napi_create_reference(env, cls, 1, &state.file_handle_ctor_ref);
++    }
++  }
+ 
+   // Missing API surface.
+   SetNamedMethod(env, binding, "open", FsOpen);
 diff --git a/src/internal_binding/binding_http2.cc b/src/internal_binding/binding_http2.cc
 index 548227b1..10c4b004 100644
 --- a/src/internal_binding/binding_http2.cc
@@ -1893,10 +2719,20 @@ index 2f0cb465..7d6dfe5e 100644
  }  // namespace internal_binding
  
 diff --git a/src/internal_binding/binding_messaging.cc b/src/internal_binding/binding_messaging.cc
-index 399d0b10..e031d5f8 100644
+index 399d0b10..b500118e 100644
 --- a/src/internal_binding/binding_messaging.cc
 +++ b/src/internal_binding/binding_messaging.cc
-@@ -740,8 +740,12 @@ bool IsTransferableValue(napi_env env, napi_value value) {
+@@ -122,6 +122,9 @@ struct MessagePort {
+ 
+ using MessagePortWrap = MessagePort;
+ 
++// The descriptor of a CeeSafe FileHandle that is transferred, whose it is no more; -1 for one in use.
++extern "C" int32_t EdgeCeeFileHandleTake(napi_env env, napi_value handle);
++
+ namespace {
+ 
+ void DeleteRefIfPresent(napi_env env, napi_ref* ref);
+@@ -740,8 +743,12 @@ bool IsTransferableValue(napi_env env, napi_value value) {
           IsFunction(env, transfer_method);
  }
  
@@ -1909,7 +2745,7 @@ index 399d0b10..e031d5f8 100644
    bool has_blob_data = false;
    return napi_has_named_property(env, value, "__edge_blob_data", &has_blob_data) == napi_ok && has_blob_data;
  }
-@@ -810,7 +814,8 @@ bool IsHandleCloneMarker(napi_env env,
+@@ -810,7 +817,8 @@ bool IsHandleCloneMarker(napi_env env,
  }
  
  napi_value CreateBlobHandleCloneMarker(napi_env env, napi_value handle) {
@@ -1919,6 +2755,28 @@ index 399d0b10..e031d5f8 100644
    if (blob_data == nullptr) return nullptr;
  
    return CreateHandleCloneMarker(env, "__ubiBlobHandleCloneMarker", blob_data);
+@@ -897,19 +905,9 @@ bool IsCryptoKeyObjectValue(napi_env env, napi_value value) {
+ napi_value CreateFileHandleCloneMarker(napi_env env, napi_value handle) {
+   if (!IsFsFileHandleValue(env, handle)) return nullptr;
+ 
+-  napi_value release_fd = GetNamed(env, handle, "releaseFD");
+-  if (!IsFunction(env, release_fd)) return nullptr;
+-
++  const int32_t fd = EdgeCeeFileHandleTake(env, handle);
+   napi_value fd_value = nullptr;
+-  if (napi_call_function(env, handle, release_fd, 0, nullptr, &fd_value) != napi_ok || fd_value == nullptr) {
+-    return nullptr;
+-  }
+-
+-  int32_t fd = -1;
+-  if (napi_get_value_int32(env, fd_value, &fd) != napi_ok || fd < 0) {
+-    return nullptr;
+-  }
+-
++  if (fd < 0 || napi_create_int32(env, fd, &fd_value) != napi_ok) return nullptr;
+   return CreateHandleCloneMarker(env, "__ubiFileHandleCloneMarker", fd_value);
+ }
+ 
 diff --git a/src/internal_binding/binding_performance.cc b/src/internal_binding/binding_performance.cc
 index b365f0f9..7320017c 100644
 --- a/src/internal_binding/binding_performance.cc

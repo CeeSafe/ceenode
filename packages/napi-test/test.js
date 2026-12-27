@@ -341,6 +341,10 @@ async function main() {
   assert.deepStrictEqual(await Promise.all(Array.from({ length: 200 }, (_, i) => a.sum(i + 14))),
     Array.from({ length: 200 }, (_, i) => ((i + 14) * (i + 15)) / 2));
 
+  // Promises, settled once.
+  assert.strictEqual(await a.promised(5, false), 5);
+  await assert.rejects(a.promised(new Error('no'), true), { message: 'no' });
+
   // Collected objects drop their state.
   const kept = a.live();
   (() => { for (let i = 0; i < 5000; i++) new a.Counter(i).listen(() => i); })();

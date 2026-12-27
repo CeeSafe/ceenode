@@ -1,0 +1,910 @@
+import napi;
+
+// FileHandle, internalBinding('fs')'s class under the FileHandle of fs.promises, as Node's node_file.cc has it: a file's
+// descriptor, which close() closes with a promise, and which is a stream to read, from an offset and to a length when
+// it is given them.
+//
+// A FileHandle is a stream as a TCP socket is one (libuv_stream.cee), of a kind with no libuv handle: each read is a
+// request of uv_fs_read, of at most 64 KiB, and the next follows until it is told to stop, at the end of the file too.
+// It takes no writes, and its shutdown closes the file. Its reads' requests are kept for the next ones of the env, each
+// then with a fresh async resource, as Node keeps them. A handle that is collected with its file open closes it and says
+// so in a warning (fs_dir.cee's notices).
+// Where Node stops the process on misuse (arguments of the wrong kinds, a close of what is closed or read), this throws.
+
+/// The most that a read asks for, and how many requests of reads an env keeps.
+const FILE_READ_SIZE: i64 = 65536;
+const FILE_READS_KEPT: usize = 100;
+
+const PROVIDER_FILEHANDLECLOSEREQ: i32 = 5;
+
+/// What the stream of a file handle has more than others.
+struct FileState {
+    /// The descriptor; -1 once it is closed, released or transferred.
+    fd: Cell<i32>;
+    /// Where the next read begins, and how much is still to be read; negative for the file's own position and its end.
+    offset: Cell<i64>;
+    length: Cell<i64>;
+    /// A read is being begun, or is with libuv.
+    busy: Cell<bool>;
+    /// The requests that libuv has, each of which has the state's address.
+    pending: Cell<u32>;
+    /// A request of the file's is over, and not JavaScript is what calls: streamNested.
+    looped: Cell<bool>;
+    reads: Cell<*mut FileReads>;
+}
+
+impl FileState {
+    fn none() -> FileState => FileState {
+        fd: Cell.create(-1),
+        offset: Cell<i64>.create(-1),
+        length: Cell<i64>.create(-1),
+        busy: Cell.create(false),
+        pending: Cell<u32>.create(0),
+        looped: Cell.create(false),
+        reads: Cell.create(0 as *mut FileReads),
+    };
+}
+
+/// The file handle that the call is on; V8's TypeError for any other receiver.
+fn fileIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => streamOfClass(call, STREAM_FILE);
+
+fn fileNoRoom() -> UvBuf => UvBuf { base: 0 as *mut CChar, len: 0 };
+
+/// The env no longer runs JavaScript, or is about to unwind.
+/// Safety: the stream's env is live, or its cleanup has started, which is asked first.
+fn fileMute(own: borrow LibuvStream) -> bool =>
+    unsafe { EdgeCeeEnvCleanupStarted(own.env) } || unsafe { own.host.unwinding() };
+
+/// An exception that a listener left, for the caller to leave to its own.
+/// Safety: the env is the scope's.
+fn fileLeft(env: Env) -> Result<void, Failure> {
+    if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
+    return Ok();
+}
+
+// The end of a file.
+
+/// The file is closed, or no longer this handle's: whoever reads it is told of its end.
+fn fileAfterClose(own: borrow LibuvStream) {
+    own.phase.set(STREAM_CLOSED);
+    own.file.fd.set(-1);
+    if (own.reading.get()) { streamHand(own, UV_EOF as i32 as isize, fileNoRoom()); }
+}
+
+/// The handle's object is gone. Whoever listens hears of the end, but not when the env goes with all of them; the state
+/// goes now, or with the last request that has it, which only the env's teardown leaves behind.
+/// Safety: `raw` is the state of the object's owner, which is being dropped; nothing else frees it but `fileSettled`.
+fn fileDropped(raw: *mut LibuvStream) {
+    let own = unsafe { Ptr.toBorrow(raw as *LibuvStream) };
+    if (!unsafe { EdgeCeeEnvCleanupStarted(own.env) }) { unsafe { EdgeCeeStreamClosed(own.stream); } }
+    if (own.file.pending.get() > 0) { own.orphan.set(true); } else { fileFree(raw); }
+}
+
+/// libuv is done with a request of the file's, at the env's teardown.
+/// Safety: as fileDropped; the caller's request was the last that had the state's address when `pending` is 0.
+fn fileSettled(raw: *mut LibuvStream) {
+    let own = unsafe { Ptr.toBorrow(raw as *LibuvStream) };
+    if (own.orphan.get() && own.file.pending.get() == 0) { fileFree(raw); }
+}
+
+/// Frees the state, and closes its file if it is open, with a warning unless the env is being torn down.
+/// Safety: nothing uses the state after this; libuv closes the descriptor within the call.
+fn fileFree(raw: *mut LibuvStream) {
+    let own = unsafe { Ptr.toBorrow(raw as *LibuvStream) };
+    let fd = own.file.fd.get();
+    if (own.phase.get() == STREAM_OPEN && fd >= 0) {
+        own.phase.set(STREAM_CLOSED);
+        var fs: uv_fs_s;
+        let error = unsafe { uv_fs_close(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, fd, 0 as extern "C" fn(*mut uv_fs_s)) };
+        unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+        if (!unsafe { EdgeCeeEnvCleanupStarted(own.env) }) {
+            if (own.host.eventLoop() is Ok(loop_)) { notice(own.host, loop_ as *mut uv_loop_s, error, fd); }
+        }
+    }
+    let freed: Box<LibuvStream> = unsafe { Box.fromRaw(raw) };
+}
+
+// Reads.
+
+/// The requests of an env's reads that are not in use. A box of its own, freed at the env's teardown.
+struct FileReads { host: Host; idle: RefCell<Vector<*mut FileRead>>; }
+
+/// A read's request, in use or kept for one. The object is what process._getActiveRequests() shows for it, which shows
+/// those that are kept as well, as Node's does.
+struct FileRead {
+    uv: uv_fs_s;
+    host: Host;
+    env: *mut void;
+    object: RefCell<Reference?>;
+    context: RefCell<AsyncContext?>;
+    token: Cell<*mut void>;
+    /// The file that it reads, its object, held meanwhile, and the user's buffer that it reads into, if it does.
+    stream: Cell<*mut LibuvStream>;
+    handle: RefCell<Reference?>;
+    buffer: RefCell<Reference?>;
+    /// The room for what is read, and the listener that gave it.
+    base: Cell<*mut CChar>;
+    size: Cell<usize>;
+    from: Cell<*mut StreamListener>;
+    busy: Cell<bool>;
+    teardown: Cell<bool>;
+}
+
+static FILE_READS: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
+
+/// The env's requests, made the first time.
+/// Safety: a registered address is a FileReads' box, which only the env's teardown frees, on the env's thread, the only
+/// one that looks it up.
+fn fileReadsFor(env: Env) -> Result<*mut FileReads, Failure> {
+    {
+        var guard = FILE_READS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].env == env.id()) { return Ok(list[i].state as *mut FileReads); }
+        }
+    }
+    let raw = Box.intoRaw(Box.create(FileReads { host: env.host(), idle: RefCell.create(Vector<*mut FileRead>.create()) })?);
+    if (unsafe { env.host().addCleanup(fileReadsGone, raw as *mut void) } is Err(e)) {
+        let freed: Box<FileReads> = unsafe { Box.fromRaw(raw) };
+        return Err(e);
+    }
+    var guard = FILE_READS.lock();
+    if (guard.data().push(Registered { env: env.id(), state: raw as usize }) is Err(e)) {
+        unsafe { env.host().removeCleanup(fileReadsGone, raw as *mut void); }
+        let freed: Box<FileReads> = unsafe { Box.fromRaw(raw) };
+        return Err(Failure.OutOfMemory(e));
+    }
+    return Ok(raw);
+}
+
+/// The env is being torn down. The requests themselves have gone, or go, by a hook of each one's.
+/// Safety: `data` is the box that added this hook, taken out of the registry here; no read begins after this.
+@callback
+fn fileReadsGone(data: *mut void) {
+    {
+        var guard = FILE_READS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].state == data as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let freed: Box<FileReads> = unsafe { Box.fromRaw(data as *mut FileReads) };
+}
+
+/// The class of the reads' request objects, and that of the closes', kept for the env.
+struct FileReadReqKey {}
+struct FileCloseReqKey {}
+
+fn fileClass<region s, K: Any>(env: Env<s>) -> Result<Value<s>, Failure> {
+    return Ok(kept<K>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The FileHandle class is not made")); });
+}
+
+/// The async resource of a read, which the file handle triggers.
+/// Safety: the env is live in this call; the default trigger is put back before anything else runs.
+fn fileReadContext(env: Env, own: borrow LibuvStream, resource: Value) -> Result<AsyncContext, Failure> {
+    let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), own.asyncId.get()) };
+    let made = AsyncContext.of(resource, "FSREQCALLBACK");
+    let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+    return made;
+}
+
+/// A request for a read: one that was kept, whose async resource is a new object with it as `handle`, or a new one.
+/// Safety: a kept request is live and in no use; a new box is the caller's, with its hook, until fileReadIdle or
+/// fileReadFree.
+fn fileReadTaken(env: Env, own: borrow LibuvStream) -> Result<*mut FileRead, Failure> {
+    let idle = unsafe { Ptr.toBorrow(own.file.reads.get() as *FileReads) }.idle.write().data().pop();
+    if (idle is Some(raw)) {
+        let begun = fileReadAgain(env, own, raw);
+        if (begun is Err(failure)) {
+            fileReadFree(raw);
+            return Err(failure);
+        }
+        return Ok(raw);
+    }
+    let object = fileClass<FileReadReqKey>(env)?.construct([])?;
+    let context = fileReadContext(env, own, object)?;
+    let raw = Box.intoRaw(Box.create(FileRead {
+        host: env.host(),
+        env: unsafe { env.raw() },
+        object: RefCell<Reference?>.create(Some(Reference.of(object)?)),
+        context: RefCell<AsyncContext?>.create(Some(context)),
+        token: Cell.create(0 as *mut void),
+        stream: Cell.create(0 as *mut LibuvStream),
+        handle: RefCell<Reference?>.create(null),
+        buffer: RefCell<Reference?>.create(null),
+        base: Cell.create(0 as *mut CChar),
+        size: Cell<usize>.create(0),
+        from: Cell.create(0 as *mut StreamListener),
+        busy: Cell.create(false),
+        teardown: Cell.create(false),
+    })?);
+    if (unsafe { env.host().addCleanup(fileReadGone, raw as *mut void) } is Err(e)) {
+        let freed: Box<FileRead> = unsafe { Box.fromRaw(raw) };
+        return Err(e);
+    }
+    let read = fileReadOf(raw);
+    read.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), object.handle(), c"FileHandleReadWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
+    return Ok(raw);
+}
+
+/// Safety: a request is live from fileReadTaken until it is freed, which its users see to.
+fn fileReadOf<region h>(raw: *mut FileRead) -> borrow(h) FileRead => unsafe { Ptr.toBorrow(raw as *FileRead) };
+
+fn fileReadAgain(env: Env, own: borrow LibuvStream, raw: *mut FileRead) -> Result<void, Failure> {
+    let read = fileReadOf(raw);
+    let resource = env.object()?;
+    match (read.object.read().data()) {
+        Some(object) => { resource.set(c"handle", object.value(env)?)?; }
+        null => {}
+    }
+    let _ = read.context.replace(Some(fileReadContext(env, own, resource)?));
+    return Ok();
+}
+
+/// The request is over: it is kept for the next read, or goes when there are enough.
+/// Safety: the env's requests are there until its teardown, before which this runs.
+fn fileReadIdle(own: borrow LibuvStream, raw: *mut FileRead) {
+    var guard = unsafe { Ptr.toBorrow(own.file.reads.get() as *FileReads) }.idle.write();
+    let idle = guard.data();
+    if (idle.length < FILE_READS_KEPT && idle.push(raw) is Ok(_)) { return; }
+    fileReadFree(raw);
+}
+
+/// Safety: nothing uses the request after this, and libuv is done with it; the hook is there unless it has run.
+fn fileReadFree(raw: *mut FileRead) {
+    let read = fileReadOf(raw);
+    if (!read.teardown.get()) {
+        unsafe { read.host.removeCleanup(fileReadGone, raw as *mut void); }
+        fileReadLetGo(read);
+    }
+    let freed: Box<FileRead> = unsafe { Box.fromRaw(raw) };
+}
+
+/// Safety: the env is live; the token is the request's own, given back once.
+fn fileReadLetGo(read: borrow FileRead) {
+    let token = read.token.get();
+    read.token.set(0 as *mut void);
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveRequestToken(read.env, token); } }
+    let _ = read.object.replace(null);
+    let _ = read.context.replace(null);
+    let _ = read.handle.replace(null);
+    let _ = read.buffer.replace(null);
+}
+
+/// The env is being torn down: the request lets go of what is the env's while it can. One that libuv has is cancelled
+/// if it has not begun, and its end frees it.
+/// Safety: `data` is the request that added this hook, which fileReadFree removes before it frees one otherwise.
+@callback
+fn fileReadGone(data: *mut void) {
+    let raw = data as *mut FileRead;
+    let read = fileReadOf(raw);
+    read.teardown.set(true);
+    fileReadLetGo(read);
+    if (read.busy.get()) {
+        let _ = unsafe { uv_cancel(borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_s as *mut uv_req_s) };
+        return;
+    }
+    let freed: Box<FileRead> = unsafe { Box.fromRaw(raw) };
+}
+
+/// Has the file read: 0, or UV_EOF when it is closing or closed. When nothing is to be read any more, its listeners are
+/// told of the end before this returns, and an exception of theirs stays pending.
+/// Safety: the env is live, unless its cleanup has started, and this is its thread, in a handle scope.
+fn fileReadAsk(own: borrow LibuvStream) -> i32 {
+    if (fileMute(own)) { return UV_EOF as i32; }
+    let begun = FileReading { own: own, answer: Cell.create(0) };
+    let _ = unsafe { own.host.reenter(borrow begun) };
+    return begun.answer.get();
+}
+
+struct FileReading<region h> { own: borrow(h) LibuvStream; answer: Cell<i32>; }
+
+impl<region h> Entry for FileReading<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let own = this.own;
+        if (own.phase.get() != STREAM_OPEN) {
+            this.answer.set(UV_EOF as i32);
+            return Ok();
+        }
+        own.reading.set(true);
+        if (own.file.busy.get()) { return Ok(); }
+        if (own.file.length.get() == 0) {
+            streamHand(own, UV_EOF as i32 as isize, fileNoRoom());
+            return fileLeft(env);
+        }
+        let object = streamObject(env, own) ?? { return Ok(); };
+        own.file.busy.set(true);
+        let taken = match (fileReadTaken(env, own)) {
+            Ok(raw) => raw,
+            Err(failure) => {
+                own.file.busy.set(false);
+                return Err(failure);
+            }
+        };
+        let error = match (fileReadOut(env, own, object, taken)) {
+            Ok(code) => code,
+            Err(failure) => {
+                own.file.busy.set(false);
+                let _ = fileReadOf(taken).handle.replace(null);
+                fileReadIdle(own, taken);
+                return Err(failure);
+            }
+        };
+        this.answer.set(error);
+        return Ok();
+    }
+}
+
+/// Gives libuv the read: 0, or UV_EOF when async_hooks, which were told of it, closed the file.
+/// Safety: the request is the read's alone until `fileReadDone`; it holds the handle's object, and so the state, and the
+/// user's buffer. No JavaScript runs from where the room is asked for to where libuv has it, and it is a listener's,
+/// live until it is handed back.
+fn fileReadOut<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, raw: *mut FileRead) -> Result<i32, Failure> {
+    let read = fileReadOf(raw);
+    if (own.phase.get() != STREAM_OPEN) {
+        own.file.busy.set(false);
+        fileReadIdle(own, raw);
+        return Ok(UV_EOF as i32);
+    }
+    let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+    let _ = read.handle.replace(Some(Reference.of(object)?));
+    if (own.userListening.get()) {
+        let buffer = object.property(streamUserBufferSymbol(env)?)?;
+        if (buffer.isArrayBufferView()?) { let _ = read.buffer.replace(Some(Reference.of(buffer)?)); }
+    }
+    let length = own.file.length.get();
+    let room = streamAsk(own, truncate<usize>(if (length >= 0 && length < FILE_READ_SIZE) length else FILE_READ_SIZE));
+    read.from.set(own.roomFrom.get());
+    read.base.set(room.base);
+    read.size.set(room.len);
+    read.stream.set(own as *LibuvStream as *mut LibuvStream);
+    read.busy.set(true);
+    own.file.pending.set(own.file.pending.get() + 1);
+    let fs = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_s };
+    unsafe { uv_req_set_data(fs as *mut uv_req_s, raw as *mut void); }
+    let error = unsafe { uv_fs_read(loop_, fs, own.file.fd.get(), borrow room as *UvBuf as *uv_buf_t, 1, own.file.offset.get(), fileReadDone) };
+    if (error < 0) {
+        own.file.pending.set(own.file.pending.get() - 1);
+        own.file.busy.set(false);
+        read.busy.set(false);
+        let _ = read.handle.replace(null);
+        let _ = read.buffer.replace(null);
+        fileReadIdle(own, raw);
+        streamHand(own, error as isize, room);
+        fileLeft(env)?;
+    }
+    return Ok(0);
+}
+
+/// libuv has read, or has not.
+/// Safety: libuv calls this once for each read, on the loop's thread; its data is the request, which the read has until
+/// here, and which holds the file's object, held on to here until the file's listeners have been told.
+@callback
+fn fileReadDone(fs: *mut uv_fs_s) {
+    let raw = unsafe { uv_req_get_data(fs as *uv_req_s) } as *mut FileRead;
+    let read = fileReadOf(raw);
+    let state = read.stream.get();
+    let own = unsafe { Ptr.toBorrow(state as *LibuvStream) };
+    let result = unsafe { uv_fs_get_result(fs as *uv_fs_s) };
+    unsafe { uv_fs_req_cleanup(fs); }
+    let room = UvBuf { base: read.base.get(), len: read.size.get() };
+    let from = read.from.get();
+    read.busy.set(false);
+    own.file.busy.set(false);
+    own.file.pending.set(own.file.pending.get() - 1);
+    if (read.teardown.get() || unsafe { EdgeCeeEnvCleanupStarted(own.env) }) {
+        // The room is malloc's, but the user's buffer.
+        if (from != unsafe { EdgeCeeStreamPart(own.stream, PART_USER_LISTENER) } as *mut StreamListener) { unsafe { free(room.base as *mut void); } }
+        fileReadFree(raw);
+        fileSettled(state);
+        return;
+    }
+    let object = read.handle.replace(null);
+    let buffer = read.buffer.replace(null);
+    fileReadIdle(own, raw);
+    var count = result;
+    if (count >= 0) {
+        // No more than was asked for: a buffer of the user's may have room for it.
+        let left = own.file.length.get();
+        if (left >= 0) {
+            if (left < count as i64) { count = truncate<isize>(left); }
+            own.file.length.set(left - count as i64);
+        }
+        if (own.file.offset.get() >= 0) { own.file.offset.set(own.file.offset.get() + count as i64); }
+    }
+    if (count == 0) { count = UV_EOF as i32 as isize; }
+    if (count > 0) { own.bytesRead.set(own.bytesRead.get() + round<f64>(count)); }
+    own.roomFrom.set(from);
+    own.file.looped.set(true);
+    unsafe { own.host.enter(borrow FileGiven { own: own, count: count, room: room }); }
+    if (own.reading.get() && !fileMute(own)) {
+        own.file.looped.set(true);
+        unsafe { own.host.enter(borrow FileReading { own: own, answer: Cell.create(0) }); }
+    }
+    own.file.looped.set(false);
+}
+
+/// What was read, for the file's listeners.
+struct FileGiven<region h> { own: borrow(h) LibuvStream; count: isize; room: UvBuf; }
+
+impl<region h> Entry for FileGiven<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        streamHand(this.own, this.count, UvBuf { base: this.room.base, len: this.room.len });
+        return fileLeft(env);
+    }
+}
+
+// Closes: close()'s, which a promise tells of, and a shutdown's, which its request does.
+
+/// A close that libuv has. A box of its own, freed by `fileClosed`.
+struct FileClosing {
+    uv: uv_fs_s;
+    host: Host;
+    env: *mut void;
+    stream: *mut LibuvStream;
+    /// The file handle's object, held meanwhile, and the request's.
+    handle: RefCell<Reference?>;
+    request: RefCell<Reference?>;
+    /// close()'s async resource and promise; none for a shutdown, whose request has its own.
+    context: RefCell<AsyncContext?>;
+    deferred: RefCell<Deferred?>;
+    id: f64;
+    token: Cell<*mut void>;
+    teardown: Cell<bool>;
+}
+
+/// Closes the file: libuv's error, or 0. The handle is closing from now.
+/// Safety: the box is libuv's from uv_fs_close until `fileClosed`, and freed here when libuv refuses it; the hook goes
+/// before the box does.
+fn fileCloseOut<region s>(
+    env: Env<s>,
+    own: borrow LibuvStream,
+    handle: Value<s>,
+    request: Value<s>,
+    context: AsyncContext?,
+    deferred: Deferred?,
+    id: f64,
+    listed: CStr,
+) -> Result<i32, Failure> {
+    let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+    let raw = Box.intoRaw(Box.create(FileClosing {
+        host: env.host(),
+        env: unsafe { env.raw() },
+        stream: own as *LibuvStream as *mut LibuvStream,
+        handle: RefCell<Reference?>.create(Some(Reference.of(handle)?)),
+        request: RefCell<Reference?>.create(Some(Reference.of(request)?)),
+        context: RefCell<AsyncContext?>.create(context),
+        deferred: RefCell<Deferred?>.create(deferred),
+        id: id,
+        token: Cell.create(0 as *mut void),
+        teardown: Cell.create(false),
+    })?);
+    if (unsafe { env.host().addCleanup(fileCloseGone, raw as *mut void) } is Err(e)) {
+        let freed: Box<FileClosing> = unsafe { Box.fromRaw(raw) };
+        return Err(e);
+    }
+    own.phase.set(STREAM_CLOSING);
+    let fs = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_s };
+    unsafe { uv_req_set_data(fs as *mut uv_req_s, raw as *mut void); }
+    let error = unsafe { uv_fs_close(loop_, fs, own.file.fd.get(), fileClosed) };
+    if (error < 0) {
+        unsafe { env.host().removeCleanup(fileCloseGone, raw as *mut void); }
+        let freed: Box<FileClosing> = unsafe { Box.fromRaw(raw) };
+        own.phase.set(STREAM_OPEN);
+        return Ok(error);
+    }
+    own.file.pending.set(own.file.pending.get() + 1);
+    let closing = unsafe { Ptr.toBorrow(raw as *FileClosing) };
+    closing.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), listed.ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
+    return Ok(0);
+}
+
+/// Safety: as fileReadLetGo.
+fn fileCloseLetGo(closing: borrow FileClosing) {
+    let token = closing.token.get();
+    closing.token.set(0 as *mut void);
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveRequestToken(closing.env, token); } }
+    let _ = closing.handle.replace(null);
+    let _ = closing.request.replace(null);
+    let _ = closing.context.replace(null);
+}
+
+/// The env is being torn down: the file closes, and nobody is told.
+/// Safety: `data` is the box that added this hook, which `fileClosed` removes before it frees the box.
+@callback
+fn fileCloseGone(data: *mut void) {
+    let closing = unsafe { Ptr.toBorrow(data as *FileClosing) };
+    closing.teardown.set(true);
+    fileCloseLetGo(closing);
+}
+
+/// libuv has closed the file, or failed to, after which it is not open either.
+/// Safety: libuv calls this once, on the loop's thread; its data is its box, freed here, last. The box holds the file's
+/// object, and so its state.
+@callback
+fn fileClosed(fs: *mut uv_fs_s) {
+    let raw = unsafe { uv_req_get_data(fs as *uv_req_s) } as *mut FileClosing;
+    let closing = unsafe { Ptr.toBorrow(raw as *FileClosing) };
+    let own = unsafe { Ptr.toBorrow(closing.stream as *LibuvStream) };
+    let result = truncate<i32>(unsafe { uv_fs_get_result(fs as *uv_fs_s) } as i64);
+    unsafe { uv_fs_req_cleanup(fs); }
+    own.file.pending.set(own.file.pending.get() - 1);
+    if (closing.teardown.get() || unsafe { EdgeCeeEnvCleanupStarted(own.env) }) {
+        let state = closing.stream;
+        own.phase.set(STREAM_CLOSED);
+        own.file.fd.set(-1);
+        if (!closing.teardown.get()) { unsafe { closing.host.removeCleanup(fileCloseGone, raw as *mut void); } }
+        fileCloseLetGo(closing);
+        let freed: Box<FileClosing> = unsafe { Box.fromRaw(raw) };
+        fileSettled(state);
+        return;
+    }
+    own.file.looped.set(true);
+    unsafe { own.host.enter(borrow FileOver { own: own }); }
+    if (!fileMute(own)) {
+        own.file.looped.set(true);
+        unsafe { own.host.enter(borrow FileTold { own: own, closing: closing, result: result }); }
+    }
+    own.file.looped.set(false);
+    if (!closing.teardown.get()) { unsafe { closing.host.removeCleanup(fileCloseGone, raw as *mut void); } }
+    fileCloseLetGo(closing);
+    let freed: Box<FileClosing> = unsafe { Box.fromRaw(raw) };
+}
+
+struct FileOver<region h> { own: borrow(h) LibuvStream; }
+
+impl<region h> Entry for FileOver<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        fileAfterClose(this.own);
+        return fileLeft(env);
+    }
+}
+
+/// Whoever asked for the close is told: close()'s promise is settled in the async context of the close, or the shutdown's
+/// request is over.
+struct FileTold<region h> { own: borrow(h) LibuvStream; closing: borrow(h) FileClosing; result: i32; }
+
+impl<region h> Entry for FileTold<h> {
+    /// Safety: the value handed on is of this scope, which is open around its use.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let request = (match (this.closing.request.read().data()) {
+            Some(held) => Some(held.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        if (this.closing.deferred.replace(null) is Some(deferred)) {
+            let value = if (this.result < 0) uvException(env, this.result, "close", null, null)? else env.undefined()?;
+            let settling = FileSettling { deferred: borrow deferred, value: unsafe { value.handle() }, rejected: this.result < 0 };
+            let told: Result<void, Failure> = match (this.closing.context.read().data()) {
+                Some(context) => context.within(request, null, borrow settling),
+                null => Ok(),
+            };
+            if (Native.find<ConnectState>(request)? is Some(state)) { state.current.set(-1.0); }
+            return told;
+        }
+        streamTellOver(this.own, request, true, this.result);
+        if (Native.find<StreamReq>(request)? is Some(req)) {
+            if (req.id.get() == this.closing.id) { streamReqEnd(req); }
+        }
+        return fileLeft(env);
+    }
+}
+
+struct FileSettling<region h> { deferred: borrow(h) Deferred; value: *mut void; rejected: bool; }
+
+impl<region h> Entry for FileSettling<h> {
+    /// Safety: the value is the caller's, live in its scope, which is open around this one.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let value = unsafe { env.adopt(this.value) };
+        return if (this.rejected) this.deferred.reject(value) else this.deferred.resolve(value);
+    }
+}
+
+/// The env's private symbol for the promise of a handle's close(), kept under this.
+struct FileClosingKey {}
+
+/// close(): a promise of the file's close, the same one from the first call on.
+fn fileClose(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = fileIn(call)?;
+    let object = call.receiver();
+    let symbol = fileClass<FileClosingKey>(env)?;
+    let before = object.property(symbol)?;
+    if (before.kind()? != Kind.Undefined) { return Ok(before); }
+    if (own.phase.get() != STREAM_OPEN) { return Err(env.throwError("ERR_INVALID_STATE", "The FileHandle is closing or closed")); }
+    if (own.reading.get()) { return Err(env.throwError("ERR_INVALID_STATE", "The FileHandle is being read")); }
+    let made = newPromise(env)?;
+    let request = fileClass<FileCloseReqKey>(env)?.construct([])?;
+    object.setProperty(symbol, made.promise)?;
+    own.phase.set(STREAM_CLOSING);
+    let error = match (fileCloseBegin(env, own, object, request, made.deferred)) {
+        Ok(code) => code,
+        Err(failure) => {
+            own.phase.set(STREAM_OPEN);
+            return Err(failure);
+        }
+    };
+    if (error < 0) { return Err(env.throw_(uvException(env, error, "close", null, null)?)); }
+    return Ok(made.promise);
+}
+
+/// Safety: the context is live when its id is read.
+fn fileCloseBegin<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, request: Value<s>, deferred: Deferred) -> Result<i32, Failure> {
+    let context = AsyncContext.of(request, "FILEHANDLECLOSEREQ")?;
+    let id = unsafe { EdgeNapiAsyncContextId(context.pointer()) };
+    if (Native.find<ConnectState>(request)? is Some(state)) { state.current.set(id); }
+    return fileCloseOut(env, own, object, request, Some(context), Some(deferred), id, c"CloseReq");
+}
+
+/// releaseFD(): the descriptor is no longer the handle's, which is as good as closed.
+fn fileReleaseFd(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    fileAfterClose(fileIn(call)?);
+    fileLeft(env)?;
+    return env.undefined();
+}
+
+/// Shuts the stream down, which closes the file. A handle that is closing is done with it at once, and answers 1.
+fn fileShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value<s>, request: Value<s>, req: borrow StreamReq) -> Result<i32, Failure> {
+    streamReqStart(request, req, PROVIDER_SHUTDOWNWRAP, own.asyncId.get())?;
+    let id = req.id.get();
+    if (own.phase.get() != STREAM_OPEN) {
+        streamTellOver(own, request, true, 0);
+        if (req.id.get() == id) { streamReqEnd(req); }
+        fileLeft(env)?;
+        return Ok(1);
+    }
+    return match (fileCloseOut(env, own, handle, request, null, null, id, c"SimpleShutdownWrap")) {
+        Ok(code) => {
+            if (code != 0) { streamReqEnd(req); }
+            Ok(code)
+        }
+        Err(failure) => {
+            streamReqEnd(req);
+            Err(failure)
+        }
+    };
+}
+
+/// A write, which a file does not take: the bytes are counted, and a request is made and ended, as Node's are.
+fn fileWriteOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s>?, total: usize) -> Result<Value<s>, Failure> {
+    streamWrote(own, total);
+    let object = match (request) {
+        Some(given) => given,
+        null => streamReqMade(env)?,
+    };
+    let req = streamIdleRequest(env, object)?;
+    streamReqStart(object, req, PROVIDER_WRITEWRAP, own.asyncId.get())?;
+    streamReqEnd(req);
+    streamWriteResult(env, total, false)?;
+    return env.int32(UV_ENOSYS as i32);
+}
+
+// The stream base's methods, for a file.
+
+fn fileReadStart(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = fileIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    let answer = streamReadBegin(own);
+    fileLeft(env)?;
+    return env.int32(answer);
+}
+
+fn fileReadStop(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = fileIn(call)?;
+    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
+    return env.int32(streamReadEnd(own));
+}
+
+fn fileShutdown(call: Call) -> Result<Value, Failure> => streamShutdownOf(call, fileIn(call)?);
+
+fn fileUseUserBuffer(call: Call) -> Result<Value, Failure> => streamUseUserBufferOf(call, fileIn(call)?);
+
+fn fileWritev(call: Call) -> Result<Value, Failure> => streamWritevOf(call, fileIn(call)?);
+
+fn fileWriteBuffer(call: Call) -> Result<Value, Failure> => streamWriteBufferOf(call, fileIn(call)?);
+
+fn fileWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, fileIn(call)?, BUF_ASCII);
+
+fn fileWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, fileIn(call)?, BUF_UTF8);
+
+fn fileWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, fileIn(call)?, BUF_UCS2);
+
+fn fileWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, fileIn(call)?, BUF_LATIN1);
+
+/// fd: the descriptor; UV_EINVAL once it is not the handle's.
+fn fileFd(call: Call) -> Result<Value, Failure> {
+    let own = fileIn(call)?;
+    return call.env().int32(if (own.phase.get() == STREAM_CLOSED) UV_EINVAL as i32 else own.file.fd.get());
+}
+
+fn fileExternal(call: Call) -> Result<Value, Failure> => streamExternalOf(call, fileIn(call)?);
+
+fn fileBytesRead(call: Call) -> Result<Value, Failure> => call.env().number(fileIn(call)?.bytesRead.get());
+
+fn fileBytesWritten(call: Call) -> Result<Value, Failure> => call.env().number(fileIn(call)?.bytesWritten.get());
+
+fn fileGetOnRead(call: Call) -> Result<Value, Failure> {
+    let _ = fileIn(call)?;
+    return streamOnRead(call);
+}
+
+fn fileSetOnRead(call: Call) -> Result<Value, Failure> {
+    let _ = fileIn(call)?;
+    return streamOnReadPut(call);
+}
+
+// The class.
+
+struct FileHandleClass {}
+
+impl Methods for FileHandleClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for FileHandleClass {
+    fn name() -> CStr<static> => c"FileHandle";
+
+    /// new FileHandle(fd, offset, length): the descriptor is the handle's from now; an offset or a length that is no
+    /// number is none.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let fd = fileNumber(call.argument(0))? ?? -1;
+        let given = checkedTruncate<i32>(fd) ?? -1;
+        if (given < 0) { return Err(streamMisuse(env, "The \"fd\" argument must be a file descriptor")); }
+        let reads = fileReadsFor(env)?;
+        let offset = fileNumber(call.argument(1))? ?? -1;
+        let length = fileNumber(call.argument(2))? ?? -1;
+        let own = streamNew(env, call.receiver(), STREAM_FILE)?;
+        own.file.reads.set(reads);
+        own.file.offset.set(offset);
+        own.file.length.set(length);
+        own.file.fd.set(given);
+        own.phase.set(STREAM_OPEN);
+        return streamResource(env, own, call.receiver());
+    }
+}
+
+/// A number as V8's IntegerValue makes it an int64: truncated, NaN 0, and beyond an int64 the nearest one; null for what
+/// is no number.
+fn fileNumber(value: Value) -> Result<i64?, Failure> {
+    if (value.kind()? != Kind.Number) { return Ok(null); }
+    let number = value.asNumber()?;
+    if (number != number) { return Ok(Some(0)); }
+    if (number >= 9223372036854775807.0) { return Ok(Some(9223372036854775807)); }
+    return Ok(Some(checkedTruncate<i64>(number) ?? -9223372036854775807));
+}
+
+/// FileHandle.prototype's methods: its own two, and the stream base's.
+struct FileMethods {}
+
+impl Methods for FileMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: fileClose },
+        1 => Method { name: c"releaseFD", call: fileReleaseFd },
+        2 => Method { name: c"readStart", call: fileReadStart },
+        3 => Method { name: c"readStop", call: fileReadStop },
+        4 => Method { name: c"shutdown", call: fileShutdown },
+        5 => Method { name: c"useUserBuffer", call: fileUseUserBuffer },
+        6 => Method { name: c"writev", call: fileWritev },
+        7 => Method { name: c"writeBuffer", call: fileWriteBuffer },
+        8 => Method { name: c"writeAsciiString", call: fileWriteAscii },
+        9 => Method { name: c"writeUtf8String", call: fileWriteUtf8 },
+        10 => Method { name: c"writeUcs2String", call: fileWriteUcs2 },
+        11 => Method { name: c"writeLatin1String", call: fileWriteLatin1 },
+        _ => null,
+    };
+}
+
+/// FileHandle.prototype's accessors: each getter under its property's name, and onread's setter last.
+struct FileGetters {}
+
+impl Methods for FileGetters {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"fd", call: fileFd },
+        1 => Method { name: c"_externalStream", call: fileExternal },
+        2 => Method { name: c"bytesRead", call: fileBytesRead },
+        3 => Method { name: c"bytesWritten", call: fileBytesWritten },
+        4 => Method { name: c"onread", call: fileGetOnRead },
+        5 => Method { name: c"onread", call: fileSetOnRead },
+        _ => null,
+    };
+}
+
+/// The object of a read's request, an FSReqCallback by its prototype, which nothing of JavaScript's is told of.
+struct FileReadReqClass {}
+
+impl Methods for FileReadReqClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for FileReadReqClass {
+    fn name() -> CStr<static> => c"FSReqCallback";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// The object of a close()'s request.
+struct FileCloseReqClass {}
+
+impl Methods for FileCloseReqClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for FileCloseReqClass {
+    fn name() -> CStr<static> => c"FileHandleCloseReq";
+
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), ConnectState { current: Cell<f64>.create(-1.0), provider: PROVIDER_FILEHANDLECLOSEREQ });
+}
+
+/// The FileHandle class for the env, with its prototype as Node's template makes it, over AsyncWrap.prototype. `data` is
+/// the binding's FSReqCallback.
+/// Safety: the value is the caller's, live in its scope; the description is a constant C string.
+fn fileHandle(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let class_ = defineClass<FileHandleClass>(env)?;
+    let prototype = class_.get(c"prototype")?;
+    let _ = prototype.remove(c"constructor")?;
+    var index: usize = 0;
+    while (FileMethods.method(index) is Some(method)) {
+        if (index == 2) { for (getter in 0..4) { prototype.accessor<FileGetters>(getter, null, false, false)?; } }
+        let _ = prototype.methodAs<FileMethods>(index, method.name)?;
+        index += 1;
+    }
+    prototype.set(c"isStreamBase", env.boolean(true)?)?;
+    prototype.accessor<FileGetters>(4, Some(5), false, false)?;
+    prototype.define(c"constructor", class_, true, false, true)?;
+    requestInherit(env, class_)?;
+
+    let fsRequest = unsafe { env.adopt(data) };
+    let read = defineClass<FileReadReqClass>(env)?;
+    let reading = read.get(c"prototype")?;
+    let _ = reading.remove(c"constructor")?;
+    let object = env.global()?.get(c"Object")?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [reading, fsRequest.get(c"prototype")?][..])?;
+    keep<FileReadReqKey>(read)?;
+    let close = defineClass<FileCloseReqClass>(env)?;
+    requestInherit(env, close)?;
+    keep<FileCloseReqKey>(close)?;
+    let symbol = unsafe { EdgeCeePrivateSymbol(env.raw(), c"ceesafe:closing".ptr()) };
+    if (symbol.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No private symbol")); }
+    keep<FileClosingKey>(unsafe { env.adopt(symbol) })?;
+    return Ok(class_);
+}
+
+// For Edge.js's C++.
+
+/// The class, for the fs binding, once for an env; null, with the exception pending, when it cannot be made.
+/// Safety: the env is live and this its thread, in a handle scope; `fsRequest` is a value of it.
+@export("EdgeCeeFileHandleClass")
+unsafe fn fileHandleClass(env: *mut napi_env__, fsRequest: *mut napi_value__) -> *mut napi_value__ =>
+    enterWith(env as *mut void, fsRequest as *mut void, fileHandle) as *mut napi_value__;
+
+struct FileTaken { value: *mut void; fd: Cell<i32>; }
+
+impl Entry for FileTaken {
+    /// Safety: the value is the caller's, live in its scope, which is open around this one.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let own = streamFound(unsafe { env.adopt(this.value) })? ?? { return Ok(); };
+        if (own.kind != STREAM_FILE || own.phase.get() != STREAM_OPEN || own.reading.get()) { return Ok(); }
+        this.fd.set(own.file.fd.get());
+        own.phase.set(STREAM_CLOSED);
+        own.file.fd.set(-1);
+        return Ok();
+    }
+}
+
+/// Takes the descriptor out of a FileHandle that is transferred to another thread, which is closed after; -1 for one that
+/// is closing, closed or being read, and for any other value.
+/// Safety: as fileHandleClass.
+@export("EdgeCeeFileHandleTake")
+unsafe fn fileHandleTake(env: *mut napi_env__, value: *mut napi_value__) -> i32 {
+    if (env.isNull() || value.isNull()) { return -1; }
+    let taken = FileTaken { value: value as *mut void, fd: Cell.create(-1) };
+    let _ = Host.of(env as *mut void).reenter(borrow taken);
+    return taken.fd.get();
+}

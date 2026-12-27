@@ -12,7 +12,8 @@ import napi;
 // and that goes with whichever is later, the object or the close.
 //
 // A stream in JavaScript (js_stream.cee) has the same state, without a handle: it is open from when it is made until its
-// object goes. The methods here that are LibuvStreamWrap's refuse it, as Node's do.
+// object goes. A file handle (file_handle.cee) is another without one, open until its file is closed. The methods here
+// that are LibuvStreamWrap's refuse both, as Node's do.
 //
 // The list of a stream's listeners is stream_listener.cee's. It is in Edge.js's stream base, in C++, with the handle's
 // memory, for the consumers that are C++ still; a stream made there is freed with the state here.
@@ -55,6 +56,7 @@ const STREAM_PIPE_IPC: i32 = 3;
 const STREAM_TCP: i32 = 4;
 const STREAM_TCP_SERVER: i32 = 5;
 const STREAM_JS: i32 = 6;
+const STREAM_FILE: i32 = 7;
 
 /// EdgeCeeStreamPart's.
 const PART_LISTENERS: i32 = 0;
@@ -71,6 +73,7 @@ const STREAM_CLOSED: i32 = 3;
 const STREAM_GONE: i32 = 4;
 
 /// async_wrap's Providers numbers of the handles.
+const PROVIDER_FILEHANDLE: i32 = 4;
 const PROVIDER_JSSTREAM: i32 = 20;
 const PROVIDER_PIPESERVERWRAP: i32 = 24;
 const PROVIDER_PIPEWRAP: i32 = 25;
@@ -151,6 +154,8 @@ struct LibuvStream {
     roomFrom: Cell<*mut StreamListener>;
     /// The listener for a buffer of the user's is in the list.
     userListening: Cell<bool>;
+    /// The file of a file handle; none for any other kind.
+    file: FileState;
 
     /// Safety: the stream is the one this was made with, which nothing uses after its state.
     drop {
@@ -175,6 +180,8 @@ struct StreamOwner {
             own.phase.set(STREAM_GONE);
             if (!unsafe { EdgeCeeEnvCleanupStarted(own.env) }) { unsafe { EdgeCeeStreamClosed(own.stream); } }
             let freed: Box<LibuvStream> = unsafe { Box.fromRaw(this.state) };
+        } else if (own.kind == STREAM_FILE) {
+            fileDropped(this.state);
         } else if (phase == STREAM_UNMADE || phase == STREAM_GONE) {
             let freed: Box<LibuvStream> = unsafe { Box.fromRaw(this.state) };
         } else {
@@ -186,14 +193,15 @@ struct StreamOwner {
 
 /// The stream that the call is on, which has a libuv handle; V8's TypeError for any other receiver, as Node's
 /// signature gives.
-fn streamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => streamOfClass(call, false);
+fn streamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => streamOfClass(call, STREAM_TTY);
 
-/// The stream that the call is on: a stream in JavaScript, or one with a libuv handle; V8's TypeError for the other.
+/// The stream that the call is on, of the class of `kind`: a stream in JavaScript, a file handle, or, for any other kind,
+/// one with a libuv handle; V8's TypeError for the others.
 /// Safety: the object keeps its state's box until it is dropped, and is borrowed for the call.
-fn streamOfClass<region s>(call: Call<s>, js: bool) -> Result<borrow(s) LibuvStream, Failure> {
+fn streamOfClass<region s>(call: Call<s>, kind: i32) -> Result<borrow(s) LibuvStream, Failure> {
     let owner = Native.of<StreamOwner>(call.receiver())?;
     let own: borrow LibuvStream = unsafe { Ptr.toBorrow(owner.state as *LibuvStream) };
-    if ((own.kind == STREAM_JS) != js) { return Err(call.env().throwPlainTypeError("Illegal invocation")); }
+    if (own.kind != kind && (own.kind >= STREAM_JS || kind >= STREAM_JS)) { return Err(call.env().throwPlainTypeError("Illegal invocation")); }
     return Ok(own);
 }
 
@@ -245,6 +253,7 @@ fn streamType(kind: i32) -> StringView {
     if (kind == STREAM_TCP) { return "TCPWRAP"; }
     if (kind == STREAM_TCP_SERVER) { return "TCPSERVERWRAP"; }
     if (kind == STREAM_JS) { return "JSSTREAM"; }
+    if (kind == STREAM_FILE) { return "FILEHANDLE"; }
     return "PIPEWRAP";
 }
 
@@ -254,6 +263,7 @@ fn streamProviderOf(kind: i32) -> i32 {
     if (kind == STREAM_TCP) { return PROVIDER_TCPWRAP; }
     if (kind == STREAM_TCP_SERVER) { return PROVIDER_TCPSERVERWRAP; }
     if (kind == STREAM_JS) { return PROVIDER_JSSTREAM; }
+    if (kind == STREAM_FILE) { return PROVIDER_FILEHANDLE; }
     return PROVIDER_PIPEWRAP;
 }
 
@@ -295,6 +305,7 @@ fn streamNew<region s>(env: Env<s>, object: Value<s>, kind: i32) -> Result<borro
         bytesRead: Cell<f64>.create(0.0),
         roomFrom: Cell.create(0 as *mut StreamListener),
         userListening: Cell.create(false),
+        file: FileState.none(),
     })?);
     unsafe { streamListenersBegin(env.raw(), stream, raw as *mut void); }
     Native.attach(object, StreamOwner { state: raw })?;
@@ -485,26 +496,37 @@ fn streamResourceKept<region s>(env: Env<s>, object: Value<s>, resource: Value<s
     };
 }
 
+/// Whether what the stream tells JavaScript now it tells from within a call of JavaScript's, which then has what that
+/// throws: always for a stream in JavaScript, for a file unless a request of its own is over, and never for a handle.
+fn streamNested(own: borrow LibuvStream) -> bool => own.kind == STREAM_JS || (own.kind == STREAM_FILE && !own.file.looped.get());
+
+/// As streamNested, for the one callback that follows: what that does in turn to a file is within JavaScript.
+fn streamNestedOnce(own: borrow LibuvStream) -> bool {
+    let nested = streamNested(own);
+    own.file.looped.set(false);
+    return nested;
+}
+
 /// Calls `function` on the handle's object in the handle's async context, as Node's MakeCallback of a handle: what it
-/// returned, and undefined when it threw, which the process has been told by then. A stream in JavaScript is called
-/// back from within JavaScript, which is told instead: this fails Pending.
+/// returned, and undefined when it threw, which the process has been told by then. When JavaScript is what the stream
+/// was called by, that is told instead: this fails Pending.
 fn streamCall<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, function: Value<s>, arguments: Slice<Value>) -> Result<Value<s>, Failure> {
     let held = (match (own.context.read().data()) {
         Some(context) => Some(context.again()),
         null => null,
     }) ?? { return function.call(object, arguments); };
-    if (own.kind != STREAM_JS) { return function.makeCallback(held.context(), object, arguments); }
+    if (!streamNestedOnce(own)) { return function.makeCallback(held.context(), object, arguments); }
     return match (function.callIn(held.context(), object, arguments, null, Thrown.Pending)?) {
         Some(answer) => Ok(answer),
         null => env.undefined(),
     };
 }
 
-/// Runs `entry` for the stream: what it throws goes to the process, but for a stream in JavaScript, which is given what
-/// it reads and its requests' ends by JavaScript, it is that caller's, and stays pending.
+/// Runs `entry` for the stream: what it throws goes to the process, but when JavaScript is what the stream was called
+/// by, it is that caller's, and stays pending.
 /// Safety: Host.enter's and reenter's: the env is live, this is its thread, and the stream's object is JavaScript's.
 fn streamRun<E: Entry>(own: borrow LibuvStream, entry: borrow E) {
-    if (own.kind == STREAM_JS) { let _ = unsafe { own.host.reenter(entry) }; }
+    if (streamNested(own)) { let _ = unsafe { own.host.reenter(entry) }; }
     else { unsafe { own.host.enter(entry); } }
 }
 

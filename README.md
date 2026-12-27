@@ -38,6 +38,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `stream_wrap` (the requests of a write and a shutdown, and the writing, the reading and the life of every socket, pipe and terminal: `socket.write()`, `end()`, `cork()`, `'data'`, `pause()`, the `onread` option's buffer, `destroy()` and `'close'`, `ref()` and `unref()`, what `async_hooks` and `process.getActiveResourcesInfo()` say of them, the handles a child process is sent, and what `http`, `tls` and `http2` write and read under them) | `edge_stream_wrap.cc`, `edge_stream_listener.cc`, and the writes, shutdowns, reads, closes and async resources of `edge_stream_base.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `js_stream` (a stream written in JavaScript under a native consumer: `tls.connect({ socket })` and `http2` over any `Duplex`) | `edge_js_stream.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `stream_pipe` (one native stream piped into another, as `http2`'s `respondWithFile()` and `respondWithFD()` do) | `binding_stream_pipe.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `fs`'s `FileHandle` (what `fs.promises.open()` gives: its reading as a stream under `readableWebStream()` and `http2`'s `respondWithFile()`, `close()`, and the warning of one that is collected while open); the rest of `fs` is still C++ | the class in `binding_fs.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -55,7 +56,7 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), and
 `test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), so 309, and a
-few more or fewer as races are lost or won (301 in the last run, with the listeners, `js_stream` and `stream_pipe`). The tests that differ from run
+few more or fewer as races are lost or won (301 in the last run, with `FileHandle`). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -391,10 +392,19 @@ Known gaps:
   going to the process; what `onread` or an `oncomplete` throws goes to the JavaScript that called the stream, as
   Node's does. A request's end is told by the stream it was given to, whichever stream it is finished on.
   Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws.
+- `FileHandle` follows Node's node_file.cc, on the same stream state too: `close()` gives one promise however often it is
+  called, settled in an async resource of its own (`FILEHANDLECLOSEREQ`); a read is a request of at most 64 KiB, from
+  the offset and to the length that the handle was made with, each with an async resource (`FSREQCALLBACK`) that the
+  handle triggers, and the next follows until it is told to stop; a shutdown closes the file, and a write is refused.
+  An env keeps up to 100 requests of reads for the next ones, which `process.getActiveResourcesInfo()` shows, as in
+  Node. A handle that is collected while its file is open closes it, with Node's warning and its deprecation, or with
+  an error for the process when it does not close. While libuv reads, the handle and the user's buffer are held.
+  What `onread` throws goes to the process, or to the JavaScript whose call was answered at once.
+  Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws.
 - `stream_pipe` follows Node's stream_pipe.cc: a pipe is an async resource (`STREAMPIPE`) and a listener of both its
   streams. It asks the sink how much it wants where the sink says so, as HTTP/2 does, reads that much, writes it, and
   goes on when that is written; at the source's end it shuts the sink, and `onunpipe` is called in the check phase.
-  The streams are any of Edge.js's, file handles and HTTP/2 streams in C++ among them. A stream that closes under a
+  The streams are any of Edge.js's, HTTP/2 streams in C++ among them. A stream that closes under a
   pipe ends the pipe, and `start()` on one that has ended throws. Two things are Node's in Edge.js's HTTP/2, in the
   patch: a write waits until the session has sent it, and its end goes to the stream's listeners.
   One more is mended in its TLS: a TLS wrap held the stream under it by a strong reference, which with the close
