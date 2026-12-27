@@ -39,6 +39,7 @@ same tty_wrap "$N" tty-dump.js
 same pipe_wrap "$N" pipe-dump.js
 same tcp_wrap "$N" tcp-dump.js
 same stream_wrap "$N" stream-dump.js
+same "a stream's reading" "$N" stream-read-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -73,6 +74,7 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 "$S" --no-warnings --expose-internals --expose-gc $T/pipe-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/tcp-misuse.js || bad=1
 "$S" --no-warnings --expose-internals --expose-gc $T/stream-misuse.js || bad=1
+"$S" --no-warnings --expose-internals --expose-gc $T/stream-read-misuse.js || bad=1
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
@@ -140,7 +142,9 @@ else echo "credentials in secure mode: not checked, as it needs root"; fi
 # http2, with the async hooks of the handles, their connections and their requests. Of them four fail on both builds:
 # test-http2-client-destroy, test-http2-createwritereq, test-tls-cnnic-whitelist and test-tls-connect-abort-controller.
 # The stream_wrap binding's, with the writing of the handles, are those of writes, ends and shutdowns over net, tls,
-# http and http2, which are above, of streams wrapped in JavaScript, and the async hooks of the two requests.
+# http and http2, which are above, of streams wrapped in JavaScript, and the async hooks of the two requests. Those
+# of the handles' reading are the same tests: every one that reads a socket, a pipe or a terminal, net's and tls's
+# onread option with a buffer of the caller's among them, and the child processes that are sent handles.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'

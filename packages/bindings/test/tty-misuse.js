@@ -101,7 +101,8 @@ function calls() {
     for (const m of methods.slice(7)) assert.throws(() => handle[m](request(), text), badType, m);
   }
   for (const buffer of [undefined, null, 'x', 5, {}, new ArrayBuffer(4), new Uint16Array(4), new DataView(new ArrayBuffer(4))]) {
-    assert.throws(() => handle.useUserBuffer(buffer), badType);
+    // A view of any kind takes reads, as in Node; only a Uint8Array is written.
+    if (!ArrayBuffer.isView(buffer)) assert.throws(() => handle.useUserBuffer(buffer), badType);
     assert.throws(() => handle.writeBuffer(request(), buffer), badType);
   }
   const before = function before() {};

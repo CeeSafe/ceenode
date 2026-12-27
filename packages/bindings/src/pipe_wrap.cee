@@ -117,7 +117,7 @@ impl Class for PipeClass {
         let stream = unsafe { EdgeCeeStreamNew(env.raw(), kind) };
         if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
         let object = call.receiver();
-        if (Native.attach(object, LibuvStream { stream: stream, kind: kind, listening: Cell.create(false), connecting: Cell.create(false) }) is Err(failure)) { return Err(failure); }
+        if (Native.attach(object, LibuvStream { stream: stream, kind: kind, listening: Cell.create(false), connecting: Cell.create(false), reading: Cell.create(false), started: Cell.create(false), bytesRead: Cell.create(0.0) }) is Err(failure)) { return Err(failure); }
         if (!unsafe { EdgeCeeStreamAttach(stream, object.handle()) }) {
             return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
         }

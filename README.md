@@ -35,7 +35,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `tty_wrap` (`tty.ReadStream`, `tty.WriteStream`, `tty.isatty()`, and `process.stdin`, `stdout` and `stderr` on a terminal) | `edge_tty_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `pipe_wrap` (`net`'s sockets and servers on a path, a child process's `stdio` pipes and its IPC channel with the handles sent over it, and `process.stdin`, `stdout` and `stderr` on a pipe) | `edge_pipe_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `tcp_wrap` (`net`'s sockets and servers on an address and a port, under `http`, `https`, `http2`, `tls` and `cluster`) | `edge_tcp_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
-| `stream_wrap` (the requests of a write and a shutdown, and the writing of every socket, pipe and terminal: `socket.write()`, `end()`, `cork()` and what `http`, `tls` and `http2` write under them) | `edge_stream_wrap.cc`, and the writes and shutdowns of `edge_stream_base.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `stream_wrap` (the requests of a write and a shutdown, and the writing and the reading of every socket, pipe and terminal: `socket.write()`, `end()`, `cork()`, `'data'`, `pause()`, the `onread` option's buffer, the handles a child process is sent, and what `http`, `tls` and `http2` write and read under them) | `edge_stream_wrap.cc`, and the writes, shutdowns and reads of `edge_stream_base.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -53,7 +53,7 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), and
 `test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), so 309, and a
-few more or fewer as races are lost or won (307 in the last run, with `stream_wrap`). The tests that differ from run
+few more or fewer as races are lost or won (303 in the last run, with the streams' reading). The tests that differ from run
 to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -251,8 +251,8 @@ Known gaps:
   methods and getters (`writeQueueSize` enumerable; `fd`, `bytesRead`, `bytesWritten`, `_externalStream` and `onread`
   not), over `HandleWrap.prototype` (`close`, `hasRef`, `ref`, `unref`), over `AsyncWrap.prototype`. Edge.js's C++ had
   one flat prototype, and properties on each handle; of the test's 180 lines of output it differs from Node on 77. The
-  class and the libuv handle are CeeSafe's, and the writing is `stream_wrap`'s, below. The reading, the closing and
-  the async ids are still Edge.js's stream base, in C++, which a TTY shares with pipes and sockets: the patch gives it a small C interface,
+  class and the libuv handle are CeeSafe's, and the writing and the reading are `stream_wrap`'s, below. The closing,
+  the async ids and the list of a stream's listeners are still Edge.js's stream base, in C++, which a TTY shares with pipes and sockets: the patch gives it a small C interface,
   where a stream holds the base and the handle's memory, and the object holds the stream until it is collected.
   `fd` is libuv's own descriptor, not the one given. Raw mode is libuv's `UV_TTY_MODE_RAW_VT`, as Node's, and
   `setRawMode` and `setBlocking` take `true` and nothing else for yes. A handle answers by its state as Node's does:
@@ -275,15 +275,15 @@ Known gaps:
   and no provider. A server's `onconnection` gets a new `Pipe` that has accepted the connection, which the server's
   async resource triggers, and nothing when the connection cannot be accepted. A pipe made for IPC sends a handle
   with a write (a pipe, a TCP or a UDP handle; `UV_EINVAL` for an object that is no open handle) and keeps it on the
-  request as `handle`; what it is sent arrives as `pendingHandle`, accepted in the patch's C++ into an object of the
-  handle's class. A pipe answers by its state as Node's does: closing, `UV_EINVAL` for `bind` and `listen` and
+  request as `handle`; what it is sent arrives as `pendingHandle`, accepted into an object of the
+  handle's class (see `stream_wrap`, below). A pipe answers by its state as Node's does: closing, `UV_EINVAL` for `bind` and `listen` and
   `UV_EBADF` for `fchmod`; after its close callback, nothing. Three things are made Node's in Edge.js's stream base,
   for every stream: a pipe that is a server is `PipeWrap` among the active resources; `onread` is the object's own,
-  under a private symbol, there before the handle is made and after it has gone; and a handle that has closed lets go
-  of its `onread` and its read buffer, as Node's wrap is gone by then. Edge.js's HTTP/2, in C++, read the stream under a session by the handle's own `readStart()`
+  under a private symbol, there before the handle is made and after it has gone; and a handle that is closed lets go
+  of the caller's buffer that it read into, as Node's wrap is gone by then. Edge.js's HTTP/2, in C++, read the stream under a session by the handle's own `readStart()`
   and `readStop()` and by a `reading` that its C++ handles kept on themselves, and counted on a second start being
   no error; Node's handles answer `UV_EALREADY` to that and keep no `reading`, as these do, so for these the patch
-  takes it through the stream base, which knows whether libuv reads. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it
+  takes it through the stream base to the handle, which knows whether libuv reads. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it
   throws; `connect` on a server and a second `connect` while one waits, which libuv has no place for, answer
   `UV_EINVAL` and `UV_EALREADY`. Not Node's: Edge.js's two async id symbols on a handle and a request, and the
   process's own streams left out of the active resources, as for a TTY.
@@ -340,6 +340,29 @@ Known gaps:
   patch: what a tick threw after an immediate was left pending over the loop's next step, where the first callback,
   a read's, ended with it and what was read was lost; a write that libuv takes at once puts several messages into
   one read, which is how `test-child-process-ipc-next-tick` found it (it fails on the C++ build most of the time).
+  The reading of those handles is Node's LibuvStreamWrap's and its three listeners'. `readStart()` and `readStop()`
+  are libuv's, a second start `UV_EALREADY`, and `bytesRead` counts what libuv read. A read is given room as large
+  as libuv suggests, and `onread` is called in the handle's async context with an `ArrayBuffer` of exactly the bytes
+  read, the count in `streamBaseState` and an offset of 0; the end and an error come as the count alone, and a read
+  of nothing is not told. After `useUserBuffer(view)` what is read goes into the view instead, `onread` is told the
+  count, and a view it answers with takes the next read. Any view will do, as for Node. The view is kept on the
+  handle's object, and its address and length are asked of V8 for each read, so a view that has been detached,
+  resized or emptied since is read into as it is then, or not at all (`UV_ENOBUFS`, as libuv says where there is no
+  room). `onread` is the object's own, under a private
+  symbol, and what it answers that is no view is left aside. A handle that comes with a read on a pipe made for IPC
+  is accepted into a new `TCP`, `Pipe` or `UDP` that the pipe's async resource triggers, and is the pipe's
+  `pendingHandle` while `onread` runs, only for a read that has bytes, as Node's. A request that is over has its
+  `oncomplete(status, handle, undefined)` called when that is a function, and nothing otherwise. Still C++: the
+  list of a stream's listeners, in Edge.js's stream base, where its TLS, HTTP/2 and stream pipes and the HTTP
+  parser's `consume()` put theirs before the stream's own; they start and stop the reading through it. The stream
+  notes which listener gave the room for a read, and when the read can be told to none of them (the env has stopped
+  between libuv's two calls, as in a worker that is terminated) the room goes back to the one that gave it. Where
+  Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws, and a read that
+  arrives while there is no `onread` is counted and dropped. One more thing is mended in Edge.js, in the patch: an
+  exception that a native callback threw and `uncaughtException` handled was still prepared for printing, which
+  inspects the error and asks `process.stderr` for its colors, and so made that stream; Node prepares only an
+  exception that ends the process, and so does this now. The patch also has the native state of a `vm.Script` let
+  go once when an env ends, which the suite's `known_issues/test-repl-require-context` needs to end cleanly.
 - `process_methods` follows Node's node_process_methods.cc, and node_dotenv.cc for `loadEnvFile`: Node's functions
   under Node's names in Node's order, each with a `length` of 0 and none a constructor. Seven are still Edge.js's C++,
   taken from the object it builds: `_getActiveRequests`, `_getActiveHandles` and `getActiveResourcesInfo` (its lists

@@ -11,8 +11,9 @@ import napi;
 // process.
 //
 // When libuv is done, Edge.js's stream base, in C++, is told: it tells the stream's listeners, which are what Edge.js
-// has put over the stream (TLS, HTTP/2, a pipe to another stream), or else calls the request's
-// oncomplete(status, handle, error) in the request's async context. Then the object is no request, whatever they did.
+// has put over the stream (TLS, HTTP/2, a pipe to another stream) and, last, the stream's own, which is
+// stream_read.cee's and calls the request's oncomplete(status, handle, error) in the request's async context. Then
+// the object is no request, whatever they did.
 
 extern "C" {
     /// Adds to the bytes the stream has been given to write, which its bytesWritten answers.

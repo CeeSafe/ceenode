@@ -174,7 +174,10 @@ fn tcpReset(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
     if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
-    return env.int32(unsafe { EdgeCeeStreamReset(own.stream, call.argument(0).handle()) });
+    let open = streamState(own) == STREAM_OPEN;
+    let answer = unsafe { EdgeCeeStreamReset(own.stream, call.argument(0).handle()) };
+    if (open) { streamReadOver(call.receiver())?; }
+    return env.int32(answer);
 }
 
 /// TCP.prototype's methods, in Node's order.
@@ -214,7 +217,7 @@ impl Class for TcpClass {
         let stream = unsafe { EdgeCeeStreamNew(env.raw(), kind) };
         if (stream.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
         let object = call.receiver();
-        if (Native.attach(object, LibuvStream { stream: stream, kind: kind, listening: Cell.create(false), connecting: Cell.create(false) }) is Err(failure)) { return Err(failure); }
+        if (Native.attach(object, LibuvStream { stream: stream, kind: kind, listening: Cell.create(false), connecting: Cell.create(false), reading: Cell.create(false), started: Cell.create(false), bytesRead: Cell.create(0.0) }) is Err(failure)) { return Err(failure); }
         object.set(c"reading", env.boolean(false)?)?;
         object.set(c"onconnection", env.null_()?)?;
         object.setProperty(owner, env.null_()?)?;

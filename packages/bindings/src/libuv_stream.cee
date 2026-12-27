@@ -3,9 +3,10 @@ import napi;
 // What the handles that are libuv streams share, for tty_wrap, pipe_wrap and tcp_wrap: Node's LibuvStreamWrap, HandleWrap and
 // AsyncWrap prototypes, one of each for an env, as stream_wrap.cc, stream_base.cc, handle_wrap.cc and async_wrap.cc make
 // them, with a server's connections and a connection's request as connection_wrap.cc has them.
-// The writing is stream_write.cee's and the requests stream_wrap.cee's. The reading, the closing and the listeners of a
-// stream are still Edge.js's stream base, in C++, which this reaches by C names: a stream made there holds the base
-// and the handle's memory, the handle is made here, and the object holds the stream until it is collected.
+// The writing is stream_write.cee's, the requests stream_wrap.cee's, and the reading, with what a stream tells
+// JavaScript of it, stream_read.cee's. The closing and the list of a stream's listeners are still Edge.js's stream
+// base, in C++, which this reaches by C names: a stream made there holds the base and the handle's memory, the handle
+// is made here, and the object holds the stream until it is collected.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 
 extern "C" {
@@ -27,11 +28,6 @@ extern "C" {
     /// `callback`, if it is a function, runs once libuv is done. A handle that libuv would not reset is closed as by
     /// EdgeCeeStreamClose, with no callback.
     fn EdgeCeeStreamReset(stream: *mut void, callback: *mut void) -> i32;
-    fn EdgeCeeStreamReadStart(stream: *mut void) -> i32;
-    fn EdgeCeeStreamReadStop(stream: *mut void) -> i32;
-    fn EdgeCeeStreamUseUserBuffer(stream: *mut void, buffer: *mut void) -> *mut void;
-    fn EdgeCeeStreamSetOnRead(stream: *mut void, callback: *mut void);
-    fn EdgeCeeStreamBytesRead(stream: *mut void) -> f64;
     fn EdgeCeeStreamBytesWritten(stream: *mut void) -> f64;
     fn EdgeCeeStreamExternal(stream: *mut void) -> *mut void;
     fn EdgeCeeStreamAsyncId(stream: *mut void) -> f64;
@@ -71,6 +67,12 @@ struct LibuvStream {
     listening: Cell<bool>;
     /// A connection request is with libuv, which keeps one for a handle.
     connecting: Cell<bool>;
+    /// libuv reads the handle.
+    reading: Cell<bool>;
+    /// readStart() started that, and not Edge.js's C++ for a listener of its own.
+    started: Cell<bool>;
+    /// The bytes libuv has read from the handle.
+    bytesRead: Cell<f64>;
 
     /// Safety: the stream is the one the constructor made, and nothing here uses it after this.
     drop {
@@ -164,32 +166,9 @@ fn streamExternal(call: Call) -> Result<Value, Failure> {
 }
 
 /// Safety: the stream is live while its object is.
-fn streamBytesRead(call: Call) -> Result<Value, Failure> {
-    let own = streamIn(call)?;
-    return call.env().number(if (streamGone(own)) 0.0 else unsafe { EdgeCeeStreamBytesRead(own.stream) });
-}
-
-/// Safety: as bytesRead.
 fn streamBytesWritten(call: Call) -> Result<Value, Failure> {
     let own = streamIn(call)?;
     return call.env().number(if (streamGone(own)) 0.0 else unsafe { EdgeCeeStreamBytesWritten(own.stream) });
-}
-
-/// readStart(): libuv's result; what is read goes to onread.
-/// Safety: the stream is open or closing; libuv refuses a closing handle.
-fn streamReadStart(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    return env.int32(unsafe { EdgeCeeStreamReadStart(own.stream) });
-}
-
-/// Safety: as readStart.
-fn streamReadStop(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    return env.int32(unsafe { EdgeCeeStreamReadStop(own.stream) });
 }
 
 /// The request object a write or a shutdown is given first.
@@ -197,24 +176,6 @@ fn streamRequest<region s>(call: Call<s>) -> Result<Value<s>, Failure> {
     let request = call.argument(0);
     if (!objectLike(request)?) { return Err(streamMisuse(call.env(), "The \"req\" argument must be an object")); }
     return Ok(request);
-}
-
-/// What Edge.js's stream base answered: its value, or the exception it left.
-/// Safety: a value Edge.js gives is one of the env, live in this call's scope.
-fn streamAnswer<region s>(env: Env<s>, raw: *mut void) -> Result<Value<s>, Failure> {
-    if (raw.isNull()) { return Err(Failure.Pending); }
-    return Ok(unsafe { env.adopt(raw) });
-}
-
-/// useUserBuffer(buffer): what is read goes into the buffer.
-/// Safety: the stream is alive, and the buffer a value of the call.
-fn streamUseUserBuffer(call: Call) -> Result<Value, Failure> {
-    let env = call.env();
-    let own = streamIn(call)?;
-    if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
-    let buffer = call.argument(0);
-    if (!buffer.isUint8Array()?) { return Err(streamMisuse(env, "The \"buffer\" argument must be a Uint8Array")); }
-    return streamAnswer(env, unsafe { EdgeCeeStreamUseUserBuffer(own.stream, buffer.handle()) });
 }
 
 /// The env's private symbol for a handle's onread, kept under this.
@@ -232,15 +193,13 @@ fn streamGetOnRead(call: Call) -> Result<Value, Failure> {
     return call.receiver().property(streamOnReadSymbol(env)?);
 }
 
-/// onread = function. Edge.js's stream base has it too while there is a handle, to call.
-/// Safety: the stream is live while its object is.
+/// onread = function.
 fn streamSetOnRead(call: Call) -> Result<Value, Failure> {
     let env = call.env();
-    let own = streamIn(call)?;
+    let _ = streamIn(call)?;
     let callback = call.argument(0);
     if (callback.kind()? != Kind.Function) { return Err(streamMisuse(env, "onread must be a function")); }
     call.receiver().setProperty(streamOnReadSymbol(env)?, callback)?;
-    if (!streamGone(own)) { unsafe { EdgeCeeStreamSetOnRead(own.stream, callback.handle()); } }
     return env.undefined();
 }
 
@@ -251,7 +210,9 @@ fn streamSetOnRead(call: Call) -> Result<Value, Failure> {
 fn streamClose(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamIn(call)?;
+    let open = streamState(own) == STREAM_OPEN;
     unsafe { EdgeCeeStreamClose(own.stream, call.argument(0).handle()); }
+    if (open) { streamReadOver(call.receiver())?; }
     return env.undefined();
 }
 
@@ -441,8 +402,8 @@ fn streamWrapPrototype<region s>(env: Env<s>, handleWrap: Value<s>) -> Result<Va
 struct StreamWrapKey {}
 struct StreamAsyncKey {}
 
-/// Makes the three classes for the env, once, each prototype under the one before, and the private symbol.
-/// Safety: the description is a constant C string, and the symbol a value of the env's, in the call's scope.
+/// Makes the three classes for the env, once, each prototype under the one before, and the private symbols.
+/// Safety: the descriptions are constant C strings, and the symbols values of the env's, in the call's scope.
 fn streamClasses(env: Env) -> Result<void, Failure> {
     if (kept<StreamWrapKey>(env)? is Some(_)) { return Ok(); }
     let object = env.global()?.get(c"Object")?;
@@ -454,6 +415,9 @@ fn streamClasses(env: Env) -> Result<void, Failure> {
     let symbol = unsafe { EdgeCeePrivateSymbol(env.raw(), c"ceesafe:onread".ptr()) };
     if (symbol.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No private symbol")); }
     keep<StreamOnReadKey>(unsafe { env.adopt(symbol) })?;
+    let buffer = unsafe { EdgeCeePrivateSymbol(env.raw(), c"ceesafe:userbuffer".ptr()) };
+    if (buffer.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No private symbol")); }
+    keep<StreamUserBufferKey>(unsafe { env.adopt(buffer) })?;
     keep<StreamWrapKey>(streamWrap.get(c"constructor")?)?;
     return Ok();
 }
