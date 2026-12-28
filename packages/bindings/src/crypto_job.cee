@@ -1,0 +1,364 @@
+import napi;
+
+// A job of the crypto binding, as Node's CryptoJob and DeriveBitsJob: `new SomeJob(mode, …)` reads its arguments, and
+// run() does the work, at once for kCryptoJobSync, when it gives [error, result], or in libuv's pool for
+// kCryptoJobAsync, when `ondone` is called with (error, result). The object is an async resource from `new`. What a job
+// is given it copies, but for the memory that random bytes go to, which it holds: JavaScript may change, detach or
+// shrink its own meanwhile. What OpenSSL has against the work is taken from the queue of the thread that it ran on.
+//
+// A job in the pool is a box of its own (JobCall), which has the work and holds the object. When the env ends first, the
+// box lets go of the object, a prime that is being looked for is given up, and nobody is told.
+
+const CRYPTO_JOB_ASYNC: u32 = 0;
+const CRYPTO_JOB_SYNC: u32 = 1;
+
+/// OpenSSL counts most inputs with an int.
+const CRYPTO_MOST: usize = 0x7fffffff;
+
+/// What a job does, with its arguments.
+enum CryptoWork { Hash(HashWork), Hmac(HmacWork), Random(RandomWork), Prime(PrimeWork), CheckPrime(CheckPrimeWork) }
+
+/// Whether the work is to be given up: the env ends, or, for work on JavaScript's own thread, JavaScript is stopped.
+struct JobStop {
+    gone: AtomicBool;
+    here: Host?;
+
+    /// Safety: `here` is only there on the env's own thread, beneath a call from JavaScript.
+    fn asked(borrow this) -> bool => this.gone.load() || match (this.here) {
+        Some(host) => unsafe { host.unwinding() },
+        null => false,
+    };
+}
+
+/// The work and what came of it: the bytes, or a number; or OpenSSL's errors, the first first.
+struct JobRun {
+    work: CryptoWork;
+    out: SecretBytes;
+    number: i32;
+    done: bool;
+    errors: Vector<u64>;
+}
+
+impl JobRun {
+    fn of(work: CryptoWork) -> JobRun => JobRun { work: work, out: SecretBytes.none(), number: 0, done: false, errors: Vector<u64>.create() };
+
+    /// Does the work, on any thread.
+    /// Safety: OpenSSL's queue is this thread's.
+    fn run(borrow mut this, stop: borrow JobStop) {
+        unsafe { ERR_clear_error(); }
+        this.errors.clear();
+        this.done = match (borrow this.work) {
+            CryptoWork.Hash(work) => hashWorked(work, borrow mut this.out),
+            CryptoWork.Hmac(work) => hmacWorked(work, borrow mut this.out),
+            CryptoWork.Random(work) => randomWorked(work),
+            CryptoWork.Prime(work) => primeWorked(work, stop),
+            CryptoWork.CheckPrime(work) => checkPrimeWorked(work, stop, borrow mut this.number),
+        };
+        if (!this.done) {
+            var next = unsafe { ERR_get_error() };
+            while (next != 0) {
+                let _ = this.errors.push(next);
+                next = unsafe { ERR_get_error() };
+            }
+        }
+        unsafe { ERR_clear_error(); }
+    }
+
+    /// The result, for JavaScript.
+    fn result<region s>(borrow this, env: Env<s>, object: Value<s>) -> Result<Value<s>, Failure> => match (borrow this.work) {
+        CryptoWork.Hash(_) => cryptoArrayBuffer(env, this.out.view()),
+        CryptoWork.Hmac(work) => hmacResult(env, work, this.out.view()),
+        CryptoWork.Random(work) => randomResult(env, object, work),
+        CryptoWork.Prime(work) => primeResult(env, work),
+        CryptoWork.CheckPrime(_) => env.boolean(this.number != 0),
+    };
+
+    /// What run() and ondone give: the error, or undefined with the result after it.
+    fn answer<region s>(borrow this, env: Env<s>, object: Value<s>) -> Result<JobAnswer<s>, Failure> {
+        if (this.done) { return Ok(JobAnswer { error: env.undefined()?, result: this.result(env, object)? }); }
+        return Ok(JobAnswer { error: errorOfList(env, this.errors.view(), "Deriving bits failed")?, result: env.undefined()? });
+    }
+}
+
+struct JobAnswer<region s> { error: Value<s>; result: Value<s>; }
+
+/// An Error of OpenSSL's errors, the first first: its message is the first, and opensslErrorStack has the others, the
+/// last first. `otherwise` is the message when there are none.
+/// Safety: OpenSSL's strings are constants.
+fn errorOfList<region s>(env: Env<s>, errors: Slice<u64>, otherwise: StringView) -> Result<Value<s>, Failure> {
+    if (errors.length == 0) { return env.error(otherwise); }
+    let made = env.errorWith(unsafe { errorText(env, errors[0])? })?;
+    if (errors.length > 1) {
+        let stack = env.array(0)?;
+        for (i in 1..errors.length) { stack.setAt(truncate<u32>(i - 1), unsafe { errorText(env, errors[errors.length - i])? })?; }
+        made.set(c"opensslErrorStack", stack)?;
+    }
+    return Ok(made);
+}
+
+/// A new ArrayBuffer with a copy of the bytes.
+/// Safety: the memory is the new buffer's, written before any JavaScript runs.
+fn cryptoArrayBuffer<region s>(env: Env<s>, bytes: Slice<u8>) -> Result<Value<s>, Failure> {
+    var raw = 0 as *mut void;
+    if (unsafe { unofficial_napi_create_uninitialized_arraybuffer(env.raw(), bytes.length, false, borrow mut raw as *mut *mut void) } != 0 || raw.isNull()) {
+        env.clearPending()?;
+        return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
+    }
+    let buffer = unsafe { env.adopt(raw) };
+    if (bytes.length != 0) {
+        let room = unsafe { buffer.contents()? } ?? { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); };
+        room.copyFrom(bytes);
+    }
+    return Ok(buffer);
+}
+
+// The object.
+
+const JOB_IDLE: u8 = 0;
+const JOB_BUSY: u8 = 1;
+const JOB_OVER: u8 = 2;
+
+/// What a job's object owns.
+struct CryptoJob {
+    async_: AsyncResource;
+    later: bool;
+    phase: Cell<u8>;
+    /// The work, unless it runs.
+    run: RefCell<JobRun?>;
+}
+
+/// The mode, a job's first argument: whether it runs in the pool.
+fn jobLater(call: Call) -> Result<bool, Failure> {
+    let mode = call.argument(0);
+    if (!uint32Valued(mode)? || mode.asUint32()? > CRYPTO_JOB_SYNC) {
+        return Err(call.env().throwTypeError("ERR_INVALID_ARG_VALUE", "The \"mode\" argument must be kCryptoJobAsync or kCryptoJobSync"));
+    }
+    return Ok(mode.asUint32()? == CRYPTO_JOB_ASYNC);
+}
+
+/// Gives the object being made its work, and begins its async resource.
+fn jobMade(call: Call, provider: i32, work: CryptoWork) -> Result<void, Failure> {
+    let later = jobLater(call)?;
+    Native.attach(call.receiver(), CryptoJob {
+        async_: AsyncResource.of(provider),
+        later: later,
+        phase: Cell.create(JOB_IDLE),
+        run: RefCell<JobRun?>.create(Some(JobRun.of(work))),
+    })?;
+    return asyncResourceBegin(borrow Native.of<CryptoJob>(call.receiver())?.async_, call.receiver());
+}
+
+fn jobBusy(env: Env) -> Failure => env.throwError("ERR_INVALID_STATE", "The job is already running");
+
+/// run(): [error, result] for a job that runs at once, which may run again; undefined for one that runs in the pool,
+/// once.
+fn jobRun(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let object = call.receiver();
+    let job = Native.of<CryptoJob>(object)?;
+    if (job.phase.get() == JOB_OVER) { return env.undefined(); }
+    var run = job.run.replace(null) ?? { return Err(jobBusy(env)); };
+    if (job.later) {
+        jobQueued(env, object, job, run)?;
+        return env.undefined();
+    }
+    run.run(borrow JobStop { gone: AtomicBool.create(false), here: Some(env.host()) });
+    let answer = run.answer(env, object);
+    let _ = job.run.replace(Some(run));
+    let told = answer?;
+    let both = env.array(2)?;
+    both.setAt(0, told.error)?;
+    both.setAt(1, told.result)?;
+    return Ok(both);
+}
+
+// In the pool.
+
+/// A job that libuv has, from its dispatch to jobAfter, which frees this.
+struct JobCall {
+    uv: uv_work_s;
+    host: Host;
+    run: JobRun;
+    stop: JobStop;
+    /// The object, held meanwhile, which has the job.
+    object: RefCell<Reference?>;
+    job: *mut CryptoJob;
+    teardown: Cell<bool>;
+}
+
+/// Safety: its data is the box, set before libuv has the work, and live until jobAfter frees it.
+fn jobCallOf<region h>(raw: *mut JobCall) -> borrow(h) JobCall => unsafe { Ptr.toBorrow(raw as *JobCall) };
+
+/// Safety: the box is libuv's from a dispatch that succeeds until jobAfter, and freed here otherwise; the hook goes
+/// before it does. The job lives in its object, which the box holds.
+fn jobQueued(env: Env, object: Value, job: borrow CryptoJob, run: JobRun) -> Result<void, Failure> {
+    let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+    let raw = Box.intoRaw(Box.create(JobCall {
+        host: env.host(),
+        run: run,
+        stop: JobStop { gone: AtomicBool.create(false), here: null },
+        object: RefCell<Reference?>.create(Some(Reference.of(object)?)),
+        job: job as *CryptoJob as *mut CryptoJob,
+        teardown: Cell.create(false),
+    })?);
+    if (unsafe { env.host().addCleanup(jobGone, raw as *mut void) } is Err(failure)) {
+        jobCallFree(raw);
+        return Err(failure);
+    }
+    let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_work_s };
+    unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
+    job.phase.set(JOB_BUSY);
+    let error = unsafe { uv_queue_work(loop_, uv, jobWork, jobAfter) };
+    if (error < 0) {
+        unsafe { env.host().removeCleanup(jobGone, raw as *mut void); }
+        jobCallFree(raw);
+        return Err(env.throw_(uvException(env, error, "uv_queue_work", null, null)?));
+    }
+    return Ok();
+}
+
+/// Safety: nothing uses the box after this, and libuv is done with it.
+fn jobCallFree(raw: *mut JobCall) { let freed: Box<JobCall> = unsafe { Box.fromRaw(raw) }; }
+
+/// Safety: libuv calls this once, on a thread of its pool, and until jobAfter only this uses the box's `run`.
+@callback
+fn jobWork(uv: *mut uv_work_s) {
+    let raw = unsafe { uv_req_get_data(uv as *uv_req_s) } as *mut JobCall;
+    let stop = borrow jobCallOf(raw).stop;
+    unsafe { Ptr.toBorrowMut(raw).run.run(stop); }
+}
+
+/// The env is being torn down: the job is over, without JavaScript, and is cancelled if libuv has not begun it. Its end,
+/// which comes either way, frees the box.
+/// Safety: `data` is the box that added this hook, which jobAfter removes before it frees it; the object is let go of
+/// after its job.
+@callback
+fn jobGone(data: *mut void) {
+    let raw = data as *mut JobCall;
+    let call = jobCallOf(raw);
+    call.teardown.set(true);
+    call.stop.gone.store(true);
+    jobEnd(unsafe { Ptr.toBorrow(call.job as *CryptoJob) });
+    let _ = call.object.replace(null);
+    let _ = unsafe { uv_cancel(borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_work_s as *mut uv_req_s) };
+}
+
+fn jobEnd(job: borrow CryptoJob) {
+    job.phase.set(JOB_OVER);
+    job.async_.end();
+}
+
+/// Safety: libuv calls this once for each dispatch, on the loop's thread; its data is the box, which is freed here, last.
+@callback
+fn jobAfter(uv: *mut uv_work_s, status: i32) {
+    let raw = unsafe { uv_req_get_data(uv as *uv_req_s) } as *mut JobCall;
+    let call = jobCallOf(raw);
+    if (!call.teardown.get()) {
+        unsafe { call.host.removeCleanup(jobGone, raw as *mut void); }
+        if (status == 0) { unsafe { call.host.enter(borrow JobEnding { call: call }); } }
+        jobEnd(unsafe { Ptr.toBorrow(call.job as *CryptoJob) });
+        let _ = call.object.replace(null);
+    }
+    jobCallFree(raw);
+}
+
+/// The job's end, with JavaScript: ondone(error, result), or ondone(exception) when the result cannot be made.
+struct JobEnding<region h> { call: borrow(h) JobCall; }
+
+impl<region h> Entry for JobEnding<h> {
+    /// Safety: the job is what the object owns, which the box holds.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let job = unsafe { Ptr.toBorrow(this.call.job as *CryptoJob) };
+        let object = (match (this.call.object.read().data()) {
+            Some(held) => Some(held.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let context = job.async_.held() ?? { return Ok(); };
+        let answer = this.call.run.answer(env, object);
+        let ondone = object.get(c"ondone")?;
+        if (ondone.kind()? != Kind.Function) { return Ok(); }
+        let _ = match (answer) {
+            Ok(told) => ondone.makeCallback(context.context(), object, [told.error, told.result][..])?,
+            Err(failure) => ondone.makeCallback(context.context(), object, [fsCaught(env, failure)?][..])?,
+        };
+        return Ok();
+    }
+}
+
+/// Every job's prototype: run().
+struct JobMethods {}
+
+impl Methods for JobMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"run", call: jobRun },
+        _ => null,
+    };
+}
+
+/// Puts a job's class on the binding, under AsyncWrap.
+fn jobClass<C: Class>(binding: Value) -> Result<void, Failure> {
+    let class_ = classOf<C>(binding.env())?;
+    requestInherit(binding.env(), class_)?;
+    return binding.set(C.name(), class_);
+}
+
+// Arguments.
+
+fn cryptoMisuse(env: Env, message: StringView) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", message);
+
+/// The bytes of an ArrayBuffer, a SharedArrayBuffer or a view of either.
+/// Safety: as Value.memory: the caller uses the bytes only while no JavaScript can run.
+unsafe fn cryptoBytes<region s>(value: Value<s>, misuse: StringView) -> Result<SliceMut<s, u8>, Failure> {
+    let bytes = value.anyContents()? ?? { return Err(cryptoMisuse(value.env(), misuse)); };
+    return Ok(bytes);
+}
+
+/// A copy of a job's input.
+/// Safety: the bytes are copied before any JavaScript runs.
+fn cryptoInput(value: Value, tooBig: StringView) -> Result<SecretBytes, Failure> {
+    let bytes = unsafe { cryptoBytes(value, "The input must be an ArrayBuffer, a Buffer, a TypedArray or a DataView")? };
+    if (bytes.length > CRYPTO_MOST) { return Err(value.env().throwRangeError("ERR_OUT_OF_RANGE", tooBig)); }
+    return Ok(SecretBytes.of(bytes)?);
+}
+
+/// A string's UTF-8 with a zero byte after it, for OpenSSL.
+fn cryptoName(value: Value, misuse: StringView) -> Result<Vector<u8>, Failure> {
+    if (value.kind()? != Kind.String) { return Err(cryptoMisuse(value.env(), misuse)); }
+    var name = value.utf8()?;
+    name.push(0)?;
+    return Ok(name);
+}
+
+fn invalidDigest(env: Env, name: Slice<u8>) -> Failure {
+    var message = Vector<u8>.create();
+    match (joined(borrow mut message, ["Invalid digest: ".bytes(), upToZero(name)][..])) {
+        Ok(_) => {}
+        Err(failure) => { return failure; }
+    }
+    return cryptoThrown(env, "ERR_CRYPTO_INVALID_DIGEST", message.view());
+}
+
+fn joined(out: borrow mut Vector<u8>, parts: Slice<Slice<u8>>) -> Result<void, Failure> {
+    for (i in 0..parts.length) { out.extend(parts[i])?; }
+    return Ok();
+}
+
+/// Throws a TypeError whose message is UTF-8 of the user's.
+/// Safety: the message came from a string of JavaScript's, so it is UTF-8.
+fn cryptoThrown(env: Env, code: StringView, message: Slice<u8>) -> Failure =>
+    match (String.fromUtf8(match (bytesFrom(message)) { Ok(own) => own, Err(failure) => { return failure; } })) {
+        Ok(text) => env.throwTypeError(code, text.view()),
+        Err(_) => env.throwTypeError(code, "Invalid digest"),
+    };
+
+/// The bytes as a string in one of node.h's encodings, or as a Buffer.
+fn cryptoEncoded<region s>(env: Env<s>, encoding: i32, bytes: Slice<u8>) -> Result<Value<s>, Failure> => match (encoding) {
+    BUF_BUFFER => env.buffer(bytes),
+    BUF_HEX => sliceText(env, HEX, bytes),
+    BUF_BASE64 => sliceText(env, BASE64, bytes),
+    BUF_BASE64URL => sliceText(env, BASE64URL, bytes),
+    BUF_LATIN1 => sliceText(env, LATIN1, bytes),
+    BUF_ASCII => sliceText(env, ASCII, bytes),
+    BUF_UCS2 => sliceText(env, UTF16LE, bytes),
+    _ => sliceText(env, UTF8, bytes),
+};

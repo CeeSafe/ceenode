@@ -10,6 +10,9 @@ extern "C" {
     fn EdgeCeeMemoryHold(env: *mut void, value: *mut void, shrinks: *mut bool) -> *mut void;
     /// On any thread, and after the env as well.
     fn EdgeCeeMemoryRelease(held: *mut void);
+    /// An ArrayBuffer over `size` bytes, for which `freed` is called with the last share in them, on any thread; null,
+    /// without that call, where there is no way to have one.
+    fn EdgeCeeMemoryBuffer(env: *mut void, data: *mut void, size: usize, freed: extern "C" fn(*mut void, usize, *mut void)) -> *mut void;
 }
 
 struct HeldMemory {

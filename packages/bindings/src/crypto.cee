@@ -1,0 +1,207 @@
+import napi;
+
+// `internalBinding('crypto')`, as far as it is CeeSafe's: digests and HMAC (crypto_hash.cee), random bytes and primes
+// (crypto_random.cee), whose jobs are in crypto_job.cee, and here what Node's crypto_util.cc and crypto_timing.cc have:
+// the FIPS switch, engines, OpenSSL's secure heap, its security level, and timingSafeEqual(). Edge.js's C++ makes the
+// binding, with the rest (ciphers, keys, signatures, key exchange, derivation, certificates, secure contexts), and has
+// these put on it.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+/// timingSafeEqual(a, b): whether two buffers of one length are the same, told in the same time wherever they differ.
+/// Safety: no JavaScript runs from the first view's bytes on.
+fn timingSafeEqual(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let first = unsafe { cryptoBytes(call.argument(0), "The \"buf1\" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.")? };
+    let second = unsafe { cryptoBytes(call.argument(1), "The \"buf2\" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.")? };
+    if (first.length != second.length) {
+        return Err(env.throwRangeError("ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", "Input buffers must have the same byte length"));
+    }
+    return env.boolean(first.length == 0 || unsafe { CRYPTO_memcmp(first.ptr as *void, second.ptr as *void, first.length) } == 0);
+}
+
+/// Safety: OpenSSL's switch, which every thread sees.
+fn fipsOn() -> bool => unsafe { EVP_default_properties_is_fips_enabled(0 as *mut ossl_lib_ctx_st) } == 1;
+
+/// getFipsCrypto(): 1 or 0.
+fn getFipsCrypto(call: Call) -> Result<Value, Failure> => call.env().int32(if (fipsOn()) 1 else 0);
+
+/// setFipsCrypto(on). As Node's, it says that turning it off failed.
+/// Safety: OpenSSL's queue is this thread's.
+fn setFipsCrypto(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let on = call.argument(0).truthy()?;
+    if (fipsOn() == on) { return env.undefined(); }
+    unsafe { ERR_clear_error(); }
+    if (unsafe { EVP_default_properties_enable_fips(0 as *mut ossl_lib_ctx_st, if (on) 1 else 0) } == 1 && fipsOn()) { return env.undefined(); }
+    var errors = Vector<u64>.create();
+    var next = unsafe { ERR_get_error() };
+    while (next != 0) {
+        errors.push(next)?;
+        next = unsafe { ERR_get_error() };
+    }
+    return Err(env.throw_(errorOfList(env, errors.view(), "Ok")?));
+}
+
+/// Whether there is a FIPS provider, and it passes its own test.
+/// Safety: the provider is let go of once it has answered.
+fn fipsTested() -> bool {
+    unsafe {
+        if (OSSL_PROVIDER_available(0 as *mut ossl_lib_ctx_st, c"fips".ptr()) == 0) { return false; }
+        let provider = OSSL_PROVIDER_load(0 as *mut ossl_lib_ctx_st, c"fips".ptr());
+        if (provider.isNull()) { return false; }
+        let passed = OSSL_PROVIDER_self_test(provider as *ossl_provider_st) != 0;
+        let _ = OSSL_PROVIDER_unload(provider);
+        return passed;
+    }
+}
+
+/// testFipsCrypto(): 1 or 0.
+/// Safety: OpenSSL's queue is this thread's.
+fn testFipsCrypto(call: Call) -> Result<Value, Failure> {
+    let passed = fipsTested();
+    unsafe { ERR_clear_error(); }
+    return call.env().int32(if (passed) 1 else 0);
+}
+
+/// For --enable-fips and --force-fips: turns FIPS on as the process starts, before any thread but this one; false, with
+/// OpenSSL's errors left in its queue, when it cannot be.
+/// Safety: Edge.js's C++ calls this once OpenSSL has its configuration.
+@export("EdgeCeeFipsStart")
+unsafe fn fipsStart() -> bool =>
+    fipsTested() && (fipsOn() || (EVP_default_properties_enable_fips(0 as *mut ossl_lib_ctx_st, 1) == 1 && fipsOn()));
+
+/// getOpenSSLSecLevelCrypto(): the security level that a connection has unless it is told another.
+/// Safety: the connection and its context are made here, and freed.
+fn getSecurityLevel(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    unsafe { ERR_clear_error(); }
+    let ctx = unsafe { SSL_CTX_new(TLS_method()) };
+    let ssl = if (ctx.isNull()) 0 as *mut ssl_st else unsafe { SSL_new(ctx) };
+    if (ssl.isNull()) {
+        if (!ctx.isNull()) { unsafe { SSL_CTX_free(ctx); } }
+        return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("getOpenSSLSecLevel")) });
+    }
+    let level = unsafe { SSL_get_security_level(ssl as *ssl_st) };
+    unsafe {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        ERR_clear_error();
+    }
+    return env.int32(level);
+}
+
+/// setEngine(id, flags): whether the engine is there, or can be loaded from the file of that name, and is now what
+/// OpenSSL uses for what the flags say.
+/// Safety: OpenSSL copies the strings, and the engine is let go of here.
+fn setEngine(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let id = cryptoName(call.argument(0), "The \"id\" argument must be a string")?;
+    let flags = truncate<u32>(call.argument(1).toInt32()? as i64);
+    let name = id.view().ptr as *CChar;
+    var set = false;
+    unsafe {
+        let _ = ERR_set_mark();
+        var engine = ENGINE_by_id(name);
+        if (engine.isNull()) {
+            engine = ENGINE_by_id(c"dynamic".ptr());
+            if (!engine.isNull() && (ENGINE_ctrl_cmd_string(engine, c"SO_PATH".ptr(), name, 0) == 0 || ENGINE_ctrl_cmd_string(engine, c"LOAD".ptr(), 0 as *CChar, 0) == 0)) {
+                let _ = ENGINE_free(engine);
+                engine = 0 as *mut engine_st;
+            }
+        }
+        let _ = ERR_pop_to_mark();
+        if (!engine.isNull()) {
+            ERR_clear_error();
+            set = ENGINE_set_default(engine, flags) != 0;
+            ERR_clear_error();
+            let _ = ENGINE_free(engine);
+        }
+    }
+    return env.boolean(set);
+}
+
+/// secureBuffer(size): a Uint8Array over zero bytes of OpenSSL's secure heap, or of its ordinary one when there is none.
+/// Safety: the memory is the ArrayBuffer's from the call that makes it, which frees it by secureFreed.
+fn secureBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!uint32Valued(call.argument(0))?) { return Err(cryptoMisuse(env, "The \"size\" argument must be an unsigned integer")); }
+    let size = call.argument(0).asUint32()? as usize;
+    let data = unsafe { CRYPTO_secure_zalloc(size, 0 as *CChar, 0) };
+    if (data.isNull()) {
+        unsafe { ERR_clear_error(); }
+        return Err(env.throwTypeError("ERR_OPERATION_FAILED", "Allocation failed"));
+    }
+    let raw = unsafe { EdgeCeeMemoryBuffer(env.raw(), data, size, secureFreed) };
+    if (raw.isNull()) {
+        unsafe { CRYPTO_secure_clear_free(data, size, 0 as *CChar, 0); }
+        return Err(env.throwTypeError("ERR_OPERATION_FAILED", "Allocation failed"));
+    }
+    return env.typedArray(Typed.Uint8, unsafe { env.adopt(raw) }, 0, size);
+}
+
+/// Safety: called once, when nothing has the memory any more, with its size; on any thread, as OpenSSL allows.
+@callback
+fn secureFreed(data: *mut void, size: usize, _none: *mut void) { unsafe { CRYPTO_secure_clear_free(data, size, 0 as *CChar, 0); } }
+
+/// secureHeapUsed(): how many bytes of the secure heap are in use, a bigint.
+/// Safety: OpenSSL counts under a lock of its own.
+fn secureHeapUsed(call: Call) -> Result<Value, Failure> {
+    let used = if (unsafe { CRYPTO_secure_malloc_initialized() } != 0) unsafe { CRYPTO_secure_used() } else 0;
+    return call.env().bigintUnsigned(used as u64);
+}
+
+struct CryptoFunctions {}
+
+impl Methods for CryptoFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getHashes", call: getHashes },
+        1 => Method { name: c"getCachedAliases", call: getCachedAliases },
+        2 => Method { name: c"oneShotDigest", call: oneShotDigest },
+        3 => Method { name: c"timingSafeEqual", call: timingSafeEqual },
+        4 => Method { name: c"setEngine", call: setEngine },
+        5 => Method { name: c"getFipsCrypto", call: getFipsCrypto },
+        6 => Method { name: c"setFipsCrypto", call: setFipsCrypto },
+        7 => Method { name: c"testFipsCrypto", call: testFipsCrypto },
+        8 => Method { name: c"secureBuffer", call: secureBuffer },
+        9 => Method { name: c"secureHeapUsed", call: secureHeapUsed },
+        10 => Method { name: c"getOpenSSLSecLevelCrypto", call: getSecurityLevel },
+        _ => null,
+    };
+}
+
+/// The crypto binding that Edge.js's C++ has made, with CeeSafe's part on it.
+/// Safety: the description is a constant C string, and the symbol a value of the env's, in the call's scope.
+fn cryptoPart<region s>(env: Env<s>, binding: Value<s>) -> Result<Value<s>, Failure> {
+    let cache = env.object()?;
+    Native.attach(cache, DigestCache {
+        mds: RefCell.create(Vector<*mut evp_md_st>.create()),
+        ids: RefCell.create(HashMap<String, u32>.create()),
+        supported: RefCell.create(Vector<String>.create()),
+    })?;
+    keep<DigestCacheKey>(cache)?;
+    let symbol = unsafe { EdgeCeePrivateSymbol(env.raw(), c"ceesafe:randomview".ptr()) };
+    if (symbol.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No private symbol")); }
+    keep<RandomViewKey>(unsafe { env.adopt(symbol) })?;
+    binding.methods<CryptoFunctions>()?;
+    // Node's has no name of its own.
+    binding.get(c"timingSafeEqual")?.define(c"name", env.string("")?, false, false, true)?;
+    binding.set(c"Hash", classOf<HashClass>(env)?)?;
+    binding.set(c"Hmac", classOf<HmacClass>(env)?)?;
+    jobClass<HashJobClass>(binding)?;
+    jobClass<HmacJobClass>(binding)?;
+    jobClass<RandomJobClass>(binding)?;
+    jobClass<PrimeJobClass>(binding)?;
+    jobClass<CheckPrimeJobClass>(binding)?;
+    caresConstant(binding, c"kCryptoJobAsync", truncate<i32>(CRYPTO_JOB_ASYNC))?;
+    caresConstant(binding, c"kCryptoJobSync", truncate<i32>(CRYPTO_JOB_SYNC))?;
+    return Ok(binding);
+}
+
+/// Puts CeeSafe's part on the binding; null with an exception pending when it cannot.
+/// Safety: `enterWith`'s; Edge.js's C++ calls this with its env and the object that it has made there.
+@export("EdgeCeeCrypto")
+unsafe fn cryptoInstalled(env: *mut napi_env__, binding: *mut napi_value__) -> *mut napi_value__ =>
+    enterWith(env as *mut void, binding as *mut void, cryptoOn) as *mut napi_value__;
+
+/// Safety: as cryptoInstalled.
+fn cryptoOn(env: Env, binding: *mut void) -> Result<Value, Failure> => cryptoPart(env, unsafe { env.adopt(binding) });

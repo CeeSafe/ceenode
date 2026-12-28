@@ -268,10 +268,14 @@ async function memory() {
     await collect();
   };
   await round(6000);
-  const before = process.memoryUsage().rss;
-  await round(18000);
-  const grown = process.memoryUsage().rss - before;
-  assert(grown < 24 << 20, `${grown >> 10} KiB more for 18000 pipes`);
+  // The allocator takes up to 28 MiB more in one round and then none for many; a leak takes its share in every round.
+  const grown = [];
+  do {
+    const before = process.memoryUsage().rss;
+    await round(18000);
+    grown.push((process.memoryUsage().rss - before) >> 10);
+  } while (grown.at(-1) >= 8 << 10 && grown.length < 8);
+  assert(grown.at(-1) < 8 << 10, `${grown.join(', ')} KiB more for 18000 pipes each`);
 }
 
 async function workers() {
@@ -335,4 +339,5 @@ async function main() {
   console.log('stream pipe misuse: ok');
 }
 
-(isMainThread ? main() : inWorker()).catch((e) => { console.error(e); process.exitCode = 1; });
+// What fails leaves its handles open, so the process is ended rather than left to end.
+(isMainThread ? main() : inWorker()).catch((e) => { console.error(e); process.exit(1); });

@@ -1,7 +1,7 @@
 import napi;
 
 // The async resource of an object that is no stream's: a request of the file system's, a watcher of a file's stats, a
-// MessagePort, an HTTP/2 session, its ping, or its settings. AsyncWrap's methods (libuv_stream.cee) find it by the object.
+// MessagePort, an HTTP/2 session, its ping, or its settings, a job of the crypto binding. AsyncWrap's methods (libuv_stream.cee) find it by the object.
 
 /// async_wrap's Providers numbers of the file system's.
 const PROVIDER_FSREQCALLBACK: i32 = 8;
@@ -9,6 +9,12 @@ const PROVIDER_FSREQPROMISE: i32 = 9;
 const PROVIDER_STATWATCHER: i32 = 37;
 /// And of a MessagePort.
 const PROVIDER_MESSAGEPORT: i32 = 22;
+/// And of the crypto binding's jobs.
+const PROVIDER_CHECKPRIMEREQUEST: i32 = 54;
+const PROVIDER_HASHREQUEST: i32 = 62;
+const PROVIDER_RANDOMBYTESREQUEST: i32 = 63;
+const PROVIDER_RANDOMPRIMEREQUEST: i32 = 64;
+const PROVIDER_SIGNREQUEST: i32 = 66;
 
 /// Its id is -1 once it is over.
 struct AsyncResource {
@@ -46,6 +52,11 @@ fn asyncResourceType(provider: i32) -> StringView<static> => match (provider) {
     PROVIDER_MESSAGEPORT => "MESSAGEPORT",
     PROVIDER_HTTP2SESSION => "HTTP2SESSION",
     PROVIDER_HTTP2PING => "HTTP2PING",
+    PROVIDER_CHECKPRIMEREQUEST => "CHECKPRIMEREQUEST",
+    PROVIDER_HASHREQUEST => "HASHREQUEST",
+    PROVIDER_RANDOMBYTESREQUEST => "RANDOMBYTESREQUEST",
+    PROVIDER_RANDOMPRIMEREQUEST => "RANDOMPRIMEREQUEST",
+    PROVIDER_SIGNREQUEST => "SIGNREQUEST",
     _ => "HTTP2SETTINGS",
 };
 
@@ -66,5 +77,6 @@ fn asyncResourceOf<region s>(value: Value<s>) -> Result<(borrow(s) AsyncResource
     if (Native.find<PortOwner>(value)? is Some(owner)) { return Ok(Some(borrow portIn(owner).async_)); }
     if (Native.find<H2Owner>(value)? is Some(owner)) { return Ok(Some(borrow h2In(owner).async_)); }
     if (Native.find<H2Waiting>(value)? is Some(waiting)) { return Ok(Some(borrow waiting.async_)); }
+    if (Native.find<CryptoJob>(value)? is Some(job)) { return Ok(Some(borrow job.async_)); }
     return Ok(null);
 }

@@ -1,0 +1,179 @@
+import napi;
+
+// What the crypto binding calls of OpenSSL: digests, HMAC, random numbers, primes, the FIPS switch, engines, and memory
+// that is wiped before it is freed. As openssl.cee, which has what TLS calls.
+
+@header("openssl/evp.h", "openssl/hmac.h", "openssl/rand.h", "openssl/bn.h", "openssl/provider.h", "openssl/crypto.h", "openssl/engine.h", "openssl/ssl.h", "openssl/err.h")
+extern "C" {
+    struct evp_md_st;
+    struct evp_md_ctx_st;
+    struct hmac_ctx_st;
+    struct bignum_st;
+    struct bignum_ctx;
+    struct bn_gencb_st;
+    struct engine_st;
+    struct ossl_provider_st;
+    struct ossl_lib_ctx_st;
+    struct ssl_method_st;
+
+    fn EVP_get_digestbyname(name: *CChar) -> *evp_md_st;
+    fn EVP_sha1() -> *evp_md_st;
+    fn EVP_MD_fetch(library: *mut ossl_lib_ctx_st, name: *CChar, properties: *CChar) -> *mut evp_md_st;
+    fn EVP_MD_free(md: *mut evp_md_st);
+    fn EVP_MD_get0_name(md: *evp_md_st) -> *CChar;
+    fn EVP_MD_get_type(md: *evp_md_st) -> i32;
+    fn EVP_MD_get_size(md: *evp_md_st) -> i32;
+    fn EVP_MD_get_flags(md: *evp_md_st) -> u64;
+    fn EVP_MD_names_do_all(md: *evp_md_st, each: extern "C" fn(*CChar, *mut void), data: *mut void) -> i32;
+    fn EVP_MD_do_all_sorted(each: extern "C" fn(*evp_md_st, *CChar, *CChar, *mut void), data: *mut void);
+    fn EVP_MD_CTX_new() -> *mut evp_md_ctx_st;
+    fn EVP_MD_CTX_free(ctx: *mut evp_md_ctx_st);
+    fn EVP_MD_CTX_copy(to: *mut evp_md_ctx_st, from: *evp_md_ctx_st) -> i32;
+    fn EVP_MD_CTX_get0_md(ctx: *evp_md_ctx_st) -> *evp_md_st;
+    fn EVP_MD_CTX_get_size_ex(ctx: *evp_md_ctx_st) -> i32;
+    fn EVP_DigestInit_ex(ctx: *mut evp_md_ctx_st, md: *evp_md_st, engine: *mut engine_st) -> i32;
+    fn EVP_DigestUpdate(ctx: *mut evp_md_ctx_st, data: *void, size: usize) -> i32;
+    fn EVP_DigestFinal_ex(ctx: *mut evp_md_ctx_st, out: *mut u8, size: *mut u32) -> i32;
+    fn EVP_DigestFinalXOF(ctx: *mut evp_md_ctx_st, out: *mut u8, size: usize) -> i32;
+    fn EVP_Digest(data: *void, count: usize, out: *mut u8, size: *mut u32, md: *evp_md_st, engine: *mut engine_st) -> i32;
+    fn EVP_default_properties_is_fips_enabled(library: *mut ossl_lib_ctx_st) -> i32;
+    fn EVP_default_properties_enable_fips(library: *mut ossl_lib_ctx_st, enable: i32) -> i32;
+
+    fn HMAC_CTX_new() -> *mut hmac_ctx_st;
+    fn HMAC_CTX_free(ctx: *mut hmac_ctx_st);
+    fn HMAC_Init_ex(ctx: *mut hmac_ctx_st, key: *void, length: i32, md: *evp_md_st, engine: *mut engine_st) -> i32;
+    fn HMAC_Update(ctx: *mut hmac_ctx_st, data: *u8, length: usize) -> i32;
+    fn HMAC_Final(ctx: *mut hmac_ctx_st, out: *mut u8, length: *mut u32) -> i32;
+
+    fn RAND_status() -> i32;
+    fn RAND_poll() -> i32;
+    fn RAND_bytes_ex(library: *mut ossl_lib_ctx_st, buffer: *mut u8, size: usize, strength: u32) -> i32;
+
+    fn BN_secure_new() -> *mut bignum_st;
+    fn BN_clear_free(number: *mut bignum_st);
+    fn BN_bin2bn(bytes: *u8, length: i32, into: *mut bignum_st) -> *mut bignum_st;
+    fn BN_bn2binpad(number: *bignum_st, out: *mut u8, length: i32) -> i32;
+    fn BN_num_bits(number: *bignum_st) -> i32;
+    fn BN_cmp(a: *bignum_st, b: *bignum_st) -> i32;
+    fn BN_CTX_new() -> *mut bignum_ctx;
+    fn BN_CTX_free(ctx: *mut bignum_ctx);
+    fn BN_GENCB_new() -> *mut bn_gencb_st;
+    fn BN_GENCB_free(callback: *mut bn_gencb_st);
+    fn BN_GENCB_set(callback: *mut bn_gencb_st, step: extern "C" fn(i32, i32, *mut bn_gencb_st) -> i32, data: *mut void);
+    fn BN_GENCB_get_arg(callback: *mut bn_gencb_st) -> *mut void;
+    fn BN_generate_prime_ex(prime: *mut bignum_st, bits: i32, safe: i32, add: *bignum_st, rem: *bignum_st, callback: *mut bn_gencb_st) -> i32;
+    fn BN_is_prime_ex(number: *bignum_st, checks: i32, ctx: *mut bignum_ctx, callback: *mut bn_gencb_st) -> i32;
+
+    fn OSSL_PROVIDER_available(library: *mut ossl_lib_ctx_st, name: *CChar) -> i32;
+    fn OSSL_PROVIDER_load(library: *mut ossl_lib_ctx_st, name: *CChar) -> *mut ossl_provider_st;
+    fn OSSL_PROVIDER_unload(provider: *mut ossl_provider_st) -> i32;
+    fn OSSL_PROVIDER_self_test(provider: *ossl_provider_st) -> i32;
+
+    fn ENGINE_by_id(id: *CChar) -> *mut engine_st;
+    fn ENGINE_free(engine: *mut engine_st) -> i32;
+    fn ENGINE_ctrl_cmd_string(engine: *mut engine_st, command: *CChar, argument: *CChar, optional: i32) -> i32;
+    fn ENGINE_set_default(engine: *mut engine_st, flags: u32) -> i32;
+
+    fn CRYPTO_secure_zalloc(size: usize, file: *CChar, line: i32) -> *mut void;
+    fn CRYPTO_secure_clear_free(pointer: *mut void, size: usize, file: *CChar, line: i32);
+    fn CRYPTO_secure_malloc_initialized() -> i32;
+    fn CRYPTO_secure_used() -> usize;
+    fn CRYPTO_memcmp(a: *void, b: *void, size: usize) -> i32;
+    fn OPENSSL_cleanse(pointer: *mut void, size: usize);
+
+    fn ERR_new();
+    fn ERR_set_error(library: i32, reason: i32, format: *CChar, ...);
+    fn ERR_peek_last_error() -> u64;
+
+    fn TLS_method() -> *ssl_method_st;
+    fn SSL_CTX_new(method: *ssl_method_st) -> *mut ssl_ctx_st;
+    fn SSL_get_security_level(ssl: *ssl_st) -> i32;
+
+    const EVP_MD_FLAG_XOF: u64 = 2;
+    const EVP_MAX_MD_SIZE: usize = 64;
+    const EVP_R_NOT_XOF_OR_INVALID_LENGTH: i32 = 178;
+    const ERR_LIB_EVP: i32 = 6;
+    const ERR_LIB_CRYPTO: i32 = 15;
+    const ERR_R_MALLOC_FAILURE: i32 = 0xc0100;
+    const ERR_LIB_RAND: i32 = 36;
+    const RAND_R_ERROR_INSTANTIATING_DRBG: i32 = 108;
+    const RAND_R_UNABLE_TO_FETCH_DRBG: i32 = 144;
+    const RAND_R_UNABLE_TO_CREATE_DRBG: i32 = 143;
+}
+
+/// Bytes that are wiped before their memory goes back: a key, or what is made of one.
+struct SecretBytes {
+    bytes: Vector<u8>;
+
+    /// Safety: the memory is the vector's own, and nothing reads it after this.
+    drop {
+        let own = this.bytes.viewMut();
+        if (own.length != 0) { unsafe { OPENSSL_cleanse(own.ptr as *mut void, own.length); } }
+    }
+
+    fn none() -> SecretBytes => SecretBytes { bytes: Vector<u8>.create() };
+
+    /// A copy of the bytes.
+    fn of(bytes: Slice<u8>) -> Result<SecretBytes, AllocError> {
+        var own = SecretBytes { bytes: Vector<u8>.withCapacity(bytes.length)? };
+        own.bytes.extend(bytes)?;
+        return Ok(own);
+    }
+
+    /// `size` zero bytes.
+    fn zeros(size: usize) -> Result<SecretBytes, AllocError> {
+        var own = SecretBytes { bytes: Vector<u8>.withCapacity(size)? };
+        own.bytes.resize(size, 0)?;
+        return Ok(own);
+    }
+
+    fn view(borrow this) -> Slice<u8> => this.bytes.view();
+}
+
+/// The first byte's address for OpenSSL, which takes null for no bytes.
+fn dataOf(bytes: Slice<u8>) -> *u8 => if (bytes.length == 0) 0 as *u8 else bytes.ptr;
+
+/// A number of OpenSSL's, wiped when it goes; null when it could not be made.
+struct BigNumber {
+    raw: *mut bignum_st;
+
+    /// Safety: the number is this one's own, freed once.
+    drop { unsafe { BN_clear_free(this.raw); } }
+
+    /// Safety: OpenSSL copies the bytes, big-endian; there are no more than an int counts.
+    fn of(bytes: Slice<u8>) -> BigNumber => BigNumber { raw: unsafe { BN_bin2bn(bytes.ptr, truncate<i32>(bytes.length), 0 as *mut bignum_st) } };
+
+    /// Safety: a new number, or null.
+    fn secret() -> BigNumber => BigNumber { raw: unsafe { BN_secure_new() } };
+
+    /// Safety: the number is live.
+    fn bits(borrow this) -> i32 => if (this.raw.isNull()) 0 else unsafe { BN_num_bits(this.raw as *bignum_st) };
+
+    fn size(borrow this) -> usize => (truncate<usize>(this.bits() as i64) + 7) / 8;
+}
+
+fn bytesAre(bytes: Slice<u8>, text: StringView) -> bool =>
+    bytes.length == text.bytes().length && compareBytes(bytes, text.bytes(), bytes.length) == 0;
+
+/// The digest of this name, which `name` ends with a zero byte, or null: ncrypto's getDigestByName.
+/// Safety: OpenSSL reads the name up to its end; its digests are constants.
+fn digestNamed(name: Slice<u8>) -> *evp_md_st {
+    let text = upToZero(name);
+    if (bytesAre(text, "dss1") || bytesAre(text, "DSS1")) { return unsafe { EVP_sha1() }; }
+    return unsafe { EVP_get_digestbyname(name.ptr as *CChar) };
+}
+
+/// Fills `size` bytes with random ones, as ncrypto's CSPRNG: OpenSSL's generator is seeded first when it has to be. For
+/// none, it is made sure to be seeded.
+/// Safety: `buffer` has room for `size` bytes that nothing else uses meanwhile, or is null for none.
+unsafe fn randomInto(buffer: *mut u8, size: usize) -> bool {
+    loop {
+        if (RAND_status() == 1 && RAND_bytes_ex(0 as *mut ossl_lib_ctx_st, buffer, size, 0) == 1) { return true; }
+        let error = ERR_peek_last_error();
+        if (errorLibrary(error) == ERR_LIB_RAND) {
+            let reason = truncate<i32>(error & 0x7fffff);
+            if (reason == RAND_R_ERROR_INSTANTIATING_DRBG || reason == RAND_R_UNABLE_TO_FETCH_DRBG || reason == RAND_R_UNABLE_TO_CREATE_DRBG) { return false; }
+        }
+        if (RAND_poll() != 1) { return false; }
+    }
+}

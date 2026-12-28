@@ -1,7 +1,8 @@
 'use strict';
 // Workers that end while libuv's pool still has requests of theirs: file operations, file handles, directories, blobs,
-// watchers of stats, lookups and compression. libuv can be done with those when the worker's env is gone, and nothing of
-// the env may be touched then; when something is, the heap is corrupted and the process ends by a signal.
+// watchers of stats, lookups, compression, digests, random bytes and primes. libuv can be done with those when the
+// worker's env is gone, and nothing of the env may be touched then; when something is, the heap is corrupted and the
+// process ends by a signal.
 // Run with --expose-internals. PARTS=handle,watch runs only those; ROUNDS is how many workers each has.
 const { Worker, isMainThread, workerData } = require('worker_threads');
 const fs = require('fs');
@@ -11,7 +12,7 @@ const path = require('path');
 if (isMainThread) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-end-'));
   for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(dir, `f${i}`), 'x'.repeat(1000));
-  const all = 'stat,promise,readdir,mkdirp,read,open,handle,stream,opendir,blob,watch,lookup,names,gzip';
+  const all = 'stat,promise,readdir,mkdirp,read,open,handle,stream,opendir,blob,watch,lookup,names,gzip,hash,random,prime';
   const parts = (process.env.PARTS || all).split(',');
   const rounds = Number(process.env.ROUNDS || 0);
   const ways = ['terminate', 'spin', 'exit', 'throw'];
@@ -63,6 +64,9 @@ if (isMainThread) {
     lookup: () => dns.getaddrinfo(Object.assign(new dns.GetAddrInfoReqWrap(), { oncomplete: again }), '127.0.0.1', 0, 0, 0),
     names: () => dns.getnameinfo(Object.assign(new dns.GetNameInfoReqWrap(), { oncomplete: again }), '127.0.0.1', 80),
     gzip: () => require('zlib').gzip(buffer, again),
+    hash: () => crypto.subtle.digest('SHA-256', buffer).then(again, again),
+    random: () => require('crypto').randomFill(new Uint8Array(1 << 16), again),
+    prime: () => require('crypto').generatePrime(1024, { safe: true }, again),
   };
   function again() { parts[part](); }
   for (let i = 0; i < (part === 'watch' ? 1 : 6); i++) again();

@@ -43,6 +43,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `tls_wrap` (`tls`, and so `https` and `http2` over it: handshakes, sessions and tickets, ALPN, SNI, OCSP, pre-shared keys, client certificates, what `getPeerCertificate()`, `getCipher()` and the like say, and TLS over any stream, TLS among them); its secure contexts are still C++ | `edge_tls_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `http2` (`http2`: sessions and streams of clients and servers over any stream, headers, trailers, server push, flow control, padding, priorities, pings, settings, ALTSVC, ORIGIN and GOAWAY, and its entries in `perf_hooks`) | `binding_http2.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `messaging` (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `structuredClone()`, and what is sent to a worker and from one: ports, files, blobs, block lists, socket addresses, histograms, keys and certificates among them) | `binding_messaging.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `crypto`, its first part (`createHash()`, `hash()`, `getHashes()`, `createHmac()`, `subtle.digest()` and HMAC's `subtle.sign()` and `verify()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); ciphers, keys, signatures, key exchange and derivation, certificates and secure contexts are still C++ | these parts of `binding_crypto.cc` and `edge_crypto_binding.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -113,8 +114,7 @@ Known gaps:
   default. `getOrigin`'s error has no `input`, as Node's has none. Where Node stops the process (an argument of the
   wrong kind, a `format` or `update` of an href that does not parse, an `update` action past 9, an empty path, a Windows
   hostname the URL refuses) it throws. If code run with `--expose-internals` detaches `urlComponents`' buffer, the
-  components are no longer written, where Node writes into the memory it keeps. `canParse` has no V8 fast path, which N-API cannot make, and
-  `test-whatwg-url-canparse` fails on both builds for want of `--allow-natives-syntax`. The module loader's
+  components are no longer written, where Node writes into the memory it keeps. `canParse` has no V8 fast path, which N-API cannot make. The module loader's
   `pathToFileURL`, which is C++ in Node too, stays C++: the patch moves it out of `edge_url.cc` into a file of its own.
 - `uv` takes libuv's names and messages from libuv, and its list from libuv's `UV_ERRNO_MAP`, as Node does. Its
   constants are read-only and fixed, and `process.binding('uv').errname()` warns under `--pending-deprecation` once in
@@ -253,8 +253,7 @@ Known gaps:
   be had is a `RangeError`. A buffer of 2 GiB can be made, as in Node, which Edge.js's C++ could not: three of pummel's
   large-buffer tests pass that it fails, `test-fs-write-buffer-large` runs where it is skipped, and the patch gives
   Edge.js's C++ `Cipher.update()` Node's refusal of data that long, which `test-crypto-cipheriv-decipheriv` expects. Where Node stops the process on misuse (arguments of the
-  wrong kinds, counts or values) it throws. Not here: V8's fast calls, so `test-buffer-write-fast`, which needs
-  `--allow-natives-syntax`, fails on both builds.
+  wrong kinds, counts or values) it throws. Not here: V8's fast calls.
 - `tty_wrap` follows Node's tty_wrap.cc, stream_wrap.cc, stream_base.cc and handle_wrap.cc for what a TTY is to
   JavaScript: `TTY.prototype` has `getWindowSize` and `setRawMode`, over `LibuvStreamWrap.prototype` with a stream's
   methods and getters (`writeQueueSize` enumerable; `fd`, `bytesRead`, `bytesWritten`, `_externalStream` and `onread`
@@ -490,6 +489,29 @@ Known gaps:
   QuickJS provider has no serializer here, so nothing can be sent with it. Where Node stops the process on misuse
   (arguments of the wrong kinds, a port used at the wrong time) it throws or does nothing. Objects of the `serdes`
   binding, which the V8 provider makes, are cloned as empty ones, where Node refuses them.
+- `crypto`, so far, follows Node's crypto_hash.cc, crypto_hmac.cc, crypto_random.cc, crypto_timing.cc and
+  crypto_util.cc, over the OpenSSL that Edge.js builds. Edge.js's C++ still makes the binding, and CeeSafe puts its part
+  on it first. A job (`HashJob`, `HmacJob`, `RandomBytesJob`, `RandomPrimeJob`, `CheckPrimeJob`) is one CeeSafe type with
+  the work in it, which runs at once or in libuv's pool, and an async resource either way; Edge.js's C++ ran those that
+  should be in the pool on JavaScript's own thread. What a job is given it copies, and wipes when it is done; random bytes
+  go straight into the caller's memory, which is held, or by way of a copy where JavaScript could shrink it meanwhile. A
+  prime is given up when its thread ends. An env keeps each digest that it has fetched from OpenSSL, under the numbers that
+  lib/ asks for it by, as Node's does. A secret key's bytes come from Edge.js's C++ through one function, for a handle
+  that the patch tags. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a job run
+  twice) it throws. Not here: V8's fast calls. The patch has `--enable-fips` and `--force-fips` turn FIPS on or keep
+  the process from starting, where Edge.js only said that it was on, and reads `--secure-heap` and `--secure-heap-min` by
+  Node's rules.
+- Beneath all bindings, the patch mends some things of Edge.js's runtime. `'exit'` was emitted twice after an uncaught
+  exception, and what its listener threw was lost, with an exit code of 0; so the web-platform tests' runner and those
+  of Node's tests that check at `'exit'`, which report by throwing there, could not fail. Seven of Node's tests that
+  had seemed to pass showed so that they did not. Six pass now: the async hooks' `destroy` that still wait are called
+  before `'beforeExit'`, as Node does, and none after `'exit'`; `--allow-natives-syntax` and
+  `--expose-externalize-string` reach V8, for which a dozen tests more pass; and
+  `v8.setFlagsFromString('--abort-on-uncaught-exception')` spares an exception that is handled. The seventh,
+  `test-vm-cross-context`, fails on both builds, as Edge.js's `vm` copies a sandbox's properties where Node's context
+  looks them up. Taking back a cleanup hook went through all of the env's, one for each open handle and each request
+  in the pool. The global object's lazy classes were getters where Node has plain values. And
+  `v8.setFlagsFromString()` did nothing.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
   IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one

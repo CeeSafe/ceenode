@@ -1471,6 +1471,312 @@ extern "C" SSL_CTX* EdgeCeeSecureContext(napi_env env, napi_value value) {
 
 napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
 """)
+# crypto: CeeSafe puts its part on the binding first, so that Edge.js's adds only what is missing. A KeyObjectHandle is
+# tagged, for CeeSafe to take a secret key's bytes from.
+sub("src/internal_binding/binding_crypto.cc", """  napi_wrap(env, this_arg, wrap, KeyObjectFinalize, nullptr, &wrap->wrapper_ref);
+  return this_arg;
+}
+""", """  if (napi_wrap(env, this_arg, wrap, KeyObjectFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
+    delete wrap;
+    return nullptr;
+  }
+  napi_type_tag_object(env, this_arg, &kKeyHandleTag);
+  return this_arg;
+}
+
+// For CeeSafe's HMAC: the bytes of a secret key's handle, which stay its own; false for any other value.
+extern "C" bool EdgeCeeSecretKey(napi_env env, napi_value value, const uint8_t** data, size_t* size) {
+  bool tagged = false;
+  if (napi_check_object_type_tag(env, value, &kKeyHandleTag, &tagged) != napi_ok || !tagged) return false;
+  KeyObjectWrap* wrap = UnwrapKeyObject(env, value);
+  if (wrap == nullptr || wrap->key_type != kKeyTypeSecret) return false;
+  *data = wrap->key_data.data();
+  *size = wrap->key_data.size();
+  return true;
+}
+""")
+sub("src/internal_binding/binding_crypto.cc", """napi_value KeyObjectCtor(napi_env env, napi_callback_info info) {
+""", """constexpr napi_type_tag kKeyHandleTag = {0x5c0e94b7a1d3682f, 0xe3174f6b8d29c05a};
+
+napi_value KeyObjectCtor(napi_env env, napi_callback_info info) {
+""")
+sub("src/internal_binding/binding_crypto.cc", """napi_value InitCrypto(napi_env env) {
+  napi_value out = EdgeInstallCryptoBinding(env);
+  if (out == nullptr || IsUndefined(env, out)) return Undefined(env);
+""", """extern "C" napi_value EdgeCeeCrypto(napi_env env, napi_value binding);
+
+napi_value InitCrypto(napi_env env) {
+  napi_value out = EdgeInstallCryptoBinding(env);
+  if (out == nullptr || IsUndefined(env, out)) return Undefined(env);
+  if (EdgeCeeCrypto(env, out) == nullptr) return nullptr;
+""")
+# The global object's lazy classes (Blob, TextEncoder, Crypto) are plain values to JavaScript, as in Node, and
+# v8.setFlagsFromString() sets them, which V8 allows unless it has frozen its flags as it starts.
+sub("src/edge_util.cc", """struct LazyPropertyData {
+  std::string module_id;
+""", """struct EdgeCeeLazy {
+  napi_env env = nullptr;
+  napi_value (*get)(EdgeCeeLazy*) = nullptr;
+};
+extern "C" bool EdgeCeeLazyProperty(napi_value target, napi_value key, bool enumerable, EdgeCeeLazy* lazy);
+
+struct LazyPropertyData : EdgeCeeLazy {
+  std::string module_id;
+""")
+sub("src/edge_util.cc", """    store.entries.emplace_back(std::move(data));
+
+    napi_property_descriptor descriptor = {
+""", """    store.entries.emplace_back(std::move(data));
+    raw_data->env = env;
+    raw_data->get = [](EdgeCeeLazy* lazy) {
+      return ResolveLazyPropertyValue(lazy->env, *static_cast<LazyPropertyData*>(lazy));
+    };
+    if (EdgeCeeLazyProperty(target, key_val, enumerable, raw_data)) continue;
+
+    napi_property_descriptor descriptor = {
+""")
+sub("src/internal_binding/binding_v8.cc", """napi_value V8SetFlagsFromString(napi_env env, napi_callback_info /*info*/) {
+  return MakeUndefined(env);
+}
+""", """extern "C" void EdgeCeeEngineFlags(const char* flags, size_t length);
+extern "C" void EdgeCeeAbortOnUncaught(bool abort);
+
+napi_value V8SetFlagsFromString(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1] = {nullptr};
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  size_t length = 0;
+  if (argc < 1 || napi_get_value_string_utf8(env, argv[0], nullptr, 0, &length) != napi_ok) return MakeUndefined(env);
+  std::string flags(length + 1, '\\0');
+  if (napi_get_value_string_utf8(env, argv[0], flags.data(), flags.size(), &length) == napi_ok) {
+    std::string flag(flags.data());
+    for (size_t i = 2; i < flag.size(); ++i) {
+      if (flag[i] == '_') flag[i] = '-';
+    }
+    // The runtime aborts for this one, as it knows who handles an exception; V8 alone would abort for a handled one too.
+    if (flag == "--abort-on-uncaught-exception" || flag == "--no-abort-on-uncaught-exception") {
+      EdgeCeeAbortOnUncaught(flag[2] == 'a');
+    } else {
+      EdgeCeeEngineFlags(flags.data(), length);
+    }
+  }
+  return MakeUndefined(env);
+}
+""")
+sub("src/edge_cli.cc", """#include "edge_worker_env.h"
+""", """#include "edge_worker_env.h"
+
+extern "C" void EdgeCeeEngineFlags(const char* flags, size_t length);
+""")
+sub("src/edge_cli.cc", """  if (unofficial_napi_configure_runtime(&runtime_options) != napi_ok) {
+""", """  static constexpr char kNoFreeze[] = "--no-freeze-flags-after-init";
+  EdgeCeeEngineFlags(kNoFreeze, sizeof(kNoFreeze) - 1);
+  if (unofficial_napi_configure_runtime(&runtime_options) != napi_ok) {
+""")
+sub("src/edge_runtime.cc", """bool ShouldAbortOnUncaughtException() {
+  return EdgeExecArgvHasFlag("--abort-on-uncaught-exception") ||
+""", """bool ShouldAbortOnUncaughtException() {
+  if (const int said = g_abort_on_uncaught; said >= 0) return said == 1;
+  return EdgeExecArgvHasFlag("--abort-on-uncaught-exception") ||
+""")
+p = root / "src/edge_runtime.cc"; s = p.read_text(encoding="utf8")
+i = s.index("\nnamespace {\n") + 1
+p.write_text(s[:i] + """#include <atomic>
+
+// What v8.setFlagsFromString() said last of --abort-on-uncaught-exception: -1 for nothing.
+static std::atomic<int> g_abort_on_uncaught{-1};
+
+extern "C" void EdgeCeeAbortOnUncaught(bool abort) { g_abort_on_uncaught = abort ? 1 : 0; }
+
+""" + s[i:], encoding="utf8")
+# Two of V8's own flags that Node's tests start with, in both spellings, as Node takes any.
+sub("src/edge_cli.cc", """    if (IsSupportedV8ProfilerFlag(token)) {
+""", """    if (IsSupportedV8ProfilerFlag(token) || token == "--allow-natives-syntax" || token == "--allow_natives_syntax" ||
+        token == "--expose-externalize-string" || token == "--expose_externalize_string") {
+""")
+# And as in Node, no destroy hook once JavaScript may not run: the env's teardown closes the handles that are left, and the
+# C++ called their hooks after 'exit', there being no more tasks to leave them to.
+sub("src/internal_binding/binding_async_wrap.cc", """void DrainQueuedDestroyHooks(napi_env env, void* /*data*/) {
+""", """bool MayCallDestroyHooks(napi_env env) {
+  auto* environment = EdgeEnvironmentGet(env);
+  return environment != nullptr && environment->can_call_into_js();
+}
+
+void DrainQueuedDestroyHooks(napi_env env, void* /*data*/) {
+""")
+sub("src/internal_binding/binding_async_wrap.cc", """    destroy_async_ids.swap(state->queued_destroy_async_ids);
+""", """    destroy_async_ids.swap(state->queued_destroy_async_ids);
+    if (!MayCallDestroyHooks(env)) break;
+""")
+sub("src/internal_binding/binding_async_wrap.cc", """  if (state == nullptr || async_id <= 0) return;
+
+  state->queued_destroy_async_ids.push_back(async_id);
+""", """  if (state == nullptr || async_id <= 0 || !MayCallDestroyHooks(env)) return;
+
+  state->queued_destroy_async_ids.push_back(async_id);
+""")
+# As Node does before 'beforeExit': the destroy hooks that wait for an immediate, which nothing would run any more.
+sub("src/internal_binding/binding_async_wrap.cc", """void AsyncWrapQueueDestroyId(napi_env env, double async_id) {
+""", """void AsyncWrapDrainDestroyIds(napi_env env) {
+  DrainQueuedDestroyHooks(env, nullptr);
+}
+
+void AsyncWrapQueueDestroyId(napi_env env, double async_id) {
+""")
+sub("src/internal_binding/binding_async_wrap.h", """void AsyncWrapQueueDestroyId(napi_env env, double async_id);
+""", """void AsyncWrapQueueDestroyId(napi_env env, double async_id);
+void AsyncWrapDrainDestroyIds(napi_env env);
+""")
+sub("src/edge_async_wrap.h", """void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);
+""", """void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);
+void EdgeAsyncWrapDrainDestroyIds(napi_env env);
+""")
+sub("src/edge_async_wrap.cc", """void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id) {
+""", """void EdgeAsyncWrapDrainDestroyIds(napi_env env) {
+  internal_binding::AsyncWrapDrainDestroyIds(env);
+}
+
+void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id) {
+""")
+sub("src/edge_runtime.cc", """    EmitProcessLifecycleEvent(env, "beforeExit", before_exit_code);
+""", """    EdgeAsyncWrapDrainDestroyIds(env);
+    EmitProcessLifecycleEvent(env, "beforeExit", before_exit_code);
+""")
+# 'exit' is emitted once, and what its listener throws is an uncaught exception like any other: the C++ emitted it again
+# after lib/ had, on every uncaught exception, and dropped what was thrown while it emitted it itself.
+sub("src/edge_runtime.cc", """bool ShouldSuppressExceptionsForExit(napi_env env) {
+  if (env == nullptr) return false;
+""", """thread_local napi_env g_emitting_exit = nullptr;
+
+bool ShouldSuppressExceptionsForExit(napi_env env) {
+  if (env == nullptr) return false;
+  if (env == g_emitting_exit) {
+    edge::Environment* environment = EdgeEnvironmentGet(env);
+    return environment != nullptr && environment->stop_requested();
+  }
+""")
+sub("src/edge_runtime.cc", """  const int callback_flags = skip_task_queues ? kEdgeMakeCallbackSkipTaskQueues : kEdgeMakeCallbackNone;
+  return EdgeMakeCallbackWithFlags(env, process_obj, emit_fn, 2, args, &ignored, callback_flags) == napi_ok;
+}
+""", """  const int callback_flags = skip_task_queues ? kEdgeMakeCallbackSkipTaskQueues : kEdgeMakeCallbackNone;
+  const napi_env outer = g_emitting_exit;
+  if (std::strcmp(event_name, "exit") == 0) g_emitting_exit = env;
+  const napi_status status =
+      EdgeMakeCallbackWithFlags(env, process_obj, emit_fn, 2, args, &ignored, callback_flags);
+  g_emitting_exit = outer;
+  return status == napi_ok;
+}
+
+// Whether lib/ has begun to emit 'exit'.
+bool ProcessSaysExiting(napi_env env) {
+  napi_value global = nullptr;
+  napi_value process_obj = nullptr;
+  napi_value exiting = nullptr;
+  bool yes = false;
+  return napi_get_global(env, &global) == napi_ok &&
+      napi_get_named_property(env, global, "process", &process_obj) == napi_ok &&
+      napi_get_named_property(env, process_obj, "_exiting", &exiting) == napi_ok &&
+      napi_get_value_bool(env, exiting, &yes) == napi_ok && yes;
+}
+""")
+sub("src/edge_runtime.cc", """  if (!IsProcessExiting(env)) {
+    const int exit_code_before_emit = GetProcessExitCodeOrZero(env);
+""", """  // Nor is it emitted once a handler of uncaught exceptions has thrown.
+  if (default_exit_code != kExitCodeExceptionInFatalExceptionHandler && !IsProcessExiting(env) &&
+      !ProcessSaysExiting(env)) {
+    const int exit_code_before_emit = GetProcessExitCodeOrZero(env);
+""")
+# A cleanup hook is found by what it is for: each open handle and each request in libuv's pool has one, and taking one
+# back went through all of them.
+sub("src/edge_environment.h", """  std::vector<CleanupHookEntry> cleanup_hooks_;
+""", """  void EraseCleanupHook(std::map<uint64_t, CleanupHookEntry>::iterator entry);
+  std::map<uint64_t, CleanupHookEntry> cleanup_hooks_;  // by id
+  std::unordered_multimap<void*, uint64_t> cleanup_hook_ids_;  // by arg
+""")
+sub("src/edge_environment.cc", """  cleanup_hooks_.push_back(CleanupHookEntry{callback, arg, ++next_cleanup_hook_id_});
+}
+""", """  const uint64_t id = ++next_cleanup_hook_id_;
+  cleanup_hooks_.emplace_hint(cleanup_hooks_.end(), id, CleanupHookEntry{callback, arg, id});
+  cleanup_hook_ids_.emplace(arg, id);
+}
+
+// With the lock held.
+void Environment::EraseCleanupHook(std::map<uint64_t, CleanupHookEntry>::iterator entry) {
+  auto [first, last] = cleanup_hook_ids_.equal_range(entry->second.arg);
+  for (auto it = first; it != last; ++it) {
+    if (it->second != entry->first) continue;
+    cleanup_hook_ids_.erase(it);
+    break;
+  }
+  cleanup_hooks_.erase(entry);
+}
+""")
+sub("src/edge_environment.cc", """  cleanup_hooks_.erase(
+      std::remove_if(
+          cleanup_hooks_.begin(),
+          cleanup_hooks_.end(),
+          [&](const CleanupHookEntry& entry) {
+            return entry.callback == callback && entry.arg == arg;
+          }),
+      cleanup_hooks_.end());
+""", """  auto [it, last] = cleanup_hook_ids_.equal_range(arg);
+  while (it != last) {
+    auto entry = cleanup_hooks_.find(it->second);
+    if (entry == cleanup_hooks_.end() || entry->second.callback != callback) {
+      ++it;
+      continue;
+    }
+    cleanup_hooks_.erase(entry);
+    it = cleanup_hook_ids_.erase(it);
+  }
+""")
+sub("src/edge_environment.cc", """      cleanup_hooks = cleanup_hooks_;
+""", """      cleanup_hooks.reserve(cleanup_hooks_.size());
+      for (const auto& [id, entry] : cleanup_hooks_) cleanup_hooks.push_back(entry);
+""")
+sub("src/edge_environment.cc", """        auto found = std::find_if(
+            cleanup_hooks_.begin(), cleanup_hooks_.end(),
+            [&](const CleanupHookEntry& entry) { return entry.id == it->id; });
+        if (found != cleanup_hooks_.end()) {
+          cleanup_hooks_.erase(found);
+""", """        auto found = cleanup_hooks_.find(it->id);
+        if (found != cleanup_hooks_.end()) {
+          EraseCleanupHook(found);
+""")
+# --enable-fips and --force-fips turn FIPS on, or keep the process from starting, as in Node.
+sub("src/edge_runtime.cc", """bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+""", """extern "C" bool EdgeCeeFipsStart();
+
+bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+""")
+sub("src/edge_runtime.cc", """      *error_out = "OpenSSL configuration error:\\n" + GetOpenSslErrorString();
+    }
+    return false;
+  }
+""", """      *error_out = "OpenSSL configuration error:\\n" + GetOpenSslErrorString();
+    }
+    return false;
+  }
+
+  if ((ExecArgvHasFlagIn(exec_argv, "--enable-fips") || ExecArgvHasFlagIn(exec_argv, "--force-fips")) &&
+      !EdgeCeeFipsStart()) {
+    if (error_out != nullptr) {
+      *error_out = "OpenSSL error when trying to enable FIPS:\\n" + GetOpenSslErrorString();
+    }
+    return false;
+  }
+""")
+# The secure heap's options as Node reads them: less than 2 bytes are none, and 2 is the least block unless told more.
+sub("src/edge_module_loader.cc", """      {"--secure-heap-min", 0},
+""", """      {"--secure-heap-min", 2},
+""")
+sub("src/edge_runtime.cc", """  if (!has_secure_heap && !has_secure_heap_min) return true;
+
+  if (!has_secure_heap) secure_heap = 0;
+  if (!has_secure_heap_min) secure_heap_min = 0;
+""", """  if (secure_heap < 2) return true;
+  secure_heap_min = std::max<uint64_t>(2, std::min<uint64_t>({secure_heap, secure_heap_min, INT32_MAX}));
+""")
 # The queues run as a callback scope closes, and within it still: what a tick or a microtask calls back is not the
 # outermost callback, and does not run the queues again in the middle of that tick, as in Node.
 sub("src/edge_runtime.cc", """napi_status DrainProcessTickCallback(napi_env env) {
@@ -1654,7 +1960,8 @@ sub("src/edge_util.cc", """    if (napi_create_string_utf8(env, value.c_str(), v
 # What N-API lacks for CeeSafe's bindings, for each engine: beside the providers in napi/, which is another repository, and
 # not in src/, where nothing may know the engine.
 (root / "ceesafe").mkdir(exist_ok=True)
-(root / "ceesafe/napi_memory_v8.cc").write_text("""// An extension of the V8 provider's: a share in the memory of an ArrayBuffer. The object, which is all that a reference or
+(root / "ceesafe/napi_memory_v8.cc").write_text("""// An extension of the V8 provider's: a share in the memory of an ArrayBuffer, and an ArrayBuffer over memory of
+// CeeSafe's, which is freed with the last share. The object, which is all that a reference or
 // a buffer lease keeps, has the memory no more once it is transferred.
 #include "node_api.h"
 
@@ -1663,6 +1970,7 @@ sub("src/edge_util.cc", """    if (napi_create_string_utf8(env, value.c_str(), v
 
 #include <v8.h>
 
+napi_value napi_v8_wrap_value(napi_env env, v8::Local<v8::Value> value);
 v8::Local<v8::Value> napi_v8_unwrap_value(napi_value value);
 
 extern "C" void* EdgeCeeMemoryHold(napi_env, napi_value value, bool* shrinks) {
@@ -1687,6 +1995,46 @@ extern "C" void* EdgeCeeMemoryHold(napi_env, napi_value value, bool* shrinks) {
 extern "C" void EdgeCeeMemoryRelease(void* held) {
   delete static_cast<std::shared_ptr<v8::BackingStore>*>(held);
 }
+
+extern "C" napi_value EdgeCeeMemoryBuffer(napi_env env, void* data, size_t size, void (*freed)(void*, size_t, void*)) {
+  std::unique_ptr<v8::BackingStore> store = v8::ArrayBuffer::NewBackingStore(data, size, freed, nullptr);
+  return napi_v8_wrap_value(env, v8::ArrayBuffer::New(v8::Isolate::GetCurrent(), std::move(store)));
+}
+
+// A property that is a plain value to JavaScript, made the first time that it is asked for, as Node's
+// util.defineLazyProperties has them.
+struct EdgeCeeLazy {
+  napi_env env;
+  napi_value (*get)(EdgeCeeLazy*);
+};
+
+static void LazyValue(v8::Local<v8::Name>, const v8::PropertyCallbackInfo<v8::Value>& info) {
+  auto* lazy = static_cast<EdgeCeeLazy*>(
+      info.DataV2().As<v8::Value>().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  napi_value made = lazy->get(lazy);
+  bool pending = false;
+  napi_value error = nullptr;
+  if (napi_is_exception_pending(lazy->env, &pending) == napi_ok && pending &&
+      napi_get_and_clear_last_exception(lazy->env, &error) == napi_ok && error != nullptr) {
+    info.GetIsolate()->ThrowException(napi_v8_unwrap_value(error));
+  } else if (made != nullptr) {
+    info.GetReturnValue().Set(napi_v8_unwrap_value(made));
+  }
+}
+
+// `lazy` is there for as long as the env. False where there is no such property.
+extern "C" bool EdgeCeeLazyProperty(napi_value target, napi_value key, bool enumerable, EdgeCeeLazy* lazy) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  return napi_v8_unwrap_value(target).As<v8::Object>()
+      ->SetLazyDataProperty(isolate->GetCurrentContext(), napi_v8_unwrap_value(key).As<v8::Name>(), LazyValue,
+                            v8::External::New(isolate, lazy, v8::kExternalPointerTypeTagDefault),
+                            enumerable ? v8::None : v8::DontEnum)
+      .FromMaybe(false);
+}
+
+extern "C" void EdgeCeeEngineFlags(const char* flags, size_t length) {
+  v8::V8::SetFlagsFromString(flags, length);
+}
 """, encoding="utf8")
 (root / "ceesafe/napi_message_v8.cc").write_text(
     (pathlib.Path(__file__).parent / "napi_message_v8.cc").read_text(encoding="utf8"), encoding="utf8")
@@ -1701,6 +2049,9 @@ extern "C" void* EdgeCeeMemoryHold(napi_env, napi_value, bool* shrinks) {
 }
 
 extern "C" void EdgeCeeMemoryRelease(void*) {}
+extern "C" napi_value EdgeCeeMemoryBuffer(napi_env, void*, size_t, void (*)(void*, size_t, void*)) { return nullptr; }
+extern "C" bool EdgeCeeLazyProperty(napi_value, napi_value, bool, void*) { return false; }
+extern "C" void EdgeCeeEngineFlags(const char*, size_t) {}
 
 extern "C" void EdgeCeeMessageLookAt(napi_env env, napi_value value, uint64_t, uint32_t* look) {
   for (int i = 0; i < 6; ++i) look[i] = 0;

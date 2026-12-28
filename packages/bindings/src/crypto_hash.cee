@@ -1,0 +1,596 @@
+import napi;
+
+// Digests and HMAC, as Node's crypto_hash.cc and crypto_hmac.cc: the Hash and Hmac objects under createHash() and
+// createHmac(), which take their data as it comes; hash() at one go; and the jobs under subtle.digest(), sign() and
+// verify().
+//
+// A digest is looked up by name once for an env: the env keeps what OpenSSL fetched, with a number that lib/ asks for it
+// by from then on, for each of its names.
+
+extern "C" {
+    /// The bytes of a secret KeyObjectHandle, Edge.js's C++ still: false for any other value. They are the handle's.
+    fn EdgeCeeSecretKey(env: *mut void, value: *mut void, data: *mut *u8, size: *mut usize) -> bool;
+}
+
+// The env's digests.
+
+struct DigestCache {
+    /// By number; each is this one's own.
+    mds: RefCell<Vector<*mut evp_md_st>>;
+    /// The numbers by name, in the order they came.
+    ids: RefCell<HashMap<String, u32>>;
+    /// getHashes', once it was asked.
+    supported: RefCell<Vector<String>>;
+
+    /// Safety: the digests were fetched for this cache, and a context that uses one has a hold of its own.
+    drop {
+        let guard = this.mds.read();
+        let mds = guard.data();
+        for (i in 0..mds.length) { unsafe { EVP_MD_free(mds[i]); } }
+    }
+}
+
+struct DigestCacheKey {}
+
+/// Safety: the kept object has the cache for as long as the env keeps it, which is longer than the scope.
+fn digestsOf<region s>(env: Env<s>) -> Result<borrow(s) DigestCache, Failure> {
+    let object = kept<DigestCacheKey>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The crypto binding is not set up")); };
+    return Native.of<DigestCache>(object);
+}
+
+/// A digest, and its number when the env keeps it.
+struct FoundDigest { md: *evp_md_st; id: u32?; }
+
+/// Puts a name of the digest `id` in the cache, unless it is there.
+fn digestAlias(cache: borrow DigestCache, name: Slice<u8>, id: u32) -> Result<void, Failure> {
+    let key = match (String.fromUtf8(bytesFrom(name)?)) { Ok(text) => text, Err(_) => { return Ok(); } };
+    var guard = cache.ids.write();
+    let ids = guard.data();
+    if (ids.get(borrow key) is null) { let _ = ids.put(key, id)?; }
+    return Ok();
+}
+
+fn digestId(cache: borrow DigestCache, name: Slice<u8>) -> Result<u32?, Failure> {
+    let key = match (String.fromUtf8(bytesFrom(name)?)) { Ok(text) => text, Err(_) => { return Ok(null); } };
+    let guard = cache.ids.read();
+    return Ok(match (guard.data().get(borrow key)) { Some(id) => Some(*id), null => null });
+}
+
+/// What EVP_MD_names_do_all fills.
+struct DigestNames { names: Vector<Vector<u8>>; }
+
+/// Safety: `data` is the caller's list, and the name a C string.
+@callback
+fn digestNameGiven(name: *CChar, data: *mut void) {
+    let list = unsafe { Ptr.toBorrowMut(data as *mut DigestNames) };
+    if (bytesFrom(unsafe { cBytes(name) }) is Ok(own)) { let _ = list.names.push(own); }
+}
+
+/// Node's FetchAndMaybeCacheMD: the digest of a name, which a zero byte ends. OpenSSL fetches one only by the name that
+/// is its own, and only one that it lets others use; what cannot be fetched is given as it is, without a number.
+/// Safety: OpenSSL's names are constants; what is fetched is the cache's from here.
+fn digestFound(cache: borrow DigestCache, name: Slice<u8>) -> Result<FoundDigest, Failure> {
+    let known = digestNamed(name);
+    if (known.isNull()) { return Ok(FoundDigest { md: known, id: null }); }
+    let own = unsafe { EVP_MD_get0_name(known) };
+    if (own.isNull()) { return Ok(FoundDigest { md: known, id: null }); }
+    if (digestId(cache, unsafe { cBytes(own) })? is Some(id)) { return Ok(FoundDigest { md: cache.mds.read().data()[id as usize] as *evp_md_st, id: Some(id) }); }
+    let fetched = unsafe { EVP_MD_fetch(0 as *mut ossl_lib_ctx_st, own, 0 as *CChar) };
+    if (fetched.isNull()) { return Ok(FoundDigest { md: known, id: null }); }
+    if (cache.mds.write().data().push(fetched) is Err(failure)) {
+        unsafe { EVP_MD_free(fetched); }
+        return Err(Failure.OutOfMemory(failure));
+    }
+    let id = truncate<u32>(cache.mds.read().data().length - 1);
+    var names = DigestNames { names: Vector<Vector<u8>>.create() };
+    let _ = unsafe { EVP_MD_names_do_all(fetched as *evp_md_st, digestNameGiven, borrow mut names as *mut DigestNames as *mut void) };
+    for (alias in names.names) { digestAlias(cache, alias.view(), id)?; }
+    digestAlias(cache, upToZero(name), id)?;
+    return Ok(FoundDigest { md: fetched as *evp_md_st, id: Some(id) });
+}
+
+/// Node's GetDigestImplementation: the digest that lib/ has the number of, or else the one of the name, whose number goes
+/// into lib/'s own cache. Null for a name that OpenSSL does not know.
+fn digestAsked<region s>(env: Env<s>, name: Value<s>, id: Value<s>, numbers: Value<s>) -> Result<*evp_md_st, Failure> {
+    let cache = digestsOf(env)?;
+    if (id.kind()? != Kind.Number) { return Err(cryptoMisuse(env, "The \"algorithmId\" argument must be an integer")); }
+    let number = id.asInt32()?;
+    if (number != -1) {
+        let guard = cache.mds.read();
+        let mds = guard.data();
+        if (number < 0 || truncate<usize>(number as i64) >= mds.length) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"algorithmId\" argument is not a digest's")); }
+        return Ok(mds[truncate<usize>(number as i64)] as *evp_md_st);
+    }
+    let text = cryptoName(name, "The \"algorithm\" argument must be a string")?;
+    if (!objectLike(numbers)?) { return Err(cryptoMisuse(env, "The \"algorithmCache\" argument must be an object")); }
+    let found = digestFound(cache, text.view())?;
+    if (found.id is Some(given)) {
+        digestAlias(cache, upToZero(text.view()), given)?;
+        numbers.setProperty(name, env.uint32(given)?)?;
+    }
+    return Ok(found.md);
+}
+
+/// Safety: `data` is getHashes' list, and the names C strings, or null.
+@callback
+fn digestListed(md: *evp_md_st, from: *CChar, to: *CChar, data: *mut void) {
+    if (from.isNull()) { return; }
+    let list = unsafe { Ptr.toBorrowMut(data as *mut DigestNames) };
+    var name = match (bytesFrom(unsafe { cBytes(from) })) { Ok(own) => own, Err(_) => { return; } };
+    if (name.push(0) is Ok(_)) { let _ = list.names.push(name); }
+}
+
+/// getHashes(): the names of the digests that can be fetched, each of which is then in the cache.
+/// Safety: OpenSSL calls back in this call alone; its queue is this thread's, and is left as it was.
+fn getHashes(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cache = digestsOf(env)?;
+    if (cache.supported.read().data().length == 0) {
+        let _ = unsafe { ERR_set_mark() };
+        var all = DigestNames { names: Vector<Vector<u8>>.create() };
+        unsafe { EVP_MD_do_all_sorted(digestListed, borrow mut all as *mut DigestNames as *mut void); }
+        for (name in all.names) {
+            if (digestFound(cache, name.view())?.id is null) { continue; }
+            if (String.fromUtf8(bytesFrom(upToZero(name.view()))?) is Ok(text)) { cache.supported.write().data().push(text)?; }
+        }
+        let _ = unsafe { ERR_pop_to_mark() };
+    }
+    let guard = cache.supported.read();
+    let list = env.array(guard.data().length)?;
+    let names = guard.data();
+    for (i in 0..names.length) { list.setAt(truncate<u32>(i), env.string(names[i].view())?)?; }
+    return Ok(list);
+}
+
+/// getCachedAliases(): the numbers by name.
+fn getCachedAliases(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cache = digestsOf(env)?;
+    let made = env.nullObject()?;
+    let guard = cache.ids.read();
+    let ids = guard.data();
+    for (i in 0..ids.length()) { made.setProperty(env.string(ids.keyAt(i).view())?, env.uint32(*ids.valueAt(i))?)?; }
+    return Ok(made);
+}
+
+/// The bytes that SHAKE128 and SHAKE256 give when they are not asked for a number: OpenSSL has none of its own since 3.4.
+/// Safety: the digest is live, and its name a constant.
+fn shakeSize(md: *evp_md_st) -> u32 {
+    let name = unsafe { OBJ_nid2sn(EVP_MD_get_type(md)) };
+    if (name.isNull()) { return 0; }
+    let text = unsafe { cBytes(name) };
+    if (bytesAre(text, "SHAKE128")) { return 16; }
+    if (bytesAre(text, "SHAKE256")) { return 32; }
+    return 0;
+}
+
+/// Safety: the digest is live.
+fn digestSize(md: *evp_md_st) -> u32 => truncate<u32>(unsafe { EVP_MD_get_size(md) } as i64);
+
+/// Whether the digest gives as many bytes as it is asked for.
+/// Safety: the digest is live.
+fn digestXof(md: *evp_md_st) -> bool => (unsafe { EVP_MD_get_flags(md) } & EVP_MD_FLAG_XOF) != 0;
+
+/// A digest's context, freed with it; null when it could not be made.
+struct DigestContext {
+    raw: *mut evp_md_ctx_st;
+
+    /// Safety: the context is this one's own.
+    drop { unsafe { EVP_MD_CTX_free(this.raw); } }
+
+    /// Safety: a new context, or null.
+    fn create() -> DigestContext => DigestContext { raw: unsafe { EVP_MD_CTX_new() } };
+
+    /// Safety: the context and the digest are live.
+    fn begin(borrow this, md: *evp_md_st) -> bool =>
+        !this.raw.isNull() && unsafe { EVP_DigestInit_ex(this.raw, md, 0 as *mut engine_st) } > 0;
+
+    /// Safety: OpenSSL reads the bytes in the call.
+    fn update(borrow this, bytes: Slice<u8>) -> bool =>
+        unsafe { EVP_DigestUpdate(this.raw, dataOf(bytes) as *void, bytes.length) } > 0;
+
+    /// Fills `out`: the whole digest, or as much of an XOF's as there is room for.
+    /// Safety: OpenSSL writes `out` for its length: a digest's own size is asked for first.
+    fn end(borrow this, out: SliceMut<u8>) -> bool {
+        let whole = unsafe { EVP_MD_CTX_get_size_ex(this.raw as *evp_md_ctx_st) };
+        if (whole > 0 && truncate<usize>(whole as i64) == out.length) { return unsafe { EVP_DigestFinal_ex(this.raw, out.ptr, 0 as *mut u32) } == 1; }
+        return unsafe { EVP_DigestFinalXOF(this.raw, out.ptr, out.length) } == 1;
+    }
+}
+
+// Hash.
+
+struct HashState {
+    context: DigestContext;
+    /// How many bytes digest() gives.
+    size: u32;
+    /// What it gave: it may be asked again.
+    digest: RefCell<Vector<u8>?>;
+}
+
+/// The size to give instead of the digest's own; null for undefined.
+fn digestLength(value: Value) -> Result<u32?, Failure> {
+    if (value.kind()? == Kind.Undefined) { return Ok(null); }
+    if (!uint32Valued(value)?) { return Err(cryptoMisuse(value.env(), "The \"outputLength\" argument must be an unsigned integer")); }
+    return Ok(Some(value.asUint32()?));
+}
+
+/// new Hash(algorithm, outputLength, algorithmId, algorithmCache), or new Hash(hash, outputLength) for one that goes on
+/// from where the other is.
+/// Safety: OpenSSL's queue is this thread's; the contexts are live, and the digest is the other's or the cache's.
+fn hashMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let given = call.argument(0);
+    var other: (borrow HashState)? = null;
+    let unsupported = "Digest method not supported";
+    var md = 0 as *evp_md_st;
+    if (objectLike(given)?) {
+        let from = Native.of<HashState>(given)?;
+        other = Some(from);
+        md = unsafe { EVP_MD_CTX_get0_md(from.context.raw as *evp_md_ctx_st) };
+    } else {
+        md = digestAsked(env, given, call.argument(2), call.argument(3))?;
+    }
+    let asked = digestLength(call.argument(1))?;
+    let context = DigestContext.create();
+    if (md.isNull() || !context.begin(md)) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some(unsupported)) }); }
+    var size = digestSize(md);
+    let xof = digestXof(md);
+    if (xof && size == 0 && asked is null) { size = shakeSize(md); }
+    if (asked is Some(wanted) && wanted != size) {
+        if (!xof) {
+            unsafe {
+                ERR_new();
+                ERR_set_error(ERR_LIB_EVP, EVP_R_NOT_XOF_OR_INVALID_LENGTH, 0 as *CChar);
+            }
+            return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some(unsupported)) });
+        }
+        size = wanted;
+    }
+    if (other is Some(from) && unsafe { EVP_MD_CTX_copy(context.raw, from.context.raw as *evp_md_ctx_st) } != 1) {
+        return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("Digest copy error")) });
+    }
+    return Native.attach(call.receiver(), HashState { context: context, size: size, digest: RefCell<Vector<u8>?>.create(null) });
+}
+
+/// The first argument's bytes, for update(): a string's in the encoding that the second names, or a view's.
+enum Given<region s> { Text(Vector<u8>), Bytes(SliceMut<s, u8>) }
+
+/// Safety: the bytes of a view are used before any JavaScript runs.
+fn updateGiven<region s>(call: Call<s>) -> Result<Given<s>, Failure> {
+    let env = call.env();
+    let value = call.argument(0);
+    let given = if (value.kind()? == Kind.String) Given.Text(streamEncoded(value, parseEncoding(call.argument(1), BUF_UTF8)?)?)
+        else Given.Bytes(unsafe { cryptoBytes(value, "The \"data\" argument must be a string, a Buffer, a TypedArray or a DataView")? });
+    if (givenBytes(borrow given).length > CRYPTO_MOST) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "data is too long")); }
+    return Ok(given);
+}
+
+fn givenBytes<region s, region g>(given: borrow(g) Given<s>) -> Slice<g, u8> => match (given) {
+    Given.Text(own) => own.view(),
+    Given.Bytes(bytes) => bytes[0..bytes.length],
+};
+
+/// update(data, encoding): whether OpenSSL took it.
+fn hashUpdate(call: Call) -> Result<Value, Failure> {
+    let hash = Native.of<HashState>(call.receiver())?;
+    let given = updateGiven(call)?;
+    return call.env().boolean(hash.context.update(givenBytes(borrow given)));
+}
+
+/// digest(encoding): the digest, the same one each time.
+/// Safety: OpenSSL's queue is this thread's.
+fn hashDigest(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let hash = Native.of<HashState>(call.receiver())?;
+    let encoding = parseEncoding(call.argument(0), BUF_BUFFER)?;
+    if (hash.size == 0) { return cryptoEncoded(env, encoding, "".bytes()); }
+    if (hash.digest.read().data() is null) {
+        var out = Vector<u8>.withCapacity(hash.size as usize)?;
+        out.resize(hash.size as usize, 0)?;
+        if (!hash.context.end(out.viewMut())) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) }); }
+        let _ = hash.digest.replace(Some(out));
+    }
+    let guard = hash.digest.read();
+    return match (guard.data()) {
+        Some(digest) => cryptoEncoded(env, encoding, digest.view()),
+        null => env.undefined(),
+    };
+}
+
+struct HashClass {}
+
+impl Methods for HashClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"update", call: hashUpdate },
+        1 => Method { name: c"digest", call: hashDigest },
+        _ => null,
+    };
+}
+
+impl Class for HashClass {
+    fn name() -> CStr<static> => c"Hash";
+
+    fn construct(call: Call) -> Result<void, Failure> => hashMade(call);
+}
+
+// hash().
+
+/// A message with a digest's name in it, which ends at a zero character, and with it the message, as a C string's does.
+fn digestMessage(name: Value, before: StringView, after: StringView) -> Result<String, Failure> {
+    let text = name.asString()?;
+    return match (text.view().indexOf("\0")) {
+        Some(end) => Ok(String.format("{}{}", before, text.view()[0..end])?),
+        null => Ok(String.format("{}{}{}", before, text.view(), after)?),
+    };
+}
+
+/// Fills `out` with the digest of the bytes.
+/// Safety: the digest is live; OpenSSL writes as much as a digest has, which `out` is as long as, or for an XOF what it
+/// is asked for.
+fn digestAtOnce(md: *evp_md_st, bytes: Slice<u8>, xof: bool, out: SliceMut<u8>) -> bool {
+    if (!xof) {
+        var size: u32 = 0;
+        return unsafe { EVP_Digest(dataOf(bytes) as *void, bytes.length, out.ptr, borrow mut size as *mut u32, md, 0 as *mut engine_st) } != 0;
+    }
+    let context = DigestContext.create();
+    return context.begin(md) && context.update(bytes) && context.end(out);
+}
+
+/// oneShotDigest(algorithm, algorithmId, algorithmCache, input, outputEncoding, outputEncodingId, outputLength).
+/// Safety: OpenSSL's queue is this thread's; a view's bytes are read before any JavaScript runs.
+fn oneShotDigest(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 7) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "oneShotDigest() takes seven arguments")); }
+    let name = call.argument(0);
+    if (name.kind()? != Kind.String) { return Err(cryptoMisuse(env, "The \"algorithm\" argument must be a string")); }
+    let asked = digestLength(call.argument(6))?;
+    let encodingId = call.argument(5);
+    let encoding = if (uint32Valued(encodingId)? && encodingId.asUint32()? <= truncate<u32>(BUF_BASE64URL)) encodingId.asInt32()? else parseEncoding(call.argument(4), BUF_HEX)?;
+    let md = digestAsked(env, name, call.argument(1), call.argument(2))?;
+    if (md.isNull()) {
+        let message = digestMessage(name, "Digest method ", " is not supported")?;
+        return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some(message.view())) });
+    }
+    let xof = digestXof(md);
+    var size = digestSize(md);
+    if (asked is Some(wanted)) {
+        if (!xof && wanted != size) {
+            // Node counts with an int here.
+            let before = String.format("Output length {} is invalid for ", truncate<i32>(wanted))?;
+            let message = digestMessage(name, before.view(), ", which does not support XOF")?;
+            return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some(message.view())) });
+        }
+        size = wanted;
+    } else if (xof && size == 0) {
+        size = shakeSize(md);
+    }
+    if (size == 0) { return cryptoEncoded(env, encoding, "".bytes()); }
+    let value = call.argument(3);
+    let given = if (value.kind()? == Kind.String) Given.Text(value.utf8()?)
+        else Given.Bytes(unsafe { cryptoBytes(value, "The \"input\" argument must be a string, a Buffer, a TypedArray or a DataView")? });
+    if (size as usize <= EVP_MAX_MD_SIZE) {
+        var room: [u8; 64] = [0; 64];
+        if (!digestAtOnce(md, givenBytes(borrow given), xof, mut room[0..(size as usize)])) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) }); }
+        return cryptoEncoded(env, encoding, room[0..(size as usize)]);
+    }
+    if (size > 0x7fffffff) {
+        // Node counts with an int here too, and OpenSSL has no memory for that many.
+        unsafe {
+            ERR_new();
+            ERR_set_error(ERR_LIB_CRYPTO, ERR_R_MALLOC_FAILURE, 0 as *CChar);
+        }
+        return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) });
+    }
+    var out = Vector<u8>.withCapacity(size as usize)?;
+    out.resize(size as usize, 0)?;
+    if (!digestAtOnce(md, givenBytes(borrow given), xof, out.viewMut())) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) }); }
+    return cryptoEncoded(env, encoding, out.view());
+}
+
+// HashJob.
+
+struct HashWork { md: *evp_md_st; input: SecretBytes; size: u32; }
+
+/// new HashJob(mode, algorithm, data, bits).
+/// Safety: a digest found by name is OpenSSL's constant.
+fn hashJobMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let name = cryptoName(call.argument(1), "The \"algorithm\" argument must be a string")?;
+    let md = digestNamed(name.view());
+    if (md.isNull()) { return Err(invalidDigest(env, name.view())); }
+    let input = cryptoInput(call.argument(2), "data is too big")?;
+    let whole = digestSize(md);
+    var size = whole;
+    let bits = call.argument(3);
+    if (uint32Valued(bits)?) {
+        size = bits.asUint32()? / 8;
+        if (size != whole && !digestXof(md)) { return Err(env.throwTypeError("ERR_CRYPTO_INVALID_DIGEST", "Digest method not supported")); }
+    }
+    return jobMade(call, PROVIDER_HASHREQUEST, CryptoWork.Hash(HashWork { md: md, input: input, size: size }));
+}
+
+fn hashWorked(work: borrow HashWork, out: borrow mut SecretBytes) -> bool {
+    let context = DigestContext.create();
+    if (!context.begin(work.md) || !context.update(work.input.view())) { return false; }
+    *out = match (SecretBytes.zeros(work.size as usize)) { Ok(room) => room, Err(_) => { return false; } };
+    return work.size == 0 || context.end(out.bytes.viewMut());
+}
+
+struct HashJobClass {}
+
+impl Methods for HashJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for HashJobClass {
+    fn name() -> CStr<static> => c"HashJob";
+
+    fn construct(call: Call) -> Result<void, Failure> => hashJobMade(call);
+}
+
+// Hmac.
+
+/// An HMAC's context, freed with it.
+struct HmacContext {
+    raw: *mut hmac_ctx_st;
+
+    /// Safety: the context is this one's own.
+    drop { unsafe { HMAC_CTX_free(this.raw); } }
+
+    /// Null when OpenSSL refuses the key.
+    /// Safety: OpenSSL copies the key in the call. The digest is live.
+    fn of(key: *u8, length: usize, md: *evp_md_st) -> HmacContext? {
+        let made = HmacContext { raw: unsafe { HMAC_CTX_new() } };
+        if (made.raw.isNull() || length > CRYPTO_MOST) { return null; }
+        if (unsafe { HMAC_Init_ex(made.raw, key as *void, truncate<i32>(length), md, 0 as *mut engine_st) } != 1) { return null; }
+        return Some(made);
+    }
+
+    /// Safety: OpenSSL reads the bytes in the call.
+    fn update(borrow this, bytes: Slice<u8>) -> bool => unsafe { HMAC_Update(this.raw, dataOf(bytes), bytes.length) } == 1;
+
+    /// The code, whose length this gives; null when OpenSSL fails.
+    /// Safety: there is room for the longest one.
+    fn end(borrow this, out: borrow mut [u8; 64]) -> usize? {
+        var size: u32 = 64;
+        if (unsafe { HMAC_Final(this.raw, out as *mut [u8; 64] as *mut u8, borrow mut size as *mut u32) } == 0) { return null; }
+        return Some(size as usize);
+    }
+}
+
+/// What an Hmac object owns: its context, from init() to digest().
+struct HmacState { context: RefCell<HmacContext?>; }
+
+/// A secret key, from a string, a Buffer or the like, or the handle of a secret KeyObject.
+/// Safety: the handle's bytes are copied before any JavaScript runs.
+fn secretKey(value: Value) -> Result<SecretBytes, Failure> {
+    if (value.kind()? == Kind.String) { return Ok(SecretBytes { bytes: value.utf8()? }); }
+    if (unsafe { value.anyContents()? } is Some(bytes)) { return Ok(SecretBytes.of(bytes)?); }
+    return keyHandleBytes(value);
+}
+
+/// Safety: as secretKey.
+fn keyHandleBytes(value: Value) -> Result<SecretBytes, Failure> {
+    let env = value.env();
+    var data = 0 as *u8;
+    var size: usize = 0;
+    if (!objectLike(value)? || !unsafe { EdgeCeeSecretKey(env.raw(), value.handle(), borrow mut data as *mut *u8, borrow mut size as *mut usize) }) {
+        return Err(cryptoMisuse(env, "The \"key\" argument must be a string, a Buffer or a secret key's handle"));
+    }
+    if (size == 0) { return Ok(SecretBytes.none()); }
+    return Ok(SecretBytes.of(unsafe { Slice.fromRaw(data, size) })?);
+}
+
+/// init(algorithm, key).
+/// Safety: OpenSSL's queue is this thread's.
+fn hmacInit(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let hmac = Native.of<HmacState>(call.receiver())?;
+    let name = cryptoName(call.argument(0), "The \"hmac\" argument must be a string")?;
+    let key = secretKey(call.argument(1))?;
+    let md = digestNamed(name.view());
+    if (md.isNull()) { return Err(invalidDigest(env, name.view())); }
+    // A key of no bytes is one all the same.
+    let empty: [u8; 1] = [0];
+    let bytes = key.view();
+    let _ = hmac.context.replace(null);
+    let made = HmacContext.of(if (bytes.length == 0) borrow empty as *[u8; 1] as *u8 else bytes.ptr, bytes.length, md)
+        ?? { return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) }); };
+    let _ = hmac.context.replace(Some(made));
+    return env.undefined();
+}
+
+/// update(data, encoding): whether OpenSSL took it; false before init() and after digest().
+fn hmacUpdate(call: Call) -> Result<Value, Failure> {
+    let hmac = Native.of<HmacState>(call.receiver())?;
+    let given = updateGiven(call)?;
+    let guard = hmac.context.read();
+    return call.env().boolean(match (guard.data()) {
+        Some(context) => context.update(givenBytes(borrow given)),
+        null => false,
+    });
+}
+
+/// digest(encoding), once.
+/// Safety: OpenSSL's queue is this thread's.
+fn hmacDigest(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let hmac = Native.of<HmacState>(call.receiver())?;
+    let encoding = parseEncoding(call.argument(0), BUF_BUFFER)?;
+    let context = hmac.context.replace(null) ?? { return Err(env.throwError("ERR_INVALID_STATE", "The Hmac has no key, or has given its digest")); };
+    var room: [u8; 64] = [0; 64];
+    let size = context.end(borrow mut room) ?? { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("Failed to finalize HMAC")) }); };
+    return cryptoEncoded(env, encoding, room[0..size]);
+}
+
+struct HmacClass {}
+
+impl Methods for HmacClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"init", call: hmacInit },
+        1 => Method { name: c"update", call: hmacUpdate },
+        2 => Method { name: c"digest", call: hmacDigest },
+        _ => null,
+    };
+}
+
+impl Class for HmacClass {
+    fn name() -> CStr<static> => c"Hmac";
+
+    fn construct(call: Call) -> Result<void, Failure> => Native.attach(call.receiver(), HmacState { context: RefCell<HmacContext?>.create(null) });
+}
+
+// HmacJob.
+
+struct HmacWork { verify: bool; md: *evp_md_st; key: SecretBytes; input: SecretBytes; signature: SecretBytes; }
+
+/// kSignJobModeSign and kSignJobModeVerify.
+const SIGN_MODE_SIGN: u32 = 0;
+const SIGN_MODE_VERIFY: u32 = 1;
+
+/// new HmacJob(mode, signMode, algorithm, key, data, signature).
+/// Safety: as hashJobMade.
+fn hmacJobMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let mode = call.argument(1);
+    if (!uint32Valued(mode)? || mode.asUint32()? > SIGN_MODE_VERIFY) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"signMode\" argument must be kSignJobModeSign or kSignJobModeVerify"));
+    }
+    let verify = mode.asUint32()? == SIGN_MODE_VERIFY;
+    let name = cryptoName(call.argument(2), "The \"algorithm\" argument must be a string")?;
+    let md = digestNamed(name.view());
+    if (md.isNull()) { return Err(invalidDigest(env, name.view())); }
+    let key = keyHandleBytes(call.argument(3))?;
+    let input = cryptoInput(call.argument(4), "data is too big")?;
+    let signature = if (call.argument(5).kind()? == Kind.Undefined) SecretBytes.none() else cryptoInput(call.argument(5), "signature is too big")?;
+    return jobMade(call, PROVIDER_SIGNREQUEST, CryptoWork.Hmac(HmacWork { verify: verify, md: md, key: key, input: input, signature: signature }));
+}
+
+fn hmacWorked(work: borrow HmacWork, out: borrow mut SecretBytes) -> bool {
+    let key = work.key.view();
+    let context = HmacContext.of(dataOf(key), key.length, work.md) ?? { return false; };
+    if (!context.update(work.input.view())) { return false; }
+    var room: [u8; 64] = [0; 64];
+    let size = context.end(borrow mut room) ?? { return false; };
+    *out = match (SecretBytes.of(room[0..size])) { Ok(own) => own, Err(_) => { return false; } };
+    return true;
+}
+
+/// The code, or whether the signature is it, told in the same time wherever they differ.
+/// Safety: both are read for the same length.
+fn hmacResult<region s>(env: Env<s>, work: borrow HmacWork, code: Slice<u8>) -> Result<Value<s>, Failure> {
+    if (!work.verify) { return cryptoArrayBuffer(env, code); }
+    let given = work.signature.view();
+    return env.boolean(code.length > 0 && code.length == given.length && unsafe { CRYPTO_memcmp(code.ptr as *void, given.ptr as *void, code.length) } == 0);
+}
+
+struct HmacJobClass {}
+
+impl Methods for HmacJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for HmacJobClass {
+    fn name() -> CStr<static> => c"HmacJob";
+
+    fn construct(call: Call) -> Result<void, Failure> => hmacJobMade(call);
+}
