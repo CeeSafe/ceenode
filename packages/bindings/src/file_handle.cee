@@ -886,29 +886,21 @@ fn fileHandle<region s>(env: Env<s>, fsRequest: Value<s>) -> Result<Value<s>, Fa
     return Ok(class_);
 }
 
-// For Edge.js's C++.
+// For messages.
 
-struct FileTaken { value: *mut void; fd: Cell<i32>; }
-
-impl Entry for FileTaken {
-    /// Safety: the value is the caller's, live in its scope, which is open around this one.
-    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
-        let own = streamFound(unsafe { env.adopt(this.value) })? ?? { return Ok(); };
-        if (own.kind != STREAM_FILE || own.phase.get() != STREAM_OPEN || own.reading.get()) { return Ok(); }
-        this.fd.set(own.file.fd.get());
-        own.phase.set(STREAM_CLOSED);
-        own.file.fd.set(-1);
-        return Ok();
-    }
+/// Whether a value is a FileHandle; and then, whether it can be transferred: not one that is closing, closed or being read.
+fn fileTransferable(value: Value) -> Result<bool?, Failure> {
+    let own = streamFound(value)? ?? { return Ok(null); };
+    if (own.kind != STREAM_FILE) { return Ok(null); }
+    return Ok(Some(own.phase.get() == STREAM_OPEN && !own.reading.get()));
 }
 
-/// Takes the descriptor out of a FileHandle that is transferred to another thread, which is closed after; -1 for one that
-/// is closing, closed or being read, and for any other value.
-/// Safety: the env is live and this its thread, in a handle scope; `value` is a value of it.
-@export("EdgeCeeFileHandleTake")
-unsafe fn fileHandleTake(env: *mut napi_env__, value: *mut napi_value__) -> i32 {
-    if (env.isNull() || value.isNull()) { return -1; }
-    let taken = FileTaken { value: value as *mut void, fd: Cell.create(-1) };
-    let _ = Host.of(env as *mut void).reenter(borrow taken);
-    return taken.fd.get();
+/// Takes the descriptor out of a FileHandle that is transferred, which is closed after.
+fn fileTaken(value: Value) -> Result<i32?, Failure> {
+    let own = streamFound(value)? ?? { return Ok(null); };
+    if (own.kind != STREAM_FILE || own.phase.get() != STREAM_OPEN || own.reading.get()) { return Ok(null); }
+    let fd = own.file.fd.get();
+    own.phase.set(STREAM_CLOSED);
+    own.file.fd.set(-1);
+    return Ok(Some(fd));
 }

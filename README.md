@@ -42,6 +42,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `fs` (`node:fs`: every operation, at once, with a callback or with a promise, on files, directories, links, modes, owners and times; `fs.readFileSync()` and `writeFileSync()` of text, `fs.cpSync()` and `fs.rmSync()`, `fs.watchFile()`, and how the module loader finds and reads files) | `binding_fs.cc`, `edge_fs.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `tls_wrap` (`tls`, and so `https` and `http2` over it: handshakes, sessions and tickets, ALPN, SNI, OCSP, pre-shared keys, client certificates, what `getPeerCertificate()`, `getCipher()` and the like say, and TLS over any stream, TLS among them); its secure contexts are still C++ | `edge_tls_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `http2` (`http2`: sessions and streams of clients and servers over any stream, headers, trailers, server push, flow control, padding, priorities, pings, settings, ALTSVC, ORIGIN and GOAWAY, and its entries in `perf_hooks`) | `binding_http2.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `messaging` (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `structuredClone()`, and what is sent to a worker and from one: ports, files, blobs, block lists, socket addresses, histograms, keys and certificates among them) | `binding_messaging.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -61,8 +62,11 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 `test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), and three of http2's
 (`test-http2-client-destroy`, `test-http2-createwritereq` and `test-http2-perf_hooks`), and six of fs's
 (`test-fs-error-messages`, `test-fs-filehandle`, `test-fs-promises-file-handle-close`, `test-fs-readdir-ucs2`,
-`test-fs-realpath-pipe` and `async-hooks/test-statwatcher`), so 300, and a
-few more or fewer as races are lost or won (286 in the last run, with `fs`). The tests that differ from run
+`test-fs-realpath-pipe` and `async-hooks/test-statwatcher`), eight of messaging's (`test-messageport-hasref`,
+`test-structuredClone-domexception` and `-global`, `test-worker-message-port-jstransferable-nested-untransferable` and
+`-transfer-native`, `test-blob-file-backed`, `test-perf-hooks-histogram` and `test-whatwg-webstreams-transfer`), and
+others that the patch's changes to the runtime mend: 275 fail in the last run, all of which fail on the C++ build too, and
+a few more or fewer as races are lost or won. The tests that differ from run
 to run are races that the C++ build has as well: `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -70,7 +74,6 @@ fixtures below fill the cap),
 `test-eventtarget-memoryleakwarning`, `abort/test-abort-fatal-error` and `report/test-report-fatalerror-oomerror-not-set`.
 
 Known gaps:
-- In the C++ `messaging` binding: a `BlockList`, `SocketAddress` or histogram posted to a worker does not arrive.
 - `signal_wrap` is a full async resource, as in Node, so `async-hooks/test-signalwrap` passes, where the C++ build fails
   it. N-API cannot reach Edge.js's list of active handles, so a ref'd `Signal` is missing from
   `process._getActiveHandles()`; `process.on` unrefs every one it makes, so this shows only through `--expose-internals`.
@@ -233,9 +236,8 @@ Known gaps:
   the CeeSafe build needs, as a stream then waits for the step with nothing. The bytes `createBlob` is given are
   copied, and their `ArrayBuffer` detached as Node detaches it (through `ArrayBuffer.prototype.transfer`, which leaves
   one that cannot be, as a WebAssembly memory's); Node keeps the buffer's memory instead. Blob URLs are kept by id, per
-  env. Edge.js's structured clone takes a blob's bytes through two C functions the patch declares, so a blob reaches a
-  worker; Edge.js's C++ messaging clones a file's blob too, where Node's `[kClone]` refuses it, so
-  `test-blob-file-backed` fails on both builds. Where Node stops the process on misuse (arguments of the wrong kinds,
+  env. A blob that is posted or cloned shares its data with the one that is made of it, in any thread, as Node's does.
+  Where Node stops the process on misuse (arguments of the wrong kinds,
   counts or values, a callback that is a constructor, a second `pull` while a read waits) it throws. Not here: the
   `FILEHANDLE` and `FILEHANDLEREADWRAP` async resources of Node's file reads, and the permission model, which Edge.js
   does not have.
@@ -474,8 +476,22 @@ Known gaps:
   `AsyncLocalStorage`'s store reaches a callback from the event loop (`async-hooks/test-async-local-storage-dgram`
   passes). `napi_open_callback_scope` does the same, as CeeSafe's bindings call back through it; Node's runs with no
   store.
+- `messaging` follows Node's node_messaging.cc. V8's serializer writes a message and reads it, through an extension of
+  the V8 provider's in C++ (`edge/napi_message_v8.cc`, which the patch adds), as N-API has none; what V8 does not know, it
+  asks CeeSafe about: which objects can go, what a message has of each, and the errors. The rest is CeeSafe: the ports,
+  their queues and groups, which any thread posts to, and the objects that a message makes again. A `BlockList`, a
+  histogram and a blob are shared with the one that arrives, as Node's are; a `FileHandle` moves, and its descriptor is
+  closed if its message is never received. Edge.js's C++ wrote each value over as a tree of marked objects first, and
+  lost what it had no mark for. A port that is moved to a vm context has that context's own `MessagePort`, errors and
+  events, from Node's per-context scripts, which the patch runs there. To tell the runtime's native objects, which
+  cannot be cloned, from an addon's, which Node clones as plain ones, the patch has Edge.js's C++ mark those that it
+  wraps. It makes `process.env` as Node does, too: an object with interceptors where Edge.js had a `Proxy`, which cannot
+  be sent. Keys and certificates are Edge.js's C++ still, and give a message their part through four C functions. The
+  QuickJS provider has no serializer here, so nothing can be sent with it. Where Node stops the process on misuse
+  (arguments of the wrong kinds, a port used at the wrong time) it throws or does nothing. Objects of the `serdes`
+  binding, which the V8 provider makes, are cloned as empty ones, where Node refuses them.
 - `symbols` hands out the runtime's per-isolate symbols, which Edge.js's runtime makes as it starts (as Node's
-  IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams, MessagePort) reads them
+  IsolateData does), under their descriptions in Node's order. Some of Edge.js's C++ (streams) reads them
   from this binding's object rather than from the runtime, so a program run with `--expose-internals` that replaces one
   there before that C++ first reads it can change what it uses, where Node's C++ keeps its own.
 - `config` has Node's flags in Node's order, read-only, for Edge.js as it is built: a small ICU (so `hasSmallICU`, which

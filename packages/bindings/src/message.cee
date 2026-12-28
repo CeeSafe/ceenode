@@ -1,0 +1,540 @@
+import napi;
+
+// Messages: what postMessage() and structuredClone() write of a value, and what is made of it again, in this env or in
+// another thread's, as Node's node_messaging.cc has them. V8's serializer writes the value, through an extension of the
+// V8 provider's (ceesafe/napi_message_v8.cc in the patch); it asks here about the objects that it does not know:
+//
+// - A native object of the runtime's: a MessagePort or a FileHandle moves, when it is in the transfer list; a blob, a
+//   SocketAddress, a BlockList, a histogram, a KeyObject or a certificate is shared or copied. No other can be sent.
+// - An object that lib/ marked with a transfer mode: its [kTransfer]() or [kClone]() gives the data to send and the name
+//   of its class, and a new object of that class gets the data in its [kDeserialize]().
+//
+// An addon's native object is an ordinary one here, as in Node.
+
+extern "C" {
+    /// Writes six numbers about a value: whether it is an object or a function, whether it is one of the runtime's native
+    /// objects, whether it has a transfer mode, the mode, whether markAsUntransferable marked it, and its hash.
+    fn EdgeCeeMessageLookAt(env: *mut void, value: *mut void, mark: u64, look: *mut u32);
+    /// V8's name for the function that made an object.
+    fn EdgeCeeConstructorName(env: *mut void, value: *mut void) -> *mut void;
+
+    /// The serializer. `write` is called with `context` for each object that V8 does not know, and says whether it was
+    /// written; `refuse` throws the error for V8's message. The calls return MESSAGE_DONE and the others.
+    fn EdgeCeeMessageWriterNew(
+        env: *mut void,
+        context: *mut void,
+        mark: u64,
+        write: extern "C" fn(*mut void, *mut void) -> bool,
+        refuse: extern "C" fn(*mut void, *mut void),
+    ) -> *mut void;
+    fn EdgeCeeMessageWriterFree(writer: *mut void);
+    fn EdgeCeeMessageWriterBuffer(writer: *mut void, value: *mut void) -> i32;
+    fn EdgeCeeMessageWriterIndex(writer: *mut void, index: u32);
+    fn EdgeCeeMessageWriterValue(env: *mut void, writer: *mut void, value: *mut void, first: bool) -> i32;
+    fn EdgeCeeMessageWriterDetach(env: *mut void, writer: *mut void) -> i32;
+    /// What was written, V8's part of a message, or null when there is no memory for it.
+    fn EdgeCeeMessageWriterEnd(writer: *mut void) -> *mut void;
+    fn EdgeCeeMessagePayloadFree(payload: *mut void);
+
+    /// The deserializer. `read` gives the object that was written under an index.
+    fn EdgeCeeMessageReaderNew(
+        env: *mut void,
+        payload: *mut void,
+        context: *mut void,
+        read: extern "C" fn(*mut void, u32) -> *mut void,
+    ) -> *mut void;
+    fn EdgeCeeMessageReaderFree(reader: *mut void);
+    fn EdgeCeeMessageReaderBegin(env: *mut void, reader: *mut void) -> i32;
+    fn EdgeCeeMessageReaderValue(env: *mut void, reader: *mut void, result: *mut *mut void) -> i32;
+
+    /// Edge.js's crypto: whether a value is a KeyObject or a certificate's handle; what a message has of one, or null;
+    /// the object made of that, or null with an exception pending or none; and its end, on any thread.
+    fn EdgeCeeCryptoSends(env: *mut void, value: *mut void) -> bool;
+    fn EdgeCeeCryptoSend(env: *mut void, value: *mut void) -> *mut void;
+    fn EdgeCeeCryptoReceive(env: *mut void, sent: *mut void) -> *mut void;
+    fn EdgeCeeCryptoSentFree(sent: *mut void);
+}
+
+const MESSAGE_DONE: i32 = 0;
+/// An exception, or the env's termination, is pending; any other outcome stopped with nothing thrown.
+const MESSAGE_PENDING: i32 = 1;
+
+/// Node's TransferMode.
+const TRANSFERABLE: u32 = 1;
+const CLONEABLE: u32 = 2;
+
+const CLONE_UNSUPPORTED: StringView<static> = "Cannot clone object of unsupported type.";
+const TRANSFER_UNSUPPORTED: StringView<static> = "Cannot transfer object of unsupported type.";
+const TRANSFER_NEEDED: StringView<static> = "Object that needs transfer was found in message but not listed in transferList";
+const TRANSFER_INVALID: StringView<static> = "Found invalid value in transferList.";
+
+// The message.
+
+/// V8's part of a message, which any thread may read or free.
+struct Payload {
+    raw: usize;
+
+    /// Safety: the payload is this one's own, freed once.
+    drop { unsafe { EdgeCeeMessagePayloadFree(this.raw as *mut void); } }
+}
+
+/// The descriptor of a FileHandle that is on its way, closed if it does not arrive.
+struct SentFile {
+    fd: i32;
+
+    drop { closeFile(this.fd); }
+}
+
+/// What Edge.js's crypto has of a key or a certificate.
+struct SentCrypto {
+    raw: usize;
+
+    /// Safety: as Payload's.
+    drop { unsafe { EdgeCeeCryptoSentFree(this.raw as *mut void); } }
+}
+
+/// An object that is not in V8's part, in the order of their indexes there.
+enum Cargo {
+    Port(PortHold),
+    File(SentFile),
+    Blob(Arc<Queue>),
+    Socket(Address),
+    Rules(Arc<Mutex<Vector<Rule>>>),
+    Histogram(Arc<Mutex<Recording>>),
+    Crypto(SentCrypto),
+    /// One of lib/'s: 'module:Class'. Its data is in V8's part, after the message's value.
+    Scripted(Vector<u8>),
+}
+
+/// What a message has besides V8's part, taken by the one that reads it.
+struct Load { cargo: Vector<Cargo?>; }
+
+struct Message {
+    /// None in the message that says the other port has closed.
+    payload: Payload?;
+    load: Mutex<Load>;
+    /// It has cargo or transferred buffers, which only one receiver can have.
+    single: bool;
+}
+
+impl Message {
+    fn closing() -> Result<Message, AllocError> =>
+        Ok(Message { payload: null, load: Mutex<Load>.create(Load { cargo: Vector<Cargo?>.create() })?, single: false });
+
+    fn isClosing(borrow this) -> bool => match (borrow this.payload) { Some(_) => false, null => true };
+
+    /// Whether the port is itself in the message.
+    fn carries(borrow this, port: borrow PortData) -> bool {
+        if (!this.single) { return false; }
+        var guard = this.load.lock();
+        let load = guard.data();
+        for (i in 0..load.cargo.length) {
+            if (borrow load.cargo[i] is Some(Cargo.Port(hold))) {
+                if (hold.data.get() as *PortData == port as *PortData) { return true; }
+            }
+        }
+        return false;
+    }
+}
+
+// The realm: the main context, or one that vm made and a port was moved to.
+
+/// The realm that a message is written or read in: its record (message_port.cee), which has the realm's own MessagePort,
+/// DOMException and emitMessage, and whether it is a vm context's.
+struct Realm<region s> { record: Value<s>; foreign: bool; }
+
+/// Throws the realm's DataCloneError.
+fn cloneRefused(env: Env, record: Value, message: Value) -> Failure {
+    match (cloneError(env, record, message)) {
+        Ok(error) => { return env.throw_(error); }
+        Err(failure) => { return failure; }
+    }
+}
+
+fn cloneError<region s>(env: Env<s>, record: Value<s>, message: Value<s>) -> Result<Value<s>, Failure> =>
+    record.get(c"DOMException")?.construct([message, env.string("DataCloneError")?][..]);
+
+fn cloneRefusal(env: Env, record: Value, message: StringView) -> Failure {
+    match (env.string(message)) {
+        Ok(text) => { return cloneRefused(env, record, text); }
+        Err(failure) => { return failure; }
+    }
+}
+
+// Which objects can go.
+
+struct Look { object: bool; native: bool; marked: bool; mode: u32; barred: bool; hash: u32; }
+
+/// Safety: the value is live in this call, and the extension writes six numbers. No JavaScript runs.
+fn lookAt(value: Value) -> Look {
+    var six = [0u32; 6];
+    unsafe { EdgeCeeMessageLookAt(value.env().raw(), value.handle(), Native.mark(), borrow mut six[0] as *mut u32); }
+    return Look { object: six[0] != 0, native: six[1] != 0, marked: six[2] != 0, mode: six[3], barred: six[4] != 0, hash: six[5] };
+}
+
+/// The transfer mode of one of the runtime's native objects, as Node's GetTransferMode; 0 for one that cannot be sent.
+/// Safety: the value is live in this call.
+fn nativeMode(value: Value) -> Result<u32, Failure> {
+    if (Native.find<PortOwner>(value)? is Some(owner)) { return Ok(if (portDetached(portIn(owner))) 0 else TRANSFERABLE); }
+    if (fileTransferable(value)? is Some(can)) { return Ok(if (can) TRANSFERABLE else 0); }
+    if (blobFound(value)? is Some(_)) { return Ok(CLONEABLE); }
+    if (Native.find<Address>(value)? is Some(_)) { return Ok(CLONEABLE); }
+    if (Native.find<List>(value)? is Some(_)) { return Ok(CLONEABLE); }
+    if (recordingFound(value)? is Some(_)) { return Ok(CLONEABLE); }
+    return Ok(if (unsafe { EdgeCeeCryptoSends(value.env().raw(), value.handle()) }) CLONEABLE else 0);
+}
+
+fn sendMode(value: Value, look: Look) -> Result<u32, Failure> => if (look.native) nativeMode(value) else Ok(look.mode);
+
+/// What a message has of a native object, which this thread then has no more if it is transferred; null when it cannot be
+/// sent so: one that has been closed since, or that is to be transferred and can only be cloned.
+/// Safety: as nativeMode; what crypto gives is the caller's to free.
+fn nativeCargo(value: Value, transfer: bool) -> Result<Cargo?, Failure> {
+    if (Native.find<PortOwner>(value)? is Some(owner)) {
+        return Ok(match (portTaken(portIn(owner))) { Some(hold) => Some(Cargo.Port(hold)), null => null });
+    }
+    if (fileTaken(value)? is Some(fd)) { return Ok(Some(Cargo.File(SentFile { fd: fd }))); }
+    if (transfer) { return Ok(null); }
+    if (blobFound(value)? is Some(blob)) { return Ok(Some(Cargo.Blob(blob.queue.clone()))); }
+    if (Native.find<Address>(value)? is Some(address)) {
+        return Ok(Some(Cargo.Socket(Address { ip: address.ip, port: address.port, flow: address.flow })));
+    }
+    if (Native.find<List>(value)? is Some(list)) { return Ok(Some(Cargo.Rules(list.rules.read().data().clone()))); }
+    if (recordingFound(value)? is Some(recording)) { return Ok(Some(Cargo.Histogram(recording))); }
+    let crypto = unsafe { EdgeCeeCryptoSend(value.env().raw(), value.handle()) };
+    return Ok(if (crypto.isNull()) null else Some(Cargo.Crypto(SentCrypto { raw: crypto as usize })));
+}
+
+// Writing.
+
+/// An object that is in the message by its index: those of the transfer list first, then those that are cloned.
+struct Sent { object: Reference; hash: u32; native: bool; }
+
+/// A message being written: what the serializer's calls get to it by. The handles are the call's from JavaScript, live
+/// for as long as this is.
+struct Sending {
+    env: *mut void;
+    record: *mut void;
+    writer: Cell<*mut void>;
+    sent: RefCell<Vector<Sent>>;
+    /// How many are transferred: all until the value is being written.
+    transferred: Cell<usize>;
+
+    /// Safety: the writer is this one's own, and V8 is not in it: this is dropped by the function that made it.
+    drop { if (!this.writer.get().isNull()) { unsafe { EdgeCeeMessageWriterFree(this.writer.get()); } } }
+}
+
+impl Sending {
+    /// The index that the object has, or null.
+    fn indexOf(borrow this, value: Value, hash: u32) -> Result<usize?, Failure> {
+        let guard = this.sent.read();
+        let sent = guard.data();
+        for (i in 0..sent.length) {
+            if (sent[i].hash == hash && sent[i].object.value(value.env())?.same(value)?) { return Ok(Some(i)); }
+        }
+        return Ok(null);
+    }
+
+    fn add(borrow this, value: Value, look: Look) -> Result<void, Failure> {
+        let object = Reference.of(value)?;
+        this.sent.write().data().push(Sent { object: object, hash: look.hash, native: look.native })?;
+        return Ok();
+    }
+
+    fn count(borrow this) -> usize => this.sent.read().data().length;
+
+    fn at<region s>(borrow this, env: Env<s>, index: usize) -> Result<(Value<s>, bool), Failure> {
+        let guard = this.sent.read();
+        let sent = guard.data();
+        return Ok((sent[index].object.value(env)?, sent[index].native));
+    }
+}
+
+/// Safety: `context` is the Sending whose writer calls, beneath the call that made it, and the value is V8's for the call.
+@callback
+fn sendObject(context: *mut void, object: *mut void) -> bool {
+    let sending = unsafe { Ptr.toBorrow(context as *Sending) };
+    var asked = Asked { sending: context as *Sending, object: object };
+    return !unsafe { enterWith(sending.env, borrow asked as *Asked as *mut void, sendOne) }.isNull();
+}
+
+struct Asked { sending: *Sending; object: *mut void; }
+
+/// Writes the index of an object that V8 does not know, as Node's WriteHostObject: one that needs a transfer must be in
+/// the transfer list, and one that is cloned gets the next index.
+/// Safety: as sendObject, which has the Asked for the call.
+fn sendOne(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asked = unsafe { Ptr.toBorrow(data as *Asked) };
+    let sending = unsafe { Ptr.toBorrow(asked.sending) };
+    let object = unsafe { env.adopt(asked.object) };
+    let record = unsafe { env.adopt(sending.record) };
+    let look = lookAt(object);
+    let mode = if (look.native || look.marked) sendMode(object, look)? else 0;
+    if (mode == 0) { return Err(cloneRefusal(env, record, CLONE_UNSUPPORTED)); }
+    var index = sending.count();
+    if ((mode & TRANSFERABLE) != 0) {
+        index = sending.indexOf(object, look.hash)? ?? { return Err(cloneRefusal(env, record, TRANSFER_NEEDED)); };
+    } else {
+        sending.add(object, look)?;
+    }
+    unsafe { EdgeCeeMessageWriterIndex(sending.writer.get(), truncate<u32>(index)); }
+    return Ok(object);
+}
+
+/// V8 refuses a value: the error is the realm's DOMException.
+/// Safety: as sendObject.
+@callback
+fn sendRefused(context: *mut void, message: *mut void) {
+    let sending = unsafe { Ptr.toBorrow(context as *Sending) };
+    var asked = Asked { sending: context as *Sending, object: message };
+    let _ = unsafe { enterWith(sending.env, borrow asked as *Asked as *mut void, refuseOne) };
+}
+
+/// Safety: as sendOne.
+fn refuseOne(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asked = unsafe { Ptr.toBorrow(data as *Asked) };
+    let sending = unsafe { Ptr.toBorrow(asked.sending) };
+    return Err(unsafe { cloneRefused(env, env.adopt(sending.record), env.adopt(asked.object)) });
+}
+
+/// True when a call of the extension's did what it was asked, false when it stopped with nothing thrown.
+fn messageDone(outcome: i32) -> Result<bool, Failure> {
+    if (outcome == MESSAGE_PENDING) { return Err(Failure.Pending); }
+    return Ok(outcome == MESSAGE_DONE);
+}
+
+/// Writes a message of `value`, with what `list` transfers, in the realm that is entered; `source` is the port that is to
+/// post it. Null when one of lib/'s objects gives nothing to send, for which Node throws nothing.
+/// Safety: the Sending stands still, on this function's stack, for as long as its writer calls back.
+fn messageOf<region s>(env: Env<s>, realm: Realm<s>, value: Value<s>, list: Slice<Value<s>>, source: Value<s>?) -> Result<Message?, Failure> {
+    let sending = Sending {
+        env: unsafe { env.raw() },
+        record: unsafe { realm.record.handle() },
+        writer: Cell.create(0 as *mut void),
+        sent: RefCell.create(Vector<Sent>.create()),
+        transferred: Cell.create(0usize),
+    };
+    let writer = unsafe { EdgeCeeMessageWriterNew(env.raw(), borrow sending as *Sending as *mut void, Native.mark(), sendObject, sendRefused) };
+    if (writer.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "out of memory")); }
+    sending.writer.set(writer);
+
+    var buffers = false;
+    for (entry in list) {
+        if (sendListed(env, realm, borrow sending, entry, source)?) { buffers = true; }
+    }
+    if (!sendNested(env, borrow sending)?) { return Ok(null); }
+    sending.transferred.set(sending.count());
+
+    if (!messageDone(unsafe { EdgeCeeMessageWriterValue(env.raw(), writer, value.handle(), true) })?) { return Ok(null); }
+    if (!messageDone(unsafe { EdgeCeeMessageWriterDetach(env.raw(), writer) })?) { return Ok(null); }
+
+    // An object's data can have more objects to clone, which come after.
+    var cargo = Vector<Cargo?>.create();
+    var index: usize = 0;
+    while (index < sending.count()) {
+        let (object, native) = sending.at(env, index)?;
+        if (native) {
+            cargo.push(Some(nativeCargo(object, index < sending.transferred.get())? ?? { return Ok(null); }))?;
+        } else {
+            let (name, data) = scriptedData(env, object, index < sending.transferred.get())? ?? { return Ok(null); };
+            if (!messageDone(unsafe { EdgeCeeMessageWriterValue(env.raw(), writer, data.handle(), false) })?) { return Ok(null); }
+            cargo.push(Some(Cargo.Scripted(name)))?;
+        }
+        index += 1;
+    }
+    let payload = unsafe { EdgeCeeMessageWriterEnd(writer) };
+    if (payload.isNull()) { return Err(cloneRefusal(env, realm.record, "Data cannot be cloned, out of memory.")); }
+    let single = buffers || cargo.length != 0;
+    return Ok(Some(Message { payload: Some(Payload { raw: payload as usize }), load: Mutex<Load>.create(Load { cargo: cargo })?, single: single }));
+}
+
+/// One entry of the transfer list; true for an ArrayBuffer.
+/// Safety: the writer is live, and the entry in the same call.
+fn sendListed<region s>(env: Env<s>, realm: Realm<s>, sending: borrow Sending, entry: Value<s>, source: Value<s>?) -> Result<bool, Failure> {
+    let look = lookAt(entry);
+    if (!look.object) { return Err(cloneRefusal(env, realm.record, TRANSFER_INVALID)); }
+    if (look.barred) { return Err(cloneRefusal(env, realm.record, TRANSFER_UNSUPPORTED)); }
+    match (unsafe { EdgeCeeMessageWriterBuffer(sending.writer.get(), entry.handle()) }) {
+        0 => {}
+        1 => { return Ok(true); }
+        2 => { return Err(cloneRefusal(env, realm.record, TRANSFER_UNSUPPORTED)); }
+        _ => { return Err(cloneRefusal(env, realm.record, "Transfer list contains duplicate ArrayBuffer")); }
+    }
+    if (source is Some(port)) {
+        if (entry.same(port)?) { return Err(cloneRefusal(env, realm.record, "Transfer list contains source port")); }
+    }
+    if (!look.native && !look.marked) { return Err(cloneRefusal(env, realm.record, TRANSFER_INVALID)); }
+    if (Native.find<PortOwner>(entry)? is Some(owner)) {
+        if (portDetached(portIn(owner))) {
+            return Err(cloneRefusal(env, realm.record, "MessagePort in transfer list is already detached"));
+        }
+    }
+    if (sending.indexOf(entry, look.hash)? is Some(_)) {
+        let name = unsafe { EdgeCeeConstructorName(env.raw(), entry.handle()) };
+        var message = String.create();
+        message.append("Transfer list contains duplicate ")?;
+        if (!name.isNull()) { message.append(unsafe { env.adopt(name) }.asString()?.view())?; }
+        return Err(cloneRefusal(env, realm.record, message.view()));
+    }
+    if (sendMode(entry, look)? != TRANSFERABLE) { return Err(cloneRefusal(env, realm.record, TRANSFER_INVALID)); }
+    sending.add(entry, look)?;
+    return Ok(false);
+}
+
+/// What the objects in the transfer list have to be transferred with them, by [kTransferList]: a FileHandle of lib/'s has
+/// its native one.
+fn sendNested(env: Env, sending: borrow Sending) -> Result<bool, Failure> {
+    let symbol = perIsolate(env)?.get(c"messaging_transfer_list_symbol")?;
+    var index: usize = 0;
+    while (index < sending.count()) {
+        let (object, native) = sending.at(env, index)?;
+        index += 1;
+        if (native) { continue; }
+        let method = object.property(symbol)?;
+        if (method.kind()? != Kind.Function) { continue; }
+        let list = method.call(object, [])?;
+        if (!list.isArray()?) { continue; }
+        for (i in 0..list.length()?) {
+            let entry = list.at(i)?;
+            let look = lookAt(entry);
+            if (!look.native && !look.marked) { continue; }
+            if (sending.indexOf(entry, look.hash)? is null) { sending.add(entry, look)?; }
+        }
+    }
+    return Ok(true);
+}
+
+/// What one of lib/'s objects gives to be sent: the name of its class, and its data. Null when it gives none.
+fn scriptedData<region s>(env: Env<s>, object: Value<s>, transfer: bool) -> Result<(Vector<u8>, Value<s>)?, Failure> {
+    let symbols = perIsolate(env)?;
+    let method = object.property(if (transfer) symbols.get(c"messaging_transfer_symbol")? else symbols.get(c"messaging_clone_symbol")?)?;
+    if (method.kind()? != Kind.Function) { return Ok(null); }
+    let given = method.call(object, [])?;
+    if (!lookAt(given).object) { return Ok(null); }
+    let data = given.get(c"data")?;
+    let name = given.get(c"deserializeInfo")?.toStringValue()?.utf8()?;
+    return Ok(Some((name, data)));
+}
+
+// Reading.
+
+/// The function that makes one of lib/'s objects by the name of its class.
+struct ScriptedKey {}
+
+/// What a message had: its value, and the ports that came with it, an array when it had any cargo.
+struct Remade<region s> { value: Value<s>; ports: Value<s>?; }
+
+/// A message being read, for the deserializer's calls: the objects by index, live for as long as this is.
+struct Receiving { objects: Vector<*mut void>; }
+
+/// Safety: `context` is the Receiving whose reader calls, beneath the call that made it.
+@callback
+fn receiveObject(context: *mut void, index: u32) -> *mut void {
+    let receiving = unsafe { Ptr.toBorrow(context as *Receiving) };
+    return if ((index as usize) < receiving.objects.length) receiving.objects[index as usize] else 0 as *mut void;
+}
+
+struct ReaderHold {
+    raw: *mut void;
+
+    /// Safety: the reader is this one's own, and V8 is not in it.
+    drop { unsafe { EdgeCeeMessageReaderFree(this.raw); } }
+}
+
+/// Makes again, in the realm that is entered, what a message has; null when that stops with nothing thrown. A message with
+/// cargo or transferred buffers can be read once. If it cannot be read, the ports that came with it are closed.
+fn messageRead<region s>(env: Env<s>, realm: Realm<s>, message: borrow Message) -> Result<Remade<s>?, Failure> {
+    var made = Vector<Value<s>>.create();
+    let arrived = messageArrives(env, realm, message, mut made);
+    if (!(arrived is Ok(Some(_)))) {
+        for (object in made.view()) {
+            if (Native.find<PortOwner>(object) is Ok(Some(owner))) { portClose(portIn(owner)); }
+        }
+    }
+    return arrived;
+}
+
+/// Safety: the Receiving and the reader stand for as long as the reader calls back, the payload as long as the message, and
+/// each value that is read is this call's.
+fn messageArrives<region s>(env: Env<s>, realm: Realm<s>, message: borrow Message, made: borrow mut Vector<Value<s>>) -> Result<Remade<s>?, Failure> {
+    let payload = (match (borrow message.payload) { Some(payload) => Some(payload.raw as *mut void), null => null }) ?? { return Ok(null); };
+    var receiving = Receiving { objects: Vector<*mut void>.create() };
+    var scripted = Vector<bool>.create();
+    var cargo = Vector<Cargo?>.create();
+    {
+        var guard = message.load.lock();
+        cargo = replace(mut guard.data().cargo, Vector<Cargo?>.create());
+    }
+    let count = cargo.length;
+    let ports = if (count != 0) Some(env.array(0)?) else null;
+    var portCount: u32 = 0;
+    for (i in 0..count) {
+        let item = cargo[i].take() ?? { continue; };
+        let isPort = borrow item is Cargo.Port(_);
+        scripted.push(borrow item is Cargo.Scripted(_))?;
+        let object = cargoMade(env, realm, item)? ?? { return Ok(null); };
+        made.push(object)?;
+        receiving.objects.push(unsafe { object.handle() })?;
+        if (isPort) {
+            if (ports is Some(list)) { list.setAt(portCount, object)?; }
+            portCount += 1;
+        }
+    }
+
+    let reader = ReaderHold { raw: unsafe { EdgeCeeMessageReaderNew(env.raw(), payload, borrow receiving as *Receiving as *mut void, receiveObject) } };
+    if (reader.raw.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "out of memory")); }
+    if (!messageDone(unsafe { EdgeCeeMessageReaderBegin(env.raw(), reader.raw) })?) { return Ok(null); }
+    let value = messageNext(env, borrow reader)? ?? { return Ok(null); };
+    // Each of lib/'s objects gets its data once the value is whole.
+    for (i in 0..count) {
+        if (!scripted[i]) { continue; }
+        let data = messageNext(env, borrow reader)? ?? { return Ok(null); };
+        let method = made[i].property(perIsolate(env)?.get(c"messaging_deserialize_symbol")?)?;
+        if (method.kind()? == Kind.Function) { let _ = method.call(made[i], [data][..])?; }
+    }
+    return Ok(Some(Remade { value: value, ports: ports }));
+}
+
+/// Safety: the reader has begun, and writes one handle, of this call's scope.
+fn messageNext<region s>(env: Env<s>, reader: borrow ReaderHold) -> Result<Value<s>?, Failure> {
+    var raw = 0 as *mut void;
+    if (!messageDone(unsafe { EdgeCeeMessageReaderValue(env.raw(), reader.raw, borrow mut raw as *mut *mut void) })?) { return Ok(null); }
+    return Ok(Some(unsafe { env.adopt(raw) }));
+}
+
+/// The object made of what a message had of one. A blob, a key and lib/'s objects can only be made in the main context.
+/// Safety: crypto's part is live until its end, and the object that it makes is this call's.
+fn cargoMade<region s>(env: Env<s>, realm: Realm<s>, cargo: Cargo) -> Result<Value<s>?, Failure> {
+    let mainOnly = match (borrow cargo) {
+        Cargo.Blob(_) | Cargo.Crypto(_) | Cargo.Scripted(_) => true,
+        _ => false,
+    };
+    if (mainOnly && realm.foreign) {
+        return Err(env.throwError("ERR_MESSAGE_TARGET_CONTEXT_UNAVAILABLE", "A message object could not be deserialized successfully in the target vm.Context"));
+    }
+    match (cargo) {
+        Cargo.Port(hold) => { return Ok(Some(portMade(env, realm, Some(hold))?)); }
+        Cargo.File(file) => {
+            var held = file;
+            let object = fsStateOf(env)?.fileHandle.value(env)?.construct([env.int32(held.fd)?][..])?;
+            held.fd = -1;
+            return Ok(Some(object));
+        }
+        Cargo.Blob(queue) => { return Ok(Some(makeBlob(env, queue)?)); }
+        Cargo.Socket(address) => { return Ok(Some(makeAddress(env, address)?)); }
+        Cargo.Rules(rules) => { return Ok(Some(makeList(env, rules)?)); }
+        Cargo.Histogram(recording) => { return Ok(Some(makeHistogram(env, recording)?)); }
+        Cargo.Crypto(sent) => {
+            let object = unsafe { EdgeCeeCryptoReceive(env.raw(), sent.raw as *mut void) };
+            if (!object.isNull()) { return Ok(Some(unsafe { env.adopt(object) })); }
+            return Err(Failure.Pending);
+        }
+        Cargo.Scripted(name) => {
+            let make = kept<ScriptedKey>(env)? ?? {
+                return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: setDeserializerCreateObjectFunction() has not been called"));
+            };
+            let object = make.call(env.null_()?, [env.decoded(name.view())?][..])?;
+            return Ok(if (lookAt(object).marked) Some(object) else null);
+        }
+    }
+}

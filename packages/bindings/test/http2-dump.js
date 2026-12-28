@@ -98,6 +98,8 @@ function frame(type, flags, id, payload = Buffer.alloc(0)) {
   head.writeUIntBE(payload.length, 0, 3); head[3] = type; head[4] = flags; head.writeUInt32BE(id, 5);
   return Buffer.concat([head, Buffer.from(payload)]);
 }
+// The payloads that this script sends itself; any other is the time.
+const PINGS = new Set(['12345678', 'abcdefgh', '\0'.repeat(8)]);
 function framesOf(bytes) {
   const names = [];
   let at = 0;
@@ -105,7 +107,7 @@ function framesOf(bytes) {
   while (at + 9 <= bytes.length) {
     const size = bytes.readUIntBE(at, 3);
     const body = bytes.subarray(at + 9, at + 9 + size);
-    names.push(`${TYPES[bytes[at + 3]] ?? bytes[at + 3]}/${bytes[at + 4]}#${bytes.readUInt32BE(at + 5)}(${size}${size && size <= 40 ? `:${bytes[at + 3] === 6 && body.toString('latin1') !== '12345678' && body.some((x) => x > 127) ? 'the time' : body.toString('hex')}` : ''})`);
+    names.push(`${TYPES[bytes[at + 3]] ?? bytes[at + 3]}/${bytes[at + 4]}#${bytes.readUInt32BE(at + 5)}(${size}${size && size <= 40 ? `:${bytes[at + 3] === 6 && !PINGS.has(body.toString('latin1')) ? 'the time' : body.toString('hex')}` : ''})`);
     at += 9 + size;
   }
   if (at !== bytes.length) names.push(`rest ${bytes.length - at}`);

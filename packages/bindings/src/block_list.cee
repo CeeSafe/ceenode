@@ -100,8 +100,9 @@ impl Rule {
     };
 }
 
-/// The rules, oldest first. Calls can nest, so no borrow of them is held while JavaScript may run.
-struct List { rules: RefCell<Vector<Rule>>; }
+/// The rules, oldest first. A list shares them with those that messages made of it, in any thread, as Node's do: a rule added to one is in
+/// all. Calls can nest, so they are not locked while JavaScript may run.
+struct List { rules: RefCell<Arc<Mutex<Vector<Rule>>>>; }
 
 /// new SocketAddress(address, port, family, flowlabel).
 impl Class for Address {
@@ -148,7 +149,7 @@ fn flowlabel(call: Call) -> Result<Value, Failure> => call.env().uint32(Native.o
 impl Class for List {
     fn name() -> CStr<static> => c"BlockList";
     fn construct(call: Call) -> Result<void, Failure> =>
-        Native.attach(call.receiver(), List { rules: RefCell<Vector<Rule>>.create(Vector<Rule>.create()) });
+        Native.attach(call.receiver(), List { rules: RefCell.create(Arc<Mutex<Vector<Rule>>>.create(Mutex<Vector<Rule>>.create(Vector<Rule>.create())?)?) });
 }
 
 impl Methods for List {
@@ -164,8 +165,10 @@ impl Methods for List {
 
 fn ipOf(value: Value) -> Result<Ip, Failure> => Ok(Native.of<Address>(value)?.ip);
 
+fn rulesOf(value: Value) -> Result<Arc<Mutex<Vector<Rule>>>, Failure> => Ok(Native.of<List>(value)?.rules.read().data().clone());
+
 fn add(call: Call, rule: Rule) -> Result<Value, Failure> {
-    Native.of<List>(call.receiver())?.rules.write().data().push(rule)?;
+    rulesOf(call.receiver())?.get().lock().data().push(rule)?;
     return call.env().boolean(true);
 }
 
@@ -191,7 +194,8 @@ fn addSubnet(call: Call) -> Result<Value, Failure> {
 
 fn checkAddress(call: Call) -> Result<Value, Failure> {
     let ip = ipOf(call.argument(0))?;
-    let rules = Native.of<List>(call.receiver())?.rules.read();
+    let shared = rulesOf(call.receiver())?;
+    var rules = shared.get().lock();
     for (rule in rules.data().view()) {
         if (rule.blocks(ip)) { return call.env().boolean(true); }
     }
@@ -202,7 +206,8 @@ fn checkAddress(call: Call) -> Result<Value, Failure> {
 fn getRules(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     // A copy: storing in the array can run a setter that JavaScript put on Array.prototype.
-    let rules = Native.of<List>(call.receiver())?.rules.read().data().clone()?;
+    let shared = rulesOf(call.receiver())?;
+    let rules = shared.get().lock().data().clone()?;
     let list = env.array(rules.length)?;
     for (i in 0..rules.length) {
         var first = [0u8; 46];
@@ -222,10 +227,41 @@ fn getRules(call: Call) -> Result<Value, Failure> {
     return Ok(list);
 }
 
+// For messages.
+
+struct AddressClassKey {}
+struct ListClassKey {}
+
+fn blockListMissing(env: Env) -> Failure => env.throwError("ERR_INVALID_STATE", "Invalid state: the block list binding is not installed");
+
+/// Another SocketAddress of the env's, with this address.
+fn makeAddress<region s>(env: Env<s>, address: Address) -> Result<Value<s>, Failure> {
+    let class_ = kept<AddressClassKey>(env)? ?? { return Err(blockListMissing(env)); };
+    var buffer = [0u8; 46];
+    return class_.construct([
+        env.string(address.ip.text(mut buffer))?,
+        env.int32(address.port as i32)?,
+        env.int32(if (address.ip.v6) AF_INET6 else AF_INET)?,
+        env.uint32(address.flow)?,
+    ][..]);
+}
+
+/// Another BlockList of the env's, over these rules.
+fn makeList<region s>(env: Env<s>, rules: Arc<Mutex<Vector<Rule>>>) -> Result<Value<s>, Failure> {
+    let class_ = kept<ListClassKey>(env)? ?? { return Err(blockListMissing(env)); };
+    let object = class_.construct([])?;
+    let _ = Native.of<List>(object)?.rules.replace(rules);
+    return Ok(object);
+}
+
 fn blockList(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
-    binding.set(c"SocketAddress", defineClass<Address>(env)?)?;
-    binding.set(c"BlockList", defineClass<List>(env)?)?;
+    let address = defineClass<Address>(env)?;
+    let list = defineClass<List>(env)?;
+    keep<AddressClassKey>(address)?;
+    keep<ListClassKey>(list)?;
+    binding.set(c"SocketAddress", address)?;
+    binding.set(c"BlockList", list)?;
     binding.set(c"AF_INET", env.int32(AF_INET)?)?;
     binding.set(c"AF_INET6", env.int32(AF_INET6)?)?;
     return Ok(binding);

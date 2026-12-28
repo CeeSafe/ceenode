@@ -100,6 +100,9 @@ struct PerfState {
     histogramOwn: RefCell<Reference?>;
     intervalOwn: RefCell<Reference?>;
     intervalClass: RefCell<Reference?>;
+    histogramClass: RefCell<Reference?>;
+    /// The histogram for the next Histogram that is made, one that a message brought.
+    handed: RefCell<Arc<Mutex<Recording>>?>;
 }
 
 impl PerfState {
@@ -121,6 +124,8 @@ impl PerfState {
             histogramOwn: RefCell<Reference?>.create(null),
             intervalOwn: RefCell<Reference?>.create(null),
             intervalClass: RefCell<Reference?>.create(null),
+            histogramClass: RefCell<Reference?>.create(null),
+            handed: RefCell<Arc<Mutex<Recording>>?>.create(null),
         };
     }
 }
@@ -388,9 +393,13 @@ impl Recording {
         Ok(Recording { hdr: this.hdr.copy()?, count: this.count, exceeds: this.exceeds, prev: this.prev });
 }
 
+/// A histogram that the objects messages made of it share, in any thread, as Node's do. It is not locked while
+/// JavaScript may run.
+fn recordings(recording: Recording) -> Result<Arc<Mutex<Recording>>, Failure> => Ok(Arc<Mutex<Recording>>.create(Mutex<Recording>.create(recording)?)?);
+
 /// What a Histogram object owns.
 struct Recorder {
-    recording: RefCell<Recording>;
+    recording: Arc<Mutex<Recording>>;
 }
 
 /// An argument Node reads as a number or a BigInt, as int64: the number cast as C casts it, the BigInt modulo 2^64.
@@ -406,33 +415,33 @@ fn int64Of(env: Env, value: Value, name: StringView) -> Result<Int64Value, Failu
 }
 
 /// The Recording of a Histogram or of an event-loop histogram; any other receiver throws Illegal invocation.
-fn recordingOf<region s>(call: Call<s>) -> Result<borrow(s) RefCell<Recording>, Failure> {
+fn recordingOf<region s>(call: Call<s>) -> Result<borrow(s) Mutex<Recording>, Failure> {
     let receiver = call.receiver();
-    if (Native.find<Recorder>(receiver)? is Some(recorder)) { return Ok(borrow recorder.recording); }
-    return Ok(borrow tickerIn(Native.of<Interval>(receiver)?).recording);
+    if (Native.find<Recorder>(receiver)? is Some(recorder)) { return Ok(recorder.recording.get()); }
+    return Ok(tickerIn(Native.of<Interval>(receiver)?).recording.get());
 }
 
-fn count(call: Call) -> Result<Value, Failure> => call.env().number(toF64(recordingOf(call)?.read().data().count));
+fn count(call: Call) -> Result<Value, Failure> => call.env().number(toF64(recordingOf(call)?.lock().data().count));
 
 fn countBigInt(call: Call) -> Result<Value, Failure> =>
-    call.env().bigintUnsigned(recordingOf(call)?.read().data().count);
+    call.env().bigintUnsigned(recordingOf(call)?.lock().data().count);
 
-fn exceeds(call: Call) -> Result<Value, Failure> => call.env().number(toF64(recordingOf(call)?.read().data().exceeds));
+fn exceeds(call: Call) -> Result<Value, Failure> => call.env().number(toF64(recordingOf(call)?.lock().data().exceeds));
 
 fn exceedsBigInt(call: Call) -> Result<Value, Failure> =>
-    call.env().bigint(truncate<i64>(recordingOf(call)?.read().data().exceeds));
+    call.env().bigint(truncate<i64>(recordingOf(call)?.lock().data().exceeds));
 
-fn min(call: Call) -> Result<Value, Failure> => call.env().number(toDouble(recordingOf(call)?.read().data().hdr.min()));
+fn min(call: Call) -> Result<Value, Failure> => call.env().number(toDouble(recordingOf(call)?.lock().data().hdr.min()));
 
-fn minBigInt(call: Call) -> Result<Value, Failure> => call.env().bigint(recordingOf(call)?.read().data().hdr.min());
+fn minBigInt(call: Call) -> Result<Value, Failure> => call.env().bigint(recordingOf(call)?.lock().data().hdr.min());
 
-fn max(call: Call) -> Result<Value, Failure> => call.env().number(toDouble(recordingOf(call)?.read().data().hdr.max()));
+fn max(call: Call) -> Result<Value, Failure> => call.env().number(toDouble(recordingOf(call)?.lock().data().hdr.max()));
 
-fn maxBigInt(call: Call) -> Result<Value, Failure> => call.env().bigint(recordingOf(call)?.read().data().hdr.max());
+fn maxBigInt(call: Call) -> Result<Value, Failure> => call.env().bigint(recordingOf(call)?.lock().data().hdr.max());
 
-fn mean(call: Call) -> Result<Value, Failure> => call.env().number(recordingOf(call)?.read().data().hdr.mean());
+fn mean(call: Call) -> Result<Value, Failure> => call.env().number(recordingOf(call)?.lock().data().hdr.mean());
 
-fn stddev(call: Call) -> Result<Value, Failure> => call.env().number(recordingOf(call)?.read().data().hdr.stddev());
+fn stddev(call: Call) -> Result<Value, Failure> => call.env().number(recordingOf(call)?.lock().data().hdr.stddev());
 
 /// The percentile argument, which Node CHECKs is a number.
 fn percentileArgument(call: Call) -> Result<f64, Failure> {
@@ -446,20 +455,20 @@ fn percentileArgument(call: Call) -> Result<f64, Failure> {
 fn percentile(call: Call) -> Result<Value, Failure> {
     let recording = recordingOf(call)?;
     let p = percentileArgument(call)?;
-    return call.env().number(toDouble(recording.read().data().percentile(call.env(), p)?));
+    return call.env().number(toDouble(recording.lock().data().percentile(call.env(), p)?));
 }
 
 fn percentileBigInt(call: Call) -> Result<Value, Failure> {
     let recording = recordingOf(call)?;
     let p = percentileArgument(call)?;
-    return call.env().bigint(recording.read().data().percentile(call.env(), p)?);
+    return call.env().bigint(recording.lock().data().percentile(call.env(), p)?);
 }
 
 /// Fills a Map with each percentile step's value, through the Map.prototype.set bootstrap saw, which refuses any
 /// receiver that is not a Map, as Node's CHECK does.
 fn fill(call: Call, asBigInt: bool) -> Result<Value, Failure> {
     let env = call.env();
-    let steps = recordingOf(call)?.read().data().hdr.percentiles()?;
+    let steps = recordingOf(call)?.lock().data().hdr.percentiles()?;
     let map = call.argument(0);
     let state = stateFor(env.host(), env.id())?;
     let set = match (state.mapSet.read().data()) {
@@ -479,7 +488,7 @@ fn percentiles(call: Call) -> Result<Value, Failure> => fill(call, false);
 fn percentilesBigInt(call: Call) -> Result<Value, Failure> => fill(call, true);
 
 fn reset(call: Call) -> Result<Value, Failure> {
-    recordingOf(call)?.write().data().reset();
+    recordingOf(call)?.lock().data().reset();
     return call.env().undefined();
 }
 
@@ -489,28 +498,26 @@ fn record(call: Call) -> Result<Value, Failure> {
     let recorder = Native.of<Recorder>(call.receiver())?;
     let value = int64Of(env, call.argument(0), "value")?;
     if (!value.lossless || value.value < 1) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "value is out of range")); }
-    recorder.recording.write().data().record(value.value);
+    recorder.recording.get().lock().data().record(value.value);
     return env.undefined();
 }
 
 fn recordDelta(call: Call) -> Result<Value, Failure> {
     let recorder = Native.of<Recorder>(call.receiver())?;
-    let _ = recorder.recording.write().data().recordDelta();
+    let _ = recorder.recording.get().lock().data().recordDelta();
     return call.env().undefined();
 }
 
-/// add(other): another Histogram's counts, added; the count that did not fit. Adding one to itself adds a copy.
+/// add(other): another Histogram's counts, added; the count that did not fit. A copy
+/// is added: the two may be one, and are never locked together.
 fn addHistogram(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let recorder = Native.of<Recorder>(call.receiver())?;
     let other = Native.find<Recorder>(call.argument(0))? ?? {
         return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"other\" argument must be a Histogram"));
     };
-    if (call.argument(0).same(call.receiver())?) {
-        let copy = other.recording.read().data().copy()?;
-        return env.number(recorder.recording.write().data().add(borrow copy));
-    }
-    return env.number(recorder.recording.write().data().add(other.recording.read().data()));
+    let copy = other.recording.get().lock().data().copy()?;
+    return env.number(recorder.recording.get().lock().data().add(borrow copy));
 }
 
 /// What a Histogram has as its own, in Node's order.
@@ -585,8 +592,8 @@ impl Class for Recorder {
             return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"figures\" argument must be a uint32"));
         };
         let recording = histogramOf(env, lowest.value, highest.value, truncate<i32>(figures))?;
-        Native.attach(call.receiver(), Recorder { recording: RefCell.create(recording) })?;
         let state = stateFor(env.host(), env.id())?;
+        Native.attach(call.receiver(), Recorder { recording: state.handed.take() ?? recordings(recording)? })?;
         giveOwn<HistogramOwn>(call.receiver(), ownFunctions<HistogramOwn>(env, borrow state.histogramOwn)?)?;
         return Ok();
     }
@@ -601,6 +608,26 @@ fn histogramOf(env: Env, lowest: i64, highest: i64, figures: i32) -> Result<Reco
     };
 }
 
+/// For messages: the histogram that a Histogram, or an event-loop histogram, records in; null for any other value.
+fn recordingFound(value: Value) -> Result<Arc<Mutex<Recording>>?, Failure> {
+    if (Native.find<Recorder>(value)? is Some(recorder)) { return Ok(Some(recorder.recording.clone())); }
+    if (Native.find<Interval>(value)? is Some(interval)) { return Ok(Some(tickerIn(interval).recording.clone())); }
+    return Ok(null);
+}
+
+/// Another Histogram of the env's, over this one, as Node's HistogramBase::Create makes it.
+fn makeHistogram<region s>(env: Env<s>, recording: Arc<Mutex<Recording>>) -> Result<Value<s>, Failure> {
+    let state = stateFor(env.host(), env.id())?;
+    let class_ = (match (state.histogramClass.read().data()) {
+        Some(class_) => Some(class_.value(env)?),
+        null => null,
+    }) ?? { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: the performance binding is not installed")); };
+    let _ = state.handed.replace(Some(recording));
+    let made = class_.construct([env.int32(1)?, env.int32(2)?, env.int32(1)?][..]);
+    let _ = state.handed.replace(null);
+    return made;
+}
+
 // The event loop's delay: a timer that records the time between its ticks.
 
 /// The libuv side of an event-loop histogram, with the histogram it records into: a box of its own, whose address
@@ -609,7 +636,7 @@ fn histogramOf(env: Env, lowest: i64, highest: i64, figures: i32) -> Result<Reco
 struct Ticker {
     uv: uv_timer_s;
     host: Host;
-    recording: RefCell<Recording>;
+    recording: Arc<Mutex<Recording>>;
     interval: u64;
     enabled: Cell<bool>;
     phase: Cell<Phase>;
@@ -700,7 +727,7 @@ fn tickerTornDown(data: *mut void) {
 fn ticked(uv: *mut uv_timer_s) {
     let ticker = tickerOf(uv as *mut uv_handle_s);
     if (ticker.phase.get() != Phase.Open) { return; }
-    let _ = ticker.recording.write().data().recordDelta();
+    let _ = ticker.recording.get().lock().data().recordDelta();
 }
 
 fn intervalOf<region s>(call: Call<s>) -> Result<borrow(s) Interval, Failure> => Native.of<Interval>(call.receiver());
@@ -716,7 +743,7 @@ fn startInterval(call: Call) -> Result<Value, Failure> {
     let argument = call.argument(0);
     let reset = argument.kind()? == Kind.Boolean && argument.asBool()?;
     ticker.enabled.set(true);
-    if (reset) { ticker.recording.write().data().reset(); }
+    if (reset) { ticker.recording.get().lock().data().reset(); }
     unsafe {
         let _ = uv_timer_start(interval.uv, ticked, ticker.interval, ticker.interval);
         uv_unref(interval.uv as *mut uv_handle_s);
@@ -822,7 +849,7 @@ impl Class for Interval {
         let loop_ = host.eventLoop()? as *mut uv_loop_s;
         let raw = Box.intoRaw(Box.create(Ticker {
             host: host,
-            recording: RefCell.create(recording),
+            recording: recordings(recording)?,
             interval: truncate<u64>(interval),
             enabled: Cell.create(false),
             phase: Cell.create(Phase.Unmade),
@@ -1024,7 +1051,9 @@ fn constantsOf<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
 fn performance(env: Env) -> Result<Value, Failure> {
     let state = stateFor(env.host(), env.id())?;
     let binding = env.object()?;
-    binding.set(c"Histogram", classOf<Recorder>(env)?)?;
+    let histogram = classOf<Recorder>(env)?;
+    let _ = state.histogramClass.replace(Some(Reference.of(histogram)?));
+    binding.set(c"Histogram", histogram)?;
     binding.methods<Performance>()?;
 
     // The event-loop histogram's class, with HandleWrap's prototype under its own, as Node's template inherits it.

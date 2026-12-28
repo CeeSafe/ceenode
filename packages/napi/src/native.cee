@@ -7,7 +7,7 @@ static ANCHOR: AtomicU32 = AtomicU32.constant(0);
 /// Safety: `tag` is a live C local, and N-API only reads it.
 fn tagFor<T: Any>(tag: borrow mut napi_type_tag) {
     tag.lower = typeId<T>().bits();
-    tag.upper = (borrow ANCHOR as *AtomicU32) as usize as u64;
+    tag.upper = Native.mark();
 }
 
 /// Safety: `data` is the box Value.attach<T> gave to N-API, which calls this once, when the object is gone.
@@ -18,6 +18,9 @@ fn finalize<T: Any>(env: *mut napi_env__, data: *mut void, hint: *mut void) {
 
 /// The native side of a JavaScript object.
 public struct Native {
+    /// The upper half of the type tag of every object that has a T of this program.
+    public fn mark() -> u64 => (borrow ANCHOR as *AtomicU32) as usize as u64;
+
     /// Gives `state` to `object`, which owns it from now on. An object has one state, of one type, for good.
     /// Safety: `finalize<T>` takes back exactly this box. Wrapping comes before tagging: an object that something else
     /// wrapped is refused before it can get our tag, so a T's tag is only ever on an object that holds a T.
@@ -83,6 +86,8 @@ public interface Class: Methods {
     fn name() -> CStr<static>;
     /// `new C(…)`: `call.receiver()` is the new object, which gets its state with Native.attach.
     fn construct(call: Call) -> Result<void, Failure>;
+    /// What `C(…)` throws, a TypeError with a code: Node has another for a class that JavaScript cannot make at all.
+    fn uncalled() -> (StringView<static>, StringView<static>) => ("ERR_CONSTRUCT_CALL_REQUIRED", "Cannot call constructor without `new`");
 }
 
 /// Safety: as arrive.
@@ -94,7 +99,8 @@ fn construct<C: Class>(env: *mut napi_env__, info: *mut napi_callback_info__) ->
     let status = unsafe { napi_get_new_target(env, info, borrow mut target as *mut *mut napi_value__) };
     let call = Call { scope: borrow scope };
     if (status != napi_ok || target.isNull()) {
-        call.env().settle(call.env().throwTypeError("ERR_CONSTRUCT_CALL_REQUIRED", "Cannot call constructor without `new`"));
+        let (code, message) = C.uncalled();
+        call.env().settle(call.env().throwTypeError(code, message));
         return 0 as *mut napi_value__;
     }
     match (C.construct(call)) {

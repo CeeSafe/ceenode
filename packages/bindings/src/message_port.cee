@@ -1,0 +1,1061 @@
+import napi;
+
+// internalBinding('messaging'): MessagePort, MessageChannel, the ports under BroadcastChannel, and structuredClone(), as
+// Node's node_messaging.cc has them. What a message is, and how it is written and read, is in message.cee.
+//
+// Ports that can post to each other are a group: the two of a channel, or all with a BroadcastChannel's name, in any
+// thread. A port's data, its queue of messages, is apart from its object: it moves when the port is transferred, and the
+// messages that came meanwhile with it. When one of a channel's ports closes, the other gets a message that says so, and
+// closes after those before it.
+//
+// A MessagePort is a libuv handle, which wakes its thread, and an async resource (MESSAGEPORT) until its close, held until
+// then as Node holds a handle. A port that moveMessagePortToContext() moves to a vm context is an object of that context's,
+// of its own MessagePort, and so is all that it receives.
+// Where Node stops the process on misuse (arguments of the wrong kinds), this throws.
+
+extern "C" {
+    /// lib/'s internal/per_context/<name>.js, as a function of (exports, primordials, privateSymbols, perIsolateSymbols)
+    /// that belongs to the context that is entered; null with an exception pending. In the patch, over the module loader.
+    fn EdgeCeePerContextFunction(env: *mut void, name: *CChar) -> *mut void;
+    /// Edge.js's private symbols, a null-prototype object, or null.
+    fn EdgeGetPrivateSymbols(env: *mut void) -> *mut void;
+
+    /// N-API's realms: that of a sandbox, or null for an object that is none; and what is made between these two calls
+    /// is the realm's.
+    fn unofficial_napi_get_realm(env: *mut void, value: *mut void, realm: *mut *mut void) -> i32;
+    fn unofficial_napi_enter_realm(env: *mut void, realm: *mut void, scope: *mut u64) -> i32;
+    fn unofficial_napi_leave_realm(env: *mut void, scope: u64) -> i32;
+}
+
+// A port's data.
+
+/// The messages that a port has still to receive, and the handle that wakes its owner's thread: 0 while the port is on its
+/// way, or closing.
+struct Incoming {
+    /// From `head` on; those before have been taken.
+    messages: Vector<Arc<Message>?>;
+    head: usize;
+    wakes: usize;
+}
+
+struct PortData { incoming: Mutex<Incoming>; }
+
+impl PortData {
+    fn create() -> Result<Arc<PortData>, AllocError> => Arc<PortData>.create(PortData {
+        incoming: Mutex<Incoming>.create(Incoming { messages: Vector<Arc<Message>?>.create(), head: 0, wakes: 0 })?,
+    });
+
+    /// Adds a message, on any thread.
+    /// Safety: the handle is open while `wakes` has it: its owner takes it out, under the lock, before it closes it.
+    fn push(borrow this, message: Arc<Message>) -> Result<void, AllocError> {
+        var guard = this.incoming.lock();
+        let incoming = guard.data();
+        incoming.messages.push(Some(message))?;
+        if (incoming.wakes != 0) { let _ = unsafe { uv_async_send(incoming.wakes as *mut uv_async_s) }; }
+        return Ok();
+    }
+
+    fn wakes(borrow this, handle: *mut uv_async_s) {
+        var guard = this.incoming.lock();
+        guard.data().wakes = handle as usize;
+    }
+
+    fn waiting(borrow this) -> usize {
+        var guard = this.incoming.lock();
+        let incoming = guard.data();
+        return incoming.messages.length - incoming.head;
+    }
+
+    /// The first message; null when there is none, or when it is not wanted: the last one, which closes the port, always is.
+    fn take(borrow this, wanted: bool) -> Arc<Message>? {
+        var guard = this.incoming.lock();
+        let incoming = guard.data();
+        if (incoming.head == incoming.messages.length) { return null; }
+        let head = incoming.head;
+        let closing = match (borrow incoming.messages[head]) { Some(message) => message.get().isClosing(), null => false };
+        if (!wanted && !closing) { return null; }
+        let message = incoming.messages[head].take();
+        incoming.head += 1;
+        if (incoming.head == incoming.messages.length) {
+            incoming.messages.clear();
+            incoming.head = 0;
+        } else if (incoming.head >= 1024 && incoming.head * 2 >= incoming.messages.length) {
+            // The room of those that were taken, once they are half of all.
+            let left = incoming.messages.length - incoming.head;
+            for (i in 0..left) { incoming.messages[i] = incoming.messages[incoming.head + i].take(); }
+            incoming.messages.truncate(left);
+            incoming.head = 0;
+        }
+        return message;
+    }
+}
+
+/// The ports that post to each other: Node's SiblingGroup. One with no name has the two of a channel.
+struct PortGroup {
+    name: Vector<u8>;
+    /// It is in GROUPS. A BroadcastChannel's name can be empty: when one port of that group is left it closes, as in Node.
+    listed: bool;
+    ports: Mutex<Vector<Arc<PortData>>>;
+}
+
+/// The groups that have a name, for as long as they have a port. Its lock comes before a group's, and a group's before a
+/// port's.
+static GROUPS: Mutex<Vector<Arc<PortGroup>>> = Mutex<Vector<Arc<PortGroup>>>.constant(Vector<Arc<PortGroup>>.empty());
+
+/// The one owner of a port's data: a MessagePort, or a message that moves it. When it goes, the port leaves its group.
+struct PortHold {
+    data: Arc<PortData>;
+    group: Arc<PortGroup>?;
+
+    drop {
+        let group = this.group.take() ?? { return; };
+        if (!group.get().listed) {
+            portLeaves(group.get(), this.data.get());
+            return;
+        }
+        var guard = GROUPS.lock();
+        if (portLeaves(group.get(), this.data.get()) != 0) { return; }
+        let groups = guard.data();
+        for (i in 0..groups.length) {
+            if (groups[i].get() as *PortGroup == group.get() as *PortGroup) {
+                let _ = groups.swapRemove(i);
+                break;
+            }
+        }
+    }
+}
+
+/// Takes the port out of the group, and says how many are left: the other of a channel's two is told.
+fn portLeaves(group: borrow PortGroup, port: borrow PortData) -> usize {
+    var guard = group.ports.lock();
+    let ports = guard.data();
+    for (i in 0..ports.length) {
+        if (ports[i].get() as *PortData == port as *PortData) {
+            let _ = ports.swapRemove(i);
+            break;
+        }
+    }
+    if (ports.length == 1 && group.name.length == 0) {
+        if (Message.closing() is Ok(last)) {
+            if (Arc<Message>.create(last) is Ok(message)) { let _ = ports[0].get().push(message); }
+        }
+    }
+    return ports.length;
+}
+
+impl PortHold {
+    /// Data that is in no group.
+    fn alone() -> Result<PortHold, AllocError> => Ok(PortHold { data: PortData.create()?, group: null });
+
+    /// The two of a channel.
+    fn pair() -> Result<(PortHold, PortHold), AllocError> {
+        let first = PortData.create()?;
+        let second = PortData.create()?;
+        var ports = Vector<Arc<PortData>>.withCapacity(2)?;
+        ports.push(first.clone())?;
+        ports.push(second.clone())?;
+        let group = Arc<PortGroup>.create(PortGroup { name: Vector<u8>.create(), listed: false, ports: Mutex<Vector<Arc<PortData>>>.create(ports)? })?;
+        return Ok((PortHold { data: first, group: Some(group.clone()) }, PortHold { data: second, group: Some(group) }));
+    }
+
+    /// Data in the group of this name, which begins with it when there is none.
+    fn named(name: Vector<u8>) -> Result<PortHold, AllocError> {
+        let data = PortData.create()?;
+        var guard = GROUPS.lock();
+        let groups = guard.data();
+        for (i in 0..groups.length) {
+            if (groups[i].get().name.view() == name.view()) {
+                groups[i].get().ports.lock().data().push(data.clone())?;
+                return Ok(PortHold { data: data, group: Some(groups[i].clone()) });
+            }
+        }
+        var ports = Vector<Arc<PortData>>.create();
+        ports.push(data.clone())?;
+        let group = Arc<PortGroup>.create(PortGroup { name: name, listed: true, ports: Mutex<Vector<Arc<PortData>>>.create(ports)? })?;
+        groups.push(group.clone())?;
+        return Ok(PortHold { data: data, group: Some(group) });
+    }
+
+    /// Gives the message to the other ports of the group, as Node's SiblingGroup::Dispatch.
+    fn dispatch(borrow this, message: Arc<Message>) -> Result<Dispatched, AllocError> {
+        let group = match (borrow this.group) { Some(group) => group.get(), null => { return Ok(Dispatched.Refused); } };
+        var guard = group.ports.lock();
+        let ports = guard.data();
+        if (ports.length <= 1) { return Ok(Dispatched.Alone); }
+        if (ports.length > 2 && message.get().single) { return Ok(Dispatched.Refused); }
+        for (i in 0..ports.length) {
+            let port = ports[i].get();
+            if (port as *PortData == this.data.get() as *PortData) { continue; }
+            if (message.get().carries(port)) { return Ok(Dispatched.Lost); }
+            port.push(message.clone())?;
+        }
+        return Ok(Dispatched.Sent);
+    }
+}
+
+@derive(Equal)
+enum Dispatched {
+    Sent,
+    /// There is no other port.
+    Alone,
+    /// The port is in no group, or its message can have one receiver and there are more: nothing is sent or said.
+    Refused,
+    /// The port that would receive the message is in it: it closes.
+    Lost,
+}
+
+// The handle.
+
+/// The libuv side of a MessagePort: a box of its own, whose address libuv keeps from uv_async_init to the close callback.
+/// It is freed by whichever of the object's drop and the close callback is second.
+struct Port {
+    uv: uv_async_s;
+    host: Host;
+    env: *mut void;
+    /// The handle in the box, set once the box has its address.
+    handle: Cell<*mut uv_async_s>;
+    phase: Cell<Phase>;
+    /// The object went before the handle had closed: the close callback frees this.
+    orphan: Cell<bool>;
+    /// The env's teardown closed it: no more JavaScript.
+    teardown: Cell<bool>;
+    /// The env's cleanup hook was added, which the close callback removes.
+    hooked: Cell<bool>;
+    /// The object, held while the handle is open.
+    wrapper: RefCell<Reference?>;
+    /// The emitMessage of the port's realm.
+    emit: RefCell<Reference?>;
+    async_: AsyncResource;
+    /// Edge.js's token for the handle in its list, or null.
+    token: Cell<*mut void>;
+    /// None once the port is transferred, moved or closed.
+    hold: RefCell<PortHold?>;
+    receiving: Cell<bool>;
+}
+
+/// What the object owns.
+struct PortOwner {
+    port: *mut Port;
+
+    /// The object is gone: after the close, as the handle holds it while it is open, or at the env's teardown.
+    /// Safety: the box is live until it is freed here or by `portClosed`, whichever is second; `orphan` says which.
+    drop {
+        let port = portBox(this.port);
+        match (port.phase.get()) {
+            Phase.Open => {
+                port.orphan.set(true);
+                port.async_.end();
+                portClose(port);
+            }
+            Phase.Closing | Phase.Closed => { port.orphan.set(true); }
+            _ => { let freed: Box<Port> = unsafe { Box.fromRaw(this.port) }; }
+        }
+    }
+}
+
+/// Safety: a Port's box is live for its owner and for its handle, one of which the caller has.
+fn portBox<region h>(raw: *mut Port) -> borrow(h) Port => unsafe { Ptr.toBorrow(raw as *Port) };
+
+fn portIn<region s>(owner: borrow(s) PortOwner) -> borrow(s) Port => portBox(owner.port);
+
+/// The MessagePort that the call is on; V8's TypeError for any other receiver.
+fn portOf<region s>(call: Call<s>) -> Result<borrow(s) Port, Failure> => Ok(portIn(Native.of<PortOwner>(call.receiver())?));
+
+fn portAlive(port: borrow Port) -> bool => port.phase.get() == Phase.Open || port.phase.get() == Phase.Closing;
+
+fn portHeld(port: borrow Port) -> bool => match (port.hold.read().data()) { Some(_) => true, null => false };
+
+/// Node's IsDetached.
+fn portDetached(port: borrow Port) -> bool => port.phase.get() != Phase.Open || !portHeld(port);
+
+/// Wakes the port's own thread, this one.
+/// Safety: the handle is open.
+fn portWake(port: borrow Port) {
+    if (port.phase.get() == Phase.Open) { let _ = unsafe { uv_async_send(port.handle.get()) }; }
+}
+
+/// Takes the port's data out: messages for it wait there from now on.
+fn portRelease(port: borrow Port) -> PortHold? {
+    let hold = port.hold.replace(null) ?? { return null; };
+    hold.data.get().wakes(0 as *mut uv_async_s);
+    return Some(hold);
+}
+
+/// The data of a port that is transferred, which closes; null for one that has none.
+fn portTaken(port: borrow Port) -> PortHold? {
+    if (portDetached(port)) { return null; }
+    portClose(port);
+    return portRelease(port);
+}
+
+/// Starts closing an open handle. No other thread wakes it from now on.
+/// Safety: the handle is the box's own, open; `portClosed` runs once, from the loop.
+fn portClose(port: borrow Port) {
+    if (port.phase.get() != Phase.Open) { return; }
+    port.phase.set(Phase.Closing);
+    match (port.hold.read().data()) { Some(hold) => { hold.data.get().wakes(0 as *mut uv_async_s); } null => {} }
+    unsafe { uv_close(port.handle.get() as *mut uv_handle_s, portClosed); }
+}
+
+/// Takes the handle off the list of active ones.
+/// Safety: the env is live, and the token is the handle's own, given back once.
+fn portUnlisted(port: borrow Port) {
+    let token = port.token.get();
+    port.token.set(0 as *mut void);
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveHandle(port.env, token); } }
+}
+
+/// libuv is done with the handle. The env may be gone by then, and so nothing of it is touched after its teardown.
+/// Safety: libuv calls this once, on the loop's thread, with the handle that `portClose` closed; its box is freed last.
+@callback
+fn portClosed(uv: *mut uv_handle_s) {
+    let raw = unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut Port;
+    let port = portBox(raw);
+    port.phase.set(Phase.Closed);
+    let _ = portRelease(port);
+    // With the hook on, and not run, the env is live; without one, nothing was the env's yet.
+    if (port.hooked.get() && !port.teardown.get()) {
+        portUnlisted(port);
+        unsafe { port.host.removeCleanup(portTornDown, raw as *mut void); }
+        unsafe { port.host.enter(borrow PortClosing { port: port }); }
+        port.async_.end();
+    }
+    port.phase.set(Phase.Gone);
+    if (port.orphan.get()) { let freed: Box<Port> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// The object's [handle_onclose](), its own or its prototype's.
+struct PortClosing<region h> { port: borrow(h) Port; }
+
+impl<region h> Entry for PortClosing<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let _ = this.port.emit.replace(null);
+        let wrapper = this.port.wrapper.take() ?? { return Ok(); };
+        let object = wrapper.value(env)?;
+        let onclose = object.property(perIsolate(env)?.get(c"handle_onclose_symbol")?)?;
+        if (onclose.kind()? != Kind.Function) { return Ok(); }
+        let context = this.port.async_.held() ?? { return Ok(); };
+        let _ = onclose.makeCallback(context.context(), object, [])?;
+        return Ok();
+    }
+}
+
+/// The env is being torn down: the port closes, without JavaScript, and lets go of all that is the env's.
+/// Safety: `data` is the box that added this hook, which `portClosed` removes before it can be freed.
+@callback
+fn portTornDown(data: *mut void) {
+    let port = portBox(data as *mut Port);
+    port.teardown.set(true);
+    portClose(port);
+    let _ = portRelease(port);
+    portUnlisted(port);
+    port.async_.end();
+    let _ = port.emit.replace(null);
+    let _ = port.wrapper.replace(null);
+}
+
+/// Whether the list of active handles shows it: Node lists one that keeps the loop alive until its close callback.
+/// Safety: Edge.js calls this with the box it was given, whose token `portClosed` gives back before it is freed.
+@callback
+fn portListed(data: *mut void) -> bool {
+    let port = portBox(data as *mut Port);
+    return portAlive(port) && unsafe { uv_has_ref(port.handle.get() as *uv_handle_s) } != 0;
+}
+
+/// The handle's entry in process._getActiveHandles().
+/// Safety: as portListed; Edge.js calls this in a handle scope, on the env's thread.
+@callback
+fn portOwnerOf(env: *mut void, data: *mut void) -> *mut void => unsafe { enterWith(env, data, portOwner) };
+
+/// Safety: as portListed.
+fn portOwner(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let port = portBox(data as *mut Port);
+    let object = portObject(env, port)? ?? { return Err(Failure.Pending); };
+    let owner = object.property(perIsolate(env)?.get(c"owner_symbol")?)?;
+    return Ok(if (owner.kind()? == Kind.Undefined) object else owner);
+}
+
+fn portObject<region s>(env: Env<s>, port: borrow Port) -> Result<Value<s>?, Failure> => match (port.wrapper.read().data()) {
+    Some(wrapper) => Ok(Some(wrapper.value(env)?)),
+    null => Ok(null),
+};
+
+// The realms.
+
+/// What a realm's record owns, by which it is known: user code cannot get one.
+struct RealmMark { foreign: bool; }
+
+/// The main context's record, kept; and the private symbol under which a port has its realm's, and a vm context that of
+/// its own.
+struct MainRealmKey {}
+struct RealmSymbolKey {}
+
+/// Safety: the description is a constant C string, and the symbol a value of the env's, in the call's scope.
+fn realmSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    if (kept<RealmSymbolKey>(env)? is Some(symbol)) { return Ok(symbol); }
+    let symbol = unsafe { EdgeCeePrivateSymbol(env.raw(), c"ceesafe:realm".ptr()) };
+    if (symbol.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No private symbol")); }
+    let value = unsafe { env.adopt(symbol) };
+    keep<RealmSymbolKey>(value)?;
+    return Ok(value);
+}
+
+fn realmOf<region s>(record: Value<s>) -> Result<Realm<s>, Failure> => Ok(Realm { record: record, foreign: Native.of<RealmMark>(record)?.foreign });
+
+/// The realm of a port, open or closed.
+fn portRealm<region s>(env: Env<s>, object: Value<s>) -> Result<Realm<s>, Failure> => realmOf(object.property(realmSymbol(env)?)?);
+
+/// The record of a realm, from the exports of its per-context scripts, with a MessagePort of the realm that is entered.
+fn realmRecord<region s>(env: Env<s>, exports: Value<s>, class_: Value<s>, foreign: bool) -> Result<Value<s>, Failure> {
+    let record = env.nullObject()?;
+    Native.attach(record, RealmMark { foreign: foreign })?;
+    record.set(c"MessagePort", class_)?;
+    record.set(c"DOMException", exports.get(c"DOMException")?)?;
+    record.set(c"emitMessage", exports.get(c"emitMessage")?)?;
+    return Ok(record);
+}
+
+/// Safety: Edge.js gives its per-context exports, live in the env, or null.
+fn mainRealm<region s>(env: Env<s>) -> Result<Realm<s>, Failure> {
+    if (kept<MainRealmKey>(env)? is Some(record)) { return Ok(Realm { record: record, foreign: false }); }
+    let exports = unsafe { EdgeGetPerContextExports(env.raw()) };
+    if (exports.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The context has no exports")); }
+    let handleWrap = classOf<PortHandleWrap>(env)?;
+    requestInherit(env, handleWrap)?;
+    let record = realmRecord(env, unsafe { env.adopt(exports) }, portClass(env, handleWrap)?, false)?;
+    keep<MainRealmKey>(record)?;
+    return Ok(Realm { record: record, foreign: false });
+}
+
+/// What a realm that is entered has to be left by.
+struct RealmScope {
+    env: *mut void;
+    scope: u64;
+
+    /// Safety: the scope is this one's own, and those entered after it are left.
+    drop { let _ = unsafe { unofficial_napi_leave_realm(this.env, this.scope) }; }
+}
+
+/// Enters the realm of a vm context, by its sandbox; the main one, which a call can come to from another, by null.
+/// Safety: the env is live, and N-API checks the sandbox; it writes one handle and one number.
+fn realmEntered(env: Env, sandbox: Value?) -> Result<RealmScope, Failure> {
+    var raw = 0 as *mut void;
+    if (sandbox is Some(value)) {
+        if (unsafe { unofficial_napi_get_realm(env.raw(), value.handle(), borrow mut raw as *mut *mut void) } != 0 || raw.isNull()) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Invalid context argument"));
+        }
+    }
+    var scope: u64 = 0;
+    if (unsafe { unofficial_napi_enter_realm(env.raw(), raw, borrow mut scope as *mut u64) } != 0) {
+        return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The context cannot be entered"));
+    }
+    return Ok(RealmScope { env: unsafe { env.raw() }, scope: scope });
+}
+
+/// Enters the realm of a record.
+fn realmInside(env: Env, realm: Realm) -> Result<RealmScope, Failure> =>
+    if (realm.foreign) realmEntered(env, Some(realm.record.get(c"sandbox")?)) else realmEntered(env, null);
+
+/// The realm of a vm context, which is entered: made the first time, by running Node's per-context scripts there, and
+/// then the sandbox's own.
+/// Safety: as mainRealm, for the scripts' functions and Edge.js's private symbols.
+fn vmRealm<region s>(env: Env<s>, sandbox: Value<s>) -> Result<Realm<s>, Failure> {
+    let symbol = realmSymbol(env)?;
+    let found = sandbox.property(symbol)?;
+    if (found.kind()? == Kind.Object) { return realmOf(found); }
+
+    let exports = env.object()?;
+    let primordials = env.nullObject()?;
+    let privates = unsafe { EdgeGetPrivateSymbols(env.raw()) };
+    let privateSymbols = if (privates.isNull()) env.undefined()? else unsafe { env.adopt(privates) };
+    let isolateSymbols = perIsolate(env)?;
+    for (name in [c"primordials", c"domexception", c"messageport"][..]) {
+        let function = unsafe { EdgeCeePerContextFunction(env.raw(), name.ptr()) };
+        if (function.isNull()) { return Err(Failure.Pending); }
+        let _ = unsafe { env.adopt(function) }.call(env.undefined()?, [exports, primordials, privateSymbols, isolateSymbols][..])?;
+    }
+    let handleWrap = classOf<PortHandleWrap>(env)?;
+    let asyncWrap = classOf<StreamAsyncWrap>(env)?;
+    portInherit(env, handleWrap, asyncWrap)?;
+    let record = realmRecord(env, exports, portClass(env, handleWrap)?, true)?;
+    record.set(c"sandbox", sandbox)?;
+    sandbox.setProperty(symbol, record)?;
+    return Ok(Realm { record: record, foreign: true });
+}
+
+/// Puts one class's prototype under another's.
+fn portInherit(env: Env, class_: Value, base: Value) -> Result<void, Failure> {
+    let object = env.global()?.get(c"Object")?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, base.get(c"prototype")?][..])?;
+    return Ok();
+}
+
+// The classes.
+
+struct MessagePortClass {}
+
+impl Class for MessagePortClass {
+    fn name() -> CStr<static> => c"MessagePort";
+
+    fn uncalled() -> (StringView<static>, StringView<static>) => ("ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called");
+
+    /// JavaScript cannot make one: portMade does, with its realm's record. The port wakes for nothing yet.
+    /// Safety: the box is libuv's from uv_async_init until `portClosed`, and freed here when libuv refuses it.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let record = call.argument(0);
+        if (record.kind()? != Kind.Object || Native.find<RealmMark>(record)? is null) {
+            return Err(env.throwTypeError("ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"));
+        }
+        let host = env.host();
+        let loop_ = host.eventLoop()? as *mut uv_loop_s;
+        let raw = Box.intoRaw(Box.create(Port {
+            host: host,
+            env: unsafe { env.raw() },
+            handle: Cell.create(0 as *mut uv_async_s),
+            phase: Cell.create(Phase.Open),
+            orphan: Cell.create(false),
+            teardown: Cell.create(false),
+            hooked: Cell.create(false),
+            wrapper: RefCell<Reference?>.create(null),
+            emit: RefCell<Reference?>.create(null),
+            async_: AsyncResource.of(PROVIDER_MESSAGEPORT),
+            token: Cell.create(0 as *mut void),
+            hold: RefCell<PortHold?>.create(null),
+            receiving: Cell.create(false),
+        })?);
+        let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_async_s };
+        let made = unsafe { uv_async_init(loop_, uv, portWoken) };
+        if (made != 0) {
+            let freed: Box<Port> = unsafe { Box.fromRaw(raw) };
+            return Err(env.throw_(uvException(env, made, "uv_async_init", null, null)?));
+        }
+        unsafe { uv_handle_set_data(uv as *mut uv_handle_s, raw as *mut void); }
+        let port = portBox(raw);
+        port.handle.set(uv);
+        let object = call.receiver();
+        // An object that cannot take it drops the PortOwner, which closes the handle.
+        Native.attach(object, PortOwner { port: raw })?;
+        unsafe { host.addCleanup(portTornDown, raw as *mut void)?; }
+        port.hooked.set(true);
+        object.setProperty(realmSymbol(env)?, record)?;
+        let _ = port.emit.replace(Some(Reference.of(record.get(c"emitMessage")?)?));
+        asyncResourceBegin(borrow port.async_, object)?;
+        let _ = port.wrapper.replace(Some(Reference.of(object)?));
+        port.token.set(unsafe {
+            EdgeRegisterActiveHandle(env.raw(), object.handle(), c"MessagePort".ptr(), portListed, portOwnerOf, raw as *mut void, 0 as *mut void)
+        });
+        return Ok();
+    }
+}
+
+impl Methods for MessagePortClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"postMessage", call: portPost },
+        1 => Method { name: c"start", call: portStart },
+        _ => null,
+    };
+}
+
+/// HandleWrap, under MessagePort.prototype.
+struct PortHandleWrap {}
+
+impl Methods for PortHandleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: portCloseCall },
+        1 => Method { name: c"hasRef", call: portHasRef },
+        2 => Method { name: c"ref", call: portRef },
+        3 => Method { name: c"unref", call: portUnref },
+        _ => null,
+    };
+}
+
+impl Class for PortHandleWrap {
+    fn name() -> CStr<static> => c"HandleWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// The class for the realm that is entered.
+fn portClass<region s>(env: Env<s>, handleWrap: Value<s>) -> Result<Value<s>, Failure> {
+    let class_ = classOf<MessagePortClass>(env)?;
+    portInherit(env, class_, handleWrap)?;
+    return Ok(class_);
+}
+
+/// A new port of the realm, which is entered, with this data, or with its own, which is in no group. Its [oninit](), of
+/// lib/'s in the main context, runs before it can receive.
+fn portMade<region s>(env: Env<s>, realm: Realm<s>, hold: PortHold?) -> Result<Value<s>, Failure> {
+    let object = realm.record.get(c"MessagePort")?.construct([realm.record][..])?;
+    let port = portIn(Native.of<PortOwner>(object)?);
+    match (portInit(env, object)) {
+        Ok(_) => {}
+        Err(failure) => {
+            portClose(port);
+            return Err(failure);
+        }
+    }
+    let data = match (hold) { Some(given) => given, null => PortHold.alone()? };
+    if (port.phase.get() == Phase.Open) { data.data.get().wakes(port.handle.get()); }
+    let _ = port.hold.replace(Some(data));
+    // What came while the port was on its way.
+    portWake(port);
+    return Ok(object);
+}
+
+fn portInit(env: Env, object: Value) -> Result<void, Failure> {
+    let oninit = object.property(perIsolate(env)?.get(c"oninit_symbol")?)?;
+    if (oninit.kind()? == Kind.Function) { let _ = oninit.call(object, [])?; }
+    return Ok();
+}
+
+// Receiving.
+
+/// What there was to receive.
+enum Received<region s> {
+    /// Nothing, or the other port's close.
+    None_,
+    Message(Remade<s>),
+    /// A message that could not be made again, with nothing thrown.
+    Broken,
+}
+
+/// Takes the first message and makes it again, in the port's realm, which is entered.
+fn portReceive<region s>(env: Env<s>, realm: Realm<s>, port: borrow Port, force: bool) -> Result<Received<s>, Failure> {
+    let taken = match (port.hold.read().data()) {
+        Some(hold) => hold.data.get().take(force || port.receiving.get()),
+        null => null,
+    };
+    let message = taken ?? { return Ok(Received.None_); };
+    if (message.get().isClosing()) {
+        portClose(port);
+        return Ok(Received.None_);
+    }
+    return Ok(match (messageRead(env, realm, message.get())?) { Some(arrived) => Received.Message(arrived), null => Received.Broken });
+}
+
+/// Another thread, or this one, has woken the port.
+/// Safety: libuv calls this on the loop's thread with an open handle, whose data is its box.
+@callback
+fn portWoken(uv: *mut uv_async_s) {
+    let port = portBox(unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut Port);
+    if (portDetached(port) || port.teardown.get()) { return; }
+    unsafe { port.host.enter(borrow PortTurn { port: port, force: false }); }
+}
+
+/// Emits the messages that wait, as Node's MessagePort::OnMessage: at most as many as there were, or 1000 when that is
+/// more, so that the loop goes on; with `force`, all, whether or not the port has been started.
+struct PortTurn<region h> { port: borrow(h) Port; force: bool; }
+
+impl<region h> Entry for PortTurn<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => portTurn(env, this.port, this.force);
+}
+
+/// Safety: the env is live, and this is beneath `enter` or a call from JavaScript.
+fn portTurn(env: Env, port: borrow Port, force: bool) -> Result<void, Failure> {
+    if (portDetached(port)) { return Ok(); }
+    let object = portObject(env, port)? ?? { return Ok(); };
+    let realm = portRealm(env, object)?;
+    let inside = realmInside(env, realm)?;
+    var left = match (port.hold.read().data()) { Some(hold) => hold.data.get().waiting(), null => 0usize };
+    if (left < 1000) { left = 1000; }
+    let step = PortStep { port: port, force: force, over: Cell.create(false) };
+    // The port may be transferred or closed by what a message runs.
+    while (portHeld(port)) {
+        if (!force) {
+            if (left == 0) {
+                portWake(port);
+                return Ok();
+            }
+            left -= 1;
+        }
+        unsafe { env.host().reenter(borrow step)?; }
+        if (step.over.get()) { return Ok(); }
+    }
+    return Ok();
+}
+
+/// One message, with handles of its own.
+struct PortStep<region h> { port: borrow(h) Port; force: bool; over: Cell<bool>; }
+
+impl<region h> Entry for PortStep<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let port = this.port;
+        let object = portObject(env, port)? ?? { this.over.set(true); return Ok(); };
+        let realm = portRealm(env, object)?;
+        let emit = (match (port.emit.read().data()) {
+            Some(emit) => Some(emit.value(env)?),
+            null => null,
+        }) ?? { this.over.set(true); return Ok(); };
+        let context = port.async_.held() ?? { this.over.set(true); return Ok(); };
+        match (portReceive(env, realm, port, this.force)) {
+            Ok(Received.None_) => {
+                this.over.set(true);
+                return Ok();
+            }
+            Ok(Received.Message(arrived)) => {
+                let ports = arrived.ports ?? env.undefined()?;
+                let thrown = if (this.force) Thrown.Pending else Thrown.Reported;
+                match (emit.callIn(context.context(), object, [arrived.value, ports, env.string("message")?][..], null, thrown)) {
+                    Ok(Some(_)) => { return Ok(); }
+                    Ok(null) => {
+                        // A handler of 'uncaughtException' took what was thrown: the queues run, and the rest comes later.
+                        this.over.set(true);
+                        portWake(port);
+                        match (env.drainTicks()) {
+                            Err(Failure.Pending) => { return env.settleQueues(); }
+                            other => { return other; }
+                        }
+                    }
+                    Err(failure) => {
+                        this.over.set(true);
+                        portWake(port);
+                        return Err(failure);
+                    }
+                }
+            }
+            Ok(Received.Broken) => {
+                this.over.set(true);
+                portWake(port);
+                return Ok();
+            }
+            Err(failure) => {
+                this.over.set(true);
+                portWake(port);
+                if (!(failure is Failure.Pending)) { return Err(failure); }
+                // What a message cannot be made for is its 'messageerror'.
+                let error = env.takePending()?;
+                let _ = emit.makeCallback(context.context(), object, [error, env.undefined()?, env.string("messageerror")?][..])?;
+                return Ok();
+            }
+        }
+    }
+}
+
+// The methods.
+
+/// postMessage(value, list or options): true once it is sent, false when there is no other port, undefined when it cannot
+/// be sent. A port that is closed still writes the message, for what it throws and transfers.
+fn portPost(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let port = portOf(call)?;
+    let object = call.receiver();
+    let realm = portRealm(env, object)?;
+    let inside = realmInside(env, realm)?;
+    if (call.count() == 0) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "Not enough arguments to MessagePort.postMessage")); }
+    let list = transferList(env, call.argument(1))?;
+    let closed = port.phase.get() != Phase.Open;
+    let written = messageOf(env, realm, call.argument(0), list.view(), Some(object))?;
+    if (closed) { return env.undefined(); }
+    let message = written ?? { return env.undefined(); };
+    let shared = Arc<Message>.create(message)?;
+    let dispatched = match (port.hold.read().data()) {
+        Some(hold) => hold.dispatch(shared.clone())?,
+        null => { return env.boolean(true); }
+    };
+    match (dispatched) {
+        Dispatched.Sent => { return env.boolean(true); }
+        Dispatched.Alone => { return env.boolean(false); }
+        Dispatched.Refused => { return env.undefined(); }
+        Dispatched.Lost => {
+            let process = env.global()?.get(c"process")?;
+            if (process.kind()? == Kind.Object) {
+                let emit = process.get(c"emitWarning")?;
+                if (emit.kind()? == Kind.Function) {
+                    let _ = emit.call(process, [env.string("The target port was posted to itself, and the communication channel was lost")?][..])?;
+                }
+            }
+            return env.boolean(true);
+        }
+    }
+}
+
+/// What postMessage's second argument transfers: an iterable, or the `transfer` of an object.
+fn transferList<region s>(env: Env<s>, given: Value<s>) -> Result<Vector<Value<s>>, Failure> {
+    let kind = given.kind()?;
+    if (kind == Kind.Undefined || kind == Kind.Null) { return Ok(Vector<Value<s>>.create()); }
+    if (kind != Kind.Object && kind != Kind.Function) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Optional transferList argument must be an iterable"));
+    }
+    if (iterated(env, given)? is Some(list)) { return Ok(list); }
+    let option = given.get(c"transfer")?;
+    if (option.kind()? == Kind.Undefined) { return Ok(Vector<Value<s>>.create()); }
+    return Ok(iterated(env, option)? ?? {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Optional options.transfer argument must be an iterable"));
+    });
+}
+
+/// Symbol.iterator, as the binding found it.
+struct IteratorKey {}
+
+fn listOf<region s>(array: Value<s>) -> Result<Vector<Value<s>>, Failure> {
+    var list = Vector<Value<s>>.create();
+    for (i in 0..array.length()?) { list.push(array.at(i)?)?; }
+    return Ok(list);
+}
+
+/// The values of an iterable, read as Node's ReadIterable reads them; null for any other value.
+fn iterated<region s>(env: Env<s>, object: Value<s>) -> Result<Vector<Value<s>>?, Failure> {
+    let kind = object.kind()?;
+    if (kind != Kind.Object && kind != Kind.Function) { return Ok(null); }
+    if (object.isArray()?) { return Ok(Some(listOf(object)?)); }
+    let symbol = kept<IteratorKey>(env)? ?? { return Ok(null); };
+    let method = object.property(symbol)?;
+    if (method.kind()? != Kind.Function) { return Ok(null); }
+    let iterator = method.call(object, [])?;
+    let iteratorKind = iterator.kind()?;
+    if (iteratorKind != Kind.Object && iteratorKind != Kind.Function) { return Ok(null); }
+    let next = iterator.get(c"next")?;
+    if (next.kind()? != Kind.Function) { return Ok(null); }
+    var list = Vector<Value<s>>.create();
+    while (true) {
+        let result = next.call(iterator, [])?;
+        let resultKind = result.kind()?;
+        if (resultKind != Kind.Object && resultKind != Kind.Function) { return Ok(null); }
+        if (result.get(c"done")?.truthy()?) { break; }
+        list.push(result.get(c"value")?)?;
+    }
+    return Ok(Some(list));
+}
+
+/// start(): messages are emitted from now on.
+fn portStart(call: Call) -> Result<Value, Failure> {
+    let port = portOf(call)?;
+    if (portHeld(port)) {
+        port.receiving.set(true);
+        portWake(port);
+    }
+    return call.env().undefined();
+}
+
+/// close(callback): the callback becomes the object's [handle_onclose]. Only the first close counts.
+fn portCloseCall(call: Call) -> Result<Value, Failure> {
+    let port = portOf(call)?;
+    if (port.phase.get() == Phase.Open) {
+        portClose(port);
+        let callback = call.argument(0);
+        if (callback.kind()? == Kind.Function) {
+            call.receiver().setProperty(perIsolate(call.env())?.get(c"handle_onclose_symbol")?, callback)?;
+        }
+    }
+    return call.env().undefined();
+}
+
+/// Safety: the handle is made and not closed, and libuv allows this while it is closing.
+fn portHasRef(call: Call) -> Result<Value, Failure> {
+    let port = portOf(call)?;
+    if (port.phase.get() == Phase.Gone) { return call.env().undefined(); }
+    // The init hook of the port's resource runs before the port is whole.
+    let whole = match (port.wrapper.read().data()) { Some(_) => true, null => false };
+    return call.env().boolean(whole && portAlive(port) && unsafe { uv_has_ref(port.handle.get() as *uv_handle_s) } != 0);
+}
+
+/// Safety: as portHasRef.
+fn portRef(call: Call) -> Result<Value, Failure> {
+    let port = portOf(call)?;
+    if (portAlive(port)) { unsafe { uv_ref(port.handle.get() as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as portHasRef.
+fn portUnref(call: Call) -> Result<Value, Failure> {
+    let port = portOf(call)?;
+    if (portAlive(port)) { unsafe { uv_unref(port.handle.get() as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+// The binding's functions.
+
+struct MessageChannelClass {}
+
+impl Methods for MessageChannelClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for MessageChannelClass {
+    fn name() -> CStr<static> => c"MessageChannel";
+
+    /// new MessageChannel(): port1 and port2, which post to each other.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let realm = mainRealm(env)?;
+        let inside = realmInside(env, realm)?;
+        let (first, second) = PortHold.pair()?;
+        let port1 = portMade(env, realm, Some(first))?;
+        // If this fails, the second one's data goes, and with it the first port.
+        let port2 = portMade(env, realm, Some(second))?;
+        let this_ = call.receiver();
+        this_.set(c"port1", port1)?;
+        this_.set(c"port2", port2)?;
+        return Ok();
+    }
+}
+
+/// The port that a function of the binding is given; an error for any other value.
+fn portGiven<region s>(env: Env<s>, value: Value<s>) -> Result<borrow(s) Port, Failure> {
+    if (Native.find<PortOwner>(value)? is Some(owner)) { return Ok(portIn(owner)); }
+    return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"port\" argument must be a MessagePort instance"));
+}
+
+/// stopMessagePort(port): messages wait from now on.
+fn stopPort(call: Call) -> Result<Value, Failure> {
+    let port = portGiven(call.env(), call.argument(0))?;
+    if (portHeld(port)) { port.receiving.set(false); }
+    return call.env().undefined();
+}
+
+/// drainMessagePort(port): emits all that waits.
+fn drainPort(call: Call) -> Result<Value, Failure> {
+    let port = portGiven(call.env(), call.argument(0))?;
+    portTurn(call.env(), port, true)?;
+    return call.env().undefined();
+}
+
+/// receiveMessageOnPort(port): the first message's value, or the no_message symbol.
+fn receiveOnPort(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let port = portGiven(env, call.argument(0))?;
+    let nothing = perIsolate(env)?.get(c"no_message_symbol")?;
+    if (!portHeld(port)) { return Ok(nothing); }
+    let realm = portRealm(env, call.argument(0))?;
+    let inside = realmInside(env, realm)?;
+    match (portReceive(env, realm, port, true)?) {
+        Received.None_ => { return Ok(nothing); }
+        Received.Message(arrived) => { return Ok(arrived.value); }
+        Received.Broken => { return env.undefined(); }
+    }
+}
+
+/// moveMessagePortToContext(port, sandbox): a port of the vm context's, with the port's data.
+fn movePort(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let port = portGiven(env, call.argument(0))?;
+    if (port.phase.get() != Phase.Open) { return Err(env.throwError("ERR_CLOSED_MESSAGE_PORT", "Cannot send data on closed MessagePort")); }
+    let sandbox = call.argument(1);
+    let kind = sandbox.kind()?;
+    if (kind != Kind.Object && kind != Kind.Function) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Invalid context argument")); }
+    let inside = realmEntered(env, Some(sandbox))?;
+    let realm = vmRealm(env, sandbox)?;
+    return portMade(env, realm, portRelease(port));
+}
+
+/// setDeserializerCreateObjectFunction(function): what makes lib/'s objects that a message brings.
+fn setScripted(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.argument(0).kind()? != Kind.Function) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The argument must be of type function"));
+    }
+    keep<ScriptedKey>(call.argument(0))?;
+    return env.undefined();
+}
+
+/// broadcastChannel(name): a port in the group of the name.
+fn broadcastPort(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let name = call.argument(0);
+    if (name.kind()? != Kind.String) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"name\" argument must be of type string")); }
+    let realm = mainRealm(env)?;
+    let inside = realmInside(env, realm)?;
+    return portMade(env, realm, Some(PortHold.named(name.utf8()?)?));
+}
+
+/// structuredClone(value, { transfer }), with lib/'s options: a message that is read at once.
+fn cloneValue(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let options = call.argument(1);
+    let transfer = if (options.kind()? == Kind.Object) options.get(c"transfer")? else env.undefined()?;
+    if (!transfer.isArray()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"options.transfer\" argument must be an Array")); }
+    let realm = mainRealm(env)?;
+    let list = listOf(transfer)?;
+    let message = messageOf(env, realm, call.argument(0), list.view(), null)? ?? { return env.undefined(); };
+    let arrived = messageRead(env, realm, borrow message)? ?? { return env.undefined(); };
+    return Ok(arrived.value);
+}
+
+/// exposeLazyDOMExceptionProperty(target): DOMException on the target, not enumerable.
+fn exposeException(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let target = call.argument(0);
+    if (!target.isObject()) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"target\" argument must be of type object")); }
+    target.define(c"DOMException", mainRealm(env)?.record.get(c"DOMException")?, true, false, true)?;
+    return env.undefined();
+}
+
+struct Messaging {}
+
+impl Methods for Messaging {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"exposeLazyDOMExceptionProperty", call: exposeException },
+        1 => Method { name: c"stopMessagePort", call: stopPort },
+        2 => Method { name: c"drainMessagePort", call: drainPort },
+        3 => Method { name: c"receiveMessageOnPort", call: receiveOnPort },
+        4 => Method { name: c"moveMessagePortToContext", call: movePort },
+        5 => Method { name: c"setDeserializerCreateObjectFunction", call: setScripted },
+        6 => Method { name: c"broadcastChannel", call: broadcastPort },
+        7 => Method { name: c"structuredClone", call: cloneValue },
+        _ => null,
+    };
+}
+
+fn messaging(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    keep<IteratorKey>(env.global()?.get(c"Symbol")?.get(c"iterator")?)?;
+    let realm = mainRealm(env)?;
+    binding.set(c"MessageChannel", classOf<MessageChannelClass>(env)?)?;
+    binding.set(c"MessagePort", realm.record.get(c"MessagePort")?)?;
+    binding.methods<Messaging>()?;
+    binding.set(c"DOMException", realm.record.get(c"DOMException")?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitMessaging")
+unsafe fn installMessaging(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, messaging) as *mut napi_value__;
+
+// For Edge.js's C++: the channel between a worker and the thread that made it. The worker's end is a PortEnd in a box of
+// its own, which the C++ holds until the worker's thread makes a port of it.
+
+struct PortEnd { hold: PortHold?; }
+
+/// The two ends of a new channel; false when there is no memory for them.
+/// Safety: the C++ gives two places of its own, and each box that it gets it gives back once, by one of the next two.
+@export("EdgeCeePortPair")
+unsafe fn portPair(first: *mut *mut void, second: *mut *mut void) -> bool {
+    let Ok((one, other)) = PortHold.pair() else { return false; };
+    let Ok(a) = Box.create(PortEnd { hold: Some(one) }) else { return false; };
+    let Ok(b) = Box.create(PortEnd { hold: Some(other) }) else { return false; };
+    first.write(Box.intoRaw(a) as *mut void);
+    second.write(Box.intoRaw(b) as *mut void);
+    return true;
+}
+
+/// Safety: as portPair; on any thread.
+@export("EdgeCeePortDataFree")
+unsafe fn portDataFree(data: *mut void) { let freed: Box<PortEnd> = Box.fromRaw(data as *mut PortEnd); }
+
+/// A port of the env's main context with the data; null with an exception pending.
+/// Safety: as portPair, and `enterWith`'s.
+@export("EdgeCeePortForData")
+unsafe fn portForData(env: *mut napi_env__, data: *mut void) -> *mut napi_value__ =>
+    enterWith(env as *mut void, data, portFromData) as *mut napi_value__;
+
+/// Safety: as portForData.
+fn portFromData(env: Env, data: *mut void) -> Result<Value, Failure> {
+    var end: Box<PortEnd> = unsafe { Box.fromRaw(data as *mut PortEnd) };
+    let realm = mainRealm(env)?;
+    let inside = realmInside(env, realm)?;
+    return portMade(env, realm, end.hold.take());
+}
+
+/// Closes a port; any other value is left alone.
+/// Safety: `inspect`'s.
+@export("EdgeCeePortClose")
+unsafe fn portCloseValue(env: *mut napi_env__, value: *mut napi_value__) {
+    let _ = inspect(env as *mut void, value as *mut void, portCloseLook);
+}
+
+fn portCloseLook(value: Value) -> Result<*mut void, Failure> {
+    if (Native.find<PortOwner>(value)? is Some(owner)) { portClose(portIn(owner)); }
+    return Ok(0 as *mut void);
+}

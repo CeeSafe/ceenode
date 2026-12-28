@@ -1,12 +1,14 @@
 import napi;
 
-// The async resource of an object that is no stream's: a request of the file system's, a watcher of a file's stats, an
-// HTTP/2 session, its ping, or its settings. AsyncWrap's methods (libuv_stream.cee) find it by the object.
+// The async resource of an object that is no stream's: a request of the file system's, a watcher of a file's stats, a
+// MessagePort, an HTTP/2 session, its ping, or its settings. AsyncWrap's methods (libuv_stream.cee) find it by the object.
 
 /// async_wrap's Providers numbers of the file system's.
 const PROVIDER_FSREQCALLBACK: i32 = 8;
 const PROVIDER_FSREQPROMISE: i32 = 9;
 const PROVIDER_STATWATCHER: i32 = 37;
+/// And of a MessagePort.
+const PROVIDER_MESSAGEPORT: i32 = 22;
 
 /// Its id is -1 once it is over.
 struct AsyncResource {
@@ -41,6 +43,7 @@ fn asyncResourceType(provider: i32) -> StringView<static> => match (provider) {
     PROVIDER_FSREQCALLBACK => "FSREQCALLBACK",
     PROVIDER_FSREQPROMISE => "FSREQPROMISE",
     PROVIDER_STATWATCHER => "STATWATCHER",
+    PROVIDER_MESSAGEPORT => "MESSAGEPORT",
     PROVIDER_HTTP2SESSION => "HTTP2SESSION",
     PROVIDER_HTTP2PING => "HTTP2PING",
     _ => "HTTP2SETTINGS",
@@ -60,6 +63,7 @@ fn asyncResourceBegin(async_: borrow AsyncResource, resource: Value) -> Result<v
 fn asyncResourceOf<region s>(value: Value<s>) -> Result<(borrow(s) AsyncResource)?, Failure> {
     if (Native.find<FsRequest>(value)? is Some(request)) { return Ok(Some(borrow request.async_)); }
     if (Native.find<StatOwner>(value)? is Some(owner)) { return Ok(Some(borrow statIn(owner).async_)); }
+    if (Native.find<PortOwner>(value)? is Some(owner)) { return Ok(Some(borrow portIn(owner).async_)); }
     if (Native.find<H2Owner>(value)? is Some(owner)) { return Ok(Some(borrow h2In(owner).async_)); }
     if (Native.find<H2Waiting>(value)? is Some(waiting)) { return Ok(Some(borrow waiting.async_)); }
     return Ok(null);

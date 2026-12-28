@@ -7,8 +7,7 @@ import napi;
 // one part, or one read of a file of at most 64 KiB, at a time, as Node's does: at once for bytes, from the loop for a
 // file. The bytes given to createBlob are copied, and their buffer detached as Node detaches it (through
 // ArrayBuffer.prototype.transfer, as N-API's detach stops V8 on a buffer that cannot be); Node keeps the buffer's
-// memory instead. Edge.js's structured clone takes a blob's bytes through two C functions, so a blob can be
-// posted to a worker or cloned; one whose file cannot be read then cannot.
+// memory instead. A message (message.cee) shares a blob's data with the blob that it makes.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 // Not here: the FILEHANDLE and FILEHANDLEREADWRAP async resources of Node's file reads, and the permission model,
 // which Edge.js does not have.
@@ -30,18 +29,8 @@ fn greater(a: u64, b: u64) -> u64 => if (a > b) a else b;
 
 // The data.
 
-/// Bytes that blobs share, counted as external memory of their env while they live, as V8 counts a backing store.
-struct Bytes {
-    data: Vector<u8>;
-    /// The napi_env, whose objects alone hold the bytes.
-    env: usize;
-
-    /// Safety: as Host.adjustMemory; the env outlives what its objects hold, and they are dropped on its thread.
-    drop {
-        let host = unsafe { Host.of(this.env as *mut void) };
-        unsafe { host.adjustMemory(0 - truncate<i64>(this.data.length)); }
-    }
-}
+/// Bytes that blobs share, those of other threads too once one is posted there.
+struct Bytes { data: Vector<u8>; }
 
 /// A file as it was when the blob was made: the path (with a zero byte after it), and what says it has not changed
 /// since, as Node's FdEntry compares them: the size and the nanoseconds of the modification time.
@@ -615,7 +604,16 @@ fn answerLater<region s>(env: Env<s>, state: borrow ReaderState, out: Out) -> Re
 
 fn notInstalled(env: Env) -> Failure => env.throwError("ERR_INVALID_STATE", "Invalid state: the blob binding is not installed");
 
-struct BlobState { queue: Arc<Queue>; }
+/// A blob, with what it was made of: the blobs that messages made of it share that, in any thread, as Node's do. The bytes
+/// it was created with count as external memory of its env while it lives, as V8 counts a backing store.
+struct BlobState {
+    queue: Arc<Queue>;
+    host: Host;
+    counted: Cell<i64>;
+
+    /// Safety: as Host.adjustMemory; an object's state is dropped on its env's thread, with the env.
+    drop { if (this.counted.get() != 0) { unsafe { this.host.adjustMemory(0 - this.counted.get()); } } }
+}
 
 struct BlobClassKey {}
 struct ReaderClassKey {}
@@ -640,10 +638,10 @@ fn detachBuffer(env: Env, buffer: Value) -> Result<void, Failure> {
 }
 
 /// The env's blob for a queue, made as Node's Blob::Create makes one.
-fn makeBlob<region s>(env: Env<s>, queue: Queue) -> Result<Value<s>, Failure> {
+fn makeBlob<region s>(env: Env<s>, queue: Arc<Queue>) -> Result<Value<s>, Failure> {
     let class_ = kept<BlobClassKey>(env)? ?? { return Err(notInstalled(env)); };
     let object = class_.construct([])?;
-    Native.attach(object, BlobState { queue: Arc<Queue>.create(queue)? })?;
+    Native.attach(object, BlobState { queue: queue, host: env.host(), counted: Cell<i64>.create(0) })?;
     return Ok(object);
 }
 
@@ -717,7 +715,7 @@ fn sliceBlob(call: Call) -> Result<Value, Failure> {
     }
     let start = call.argument(0).asUint32()? as u64;
     let end = call.argument(1).asUint32()? as u64;
-    return makeBlob(env, sliceQueue(blob.queue.get(), start, end)?);
+    return makeBlob(env, Arc<Queue>.create(sliceQueue(blob.queue.get(), start, end)?)?);
 }
 
 /// Whether `function` can be called with `new`: Reflect.construct, as the binding found it, refuses a new.target
@@ -792,6 +790,7 @@ fn createBlob(call: Call) -> Result<Value, Failure> {
     for (i in 0..count) { held.setAt(i, sources.at(i)?)?; }
     var parts = Vector<Part>.create();
     var size: u64 = 0;
+    var copied: usize = 0;
     for (i in 0..count) {
         let source = held.at(i)?;
         match (blobFound(source)?) {
@@ -812,12 +811,17 @@ fn createBlob(call: Call) -> Result<Value, Failure> {
         }
         detachBuffer(env, buffer)?;
         let length = copy.length;
-        unsafe { env.host().adjustMemory(truncate<i64>(length)); }
-        let bytes = Arc<Bytes>.create(Bytes { data: copy, env: unsafe { env.raw() } as usize })?;
+        copied += length;
+        let bytes = Arc<Bytes>.create(Bytes { data: copy })?;
         size = size + (length as u64);
         parts.push(Part.Memory(bytes, 0, length))?;
     }
-    return makeBlob(env, Queue { parts: parts, size: size });
+    let object = makeBlob(env, Arc<Queue>.create(Queue { parts: parts, size: size })?)?;
+    if (blobFound(object)? is Some(blob)) {
+        blob.counted.set(truncate<i64>(copied));
+        unsafe { env.host().adjustMemory(truncate<i64>(copied)); }
+    }
+    return Ok(object);
 }
 
 /// concat(buffers): one ArrayBuffer of the bytes of ArrayBuffers and views, read once each first.
@@ -872,7 +876,7 @@ fn createBlobFromFilePath(call: Call) -> Result<Value, Failure> {
     let source = Arc<FileSource>.create(FileSource { path: path, size: size, mtime: stat.mtime })?;
     var parts = Vector<Part>.create();
     parts.push(Part.File(source, 0, size))?;
-    let blob = makeBlob(env, Queue { parts: parts, size: size })?;
+    let blob = makeBlob(env, Arc<Queue>.create(Queue { parts: parts, size: size })?)?;
     let out = env.array(2)?;
     out.setAt(0, blob)?;
     out.setAt(1, env.uint32(truncate<u32>(size))?)?;
@@ -990,79 +994,6 @@ impl Methods for BlobFunctions {
         5 => Method { name: c"createBlobFromFilePath", call: createBlobFromFilePath },
         _ => null,
     };
-}
-
-// Structured clone: Edge.js's messaging asks for a blob's bytes, and makes a blob of them with createBlob.
-
-/// All of a blob's bytes, with its files read now; null if one cannot be.
-fn queueBytes(queue: borrow Queue, into: borrow mut Vector<u8>) -> Result<bool, Failure> {
-    for (i in 0..queue.parts.length) {
-        match (borrow queue.parts[i]) {
-            Part.Empty => {}
-            Part.Memory(bytes, offset, length) => { into.extend(bytes.get().data.view()[offset..(offset + length)])?; }
-            Part.Nested(nested) => { if (!queueBytes(nested.get(), into)?) { return Ok(false); } }
-            Part.File(source, start, end) => { if (!fileBytes(source.get(), start, end, into)?) { return Ok(false); } }
-        }
-    }
-    return Ok(true);
-}
-
-/// A file's bytes from `start` to `end`, read now, while it is the file the blob was made of.
-/// Safety: as statFile; each read writes at most the spare capacity it is given.
-fn fileBytes(source: borrow FileSource, start: u64, end: u64, into: borrow mut Vector<u8>) -> Result<bool, Failure> {
-    let fd = openSource(source);
-    if (fd < 0) { return Ok(false); }
-    var at = start;
-    var good = true;
-    while (at < end) {
-        let want = truncate<usize>(lesser(end - at, READ_CHUNK));
-        var chunk = Vector<u8>.withCapacity(want)?;
-        var room = UvBuf { base: chunk.viewMut().ptr as *mut CChar, len: want };
-        var fs: uv_fs_s;
-        let read = unsafe { uv_fs_read(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, fd, borrow room as *UvBuf as *uv_buf_t, 1, truncate<i64>(at), 0 as extern "C" fn(*mut uv_fs_s)) };
-        unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
-        if (read <= 0) {
-            good = false;
-            break;
-        }
-        unsafe { chunk.setLength(truncate<usize>(read)); }
-        into.extend(chunk.view())?;
-        at = at + truncate<u64>(read);
-    }
-    if (good && fileChanged(source, fd)) { good = false; }
-    closeFile(fd);
-    return Ok(good);
-}
-
-/// Safety: `inspect`'s; Edge.js's messaging calls this with a value of the env, in a handle scope.
-@export("EdgeBlobIsHandle")
-unsafe fn blobIsHandle(env: *mut napi_env__, value: *mut napi_value__) -> bool =>
-    !inspect(env as *mut void, value as *mut void, blobLook).isNull();
-
-fn blobLook(value: Value) -> Result<*mut void, Failure> {
-    match (blobFound(value)?) {
-        Some(_) => { return Ok(1 as *mut void); }
-        null => { return Ok(0 as *mut void); }
-    }
-}
-
-/// Safety: `enterWith`'s; as blobIsHandle, with an ArrayBuffer made in the caller's handle scope, or null.
-@export("EdgeBlobHandleContents")
-unsafe fn blobHandleContents(env: *mut napi_env__, value: *mut napi_value__) -> *mut napi_value__ =>
-    enterWith(env as *mut void, value as *mut void, blobContents) as *mut napi_value__;
-
-/// Safety: `data` is the napi_value that blobHandleContents was given.
-fn blobContents(env: Env, data: *mut void) -> Result<Value, Failure> {
-    let value = unsafe { env.adopt(data) };
-    let blob = blobFound(value)? ?? { return Err(Failure.Pending); };
-    var bytes = Vector<u8>.create();
-    if (!queueBytes(blob.queue.get(), mut bytes)?) { return Err(Failure.Pending); }
-    let out = env.arrayBuffer(bytes.length)?;
-    match (unsafe { out.contents()? }) {
-        Some(memory) => { if (bytes.length > 0) { memory.copyFrom(bytes.view()); } }
-        null => {}
-    }
-    return Ok(out);
 }
 
 fn blobBinding(env: Env) -> Result<Value, Failure> {

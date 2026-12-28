@@ -47,6 +47,7 @@ same stream_pipe "$N" stream-pipe-dump.js
 same FileHandle "$N" file-handle-dump.js
 same tls_wrap "$N" tls-dump.js
 same http2 "$N" http2-dump.js
+same messaging "$N" messaging-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -95,15 +96,15 @@ misuse stream-pipe-misuse.js
 misuse file-handle-misuse.js
 misuse tls-misuse.js
 misuse http2-misuse.js
+misuse messaging-misuse.js
 misuse stream-under-misuse.js
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
 # test-module-loading-globalpaths fails on Node too, in this container.
-# Of perf_hooks' tests, three fail on both builds, for want of what is not in this binding: test-perf-hooks-histogram posts
-# a histogram (Edge.js's C++ messaging), test-perf-hooks-histogram-fast-calls needs --allow-natives-syntax,
-# and test-performance-gc needs GC callbacks (N-API has none). The sequential ones time the loop, so they run one at a
-# time.
+# Of perf_hooks' tests, two fail on both builds, for want of what is not in this binding:
+# test-perf-hooks-histogram-fast-calls needs --allow-natives-syntax, and test-performance-gc needs GC callbacks
+# (N-API has none). The sequential ones time the loop, so they run one at a time.
 # fs.watch's sequential and pummel tests run one at a time too, as they share the system's inotify limits.
 # Of the URL tests, test-whatwg-url-canparse needs
 # --allow-natives-syntax, as test-perf-hooks-histogram-fast-calls does. The constants binding's are those that read it and those of fs, zlib,
@@ -112,8 +113,8 @@ misuse stream-under-misuse.js
 # read its flags or the default locale; seven of those fail on both builds, for what is not in it: Edge.js's own --help
 # text, its want of --icu-data-dir, Intl.v8BreakIterator, process.versions' and time zone names from its small ICU,
 # and trace events. The symbols binding's are those that name its symbols and those of MessagePort, structured clone,
-# sockets and async ids that use them; five of MessagePort's and structured clone's fail on both builds, in Edge.js's
-# C++ messaging. The fs_dir binding's are those of fs.opendir() and fs.Dir and of what reads directories through them
+# sockets and async ids that use them.
+# The fs_dir binding's are those of fs.opendir() and fs.Dir and of what reads directories through them
 # or beside them (fs.cp(), readdir, rm, glob). The
 # process_wrap binding's are child_process's (above), cluster's, which forks its workers, and those of kill() and of
 # the handles a child holds. The zlib binding's are zlib's (with the constants binding's, above), those of the web
@@ -125,7 +126,7 @@ misuse stream-under-misuse.js
 # REPL, util.format and util.inspect's; test-repl-underscore fails on both builds, for an error thrown in setImmediate that
 # the REPL does not print, and test-util-inspect on both too, for a type check of Edge.js's C++ types binding.
 # The http_parser binding's are http's and https's (not http2's, which has a parser of its own), with the async hooks
-# of the parser; four fail on both builds, waiting to see an object collected: test-http-agent-domain-reused-gc and
+# of the parser; three fail on both builds, waiting to see an object collected:
 # the two test-http(s)-server-connections-checking-leak see it only on a later turn of the loop than Node's, after
 # they end, and test-http-client-leaky-with-double-response never does.
 # The cares_wrap binding's are dns's, c-ares's and those of what looks names up through it (net, dgram, http, tls,
@@ -136,12 +137,16 @@ misuse stream-under-misuse.js
 # fails on both builds, at bindings before this one.
 # The blob binding's are Blob's, File's, fs.openAsBlob()'s, blob URLs' and the others that make or read blobs (of URL,
 # zlib, streams, workers, QUIC and the permission model), with the large slice of pummel and the web-platform tests
-# (below);
-# test-blob-file-backed fails on both builds, as Edge.js's C++ messaging clones a file's blob that Node's refuses to.
+# (below).
+# The messaging binding's are those of MessagePort and structured clone (above), workers', BroadcastChannel's, those of the
+# web streams that are transferred and of process.env, which a message can carry. Of the workers', six fail on both builds:
+# test-worker-cli-options, -execargv and -node-options for the options that Edge.js does not have,
+# -eval-typescript, as it has no TypeScript, and, outside messaging, -error-stack-getter-throws and
+# -stack-overflow-stack-size.
 # The buffer binding's are Buffer's, atob()'s and btoa()'s, and the string encodings', with the large buffers of pummel
 # and test-crypto-cipheriv-decipheriv, whose update() of 2 GiB the C++ build never came to, having no buffer that long.
-# test-buffer-write-fast needs V8's --allow-natives-syntax; test-buffer-constructor-node-modules-paths fails on both
-# builds, as its child dies in Edge.js's C++ as a vm context is torn down (see the web-platform tests below).
+# test-buffer-write-fast needs V8's --allow-natives-syntax; test-buffer-constructor-node-modules-paths
+# fails on the C++ build, whose child dies as a vm context is torn down (see the web-platform tests below).
 # The process_methods binding's are process's, with the usage of memory and of the processor, the files of variables
 # and the tests that abort. Of them, test-process-hrtime and -hrtime-bigint need V8's --allow-natives-syntax;
 # test-process-load-env-file, -execve-permission-fail, test-dotenv-node-options and -edge-cases need Node's
@@ -185,6 +190,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(binding-constants|constants|fs-utils-get-dirents|process-binding-internalbinding-allowlist|trace-events-api|trace-events-dynamic-enable|zlib|fs-(copyfile|access|open|readdir-types)|crypto-(constants|rsa|ecdh|padding|dh|publicDecrypt|secure)|tls-(secure-context|options|min-max|set-ciphers|cipher|securepair|getprotocol|ecdh|honorcipherorder|cli-min|cli-max|client-getephemeral)|https-agent-secure|dlopen|process-dlopen).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(navigator|process-features|inspector-has-inspector-false|intl|icu-|process-config|bootstrap-modules|repl-preview-without-inspector|coverage-with-inspector-disabled|tz-version|trace-events-api-worker-disabled).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(http-client-immediate-error|async-hooks-http-agent|worker-message-port|worker-message-channel|messagechannel|messageport|message-channel|worker-messaging|structuredClone|worker-onmessage|net-socket-destroy|net-server-close|net-connect-handle|stream-wrap|handle-wrap).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(worker|broadcastchannel|whatwg-webstreams-transfer|process-env|messaging)[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(http-agent-handle-reuse|graph|messageport|enable-disable|nexttick|net-get-connections|pipewrap|tcpwrap|timers).*)\.js$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(cluster-|process-kill|process-getactiveresources).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(compression-decompression-stream|global-webstreams|whatwg-webstreams-compression|repl-tab).*)\.(js|mjs)$/parallel\/\1/p'
@@ -217,17 +223,17 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(fs|require|module|find-package|tmpdir|stream-(readable|writable)-.*fs|file-read|file-write|file-validate).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(fsreqcallback|statwatcher|graph\.fsreq|graph\.statwatcher).*)\.js$/async-hooks\/\1/p'
-  } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$' \
+  } | grep -vE 'test-os-fast|test-perf-hooks-histogram-fast-calls$|test-performance-gc$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
   | grep -vE 'test-whatwg-url-canparse$|test-trace-events-api$|test-zlib-unused-weak$' \
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
-  | grep -vE 'test-messageport-hasref$|test-structuredClone-(domexception|global)$|test-worker-message-port-(jstransferable-nested-untransferable|transfer-native)$' \
-  | grep -vE 'test-fs-write$|test-module-(version|print-timing)$|test-blob-file-backed$' \
-  | grep -vE 'test-buffer-write-fast$|test-buffer-constructor-node-modules-paths$' \
+  | grep -vE 'test-worker-(cli-options|execargv|node-options|error-stack-getter-throws|stack-overflow-stack-size|eval-typescript)$' \
+  | grep -vE 'test-fs-write$|test-module-(version|print-timing)$' \
+  | grep -vE 'test-buffer-write-fast$' \
   | grep -vE 'test-process-(hrtime|hrtime-bigint|load-env-file|execve-permission-fail|versions)$|test-dotenv-(node-options|edge-cases)$' \
   | grep -vE 'pseudo-tty/test-(fatal-error|start-trace-sigint|trace-sigint)$|test-stdin-pause-resume$|test-stdio-pipe-redirect$' \
   | grep -vE 'test-tls-(cnnic-whitelist|connect-abort-controller)$' \
-  | grep -vE 'test-http-agent-domain-reused-gc$|test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
+  | grep -vE 'test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
   | grep -vE 'test-async-wrap-uncaughtexception$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1

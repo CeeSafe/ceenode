@@ -214,7 +214,6 @@ sub("src/internal_binding/binding_initializers.h", "napi_value InitBlob(napi_env
 # blob: Node's stream reads on while the queue is empty, as its reader gives a step with no bytes between parts;
 # Edge.js's C++ reader gives none, and its JavaScript stops at an empty queue.
 sub("lib/internal/blob.js", "            if (c.desiredSize <= 0) {", "            if (c.desiredSize < 0) {")
-# blob: structured clone finds a blob's handle, and takes its bytes, through CeeSafe's C functions when they are linked.
 # Cipher.update(): Node's refusal of data that, with a block, is past an int. The C++ buffer binding could not make a
 # buffer that long, which is how Edge.js passed Node's test of it; CeeSafe's makes one, as Node does.
 sub("src/internal_binding/binding_crypto.cc", """napi_value CipherBaseUpdate(napi_env env, napi_callback_info info) {
@@ -247,21 +246,6 @@ sub("src/internal_binding/binding_crypto.cc", """  if (argc >= 1 && argv[0] != n
     std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
     if (CipherUpdateTooLong(env, wrap, bytes.size())) return nullptr;
     if (wrap->ccm_mode) {
-""")
-sub("src/internal_binding/binding_messaging.cc", """bool IsBlobHandleValue(napi_env env, napi_value value) {
-  if (!IsObjectLike(env, value)) return false;
-""", """extern "C" __attribute__((weak)) bool EdgeBlobIsHandle(napi_env env, napi_value value);
-extern "C" __attribute__((weak)) napi_value EdgeBlobHandleContents(napi_env env, napi_value value);
-
-bool IsBlobHandleValue(napi_env env, napi_value value) {
-  if (!IsObjectLike(env, value)) return false;
-  if (&EdgeBlobIsHandle != nullptr) return EdgeBlobIsHandle(env, value);
-""")
-sub("src/internal_binding/binding_messaging.cc", """napi_value CreateBlobHandleCloneMarker(napi_env env, napi_value handle) {
-  napi_value blob_data = GetNamed(env, handle, "__edge_blob_data");
-""", """napi_value CreateBlobHandleCloneMarker(napi_env env, napi_value handle) {
-  napi_value blob_data = &EdgeBlobHandleContents != nullptr ? EdgeBlobHandleContents(env, handle)
-                                                            : GetNamed(env, handle, "__edge_blob_data");
 """)
 sub("src/internal_binding/binding_initializers.h", "napi_value InitSymbols(napi_env env);\n",
     'extern "C" napi_value InitSymbols(napi_env env);  // or CeeSafe\'s\n')
@@ -1099,23 +1083,6 @@ extern "C" napi_value EdgeCeeStreamExternal(void* stream) {
   return EdgeStreamBaseGetExternal(EdgeCeeStreamBase(stream));
 }
 """, encoding="utf8")
-# FileHandle is CeeSafe's: a transfer takes the descriptor out of the handle, and refuses one in use.
-p = root / "src/internal_binding/binding_messaging.cc"
-text = p.read_text(encoding="utf8")
-a = text.index('  napi_value release_fd = GetNamed(env, handle, "releaseFD");')
-b = text.index('  return CreateHandleCloneMarker(env, "__ubiFileHandleCloneMarker", fd_value);')
-text = text[:a] + """  const int32_t fd = EdgeCeeFileHandleTake(env, handle);
-  napi_value fd_value = nullptr;
-  if (fd < 0 || napi_create_int32(env, fd, &fd_value) != napi_ok) return nullptr;
-""" + text[b:]
-assert text.count("\nnamespace {\n") == 1
-text = text.replace("\nnamespace {\n", """
-// The descriptor of a CeeSafe FileHandle that is transferred, whose it is no more; -1 for one in use.
-extern "C" int32_t EdgeCeeFileHandleTake(napi_env env, napi_value handle);
-
-namespace {
-""", 1)
-p.write_text(text, encoding="utf8")
 # The list of a stream's listeners is CeeSafe's, with js_stream and stream_pipe, by these names.
 p = root / "src/edge_stream_listener.h"
 text = p.read_text(encoding="utf8")
@@ -1224,6 +1191,266 @@ sub("src/internal_binding/binding_crypto.cc", """  napi_wrap(env, this_arg, wrap
 """, """  napi_wrap(env, this_arg, wrap, SecureContextFinalize, nullptr, &wrap->wrapper_ref);
   napi_type_tag_object(env, this_arg, &kSecureContextTag);
   return this_arg;
+""")
+# process.env: Node's object, made by an extension of the V8 provider's, which messages can have a copy of; a Proxy cannot be
+# sent. The other providers keep the Proxy.
+sub("src/edge_environment.h", "  std::map<std::string, std::string> snapshot_env_vars() const;\n",
+    "  std::map<std::string, std::string> snapshot_env_vars() const;\n"
+    "  bool local_env_var(const std::string& key, std::string* value) const;\n")
+sub("src/edge_environment.cc", "std::map<std::string, std::string> Environment::snapshot_env_vars() const {\n",
+    """bool Environment::local_env_var(const std::string& key, std::string* value) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = config_.env_vars.find(key);
+  if (it == config_.env_vars.end()) return false;
+  *value = it->second;
+  return true;
+}
+
+std::map<std::string, std::string> Environment::snapshot_env_vars() const {
+""")
+sub("src/edge_process.cc", """  const std::map<std::string, std::string> entries = EdgeWorkerEnvSnapshotEnvVars(env);
+  auto it = entries.find(key);
+  if (it == entries.end()) return false;
+  *out = it->second;
+  return true;
+""", """  auto* environment = EdgeEnvironmentGet(env);
+  return environment != nullptr && environment->local_env_var(key, out);
+""")
+sub("src/edge_process.cc", """napi_value CreateProcessEnvObject(napi_env env) {
+""", """// Where process.env's variables are, for its object: the process's environment, or a worker's own.
+struct EdgeCeeEnvironment {
+  bool (*get)(napi_env env, const std::string& key, std::string* value);
+  void (*set)(napi_env env, const std::string& key, const std::string& value);
+  void (*unset)(napi_env env, const std::string& key);
+  std::vector<std::string> (*keys)(napi_env env);
+  void (*warn)(napi_env env, napi_value value);
+};
+
+void SetProcessEnvValue(napi_env env, const std::string& key, const std::string& value) {
+  if (key.empty()) return;
+  if (ProcessEnvUsesSharedStore(env)) {
+    ProcessEnvSetVariable(key, value);
+  } else {
+    EdgeWorkerEnvSetLocalEnvVar(env, key, value);
+  }
+  MaybeNotifyDateTimeConfigurationChange(env, key);
+}
+
+void UnsetProcessEnvValue(napi_env env, const std::string& key) {
+  if (key.empty()) return;
+  if (ProcessEnvUsesSharedStore(env)) {
+    ProcessEnvUnsetVariable(key);
+  } else {
+    EdgeWorkerEnvUnsetLocalEnvVar(env, key);
+  }
+  MaybeNotifyDateTimeConfigurationChange(env, key);
+}
+
+constexpr EdgeCeeEnvironment kProcessEnvironment = {
+    GetProcessEnvValue, SetProcessEnvValue, UnsetProcessEnvValue, GetProcessEnvKeys, MaybeEmitProcessEnvDeprecationWarning,
+};
+
+// Node's object, or null from a provider that has none.
+extern "C" napi_value EdgeCeeEnvironmentObject(napi_env env, const EdgeCeeEnvironment* variables);
+
+napi_value CreateProcessEnvObject(napi_env env) {
+  if (napi_value object = EdgeCeeEnvironmentObject(env, &kProcessEnvironment)) return object;
+""")
+# messaging: the C++ of workers has the channel to a worker through three C functions of CeeSafe's; a worker's end is a box
+# that is CeeSafe's, taken out by the one port that is made of it.
+(root / "src/internal_binding/binding_messaging.h").write_text("""#ifndef EDGE_INTERNAL_BINDING_BINDING_MESSAGING_H_
+#define EDGE_INTERNAL_BINDING_BINDING_MESSAGING_H_
+
+#include <memory>
+#include <utility>
+
+#include "node_api.h"
+
+// CeeSafe's: the two ends of a new channel; a port of the env's with one, which it takes; and one's end, on any thread.
+extern "C" bool EdgeCeePortPair(void** first, void** second);
+extern "C" napi_value EdgeCeePortForData(napi_env env, void* data);
+extern "C" void EdgeCeePortDataFree(void* data);
+extern "C" void EdgeCeePortClose(napi_env env, napi_value value);
+
+namespace internal_binding {
+
+struct EdgeMessagePortData {
+  explicit EdgeMessagePortData(void* end_in) : end(end_in) {}
+  EdgeMessagePortData(const EdgeMessagePortData&) = delete;
+  EdgeMessagePortData& operator=(const EdgeMessagePortData&) = delete;
+  ~EdgeMessagePortData() {
+    if (end != nullptr) EdgeCeePortDataFree(end);
+  }
+
+  void* end;
+};
+using EdgeMessagePortDataPtr = std::shared_ptr<EdgeMessagePortData>;
+
+inline napi_value EdgeCreateMessagePortForData(napi_env env, const EdgeMessagePortDataPtr& data) {
+  void* end = data != nullptr ? std::exchange(data->end, nullptr) : nullptr;
+  return end != nullptr ? EdgeCeePortForData(env, end) : nullptr;
+}
+
+inline void EdgeCloseMessagePortForValue(napi_env env, napi_value value) { EdgeCeePortClose(env, value); }
+
+}  // namespace internal_binding
+
+#endif  // EDGE_INTERNAL_BINDING_BINDING_MESSAGING_H_
+""", encoding="utf8")
+sub("src/internal_binding/binding_worker.cc", """  EdgeMessagePortDataPtr first = EdgeCreateMessagePortData();
+  EdgeMessagePortDataPtr second = EdgeCreateMessagePortData();
+  EdgeEntangleMessagePortData(first, second);
+  napi_value parent = EdgeCreateMessagePortForData(env, first);
+""", """  void* first = nullptr;
+  void* other = nullptr;
+  if (!EdgeCeePortPair(&first, &other)) return nullptr;
+  auto second = std::make_shared<EdgeMessagePortData>(other);
+  napi_value parent = EdgeCeePortForData(env, first);
+""")
+sub("src/internal_binding/binding_initializers.h", "napi_value InitMessaging(napi_env env);\n",
+    'extern "C" napi_value InitMessaging(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_module_loader.h", "napi_value EdgeGetPrivateSymbols(napi_env env);\n",
+    'extern "C" napi_value EdgeGetPrivateSymbols(napi_env env);  // C, for CeeSafe\n')
+sub("src/edge_module_loader.cc", """napi_value EdgeInstallOptionsBinding(napi_env env) {
+""", """// For CeeSafe's messaging: lib/internal/per_context/<name>.js as a function of the context that is entered, a vm one's.
+extern "C" napi_value EdgeCeePerContextFunction(napi_env env, const char* name) {
+  const std::string id = std::string("internal/per_context/") + name;
+  fs::path path;
+  std::string source;
+  if (!ResolveBuiltinPath(id, "", &path) || !ReadTextFileWithBuiltinCache(path, &source)) {
+    napi_throw_error(env, nullptr, ("Failed to read module source: " + id).c_str());
+    return nullptr;
+  }
+  const std::string wrapped = "(function(exports, primordials, privateSymbols, perIsolateSymbols) {" + source +
+                              "\\n})\\n//# sourceURL=node:" + id;
+  napi_value text = nullptr;
+  napi_value function = nullptr;
+  if (napi_create_string_utf8(env, wrapped.data(), wrapped.size(), &text) != napi_ok ||
+      napi_run_script(env, text, &function) != napi_ok) {
+    return nullptr;
+  }
+  return function;
+}
+
+napi_value EdgeInstallOptionsBinding(napi_env env) {
+""")
+# Node's vm.Script is no BaseObject.
+sub("src/edge_module_loader.cc", """static ContextifyScriptInstance* TrackContextifyScript(napi_env env,
+""", """extern "C" void EdgeCeeWrappedPlain(napi_env env, napi_value value);
+
+static ContextifyScriptInstance* TrackContextifyScript(napi_env env,
+""")
+sub("src/edge_module_loader.cc", """  state->contextify_scripts.push_back(instance);
+""", """  EdgeCeeWrappedPlain(env, wrapper);
+  state->contextify_scripts.push_back(instance);
+""")
+sub("src/edge_module_loader.cc", """  napi_set_named_property(env, target, "contextifyHostDefinedOptionId", value);
+""", """  const napi_property_descriptor hidden = {"contextifyHostDefinedOptionId", nullptr, nullptr, nullptr, nullptr, value,
+                                           static_cast<napi_property_attributes>(napi_writable | napi_configurable),
+                                           nullptr};
+  napi_define_properties(env, target, 1, &hidden);
+""")
+# An exception from a callback when process._fatalException is no function: Node ends with 6.
+sub("src/edge_errors_binding.cc", """        t == napi_function) {
+      napi_value from_promise_value = nullptr;
+""", """        t != napi_function) {
+      (void)EdgeFinalizeFatalExceptionNow(env, exception, 6);
+      if (keep_worker_stopped) KeepWorkerStopped(env);
+      return true;
+    }
+    if (fatal_exception != nullptr && t == napi_function) {
+      napi_value from_promise_value = nullptr;
+""")
+# messaging: what a message has of a key or a certificate. Their objects are tagged, so that no other passes for one.
+sub("src/internal_binding/binding_crypto.cc", """napi_value X509HandleConstructor(napi_env env, napi_callback_info info) {
+""", """constexpr napi_type_tag kKeyObjectTag = {0x2f7be1909d5c4a63, 0xb46a8d1ec7f25093};
+constexpr napi_type_tag kX509Tag = {0x81d3c6f45a0e472b, 0x9e2750bd36fa148c};
+
+napi_value X509HandleConstructor(napi_env env, napi_callback_info info) {
+""")
+sub("src/internal_binding/binding_crypto.cc", """  if (napi_wrap(env, this_arg, wrap, X509HandleFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
+    delete wrap;
+    return Undefined(env);
+  }
+""", """  if (napi_wrap(env, this_arg, wrap, X509HandleFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
+    delete wrap;
+    return Undefined(env);
+  }
+  napi_type_tag_object(env, this_arg, &kX509Tag);
+""")
+sub("src/internal_binding/binding_crypto.cc", """    if (napi_wrap(env, this_arg, wrap, NativeKeyObjectFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
+      delete wrap;
+      return Undefined(env);
+    }
+""", """    if (napi_wrap(env, this_arg, wrap, NativeKeyObjectFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
+      delete wrap;
+      return Undefined(env);
+    }
+    napi_type_tag_object(env, this_arg, &kKeyObjectTag);
+""")
+sub("src/internal_binding/binding_crypto.cc", """napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
+""", """// For CeeSafe's messaging: a certificate, or a key's type and bytes.
+struct SentCrypto {
+  ncrypto::X509Pointer cert;
+  int32_t key_type = kKeyTypeSecret;
+  std::vector<uint8_t> key_data;
+};
+
+static bool HasTag(napi_env env, napi_value value, const napi_type_tag* tag) {
+  bool tagged = false;
+  return napi_check_object_type_tag(env, value, tag, &tagged) == napi_ok && tagged;
+}
+
+extern "C" bool EdgeCeeCryptoSends(napi_env env, napi_value value) {
+  return HasTag(env, value, &kKeyObjectTag) || HasTag(env, value, &kX509Tag);
+}
+
+extern "C" void EdgeCeeCryptoSentFree(void* data) {
+  auto* sent = static_cast<SentCrypto*>(data);
+  if (sent != nullptr) OPENSSL_cleanse(sent->key_data.data(), sent->key_data.size());
+  delete sent;
+}
+
+extern "C" void* EdgeCeeCryptoSend(napi_env env, napi_value value) {
+  auto sent = std::make_unique<SentCrypto>();
+  if (HasTag(env, value, &kX509Tag)) {
+    X509HandleWrap* wrap = UnwrapX509Handle(env, value);
+    if (wrap == nullptr || !wrap->cert) return nullptr;
+    sent->cert = wrap->cert.view().clone();
+    return sent->cert ? sent.release() : nullptr;
+  }
+  if (!HasTag(env, value, &kKeyObjectTag)) return nullptr;
+  NativeKeyObjectWrap* wrap = UnwrapNativeKeyObject(env, value);
+  if (wrap == nullptr ||
+      !ExtractNormalizedKeyCloneData(wrap->key_type, wrap->native_pkey, wrap->key_data, wrap->key_passphrase,
+                                     wrap->has_key_passphrase, &sent->key_type, &sent->key_data)) {
+    return nullptr;
+  }
+  return sent.release();
+}
+
+// The object, or null with an exception pending.
+extern "C" napi_value EdgeCeeCryptoReceive(napi_env env, void* data) {
+  auto* sent = static_cast<SentCrypto*>(data);
+  napi_value out = nullptr;
+  if (sent->cert) {
+    napi_value ignored = nullptr;
+    // The class is the crypto binding's, which this thread may not have asked for yet.
+    if (GetBinding(env) != nullptr || EdgeRequireBuiltin(env, "internal/crypto/x509", &ignored)) {
+      out = CreateX509HandleValue(env, std::move(sent->cert));
+    }
+  } else {
+    out = InstantiateKeyObjectFromCloneData(env, sent->key_type, sent->key_data);
+  }
+  if (out != nullptr && !IsUndefined(env, out)) return out;
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
+    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone key object");
+  }
+  return nullptr;
+}
+
+napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
 """)
 sub("src/internal_binding/binding_crypto.cc", """napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
 """, """// For CeeSafe's TLS: whether a value is a SecureContext, and its SSL_CTX, which stays its own; null for any other value.
@@ -1461,8 +1688,12 @@ extern "C" void EdgeCeeMemoryRelease(void* held) {
   delete static_cast<std::shared_ptr<v8::BackingStore>*>(held);
 }
 """, encoding="utf8")
-(root / "ceesafe/napi_memory.cc").write_text("""// For the other providers, which have no share to give: the bindings copy instead.
+(root / "ceesafe/napi_message_v8.cc").write_text(
+    (pathlib.Path(__file__).parent / "napi_message_v8.cc").read_text(encoding="utf8"), encoding="utf8")
+(root / "ceesafe/napi_memory.cc").write_text("""// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 #include "node_api.h"
+
+#include <cstdint>
 
 extern "C" void* EdgeCeeMemoryHold(napi_env, napi_value, bool* shrinks) {
   *shrinks = false;
@@ -1470,6 +1701,39 @@ extern "C" void* EdgeCeeMemoryHold(napi_env, napi_value, bool* shrinks) {
 }
 
 extern "C" void EdgeCeeMemoryRelease(void*) {}
+
+extern "C" void EdgeCeeMessageLookAt(napi_env env, napi_value value, uint64_t, uint32_t* look) {
+  for (int i = 0; i < 6; ++i) look[i] = 0;
+  napi_valuetype type = napi_undefined;
+  look[0] = napi_typeof(env, value, &type) == napi_ok && (type == napi_object || type == napi_function);
+}
+
+extern "C" void EdgeCeeWrappedPlain(napi_env, napi_value) {}
+extern "C" napi_value EdgeCeeEnvironmentObject(napi_env, const void*) { return nullptr; }
+extern "C" napi_value EdgeCeeConstructorName(napi_env, napi_value) { return nullptr; }
+
+extern "C" void* EdgeCeeMessageWriterNew(napi_env, void*, uint64_t, bool (*)(void*, napi_value),
+                                         void (*)(void*, napi_value)) {
+  static char none;
+  return &none;
+}
+
+extern "C" void EdgeCeeMessageWriterFree(void*) {}
+extern "C" int32_t EdgeCeeMessageWriterBuffer(void*, napi_value) { return 0; }
+extern "C" void EdgeCeeMessageWriterIndex(void*, uint32_t) {}
+
+extern "C" int32_t EdgeCeeMessageWriterValue(napi_env env, void*, napi_value, bool) {
+  napi_throw_error(env, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "This engine's provider cannot write messages");
+  return 1;
+}
+
+extern "C" int32_t EdgeCeeMessageWriterDetach(napi_env, void*) { return 2; }
+extern "C" void* EdgeCeeMessageWriterEnd(void*) { return nullptr; }
+extern "C" void EdgeCeeMessagePayloadFree(void*) {}
+extern "C" void* EdgeCeeMessageReaderNew(napi_env, void*, void*, napi_value (*)(void*, uint32_t)) { return nullptr; }
+extern "C" void EdgeCeeMessageReaderFree(void*) {}
+extern "C" int32_t EdgeCeeMessageReaderBegin(napi_env, void*) { return 2; }
+extern "C" int32_t EdgeCeeMessageReaderValue(napi_env, void*, napi_value*) { return 2; }
 """, encoding="utf8")
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
@@ -1509,6 +1773,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_http2.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_messaging.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_stream_pipe.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
@@ -1531,10 +1796,15 @@ if(EDGE_CEESAFE_BINDINGS)
   endif()
   # Compiled as the provider is, for its engine's headers.
   if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
-    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc)
+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc)
+    # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
+    foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
+      target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
+    endforeach()
     target_link_libraries(ceesafe_napi PUBLIC napi_v8)
     target_include_directories(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,INCLUDE_DIRECTORIES>)
     target_compile_definitions(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,COMPILE_DEFINITIONS>)
+    target_compile_options(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,COMPILE_OPTIONS>)
   else()
     add_library(ceesafe_napi STATIC ceesafe/napi_memory.cc)
     target_link_libraries(ceesafe_napi PUBLIC napi_quickjs)
