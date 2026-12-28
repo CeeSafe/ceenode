@@ -119,6 +119,8 @@ struct FileRead {
     stream: Cell<*mut LibuvStream>;
     handle: RefCell<Reference?>;
     buffer: RefCell<Reference?>;
+    /// That buffer's memory, held until libuv is done with it, also when the env goes first.
+    memory: RefCell<HeldMemory?>;
     /// The room for what is read, and the listener that gave it.
     base: Cell<*mut CChar>;
     size: Cell<usize>;
@@ -212,6 +214,7 @@ fn fileReadTaken(env: Env, own: borrow LibuvStream) -> Result<*mut FileRead, Fai
         stream: Cell.create(0 as *mut LibuvStream),
         handle: RefCell<Reference?>.create(null),
         buffer: RefCell<Reference?>.create(null),
+        memory: RefCell<HeldMemory?>.create(null),
         base: Cell.create(0 as *mut CChar),
         size: Cell<usize>.create(0),
         from: Cell.create(0 as *mut StreamListener),
@@ -350,7 +353,10 @@ fn fileReadOut<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>,
     let _ = read.handle.replace(Some(Reference.of(object)?));
     if (own.userListening.get()) {
         let buffer = object.property(streamUserBufferSymbol(env)?)?;
-        if (buffer.isArrayBufferView()?) { let _ = read.buffer.replace(Some(Reference.of(buffer)?)); }
+        if (buffer.isArrayBufferView()?) {
+            let _ = read.buffer.replace(Some(Reference.of(buffer)?));
+            let _ = read.memory.replace(memoryHeld(env, buffer));
+        }
     }
     let length = own.file.length.get();
     let room = streamAsk(own, truncate<usize>(if (length >= 0 && length < FILE_READ_SIZE) length else FILE_READ_SIZE));
@@ -369,6 +375,7 @@ fn fileReadOut<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>,
         read.busy.set(false);
         let _ = read.handle.replace(null);
         let _ = read.buffer.replace(null);
+        let _ = read.memory.replace(null);
         fileReadIdle(own, raw);
         streamHand(own, error as isize, room);
         fileLeft(env)?;
@@ -401,6 +408,7 @@ fn fileReadDone(fs: *mut uv_fs_s) {
     }
     let object = read.handle.replace(null);
     let buffer = read.buffer.replace(null);
+    let memory = read.memory.replace(null);
     fileReadIdle(own, raw);
     var count = result;
     if (count >= 0) {

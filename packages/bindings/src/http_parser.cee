@@ -905,6 +905,8 @@ fn parserConsume(call: Call) -> Result<Value, Failure> {
     }
     let token = unsafe { EdgeStreamConsume(env.raw(), handle.handle(), raw as *mut void, parserStreamRead) };
     if (token.isNull()) {
+        // In an env that is being terminated the handle cannot be looked at, whatever it is.
+        if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
         fatalError("HTTPParser.consume", "Assertion `(stream) != nullptr' failed.");
         return Err(misuse(env, "The \"handle\" argument must be a stream handle"));
     }

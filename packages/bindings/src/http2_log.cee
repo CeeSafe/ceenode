@@ -1,0 +1,73 @@
+import napi;
+
+// What NODE_DEBUG_NATIVE=http2 has the sessions and the streams of HTTP/2 say to the standard error, in Node's words.
+
+const H2_LOGS_SESSION: u32 = 1;
+const H2_LOGS_STREAM: u32 = 2;
+
+/// What the variable asks for: parts of the names of what can say something, with commas between.
+fn h2LogsAsked(env: Env) -> Result<u32, Failure> {
+    let given = safeGet(env, "NODE_DEBUG_NATIVE")? ?? { return Ok(0); };
+    var asked: u32 = 0;
+    var at: usize = 0;
+    while (at < given.length) {
+        var end = at;
+        while (end < given.length && given[end] != 0x2c) { end += 1; }
+        let wanted = given.view()[at..end];
+        if (h2NameHas("http2session".bytes(), wanted)) { asked = asked | H2_LOGS_SESSION; }
+        if (h2NameHas("http2stream".bytes(), wanted)) { asked = asked | H2_LOGS_STREAM; }
+        at = end + 1;
+    }
+    return Ok(asked);
+}
+
+/// Whether `part` is in `name`, whose letters are small, in letters of either case.
+fn h2NameHas(name: Slice<u8>, part: Slice<u8>) -> bool {
+    if (part.length > name.length) { return false; }
+    for (at in 0..name.length - part.length + 1) {
+        var same: usize = 0;
+        while (same < part.length) {
+            let letter = part[same];
+            if (name[at + same] != (if (letter >= 0x41 && letter <= 0x5a) letter + 32 else letter)) { break; }
+            same += 1;
+        }
+        if (same == part.length) { return true; }
+    }
+    return false;
+}
+
+fn h2LogName(s: borrow H2Session) -> Result<String, AllocError> {
+    let side = if (s.server) "server" else "client";
+    let id = truncate<i64>(s.async_.id.get());
+    return $"Http2Session {side} ({id})".toString();
+}
+
+/// Says it of the session, as a line; nothing when there is no memory for that.
+fn h2Log<T: Display>(s: borrow H2Session, text: T) {
+    if (s.logs & H2_LOGS_SESSION == 0) { return; }
+    let Ok(name) = h2LogName(s) else { return; };
+    let Ok(line) = $"{name} {text}\n".toString() else { return; };
+    toStderr(line.bytes());
+}
+
+fn h2StreamLog<T: Display>(own: borrow LibuvStream, text: T) {
+    let s: borrow H2Session = h2Whose(own);
+    if (s.logs & H2_LOGS_STREAM == 0) { return; }
+    let Ok(name) = h2LogName(s) else { return; };
+    let number = h2Of(own).id;
+    let id = truncate<i64>(own.asyncId.get());
+    let Ok(line) = $"HttpStream {number} ({id}) [{name}] {text}\n".toString() else { return; };
+    toStderr(line.bytes());
+}
+
+/// A frame of the peer's, of any stream or none.
+fn h2LogFrame(s: borrow H2Session, type_: u32, id: i32) {
+    h2Log(s, $"complete frame received: type: {type_}");
+    if (type_ == NGHTTP2_DATA as u32) { h2Log(s, $"handling data frame for stream {id}"); }
+    if (type_ == NGHTTP2_HEADERS as u32 || type_ == NGHTTP2_PUSH_PROMISE as u32) { h2Log(s, $"handle headers frame for stream {id}"); }
+    if (type_ == NGHTTP2_PRIORITY as u32) { h2Log(s, $"handle priority frame for stream {id}"); }
+    if (type_ == NGHTTP2_SETTINGS as u32) { h2Log(s, $"handling settings frame"); }
+    if (type_ == NGHTTP2_GOAWAY as u32) { h2Log(s, $"handling goaway frame"); }
+    if (type_ == NGHTTP2_ALTSVC as u32) { h2Log(s, $"handling altsvc frame"); }
+    if (type_ == NGHTTP2_ORIGIN as u32) { h2Log(s, $"handling origin frame"); }
+}

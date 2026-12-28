@@ -18,8 +18,7 @@ import napi;
 // What a callback throws is the program's caller's when JavaScript is what called, and the process's when the event loop
 // did, as for a file handle. In the first case the work goes on, and it is thrown at the end (TlsTurn).
 //
-// The secure contexts are Edge.js's C++ still, and so are the objects of certificates (tls_cert.cee). An HTTP/2 stream,
-// which is C++ too, cannot be the stream under a TLSWrap itself; lib/ puts a stream in JavaScript between.
+// The secure contexts are Edge.js's C++ still, and so are the objects of certificates (tls_cert.cee).
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a connection that has been
 // destroyed), this throws.
 
@@ -137,11 +136,11 @@ fn tlsAlive(own: borrow LibuvStream) -> bool {
 }
 
 /// The stream under a TLSWrap; null for none.
-/// Safety: a stream tells its listeners before it goes, and this listener then has none.
+/// Safety: a stream empties its list before it goes, and this listener is in none then.
 fn tlsUnder<region h>(own: borrow(h) LibuvStream) -> (borrow(h) LibuvStream)? {
     if (own.tls.get().isNull()) { return null; }
     let raw = tlsOf(own).under.get();
-    if (raw.isNull()) { return null; }
+    if (raw.isNull() || !listenerListed(tlsOf(own).listener)) { return null; }
     return Some(unsafe { Ptr.toBorrow(raw as *LibuvStream) });
 }
 
@@ -1291,6 +1290,8 @@ fn tlsWrapOver(call: Call) -> Result<Value, Failure> {
     if (!unsafe { EdgeCeeIsSecureContext(env.raw(), context.handle()) }) { return Err(streamMisuse(env, "The \"context\" argument must be a SecureContext")); }
     if (call.argument(2).kind()? != Kind.Boolean) { return Err(streamMisuse(env, "The \"isServer\" argument must be of type boolean")); }
     if (call.argument(3).kind()? != Kind.Boolean) { return Err(streamMisuse(env, "The \"hasActiveWrite\" argument must be of type boolean")); }
+    let server = call.argument(2).asBool()?;
+    let writes = call.argument(3).asBool()?;
     let object = tlsKept<TlsClassKey>(env)?.construct([])?;
     let own = streamFound(object)? ?? { return Err(env.throwPlainTypeError("Illegal invocation")); };
     streamResource(env, own, object)?;
@@ -1314,7 +1315,7 @@ fn tlsWrapOver(call: Call) -> Result<Value, Failure> {
         }
     };
     let state = TlsState {
-        server: call.argument(2).asBool()?,
+        server: server,
         ssl: Cell.create(0 as *mut ssl_st),
         encIn: Cell.create(0 as *mut bio_st),
         encOut: Cell.create(0 as *mut bio_st),
@@ -1334,7 +1335,7 @@ fn tlsWrapOver(call: Call) -> Result<Value, Failure> {
         shut: Cell.create(false),
         sessions: Cell.create(false),
         sessionWaits: Cell.create(false),
-        writesBefore: Cell.create(call.argument(3).asBool()?),
+        writesBefore: Cell.create(writes),
         certWanted: Cell.create(false),
         certRunning: Cell.create(false),
         alpnAsked: Cell.create(false),

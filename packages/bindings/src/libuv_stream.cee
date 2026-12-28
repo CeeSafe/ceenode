@@ -12,8 +12,9 @@ import napi;
 // and that goes with whichever is later, the object or the close.
 //
 // A stream in JavaScript (js_stream.cee) has the same state, without a handle: it is open from when it is made until its
-// object goes. A file handle (file_handle.cee) is another without one, open until its file is closed. The methods here
-// that are LibuvStreamWrap's refuse both, as Node's do.
+// object goes. A file handle (file_handle.cee) is another without one, open until its file is closed, and so are TLS
+// (tls_wrap.cee) and a stream of an HTTP/2 session (http2_stream.cee). The methods here that are LibuvStreamWrap's refuse
+// them, as Node's do.
 //
 // The list of a stream's listeners is stream_listener.cee's. It is in Edge.js's stream base, in C++, with the handle's
 // memory, for the consumers that are C++ still; a stream made there is freed with the state here.
@@ -58,6 +59,7 @@ const STREAM_TCP_SERVER: i32 = 5;
 const STREAM_JS: i32 = 6;
 const STREAM_FILE: i32 = 7;
 const STREAM_TLS: i32 = 8;
+const STREAM_HTTP2: i32 = 9;
 
 /// EdgeCeeStreamPart's.
 const PART_LISTENERS: i32 = 0;
@@ -162,6 +164,8 @@ struct LibuvStream {
     file: FileState;
     /// The connection of a TLS stream; null for any other kind, and once it is gone.
     tls: Cell<*mut TlsState>;
+    /// What a stream of an HTTP/2 session has; null for any other kind.
+    http2: Cell<*mut H2StreamState>;
 
     /// Safety: the stream is the one this was made with, which nothing uses after its state.
     drop {
@@ -181,11 +185,13 @@ struct StreamOwner {
         let own = unsafe { Ptr.toBorrow(this.state as *LibuvStream) };
         unsafe { EdgeCeeStreamForgot(own.stream); }
         let phase = own.phase.get();
-        if (own.kind == STREAM_JS || own.kind == STREAM_TLS) {
+        if (own.kind == STREAM_JS || own.kind == STREAM_TLS || own.kind == STREAM_HTTP2) {
             if (own.kind == STREAM_TLS) { tlsDropped(own); }
             // No handle to wait for: whoever listens still hears of the end, but not when the env goes with all of them.
             own.phase.set(STREAM_GONE);
-            if (!unsafe { EdgeCeeEnvCleanupStarted(own.env) }) { unsafe { EdgeCeeStreamClosed(own.stream); } }
+            if (unsafe { EdgeCeeEnvCleanupStarted(own.env) }) { unsafe { streamListenersForgotten(streamListeners(own)); } }
+            else if (phase != STREAM_GONE) { unsafe { EdgeCeeStreamClosed(own.stream); } }
+            if (own.kind == STREAM_HTTP2) { h2StreamDropped(own); }
             let freed: Box<LibuvStream> = unsafe { Box.fromRaw(this.state) };
         } else if (own.kind == STREAM_FILE) {
             fileDropped(this.state);
@@ -263,6 +269,7 @@ fn streamType(kind: i32) -> StringView {
     if (kind == STREAM_JS) { return "JSSTREAM"; }
     if (kind == STREAM_FILE) { return "FILEHANDLE"; }
     if (kind == STREAM_TLS) { return "TLSWRAP"; }
+    if (kind == STREAM_HTTP2) { return "HTTP2STREAM"; }
     return "PIPEWRAP";
 }
 
@@ -274,6 +281,7 @@ fn streamProviderOf(kind: i32) -> i32 {
     if (kind == STREAM_JS) { return PROVIDER_JSSTREAM; }
     if (kind == STREAM_FILE) { return PROVIDER_FILEHANDLE; }
     if (kind == STREAM_TLS) { return PROVIDER_TLSWRAP; }
+    if (kind == STREAM_HTTP2) { return PROVIDER_HTTP2STREAM; }
     return PROVIDER_PIPEWRAP;
 }
 
@@ -318,6 +326,7 @@ fn streamNew<region s>(env: Env<s>, object: Value<s>, kind: i32) -> Result<borro
         looped: Cell.create(false),
         file: FileState.none(),
         tls: Cell.create(0 as *mut TlsState),
+        http2: Cell.create(0 as *mut H2StreamState),
     })?);
     unsafe { streamListenersBegin(env.raw(), stream, raw as *mut void); }
     Native.attach(object, StreamOwner { state: raw })?;
@@ -509,20 +518,20 @@ fn streamResourceKept<region s>(env: Env<s>, object: Value<s>, resource: Value<s
 }
 
 /// Whether what the stream tells JavaScript now it tells from within a call of JavaScript's, which then has what that
-/// throws: always for a stream in JavaScript, for a file or TLS unless the event loop is what called, and never for a
-/// handle.
+/// throws: always for a stream in JavaScript, for a file, TLS or HTTP/2 unless the event loop is what called, and never
+/// for a handle.
 fn streamNested(own: borrow LibuvStream) -> bool => own.kind == STREAM_JS || (own.kind >= STREAM_FILE && !own.looped.get());
 
-/// As streamNested, for the one callback that follows: what that does in turn to a file or TLS is within JavaScript.
+/// As streamNested, for the one callback that follows: what that does in turn to such a stream is within JavaScript.
 fn streamNestedOnce(own: borrow LibuvStream) -> bool {
     let nested = streamNested(own);
     own.looped.set(false);
     return nested;
 }
 
-/// That callback is over: TLS goes on with what it does, which the event loop had begun. A file has done.
+/// That callback is over: TLS and HTTP/2 go on with what they do, which the event loop had begun. A file has done.
 fn streamNestedOver(own: borrow LibuvStream, nested: bool) {
-    if (own.kind == STREAM_TLS && !nested) { own.looped.set(true); }
+    if ((own.kind == STREAM_TLS || own.kind == STREAM_HTTP2) && !nested) { own.looped.set(true); }
 }
 
 /// Calls `function` on the handle's object in the handle's async context, as Node's MakeCallback of a handle: what it
@@ -608,7 +617,7 @@ fn streamFd(call: Call) -> Result<Value, Failure> {
 fn streamDescriptor(own: borrow LibuvStream) -> i32 {
     if (own.kind == STREAM_TLS && !tlsAlive(own)) { return UV_EINVAL as i32; }
     let at = tlsBottom(own) ?? { return UV_EINVAL as i32; };
-    if (at.kind == STREAM_JS) { return -1; }
+    if (at.kind == STREAM_JS || at.kind == STREAM_HTTP2) { return -1; }
     if (at.kind == STREAM_FILE) { return at.file.fd.get(); }
     if (!streamAlive(at)) { return UV_EINVAL as i32; }
     var fd: i32 = -1;
@@ -713,8 +722,8 @@ struct ConnectState {
     provider: i32;
 }
 
-/// getAsyncId(): the handle's async id, a stream pipe's, or the request's (a connection's, a write's, a shutdown's); -1 once the handle
-/// has closed or while there is no request.
+/// getAsyncId(): the async id of the handle, of a stream pipe, of an HTTP/2 session, its ping or its settings, or of the
+/// request (a connection's, a write's, a shutdown's); -1 once the handle has closed or while there is no request.
 fn streamAsyncId(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     if (streamFound(call.receiver())? is Some(own)) {
@@ -722,6 +731,7 @@ fn streamAsyncId(call: Call) -> Result<Value, Failure> {
     }
     if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.number(req.id.get()); }
     if (Native.find<PipeOwner>(call.receiver())? is Some(owner)) { return env.number(pipeIn(owner).asyncId.get()); }
+    if (h2AsyncOf(call.receiver())? is Some(async_)) { return env.number(async_.id.get()); }
     return env.number(Native.of<ConnectState>(call.receiver())?.current.get());
 }
 
@@ -734,6 +744,7 @@ fn streamProvider(call: Call) -> Result<Value, Failure> {
     }
     if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.int32(req.provider.get()); }
     if (Native.find<PipeOwner>(call.receiver())? is Some(_)) { return env.int32(PROVIDER_STREAMPIPE); }
+    if (h2AsyncOf(call.receiver())? is Some(async_)) { return env.int32(async_.provider); }
     let state = Native.of<ConnectState>(call.receiver())?;
     return env.int32(if (state.current.get() < 0.0) 0 else state.provider);
 }
@@ -746,12 +757,18 @@ fn streamAsyncReset(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let found = streamFound(call.receiver())?;
     let pipe = Native.find<PipeOwner>(call.receiver())?;
-    if (found is null && pipe is null && Native.find<StreamReq>(call.receiver())? is null) { let _ = Native.of<ConnectState>(call.receiver())?; }
+    let http2 = h2AsyncOf(call.receiver())?;
+    if (found is null && pipe is null && http2 is null && Native.find<StreamReq>(call.receiver())? is null) { let _ = Native.of<ConnectState>(call.receiver())?; }
     let resource = call.argument(0);
     if (!objectLike(resource)?) { return Err(streamMisuse(env, "The \"resource\" argument must be an object")); }
     if (pipe is Some(owner)) {
         streamResourceKept(env, call.receiver(), resource)?;
         pipeResource(pipeIn(owner), resource)?;
+        return env.undefined();
+    }
+    if (http2 is Some(async_)) {
+        streamResourceKept(env, call.receiver(), resource)?;
+        h2AsyncBegin(async_, resource)?;
         return env.undefined();
     }
     let own = found ?? { return env.undefined(); };

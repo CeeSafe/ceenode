@@ -374,6 +374,54 @@ async function callbacks() {
   }
 }
 
+// The memory of a write that waits, transferred and then freed, or shrunk, by a hook of the request's or right after: what
+// is written is what was there.
+async function takenAway() {
+  const size = 1 << 20;
+  const ways = {
+    transferred: () => [new ArrayBuffer(size), (b) => { structuredClone(b, { transfer: [b] }); }],
+    shrunk: () => [new ArrayBuffer(size, { maxByteLength: size * 2 }), (b) => { b.resize(0); }],
+  };
+  for (const [way, make] of Object.entries(ways)) {
+    for (const vector of [false, true]) {
+      for (const inHook of [false, true]) {
+        const { client, server, peer } = await pair(false);
+        const parts = Array.from({ length: vector ? 8 : 1 }, (_, i) => {
+          const [memory, take] = make();
+          new Uint8Array(memory).fill(65 + i);
+          return { memory, take };
+        });
+        if (!vector) waiting(client, BIG);
+        const take = () => { for (const p of parts) p.take(p.memory); };
+        const hook = require('async_hooks').createHook({ init(id, type) { if (type === 'WRITEWRAP') { hook.disable(); take(); } } });
+        if (inHook) hook.enable();
+        const views = parts.map((p) => new Uint8Array(p.memory));
+        const req = new WriteWrap();
+        const over = new Promise((done) => { req.oncomplete = done; });
+        assert.strictEqual(vector ? client.writev(req, views, true) : client.writeBuffer(req, views[0]), 0);
+        assert.strictEqual(streamBaseState[kLastWriteWasAsync], 1);
+        hook.disable();
+        if (!inHook) take();
+        globalThis.gc();
+        const others = Array.from({ length: 8 }, () => new Uint8Array(size).fill(1));
+        const counts = new Map();
+        peer.onread = (b) => { if (b) for (const byte of new Uint8Array(b)) counts.set(byte, (counts.get(byte) || 0) + 1); };
+        peer.readStart();
+        assert.strictEqual(await over, 0, `${way} ${vector} ${inHook}`);
+        const wanted = parts.length * size;
+        const read = () => parts.reduce((sum, _, i) => sum + (counts.get(65 + i) || 0), 0);
+        for (let i = 0; i < 2000 && read() < wanted; i++) await tick();
+        if (vector) parts.forEach((_, i) => assert.strictEqual(counts.get(65 + i), size, `${way} ${i}`));
+        else assert(read() >= size, `${way} ${read()}`);
+        assert(!counts.has(1), `${way}: another's memory was written`);
+        others.length = 0;
+        client.close(); peer.close(); server.close();
+        await tick();
+      }
+    }
+  }
+}
+
 async function dropped() {
   // Handles and requests dropped with writes waiting: the write keeps what it needs, and nothing is left behind.
   for (let i = 0; i < 40; i++) {
@@ -497,7 +545,7 @@ async function main() {
   const unexpected = [];
   process.on('uncaughtException', (e) => { if (!expected.includes(e && e.message)) unexpected.push(e); });
   const only = process.env.STREAM_MISUSE_PARTS ? process.env.STREAM_MISUSE_PARTS.split(',') : null;
-  for (const part of [calls, hostile, callbacks, dropped, workers, memory]) {
+  for (const part of [calls, hostile, callbacks, takenAway, dropped, workers, memory]) {
     if (only && !only.includes(part.name)) continue;
     if (process.env.STREAM_MISUSE_SAY) console.log(`part: ${part.name}`);
     await part();

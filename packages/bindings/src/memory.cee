@@ -1,0 +1,71 @@
+import napi;
+
+// Memory of JavaScript's that native code reads or writes after the call that was given it: libuv, for a write or a file's
+// read, and an HTTP/2 stream for what it has still to send. The object that has the memory is not enough to keep it: its
+// ArrayBuffer may be transferred to another thread, which then frees it. So the memory itself is held.
+
+extern "C" {
+    /// A share in the memory of an ArrayBuffer, a SharedArrayBuffer or a view of either, or null when there is none, or
+    /// no way to have one. `shrinks` says whether JavaScript can still give some of it back to the system.
+    fn EdgeCeeMemoryHold(env: *mut void, value: *mut void, shrinks: *mut bool) -> *mut void;
+    /// On any thread, and after the env as well.
+    fn EdgeCeeMemoryRelease(held: *mut void);
+}
+
+struct HeldMemory {
+    share: *mut void;
+    shrinks: bool;
+
+    /// Safety: the share is this one's own, given back once.
+    drop { unsafe { EdgeCeeMemoryRelease(this.share); } }
+}
+
+/// Safety: the value is live in this call, and the env is its own.
+fn memoryHeld(env: Env, value: Value) -> HeldMemory? {
+    var shrinks = false;
+    let share = unsafe { EdgeCeeMemoryHold(env.raw(), value.handle(), borrow mut shrinks as *mut bool) };
+    if (share.isNull()) { return null; }
+    return Some(HeldMemory { share: share, shrinks: shrinks });
+}
+
+/// What keeps the pieces of a write that waits: the memory they are in, or the bytes.
+struct KeptPieces { held: Vector<HeldMemory>; bytes: Vector<u8>; }
+
+/// Keeps the pieces for after this call. `kept` is the view, or the array with the views, that they are of, and `owned`
+/// has the others; with neither they are the caller's for this call only. What cannot be held for as long as it is
+/// needed, or could shrink meanwhile, is copied, and the pieces are then of the copy.
+/// Safety: each piece is `len` bytes at `base`, live now: this runs before any JavaScript that could change that.
+fn piecesKept(env: Env, kept: Value?, owned: Vector<u8>, bufs: SliceMut<UvBuf>) -> Result<KeptPieces, Failure> {
+    var held = Vector<HeldMemory>.create();
+    var whole = owned.length != 0;
+    if (kept is Some(value)) { whole = memoryOfEach(env, value, borrow mut held)?; }
+    if (whole) { return Ok(KeptPieces { held: held, bytes: owned }); }
+    var total: usize = 0;
+    for (i in 0..bufs.length) { total += bufs[i].len; }
+    var bytes = Vector<u8>.withCapacity(total)?;
+    for (i in 0..bufs.length) {
+        let at = bytes.length;
+        if (bufs[i].len != 0) { bytes.extend(unsafe { Slice.fromRaw(bufs[i].base as *u8, bufs[i].len) })?; }
+        // There is room for all from the start, so the bytes do not move.
+        bufs[i] = UvBuf { base: unsafe { bytes.view().ptr.add(at) } as *mut CChar, len: bufs[i].len };
+    }
+    return Ok(KeptPieces { held: Vector<HeldMemory>.create(), bytes: bytes });
+}
+
+/// Holds the memory of the view, or of each view in the array; false when that of one is not to be relied on.
+fn memoryOfEach(env: Env, kept: Value, held: borrow mut Vector<HeldMemory>) -> Result<bool, Failure> {
+    if (kept.isArrayBufferView()?) { return memoryOfOne(env, kept, held); }
+    for (i in 0u32..kept.length()?) {
+        let view = kept.at(i)?;
+        // An element that is no view was a string, whose bytes the write owns.
+        if (view.isArrayBufferView()? && !memoryOfOne(env, view, held)?) { return Ok(false); }
+    }
+    return Ok(true);
+}
+
+fn memoryOfOne(env: Env, view: Value, held: borrow mut Vector<HeldMemory>) -> Result<bool, Failure> {
+    let memory = memoryHeld(env, view) ?? { return Ok(false); };
+    if (memory.shrinks) { return Ok(false); }
+    held.push(memory)?;
+    return Ok(true);
+}

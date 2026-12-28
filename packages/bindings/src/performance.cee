@@ -7,7 +7,7 @@ import napi;
 // - Milestones are Node's: the time origin is the process's start (Edge.js's, when its first static is made), and the
 //   host marks nodeStart in main(), v8Start when V8 is up, environment when each env is attached and the loop's start
 //   and exit around its event loop, through EdgePerformanceMark. Milestones and observer counts share one buffer.
-// - PerformanceHasObserver and PerformanceEmitEntry are the C names that Edge.js's http2 calls.
+// - The entries of HTTP/2's sessions and streams come from http2_stream.cee, through hasObserver and emitEntry.
 // Not here: garbage collection entries, since N-API has no GC callbacks (installGarbageCollectionTracking does
 // nothing); a histogram posted to a worker, which Edge.js's C++ messaging binding cannot clone; and the event-loop
 // histogram's AsyncWrap methods (getAsyncId, asyncReset, getProviderType). Where Node stops the process on a wrong
@@ -259,7 +259,6 @@ impl<region m> Entry for Asking<m> {
 }
 
 /// Safety: as performanceMark.
-@export("PerformanceHasObserver")
 unsafe fn hasObserver(env: *mut napi_env__, typeIndex: u32) -> bool {
     let index = typeIndex as usize;
     if (index >= ENTRY_TYPES) { return false; }
@@ -286,7 +285,6 @@ unsafe fn cBytes<region a>(p: *CChar) -> Slice<a, u8> {
 /// With an exception already pending it emits nothing, as the call into JavaScript would fail.
 /// Safety: as performanceMark; the strings end in zero bytes, and `details` is null or a handle of the caller's open
 /// scope, which outlives this call.
-@export("PerformanceEmitEntry")
 unsafe fn emitEntry(env: *mut napi_env__, name: *CChar, entryType: *CChar, startTime: f64, duration: f64, details: *mut napi_value__) {
     let state = stateOf(env as usize as u64) ?? { return; };
     if (state.host.unwinding()) { return; }

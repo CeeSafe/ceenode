@@ -1,0 +1,1562 @@
+import napi;
+
+// A session of internalBinding('http2'), Http2Session, as Node's node_http2.cc has it: HTTP/2 over a stream, which is any
+// other of CeeSafe's (a TCP socket, a pipe, TLS, a stream in JavaScript). The protocol is nghttp2's. Its frames come to
+// the callbacks here and go on to JavaScript, by the functions that lib/ gave with setCallbackFunctions; what it has to
+// send is taken from it in one piece and written to the stream under the session, one write at a time.
+//
+// A listener in that stream's list (stream_listener.cee) hears what is read, when a write is over, and when the stream is
+// gone. While a write runs nothing more is read, so that a peer which does not read is not answered without end; the rest
+// of a read that nghttp2 had begun waits then too.
+//
+// nghttp2 may be asked for more in its callbacks, and JavaScript, which runs there, does. But two things it does not bear.
+// It is not given input while it is taking some: what comes then waits (`later`). And it is not made to send what could
+// close the stream that it tells of, for it goes on with that after: nothing goes while it tells of a header or of a
+// stream's end, and while it tells of a frame neither a GOAWAY does nor the reset of the frame's own stream, nor what is
+// sent with them. That goes when nghttp2 has done with what came (`owed`).
+//
+// What a callback throws is the program's caller's when JavaScript is what called, and the process's when the event loop
+// did, as for TLS. In the first case the work goes on, and it is thrown at the end (H2Turn).
+
+extern "C" {
+    fn realloc(pointer: *mut void, size: usize) -> *mut void;
+}
+
+/// async_wrap's Providers numbers.
+const PROVIDER_HTTP2SESSION: i32 = 13;
+const PROVIDER_HTTP2STREAM: i32 = 14;
+const PROVIDER_HTTP2PING: i32 = 15;
+const PROVIDER_HTTP2SETTINGS: i32 = 16;
+
+/// What a session, a stream, a ping and a frame of settings count for in a session's memory, about as Node's do.
+const H2_SESSION_SIZE: usize = 1000;
+const H2_STREAM_SIZE: usize = 600;
+const H2_PING_SIZE: usize = 104;
+const H2_SETTINGS_SIZE: usize = 248;
+/// The head of a frame.
+const H2_HEAD: usize = 9;
+/// How many bytes wait to be sent, for a session or a stream, before they are sent in the middle of a read.
+const H2_ENOUGH: usize = 4096;
+/// How many settings that nghttp2 does not know a session keeps.
+const H2_CUSTOM_MOST: usize = 10;
+
+/// lib/'s functions, by their places in setCallbackFunctions' arguments.
+const H2_ON_ERROR: u32 = 0;
+const H2_ON_PRIORITY: u32 = 1;
+const H2_ON_SETTINGS: u32 = 2;
+const H2_ON_PING: u32 = 3;
+const H2_ON_HEADERS: u32 = 4;
+const H2_ON_FRAME_ERROR: u32 = 5;
+const H2_ON_GOAWAY: u32 = 6;
+const H2_ON_ALTSVC: u32 = 7;
+const H2_ON_ORIGIN: u32 = 8;
+const H2_ON_TRAILERS: u32 = 9;
+const H2_ON_CLOSE: u32 = 10;
+const H2_CALLBACKS: u32 = 11;
+
+/// A session's `fields`, which lib/ and this share: bits of what is listened for, two counts, and two limits.
+const H2_FIELDS: usize = 12;
+const H2_FIELD_BITS: usize = 0;
+const H2_FIELD_PRIORITY: usize = 1;
+const H2_FIELD_INVALID: usize = 4;
+const H2_FIELD_REJECTED: usize = 8;
+const H2_BIT_SETTINGS: u8 = 1;
+const H2_BIT_UP_TO_DATE: u8 = 2;
+const H2_BIT_PING: u8 = 4;
+const H2_BIT_ALTSVC: u8 = 8;
+
+/// How frames are padded.
+const H2_PAD_NONE: u32 = 0;
+const H2_PAD_ALIGNED: u32 = 1;
+const H2_PAD_MOST: u32 = 2;
+
+/// An async resource that is no stream's: a session's, a ping's, or that of settings that wait for their ACK. Its id is
+/// -1 once it is over.
+struct H2Async {
+    context: RefCell<StreamContext?>;
+    id: Cell<f64>;
+    provider: i32;
+}
+
+impl H2Async {
+    fn of(provider: i32) -> H2Async => H2Async { context: RefCell<StreamContext?>.create(null), id: Cell<f64>.create(-1.0), provider: provider };
+
+    fn held(borrow this) -> StreamContext? => match (this.context.read().data()) {
+        Some(context) => Some(context.again()),
+        null => null,
+    };
+}
+
+/// Begins the resource, which is `resource` to async_hooks, and ends the one that was.
+/// Safety: the context is live when its id is read.
+fn h2AsyncBegin(async_: borrow H2Async, resource: Value) -> Result<void, Failure> {
+    let name = if (async_.provider == PROVIDER_HTTP2SESSION) "HTTP2SESSION" else if (async_.provider == PROVIDER_HTTP2PING) "HTTP2PING" else "HTTP2SETTINGS";
+    let context = AsyncContext.of(resource, name)?;
+    async_.id.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+    let _ = async_.context.replace(Some(StreamContext.of(context)?));
+    return Ok();
+}
+
+/// The async resource of a session's object, a ping's or that of settings; null for any other value.
+/// Safety: an object keeps what it owns, for the scope.
+fn h2AsyncOf<region s>(value: Value<s>) -> Result<(borrow(s) H2Async)?, Failure> {
+    if (Native.find<H2Owner>(value)? is Some(owner)) { return Ok(Some(borrow h2In(owner).async_)); }
+    if (Native.find<H2Waiting>(value)? is Some(waiting)) { return Ok(Some(borrow waiting.async_)); }
+    return Ok(null);
+}
+
+/// What the object of a ping, or of settings, owns.
+struct H2Waiting { async_: H2Async; }
+
+/// A ping, or settings, that the peer has not answered: its object, the function to call then, and when it was sent.
+struct H2Sent { object: Reference; callback: Reference; start: u64; }
+
+/// A stream of a session's that is not destroyed: its state, and its object, which this keeps.
+struct H2Held { state: *mut LibuvStream; object: Reference; }
+
+/// A write to a stream that is in what the session sends: its request, and the stream's object.
+struct H2Request { request: Reference; stream: Reference; id: f64; }
+
+/// A setting, as nghttp2_settings_entry has it. The session keeps those that nghttp2 does not know; with H2_UNSET one's
+/// value has not come.
+@repr(C)
+struct H2Setting { id: i32; value: u32; }
+
+const H2_UNSET: i32 = 65536;
+
+/// The session's numbers for performance.
+struct H2Numbers {
+    start: u64;
+    received: Cell<f64>;
+    sent: Cell<f64>;
+    framesReceived: Cell<f64>;
+    framesSent: Cell<f64>;
+    pingTime: Cell<f64>;
+    streams: Cell<u64>;
+    average: Cell<f64>;
+    most: Cell<usize>;
+}
+
+/// A session: a box of its own, that the object owns, and that lives as long as any of its streams' state.
+struct H2Session {
+    host: Host;
+    env: *mut void;
+    server: bool;
+    /// nghttp2's; null once the object has gone, or the env.
+    raw: Cell<*mut nghttp2_session>;
+    /// The object, which this does not keep.
+    object: Reference;
+    async_: H2Async;
+    /// The memory of `fields`.
+    fields: RefCell<Reference?>;
+    /// Who has the box: the object, and each stream.
+    holders: Cell<u32>;
+    hooked: Cell<bool>;
+    /// The stream under this; null before consume(), and once it is gone or this has left it.
+    under: Cell<*mut LibuvStream>;
+    /// The listener in that stream's list, a box of its own.
+    listener: *mut StreamListener;
+
+    /// Within something that may have more to send, which is looked at once, at its end.
+    scoped: Cell<bool>;
+    /// What there is to send goes in the check phase.
+    scheduled: Cell<bool>;
+    /// Something is being sent: from when nghttp2 is asked for it until it is written.
+    sending: Cell<bool>;
+    /// The stream under this writes it.
+    writing: Cell<bool>;
+    /// The reading of the stream under this has been stopped here.
+    stopped: Cell<bool>;
+    closing: Cell<bool>;
+    closed: Cell<bool>;
+    graceful: Cell<bool>;
+    /// nghttp2 is taking input; the callbacks under way during which it must not send; and that it was asked to.
+    receiving: Cell<bool>;
+    pinned: Cell<u32>;
+    /// The stream whose frame nghttp2 tells of, or 0; and whether what it has to send could close that one.
+    handled: Cell<i32>;
+    closers: Cell<bool>;
+    owed: Cell<bool>;
+    /// nghttp2 has stopped in the middle of its input, for a write to finish.
+    paused: Cell<bool>;
+    /// The peer has sent more invalid frames than it may.
+    flooded: Cell<bool>;
+    /// The calls of nghttp2 under way.
+    inside: Cell<u32>;
+
+    /// What the session tells now comes from the event loop, and not from a call of JavaScript's.
+    looped: Cell<bool>;
+    /// What a callback threw that JavaScript is to have, in an object's `thrown`.
+    thrown: RefCell<Reference?>;
+
+    /// A read that nghttp2 has stopped in, and where; and what came while it was taking some.
+    input: RefCell<Vector<u8>>;
+    inputAt: Cell<usize>;
+    later: RefCell<Vector<u8>>;
+    /// The read that nghttp2 is taking, and an ArrayBuffer of the same bytes, of which JavaScript gets parts.
+    inputBase: Cell<*u8>;
+    inputLength: Cell<usize>;
+    inputBuffer: RefCell<Reference?>;
+
+    /// What is to be written, piece after piece, the length of each piece, and the bytes of nghttp2's own in it.
+    output: RefCell<Vector<u8>>;
+    pieces: RefCell<Vector<usize>>;
+    framing: Cell<usize>;
+    waiting: Cell<usize>;
+    /// The writes to streams that end in it.
+    ending: RefCell<Vector<H2Request>>;
+    /// The streams to reset once it is written.
+    resets: RefCell<Vector<i32>>;
+
+    streams: RefCell<HashMap<i32, H2Held>>;
+    pings: RefCell<Vector<H2Sent>>;
+    settings: RefCell<Vector<H2Sent>>;
+    localCustom: RefCell<Vector<H2Setting>>;
+    remoteCustom: RefCell<Vector<H2Setting>>;
+
+    padding: u32;
+    logs: u32;
+    mostPairs: u32;
+    mostPings: usize;
+    mostSettings: usize;
+    mostMemory: u64;
+    /// The bytes that streams, headers and data have, and those that nghttp2 has.
+    memory: Cell<usize>;
+    ngMemory: Cell<usize>;
+    invalid: Cell<u32>;
+    rejected: Cell<u32>;
+    /// The writes made to the stream under this, for updateChunksSent().
+    writes: Cell<u32>;
+    numbers: H2Numbers;
+
+    /// Safety: the session has been released, so no list has the listener.
+    drop {
+        let freed: Box<StreamListener> = unsafe { Box.fromRaw(this.listener) };
+    }
+}
+
+/// What a session's object owns.
+struct H2Owner {
+    state: *mut H2Session;
+
+    /// The object is gone, or goes with the env.
+    /// Safety: nothing runs on the session, as what does holds the object; the box is live until its last holder goes.
+    drop {
+        let s = h2At(this.state);
+        if (s.hooked.get()) { unsafe { s.host.removeCleanup(h2EnvGone, this.state as *mut void); } }
+        h2Release(s);
+        h2LetGo(this.state);
+    }
+}
+
+/// Safety: the caller is one of the box's holders, or beneath one's call.
+fn h2At<region h>(raw: *mut H2Session) -> borrow(h) H2Session => unsafe { Ptr.toBorrow(raw as *H2Session) };
+
+fn h2In<region h>(owner: borrow(h) H2Owner) -> borrow(h) H2Session => h2At(owner.state);
+
+/// One holder of the box is gone; the last one frees it.
+/// Safety: as h2At, and the caller uses it no more.
+fn h2LetGo(raw: *mut H2Session) {
+    let holders = h2At(raw).holders.get() - 1;
+    h2At(raw).holders.set(holders);
+    if (holders == 0) { let freed: Box<H2Session> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// Lets go of all that the session has, without JavaScript: the place in the list of the stream under it, its streams,
+/// what waits, and nghttp2's session.
+/// Safety: the stream under this is live while this has it, and so are the session's streams, whose objects it keeps;
+/// nghttp2's session is this one's, freed once, and not while a call of nghttp2's has it, as when a process ends within
+/// one.
+fn h2Release(s: borrow H2Session) {
+    let raw = s.raw.get();
+    if (raw.isNull()) { return; }
+    s.raw.set(0 as *mut nghttp2_session);
+    h2Leave(s);
+    let streams = s.streams.replace(HashMap<i32, H2Held>.create());
+    // A write that waits keeps its stream, which nothing will write now.
+    for (i in 0..streams.length()) { h2QueueDropped(unsafe { Ptr.toBorrow(streams.valueAt(i).state as *LibuvStream) }); }
+    let _ = s.ending.replace(Vector<H2Request>.create());
+    let _ = s.pings.replace(Vector<H2Sent>.create());
+    let _ = s.settings.replace(Vector<H2Sent>.create());
+    let _ = s.fields.replace(null);
+    let _ = s.thrown.replace(null);
+    let _ = s.inputBuffer.replace(null);
+    if (s.inside.get() == 0) { unsafe { nghttp2_session_del(raw); } }
+}
+
+/// Leaves the stream under the session.
+/// Safety: as h2Release.
+fn h2Leave(s: borrow H2Session) {
+    if (h2Under(s) is Some(under)) { let _ = unsafe { streamListenerTake(streamListeners(under), s.listener) }; }
+    s.under.set(0 as *mut LibuvStream);
+}
+
+/// The env is being torn down: the streams go in any order after this.
+/// Safety: `data` is the session that added this hook, removed before it is freed.
+@callback
+fn h2EnvGone(data: *mut void) {
+    let s = h2At(data as *mut H2Session);
+    s.hooked.set(false);
+    h2Release(s);
+    let _ = s.async_.context.take();
+}
+
+/// The session's object; null once that is being collected. Whoever has it keeps the session.
+fn h2Object<region s>(env: Env<s>, s: borrow H2Session) -> Result<Value<s>?, Failure> => s.object.alive(env);
+
+/// The stream under the session; null for none.
+/// Safety: a stream empties its list before it goes, and the session's listener is in none then.
+fn h2Under<region h>(s: borrow(h) H2Session) -> (borrow(h) LibuvStream)? {
+    let raw = s.under.get();
+    if (raw.isNull() || !listenerListed(s.listener)) { return null; }
+    return Some(unsafe { Ptr.toBorrow(raw as *LibuvStream) });
+}
+
+/// Has the stream under the session read, or stop. One whose handle is closing is not asked.
+fn h2ReadUnder(s: borrow H2Session, start: bool) {
+    s.stopped.set(!start);
+    let under = h2Under(s) ?? { return; };
+    if (under.kind < STREAM_JS && streamState(under) != STREAM_OPEN) { return; }
+    if (start) { let _ = streamReadBegin(under); } else { let _ = streamReadEnd(under); }
+}
+
+// What a session's memory comes to. nghttp2 has its own from here, each block with its size before it.
+
+/// Safety: nghttp2 gives the session as the data, and blocks that it had from here.
+@callback
+fn h2Realloc(block: *mut void, size: usize, data: *mut void) -> *mut void {
+    let s = h2At(data as *mut H2Session);
+    let base = if (block.isNull()) block else unsafe { (block as *mut u8).sub(16) } as *mut void;
+    let before = if (base.isNull()) 0 else unsafe { (base as *usize).read() } + 8;
+    if (size == 0) {
+        unsafe { free(base); }
+        s.ngMemory.set(s.ngMemory.get() - before);
+        return 0 as *mut void;
+    }
+    if (size > 0x7fffffffffff) { return 0 as *mut void; }
+    let made = unsafe { realloc(base, size + 16) };
+    if (made.isNull()) { return made; }
+    unsafe { (made as *mut usize).write(size); }
+    s.ngMemory.set(s.ngMemory.get() - before + size + 8);
+    return unsafe { (made as *mut u8).add(16) } as *mut void;
+}
+
+@callback
+fn h2Malloc(size: usize, data: *mut void) -> *mut void => h2Realloc(0 as *mut void, size, data);
+
+@callback
+fn h2Free(block: *mut void, data: *mut void) { if (!block.isNull()) { let _ = h2Realloc(block, 0, data); } }
+
+/// Safety: as h2Realloc; the block has `size` bytes.
+@callback
+fn h2Calloc(count: usize, each: usize, data: *mut void) -> *mut void {
+    if (each != 0 && count > 0x7fffffffffff / each) { return 0 as *mut void; }
+    let size = count * each;
+    let made = h2Realloc(0 as *mut void, size, data);
+    if (!made.isNull()) { for (i in 0..size) { unsafe { (made as *mut u8).add(i).write(0); } } }
+    return made;
+}
+
+/// Whether the session may have `more` bytes.
+fn h2Room(s: borrow H2Session, more: usize) -> bool =>
+    (more + s.memory.get() + s.ngMemory.get() + s.framing.get() + H2_SESSION_SIZE) as u64 <= s.mostMemory;
+
+fn h2Took(s: borrow H2Session, bytes: usize) { s.memory.set(s.memory.get() + bytes); }
+
+fn h2Gave(s: borrow H2Session, bytes: usize) { s.memory.set(s.memory.get().saturatingSub(bytes)); }
+
+// Whose the exceptions are.
+
+/// Something that calls a session: JavaScript, or the event loop. It has what callbacks throw meanwhile, and what an
+/// earlier one has waits for that one's end.
+struct H2Turn { looped: bool; thrown: Reference?; }
+
+fn h2Begin(s: borrow H2Session, looped: bool) -> H2Turn {
+    let turn = H2Turn { looped: s.looped.get(), thrown: s.thrown.replace(null) };
+    s.looped.set(looped);
+    return turn;
+}
+
+/// The end of a turn, where what a callback threw goes to JavaScript.
+fn h2End(env: Env, s: borrow H2Session, turn: H2Turn, result: Result<void, Failure>) -> Result<void, Failure> {
+    s.looped.set(turn.looped);
+    let thrown = s.thrown.replace(turn.thrown);
+    result?;
+    let holder = thrown ?? { return Ok(); };
+    return Err(env.throw_(holder.value(env)?.get(c"thrown")?));
+}
+
+/// After a callback: an exception that it left is put aside until the turn's end, where the last one is
+/// thrown. It fails when no JavaScript can run any more.
+/// Safety: the env is live.
+fn h2Settle(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    if (!unsafe { env.host().unwinding() }) { return Ok(); }
+    let thrown = env.takePending()?;
+    if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
+    if (s.raw.get().isNull()) { return Ok(); }
+    let holder = env.object()?;
+    holder.set(c"thrown", thrown)?;
+    let _ = s.thrown.replace(Some(Reference.of(holder)?));
+    return Ok();
+}
+
+/// Calls a function in an async context: beneath a call of JavaScript's what it throws is left pending; else the process
+/// is told.
+fn h2Within<region s>(env: Env<s>, looped: bool, held: StreamContext, object: Value<s>, function: Value<s>, arguments: Slice<Value>) -> Result<Value<s>, Failure> {
+    if (looped) { return function.makeCallback(held.context(), object, arguments); }
+    return match (function.callIn(held.context(), object, arguments, null, Thrown.Pending)?) {
+        Some(answer) => Ok(answer),
+        null => env.undefined(),
+    };
+}
+
+/// Calls a function on the session's object, in its async context. JavaScript that it runs calls the session itself.
+/// Safety: the env is live.
+fn h2Call(env: Env, s: borrow H2Session, function: Value, arguments: Slice<Value>) -> Result<void, Failure> {
+    let object = h2Object(env, s)? ?? { return Ok(); };
+    let held = s.async_.held() ?? { return Ok(); };
+    return h2CallAs(env, s, held, object, function, arguments);
+}
+
+/// Safety: as h2Call.
+fn h2CallAs<region s>(env: Env<s>, s: borrow H2Session, held: StreamContext, object: Value<s>, function: Value<s>, arguments: Slice<Value>) -> Result<void, Failure> {
+    if (function.kind()? != Kind.Function) { return Ok(); }
+    let looped = s.looped.get();
+    s.looped.set(false);
+    let answer = h2Within(env, looped, held, object, function, arguments);
+    s.looped.set(looped);
+    if (answer is Err(Failure.Pending) || unsafe { env.host().unwinding() }) { return h2Settle(env, s); }
+    let _ = answer?;
+    return Ok();
+}
+
+/// lib/'s functions, kept in an array.
+struct H2FunctionsKey {}
+
+fn h2Function<region s>(env: Env<s>, which: u32) -> Result<Value<s>, Failure> {
+    let functions = kept<H2FunctionsKey>(env)? ?? { return env.undefined(); };
+    return functions.at(which);
+}
+
+/// One of lib/'s functions, on the session's object.
+fn h2Tell(env: Env, s: borrow H2Session, which: u32, arguments: Slice<Value>) -> Result<void, Failure> =>
+    h2Call(env, s, h2Function(env, which)?, arguments);
+
+/// A function of the session's object, when it has it.
+fn h2TellNamed(env: Env, s: borrow H2Session, name: CStr) -> Result<void, Failure> {
+    let object = h2Object(env, s)? ?? { return Ok(); };
+    return h2Call(env, s, object.get(name)?, []);
+}
+
+/// One of the session's fields, which lib/ may have changed; `none` when they are no more.
+/// Safety: the bytes are the ArrayBuffer's, read at once.
+fn h2Field(env: Env, s: borrow H2Session, at: usize, none: u8) -> u8 {
+    let bytes = h2Fields(env, s) ?? { return none; };
+    return bytes[at];
+}
+
+/// Safety: as h2Field; whoever has them runs no JavaScript meanwhile.
+fn h2Fields<region s>(env: Env<s>, s: borrow H2Session) -> SliceMut<s, u8>? {
+    let buffer = (match (s.fields.read().data()) {
+        Some(held) => match (held.value(env)) { Ok(value) => Some(value), Err(_) => null },
+        null => null,
+    }) ?? { return null; };
+    return match (unsafe { buffer.contents() }) {
+        Ok(Some(bytes)) => if (bytes.length >= H2_FIELDS) Some(bytes) else null,
+        _ => null,
+    };
+}
+
+/// A limit among them, a u32.
+fn h2Limit(env: Env, s: borrow H2Session, at: usize) -> u32 {
+    let bytes = h2Fields(env, s) ?? { return 0; };
+    return bytes[at] as u32 | bytes[at + 1] as u32 << 8 | bytes[at + 2] as u32 << 16 | bytes[at + 3] as u32 << 24;
+}
+
+// The check phase.
+
+/// What there is to send goes; a ping that has no session any more is over; a stream that was destroyed lets go of what
+/// was written to it.
+const H2_SOON_SEND: i32 = 0;
+const H2_SOON_PING: i32 = 1;
+const H2_SOON_GONE: i32 = 2;
+
+struct H2Soon { what: i32; object: Reference; ping: H2Sent?; }
+
+/// Safety: the queue has the box until h2SoonRun.
+fn h2Soon(env: Env, soon: H2Soon) -> Result<void, Failure> {
+    let queue = immediatesFor(env)?;
+    let raw = Box.intoRaw(Box.create(soon)?);
+    immediatesAdd(queue, raw as *mut void, h2SoonRun);
+    return Ok();
+}
+
+/// Safety: `data` is a H2Soon's box, freed here, once.
+fn h2SoonRun(host: Host, data: *mut void, live: bool) {
+    let soon: Box<H2Soon> = unsafe { Box.fromRaw(data as *mut H2Soon) };
+    if (live) { unsafe { host.enter(borrow H2SoonNow { soon: borrow soon }); } }
+}
+
+struct H2SoonNow<region h> { soon: borrow(h) H2Soon; }
+
+impl<region h> Entry for H2SoonNow<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let soon = this.soon;
+        let object = soon.object.value(env)?;
+        if (soon.what == H2_SOON_PING) {
+            return match (borrow soon.ping) {
+                Some(ping) => h2Answered(env, null, ping, false, null),
+                null => Ok(),
+            };
+        }
+        if (soon.what == H2_SOON_GONE) { return h2StreamGone(env, object); }
+        let s = h2In(Native.of<H2Owner>(object)?);
+        if (s.raw.get().isNull() || !s.scheduled.get()) { return Ok(); }
+        let held = s.async_.held() ?? { return Ok(); };
+        return held.context().within(object, null, borrow H2Flush { s: s });
+    }
+}
+
+/// Sends what there is, within the session's async context.
+struct H2Flush<region h> { s: borrow(h) H2Session; }
+
+impl<region h> Entry for H2Flush<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let turn = h2Begin(this.s, true);
+        let sent: Result<void, Failure> = match (h2Send(env, this.s)) {
+            Ok(_) => Ok(),
+            Err(failure) => Err(failure),
+        };
+        return h2End(env, this.s, turn, sent);
+    }
+}
+
+// Sending.
+
+/// Begins what may leave the session with more to send; whether it is the one that looks at its end. That is when nothing
+/// else will.
+fn h2Enter(s: borrow H2Session) -> bool {
+    if (s.scoped.get() || s.scheduled.get()) { return false; }
+    s.scoped.set(true);
+    return true;
+}
+
+fn h2Exit(env: Env, s: borrow H2Session, entered: bool) -> Result<void, Failure> {
+    if (!entered) { return Ok(); }
+    s.scoped.set(false);
+    return h2Schedule(env, s);
+}
+
+/// Has what there is to send go in the check phase.
+/// Safety: nghttp2's session is live while the state has it.
+fn h2Schedule(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    let raw = s.raw.get();
+    if (raw.isNull() || s.scheduled.get() || unsafe { nghttp2_session_want_write(raw) } == 0) { return Ok(); }
+    let object = h2Object(env, s)? ?? { return Ok(); };
+    h2Log(s, $"scheduling write");
+    s.scheduled.set(true);
+    return h2Soon(env, H2Soon { what: H2_SOON_SEND, object: Reference.of(object)?, ping: null });
+}
+
+/// Sends what there is, if nothing is being sent; whether something is, or must wait.
+fn h2Send(env: Env, s: borrow H2Session) -> Result<bool, Failure> {
+    h2Log(s, $"sending pending data");
+    if (s.closed.get() || s.raw.get().isNull()) { return Ok(false); }
+    s.scheduled.set(false);
+    if (s.sending.get()) { return Ok(true); }
+    if (s.pinned.get() != 0 || (s.handled.get() != 0 && s.closers.get())) {
+        s.owed.set(true);
+        return Ok(true);
+    }
+    h2SendNow(env, s)?;
+    return Ok(false);
+}
+
+/// Takes from nghttp2 all that it has to send, and writes it to the stream under the session.
+/// Safety: nghttp2's bytes are live until it is asked again; its callbacks ask it for no more to send, as `sending` says.
+/// The pieces are of the bytes that the write then owns.
+fn h2SendNow(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    s.sending.set(true);
+    var full = false;
+    s.inside.set(s.inside.get() + 1);
+    while (true) {
+        let raw = s.raw.get();
+        if (raw.isNull()) { break; }
+        var source = 0 as *u8;
+        let length = unsafe { nghttp2_session_mem_send(raw, borrow mut source as *mut *u8) };
+        if (length <= 0) {
+            full = length == NGHTTP2_ERR_NOMEM as i32 as isize;
+            break;
+        }
+        if (s.logs != 0) {
+            let count = truncate<i64>(length);
+            h2Log(s, $"nghttp2 has {count} bytes to send");
+        }
+        if (!h2Piece(s, unsafe { Slice.fromRaw(source, truncate<usize>(length)) }, true)) {
+            full = true;
+            break;
+        }
+    }
+    s.inside.set(s.inside.get() - 1);
+    s.closers.set(false);
+    let output = s.output.replace(Vector<u8>.create());
+    let pieces = s.pieces.replace(Vector<usize>.create());
+    if (s.raw.get().isNull()) { return Ok(); }
+    if (full) {
+        s.sending.set(false);
+        return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
+    }
+    let under = h2Under(s) ?? { return h2Sent(env, s); };
+    if (pieces.length == 0) { return h2Sent(env, s); }
+    let handle = streamObject(env, under) ?? { return h2Sent(env, s); };
+    s.numbers.sent.set(s.numbers.sent.get() + round<f64>(output.length));
+    s.writes.set(s.writes.get().wrappingAdd(1));
+    s.writing.set(true);
+    var bufs = Vector<UvBuf>.create();
+    // Each piece by itself is what a stream in JavaScript sees of them; any other has them all as one.
+    if (under.kind == STREAM_JS) {
+        var at: usize = 0;
+        for (length in pieces.view()) {
+            bufs.push(UvBuf { base: unsafe { output.view().ptr.add(at) } as *mut CChar, len: length })?;
+            at += length;
+        }
+    } else {
+        bufs.push(UvBuf { base: output.view().ptr as *mut CChar, len: output.length })?;
+    }
+    let live = streamAlive(under);
+    let written: Result<StreamWritten, Failure> = if (live) streamWriteTo(env, under, handle, null, bufs.viewMut(), null, output, null, 0 as *mut uv_stream_s, false)
+        else Ok(StreamWritten { error: UV_EBADF as i32, bytes: 0, waits: false });
+    let waits = match (written) {
+        Ok(done) => done.waits,
+        Err(_) => false,
+    };
+    if (written is Err(_) || unsafe { env.host().unwinding() }) { h2Settle(env, s)?; }
+    if (!waits) {
+        s.writing.set(false);
+        h2Sent(env, s)?;
+        h2TellGraceful(env, s)?;
+    }
+    return h2MaybeStop(s);
+}
+
+/// Adds a piece to what is to be written; false when there is no memory.
+fn h2Piece(s: borrow H2Session, bytes: Slice<u8>, framing: bool) -> bool {
+    if (s.output.write().data().extend(bytes) is Err(_) || s.pieces.write().data().push(bytes.length) is Err(_)) { return false; }
+    s.waiting.set(s.waiting.get() + bytes.length);
+    if (framing) { s.framing.set(s.framing.get() + bytes.length); }
+    return true;
+}
+
+/// What was being sent is written, or will not be: the writes that ended in it are over, and the streams that were to be
+/// reset after it are.
+fn h2Sent(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    s.sending.set(false);
+    s.waiting.set(0);
+    s.framing.set(0);
+    let ending = s.ending.replace(Vector<H2Request>.create());
+    for (request in ending.view()) { h2Written(env, s, request, 0)?; }
+    let resets = s.resets.replace(Vector<i32>.create());
+    if (resets.length == 0) { return Ok(); }
+    let _ = h2Send(env, s)?;
+    for (id in resets.view()) {
+        if (h2Find(s, id) is Some(own)) { h2ResetNow(env, s, own)?; }
+    }
+    return Ok();
+}
+
+/// A write to a stream is over: its listeners are told, and then the object is no request.
+fn h2Written(env: Env, s: borrow H2Session, over: borrow H2Request, status: i32) -> Result<void, Failure> {
+    let request = over.request.value(env)?;
+    let own = streamFound(over.stream.value(env)?)? ?? { return Ok(); };
+    let req = Native.find<StreamReq>(request)? ?? { return Ok(); };
+    if (req.id.get() != over.id) { return Ok(); }
+    own.looped.set(s.looped.get());
+    streamTellOver(own, request, false, status);
+    if (req.id.get() == over.id) { streamReqEnd(req); }
+    return h2Settle(env, s);
+}
+
+/// While something is written, and when nghttp2 wants no more, the stream under the session is not read.
+/// Safety: as h2Schedule.
+fn h2MaybeStop(s: borrow H2Session) -> Result<void, Failure> {
+    if (s.stopped.get() || s.closing.get() || s.raw.get().isNull()) { return Ok(); }
+    if (s.logs != 0) {
+        let wants = unsafe { nghttp2_session_want_read(s.raw.get()) };
+        h2Log(s, $"wants read? {wants}");
+    }
+    if (s.writing.get() || unsafe { nghttp2_session_want_read(s.raw.get()) } == 0) { h2ReadUnder(s, false); }
+    return Ok();
+}
+
+/// ongracefulclosecomplete(), once setGracefulClose() was called and nghttp2 has nothing more to do.
+/// Safety: as h2Schedule.
+fn h2TellGraceful(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    let raw = s.raw.get();
+    if (!s.graceful.get() || raw.isNull() || unsafe { nghttp2_session_want_write(raw) } != 0 || unsafe { nghttp2_session_want_read(raw) } != 0) { return Ok(); }
+    h2Log(s, $"Notifying JS after write in graceful close mode");
+    return h2TellNamed(env, s, c"ongracefulclosecomplete");
+}
+
+/// The session was destroyed, and all is written: ondone(), and the stream under it is read again, for whoever is next.
+fn h2Done(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    h2Log(s, $"make done session callback");
+    h2TellNamed(env, s, c"ondone")?;
+    if (h2Under(s) is Some(_)) { h2ReadUnder(s, true); }
+    return Ok();
+}
+
+/// The stream under the session has written what h2SendNow gave it, or could not.
+/// Safety: as h2Schedule.
+fn h2AfterWrite(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    if (s.raw.get().isNull()) { return Ok(); }
+    h2TellGraceful(env, s)?;
+    s.writing.set(false);
+    h2Sent(env, s)?;
+    if (s.raw.get().isNull()) { return Ok(); }
+    if (s.stopped.get() && !s.writing.get() && unsafe { nghttp2_session_want_read(s.raw.get()) } != 0) { h2ReadUnder(s, true); }
+    if (s.closed.get()) { return h2Done(env, s); }
+    if (s.inputAt.get() != 0) { h2Take(env, s)?; }
+    return if (s.closed.get()) Ok() else h2Schedule(env, s);
+}
+
+// Receiving.
+
+/// Bytes have come from the stream under the session, or from receive().
+fn h2Arrived(env: Env, s: borrow H2Session, bytes: Vector<u8>) -> Result<void, Failure> {
+    if (s.raw.get().isNull()) { return Ok(); }
+    s.numbers.received.set(s.numbers.received.get() + round<f64>(bytes.length));
+    if (s.receiving.get()) {
+        s.later.write().data().extend(bytes.view())?;
+        return Ok();
+    }
+    let at = s.inputAt.get();
+    if (at == 0) {
+        h2Took(s, bytes.length);
+        let _ = s.input.replace(bytes);
+    } else {
+        // nghttp2 has not taken all of an earlier read.
+        let before = s.input.replace(Vector<u8>.create());
+        s.inputAt.set(0);
+        let _ = s.inputBuffer.replace(null);
+        var joined = Vector<u8>.withCapacity(before.length - at + bytes.length)?;
+        joined.extend(before.view()[at..before.length])?;
+        joined.extend(bytes.view())?;
+        h2Gave(s, before.length);
+        h2Took(s, joined.length);
+        let _ = s.input.replace(joined);
+    }
+    h2Take(env, s)?;
+    return h2MaybeStop(s);
+}
+
+/// Gives nghttp2 what has come, which it may stop in the middle of; then sends what that has led to.
+/// Safety: the bytes are this call's own while nghttp2 has them, which no other call gives it any meanwhile.
+fn h2Take(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    let raw = s.raw.get();
+    if (raw.isNull() || s.receiving.get()) { return Ok(); }
+    let input = s.input.replace(Vector<u8>.create());
+    let at = s.inputAt.get();
+    s.paused.set(false);
+    s.flooded.set(false);
+    s.inputBase.set(input.view().ptr);
+    s.inputLength.set(input.length);
+    s.receiving.set(true);
+    if (s.logs != 0) {
+        let rest = input.length - at;
+        let wants = unsafe { nghttp2_session_want_read(raw) };
+        h2Log(s, $"receiving {rest} bytes [wants data? {wants}]");
+    }
+    s.inside.set(s.inside.get() + 1);
+    let took = unsafe { nghttp2_session_mem_recv(raw, input.view().ptr.add(at), input.length - at) };
+    s.inside.set(s.inside.get() - 1);
+    s.receiving.set(false);
+    s.inputBase.set(0 as *u8);
+    s.inputLength.set(0);
+    if (s.raw.get().isNull()) { return Ok(); }
+    if (s.paused.get() && took > 0) {
+        s.inputAt.set(at + truncate<usize>(took));
+        let _ = s.input.replace(input);
+        if (s.owed.get()) { h2SendOwed(env, s)?; }
+    } else {
+        h2Gave(s, input.length);
+        s.inputAt.set(0);
+        let _ = s.inputBuffer.replace(null);
+        if (s.owed.get() || (took >= 0 && !s.closed.get())) { h2SendOwed(env, s)?; }
+    }
+    if (took < 0) {
+        let why = if (s.flooded.get()) env.string("ERR_HTTP2_TOO_MANY_INVALID_FRAMES")? else env.null_()?;
+        h2Tell(env, s, H2_ON_ERROR, [env.int32(truncate<i32>(took))?, why][..])?;
+    }
+    let later = s.later.replace(Vector<u8>.create());
+    if (later.length == 0) { return Ok(); }
+    s.numbers.received.set(s.numbers.received.get() - round<f64>(later.length));
+    return h2Arrived(env, s, later);
+}
+
+/// Sends after nghttp2 has taken a read: what that led to, and what callbacks asked for meanwhile. A session that was
+/// destroyed in one still says so to its peer.
+/// Safety: as h2Schedule.
+fn h2SendOwed(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    let owed = s.owed.get();
+    s.owed.set(false);
+    if (!s.closed.get()) {
+        let _ = h2Send(env, s)?;
+        // What was sent may have let a reset go.
+        if (owed && !s.sending.get() && !s.raw.get().isNull() && unsafe { nghttp2_session_want_write(s.raw.get()) } != 0) { let _ = h2Send(env, s)?; }
+        return Ok();
+    }
+    if (!s.sending.get()) { h2SendNow(env, s)?; }
+    return if (!s.writing.get() || h2Under(s) is null) h2Done(env, s) else Ok();
+}
+
+/// A read of the stream under the session, or its error, which those that listened before hear of; and a write that is
+/// over.
+const H2_TOLD_READ: i32 = 0;
+const H2_TOLD_WRITTEN: i32 = 1;
+
+struct H2Told<region h> { s: borrow(h) H2Session; what: i32; nread: isize; bytes: *u8; looped: bool; }
+
+impl<region h> Entry for H2Told<h> {
+    /// Safety: `nread` bytes at `bytes`, when it is positive, are live until this returns.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let s = this.s;
+        // Held while this runs, so that nothing here goes with it.
+        if (h2Object(env, s)? is null) { return Ok(); }
+        let turn = h2Begin(s, this.looped);
+        if (this.what == H2_TOLD_WRITTEN) { return h2End(env, s, turn, h2AfterWrite(env, s)); }
+        let entered = h2Enter(s);
+        var read: Result<void, Failure> = Ok();
+        if (this.nread < 0) {
+            unsafe { streamPassRead(listenerPassing(s.listener), truncate<i32>(this.nread)); }
+            read = h2Settle(env, s);
+        } else if (this.nread > 0) {
+            var bytes = Vector<u8>.create();
+            bytes.extend(unsafe { Slice.fromRaw(this.bytes, truncate<usize>(this.nread)) })?;
+            read = h2Arrived(env, s, bytes);
+        }
+        let left = h2Exit(env, s, entered);
+        return h2End(env, s, turn, if (read is Err(_)) read else left);
+    }
+}
+
+/// The session of its listener.
+/// Safety: the listener's data is its session, which takes it out of the list before it goes.
+fn h2Listening<region h>(listener: *mut StreamListener) -> borrow(h) H2Session =>
+    h2At(unsafe { Ptr.toBorrow(listener as *StreamListener) }.data as *mut H2Session);
+
+/// Whether the event loop is what the stream under this was called by.
+fn h2Looped(s: borrow H2Session) -> bool => match (h2Under(s)) {
+    Some(under) => !streamNested(under),
+    null => false,
+};
+
+/// Safety: the list calls this with a uv_buf_t to fill; the room comes back with the read.
+@callback
+fn h2ReadRoom(listener: *mut StreamListener, size: usize, out: *mut uv_buf_t) -> bool {
+    if (out.isNull()) { return false; }
+    let room = unsafe { malloc(size) };
+    if (room.isNull()) { return false; }
+    unsafe { (out as *mut UvBuf).write(UvBuf { base: room as *mut CChar, len: size }); }
+    return true;
+}
+
+/// Safety: the list calls this on the env's thread; the room is what h2ReadRoom gave, or malloc's, and is freed here.
+@callback
+fn h2Read(listener: *mut StreamListener, nread: isize, buf: *uv_buf_t) -> bool {
+    let s: borrow H2Session = h2Listening(listener);
+    let room = if (buf.isNull()) UvBuf { base: 0 as *mut CChar, len: 0 } else unsafe { (buf as *UvBuf).read() };
+    if (nread < 0 || (!room.base.isNull() && truncate<usize>(nread) <= room.len)) {
+        let _ = unsafe { s.host.reenter(borrow H2Told { s: s, what: H2_TOLD_READ, nread: nread, bytes: room.base as *u8, looped: h2Looped(s) }) };
+    }
+    unsafe { free(room.base as *mut void); }
+    return true;
+}
+
+/// A write to the stream under this is over: the session's, but for one that was made before it.
+/// Safety: as h2Read.
+@callback
+fn h2WriteOver(listener: *mut StreamListener, request: *mut void, status: i32) -> bool {
+    let s: borrow H2Session = h2Listening(listener);
+    if (!s.writing.get()) { return false; }
+    let _ = unsafe { s.host.reenter(borrow H2Told { s: s, what: H2_TOLD_WRITTEN, nread: 0, bytes: 0 as *u8, looped: h2Looped(s) }) };
+    return true;
+}
+
+/// The stream under this is gone.
+@callback
+fn h2UnderGone(listener: *mut StreamListener) { h2Listening(listener).under.set(0 as *mut LibuvStream); }
+
+// Closing.
+
+/// destroy(code, socketClosed): the session says goodbye to its peer, unless the socket is closed, and is destroyed.
+/// ondone() comes once that is written.
+/// Safety: as h2Schedule.
+fn h2Close(env: Env, s: borrow H2Session, code: u32, socketClosed: bool) -> Result<void, Failure> {
+    h2Log(s, $"closing session");
+    if (s.closing.get() || s.raw.get().isNull()) { return Ok(); }
+    s.closing.set(true);
+    if (h2Under(s) is Some(_)) { h2ReadUnder(s, false); }
+    if (!socketClosed) {
+        if (s.logs != 0) { h2Log(s, $"terminating session with code {code}"); }
+        s.closers.set(true);
+        let _ = unsafe { nghttp2_session_terminate_session(s.raw.get(), code) };
+        let _ = h2Send(env, s)?;
+    } else {
+        h2Leave(s);
+    }
+    s.closed.set(true);
+    if (!s.owed.get() && (!s.writing.get() || h2Under(s) is null)) { h2Done(env, s)?; }
+    let pings = s.pings.replace(Vector<H2Sent>.create());
+    for (ping in pings.view()) {
+        h2Gave(s, H2_PING_SIZE);
+        let again = H2Sent { object: Reference.of(ping.object.value(env)?)?, callback: Reference.of(ping.callback.value(env)?)?, start: ping.start };
+        h2Soon(env, H2Soon { what: H2_SOON_PING, object: Reference.of(ping.object.value(env)?)?, ping: Some(again) })?;
+    }
+    return h2SessionStatistics(env, s);
+}
+
+// Pings and settings.
+
+/// A ping's object, or that of settings, with its async resource.
+struct H2PingKey {}
+struct H2SettingsKey {}
+
+fn h2WaitingMade(env: Env, class_: Value, provider: i32, callback: Value, start: u64) -> Result<H2Sent, Failure> {
+    let object = class_.construct([])?;
+    Native.attach(object, H2Waiting { async_: H2Async.of(provider) })?;
+    h2AsyncBegin(borrow Native.of<H2Waiting>(object)?.async_, object)?;
+    return Ok(H2Sent { object: Reference.of(object)?, callback: Reference.of(callback)?, start: start });
+}
+
+/// A ping, or settings, is over: its function is told whether the peer answered, the milliseconds it took, and a ping's
+/// payload; and its async resource ends.
+fn h2Answered<region s>(env: Env<s>, session: (borrow H2Session)?, sent: borrow H2Sent, ack: bool, payload: Value<s>?) -> Result<void, Failure> {
+    let object = sent.object.value(env)?;
+    let function = sent.callback.value(env)?;
+    let waiting = Native.of<H2Waiting>(object)?;
+    let held = waiting.async_.held() ?? { return Ok(); };
+    let took = hrtime() - sent.start;
+    let isPing = waiting.async_.provider == PROVIDER_HTTP2PING;
+    let first = env.boolean(ack)?;
+    let time = env.number(toF64(took) / 1000000.0)?;
+    let last = match (payload) {
+        Some(value) => value,
+        null => env.undefined()?,
+    };
+    let given = [first, time, last];
+    let arguments = given[0..(if (isPing) 3 else 2)];
+    var told: Result<void, Failure> = Ok();
+    match (session) {
+        Some(s) => {
+            if (isPing) { s.numbers.pingTime.set(toF64(took)); }
+            told = h2CallAs(env, s, held, object, function, arguments);
+        }
+        null => {
+            told = match (h2Within(env, true, held, object, function, arguments)) {
+                Ok(_) => Ok(),
+                Err(failure) => Err(failure),
+            };
+        }
+    }
+    let _ = waiting.async_.context.take();
+    waiting.async_.id.set(-1.0);
+    return told;
+}
+
+/// The oldest of those that wait; null for none.
+fn h2Oldest(list: borrow RefCell<Vector<H2Sent>>) -> H2Sent? {
+    var guard = list.write();
+    let waiting = guard.data();
+    if (waiting.length == 0) { return null; }
+    return Some(waiting.remove(0));
+}
+
+// What nghttp2 tells. Each is on the env's thread, beneath a call that h2Take or h2SendNow made, while the session's object
+// is held.
+
+const H2_SAYS_BEGIN: i32 = 0;
+const H2_SAYS_TOO_MUCH: i32 = 1;
+const H2_SAYS_FRAME: i32 = 2;
+const H2_SAYS_INVALID: i32 = 3;
+const H2_SAYS_NOT_SENT: i32 = 4;
+const H2_SAYS_CLOSED: i32 = 5;
+const H2_SAYS_DATA: i32 = 6;
+const H2_SAYS_ERROR: i32 = 7;
+const H2_SAYS_EMPTY: i32 = 8;
+const H2_SAYS_WANTS: i32 = 9;
+const H2_SAYS_TRAILERS: i32 = 10;
+
+/// One of those, with what it brings, and the answer.
+struct H2Said<region h> {
+    s: borrow(h) H2Session;
+    what: i32;
+    frame: *nghttp2_frame;
+    id: i32;
+    code: i32;
+    bytes: *u8;
+    length: usize;
+    answer: Cell<i32>;
+}
+
+fn h2Said<region h>(s: borrow(h) H2Session, what: i32, id: i32) -> H2Said<h> => H2Said {
+    s: s,
+    what: what,
+    frame: 0 as *nghttp2_frame,
+    id: id,
+    code: 0,
+    bytes: 0 as *u8,
+    length: 0,
+    answer: Cell.create(0),
+};
+
+impl<region h> Entry for H2Said<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => match (this.what) {
+        H2_SAYS_BEGIN => h2SaysBegin(env, this),
+        H2_SAYS_TOO_MUCH => match (h2Live(this.s, this.id)) {
+            Some(own) => h2ResetFor(env, this.s, own, NGHTTP2_ENHANCE_YOUR_CALM as u32),
+            null => Ok(),
+        },
+        H2_SAYS_FRAME => h2SaysFrame(env, this),
+        H2_SAYS_INVALID => h2SaysInvalid(env, this),
+        H2_SAYS_NOT_SENT => h2SaysNotSent(env, this),
+        H2_SAYS_CLOSED => h2SaysClosed(env, this),
+        H2_SAYS_DATA => h2SaysData(env, this),
+        H2_SAYS_ERROR => h2Tell(env, this.s, H2_ON_ERROR, [env.int32(this.code)?][..]),
+        H2_SAYS_EMPTY => h2SaysEmpty(env, this),
+        H2_SAYS_WANTS => h2SaysWants(env, this),
+        _ => h2SaysTrailers(env, this),
+    };
+}
+
+/// What was left pending is put aside.
+struct H2Aside<region h> { s: borrow(h) H2Session; }
+
+impl<region h> Entry for H2Aside<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => h2Settle(env, this.s);
+}
+
+/// Tells JavaScript, during which nghttp2 is not asked to send, but when it tells of a frame or of a stream's data.
+/// Safety: the host's env is live, and the caller is beneath one of its calls, with a handle scope.
+fn h2Say(said: borrow H2Said) -> i32 {
+    let s = said.s;
+    if (s.raw.get().isNull() || unsafe { EdgeCeeEnvCleanupStarted(s.env) }) { return said.answer.get(); }
+    let pins: u32 = if (said.what == H2_SAYS_DATA || said.what == H2_SAYS_FRAME) 0 else 1;
+    s.pinned.set(s.pinned.get() + pins);
+    let before = s.handled.get();
+    if (said.what == H2_SAYS_FRAME) { s.handled.set(said.id); }
+    if (unsafe { s.host.reenter(said) } is Err(_)) { let _ = unsafe { s.host.reenter(borrow H2Aside { s: s }) }; }
+    s.pinned.set(s.pinned.get() - pins);
+    s.handled.set(before);
+    return said.answer.get();
+}
+
+/// Safety: a frame begins with its head, whatever its type, and is live in nghttp2's callback.
+fn h2Head<region h>(frame: *nghttp2_frame) -> borrow(h) nghttp2_frame_hd => unsafe { Ptr.toBorrow(frame as *nghttp2_frame_hd) };
+
+/// The stream that a frame is about: for a push promise, the promised one.
+/// Safety: as h2Head.
+fn h2FrameId(frame: *nghttp2_frame) -> i32 {
+    let head = h2Head(frame);
+    return if (head.type_ as u32 == NGHTTP2_PUSH_PROMISE as u32) unsafe { Ptr.toBorrow(frame as *nghttp2_push_promise) }.promised_stream_id else head.stream_id;
+}
+
+/// The stream of that id; null when it is none of the session's, or destroyed.
+/// Safety: a stream's state is live while the session has it, and after for as long as what runs now: the check phase is
+/// what lets go of its object.
+fn h2Find<region h>(s: borrow(h) H2Session, id: i32) -> (borrow(h) LibuvStream)? {
+    let guard = s.streams.read();
+    let held = guard.data().get(borrow id) ?? { return null; };
+    return Some(unsafe { Ptr.toBorrow(held.state as *LibuvStream) });
+}
+
+fn h2Live<region h>(s: borrow(h) H2Session, id: i32) -> (borrow(h) LibuvStream)? {
+    let own = h2Find(s, id) ?? { return null; };
+    return if (h2Of(own).destroyed.get()) null else Some(own);
+}
+
+/// The headers of a stream begin: a new one, or more of one that is there.
+/// Safety: a HEADERS frame has a category, and for a push promise nghttp2 has zeroed that place.
+@callback
+fn h2OnBeginHeaders(ng: *mut nghttp2_session, frame: *nghttp2_frame, data: *mut void) -> i32 {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    let id = h2FrameId(frame);
+    let category = unsafe { Ptr.toBorrow(frame as *nghttp2_headers) }.cat;
+    if (h2Find(s, id) is Some(own)) {
+        if (!h2Of(own).destroyed.get()) { h2HeadersBegin(s, h2Of(own), truncate<i32>(category)); }
+        return 0;
+    }
+    var said = h2Said(s, H2_SAYS_BEGIN, id);
+    said.code = truncate<i32>(category);
+    return h2Say(borrow said);
+}
+
+/// Safety: as h2Schedule.
+fn h2SaysBegin(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let s = said.s;
+    if (h2MayAdd(s)) {
+        if (h2StreamMade(env, s, said.id, said.code, 0) is Ok(_)) {
+            s.rejected.set(0);
+            return Ok();
+        }
+        h2Settle(env, s)?;
+    }
+    let count = s.rejected.get();
+    s.rejected.set(count.wrappingAdd(1));
+    if (count > h2Limit(env, s, H2_FIELD_REJECTED)) {
+        said.answer.set(NGHTTP2_ERR_CALLBACK_FAILURE as i32);
+        return Ok();
+    }
+    let _ = unsafe { nghttp2_submit_rst_stream(s.raw.get(), truncate<u8>(NGHTTP2_FLAG_NONE), said.id, NGHTTP2_ENHANCE_YOUR_CALM as u32) };
+    said.answer.set(NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE as i32);
+    return Ok();
+}
+
+/// Whether the session may have one more stream.
+/// Safety: as h2Schedule.
+fn h2MayAdd(s: borrow H2Session) -> bool {
+    let most = unsafe { nghttp2_session_get_local_settings(s.raw.get(), NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS) };
+    return s.streams.read().data().length() < most as usize && h2Room(s, H2_STREAM_SIZE);
+}
+
+/// A header of a stream, which it keeps until they are all there. A stream with too many is reset.
+/// Safety: nghttp2 gives the name and the value for this call.
+@callback
+fn h2OnHeader(ng: *mut nghttp2_session, frame: *nghttp2_frame, name: *u8, nameLength: usize, value: *u8, valueLength: usize, flags: u8, data: *mut void) -> i32 {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    let id = h2FrameId(frame);
+    let own = h2Find(s, id) ?? { return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE as i32; };
+    let state = h2Of(own);
+    if (state.destroyed.get() || nameLength == 0) { return 0; }
+    let named = unsafe { Slice.fromRaw(name, nameLength) };
+    let valued = if (valueLength == 0) "".bytes() else unsafe { Slice.fromRaw(value, valueLength) };
+    if (h2HeaderAdd(s, state, named, valued, flags)) { return 0; }
+    let _ = h2Say(borrow h2Said(s, H2_SAYS_TOO_MUCH, id));
+    return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE as i32;
+}
+
+/// A header that HTTP does not allow is left out, and the stream goes on.
+@callback
+fn h2OnInvalidHeader(ng: *mut nghttp2_session, frame: *nghttp2_frame, name: *u8, nameLength: usize, value: *u8, valueLength: usize, flags: u8, data: *mut void) -> i32 => 0;
+
+@callback
+fn h2OnFrame(ng: *mut nghttp2_session, frame: *nghttp2_frame, data: *mut void) -> i32 {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    s.numbers.framesReceived.set(s.numbers.framesReceived.get() + 1.0);
+    var said = h2Said(s, H2_SAYS_FRAME, h2FrameId(frame));
+    said.frame = frame;
+    return h2Say(borrow said);
+}
+
+/// Safety: nghttp2's frame is live in its callback, and of the type that its head says.
+fn h2SaysFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let type_ = h2Head(said.frame).type_ as u32;
+    if (said.s.logs != 0) { h2LogFrame(said.s, type_, said.id); }
+    if (type_ == NGHTTP2_DATA as u32) { return h2DataFrame(env, said); }
+    if (type_ == NGHTTP2_HEADERS as u32 || type_ == NGHTTP2_PUSH_PROMISE as u32) { return h2HeadersFrame(env, said); }
+    if (type_ == NGHTTP2_SETTINGS as u32) { return unsafe { h2SettingsFrame(env, said) }; }
+    if (type_ == NGHTTP2_PRIORITY as u32) { return unsafe { h2PriorityFrame(env, said) }; }
+    if (type_ == NGHTTP2_GOAWAY as u32) { return unsafe { h2GoawayFrame(env, said) }; }
+    if (type_ == NGHTTP2_PING as u32) { return unsafe { h2PingFrame(env, said) }; }
+    if (type_ == NGHTTP2_ALTSVC as u32) { return unsafe { h2AltsvcFrame(env, said) }; }
+    if (type_ == NGHTTP2_ORIGIN as u32) { return unsafe { h2OriginFrame(env, said) }; }
+    return Ok();
+}
+
+/// The end of a stream's data; or a frame with none, of which a peer may not send many.
+fn h2DataFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let s = said.s;
+    let head = h2Head(said.frame);
+    if (head.flags as u32 & NGHTTP2_FLAG_END_STREAM as u32 != 0) {
+        if (h2Live(s, said.id) is Some(own)) {
+            own.looped.set(s.looped.get());
+            streamHand(own, UV_EOF as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+            return h2Settle(env, s);
+        }
+    }
+    if (head.length == 0 && h2TooInvalid(env, s)) { said.answer.set(1); }
+    return Ok();
+}
+
+/// Counts an invalid frame; whether there have been too many.
+fn h2TooInvalid(env: Env, s: borrow H2Session) -> bool {
+    let count = s.invalid.get();
+    s.invalid.set(count.wrappingAdd(1));
+    if (count <= h2Limit(env, s, H2_FIELD_INVALID)) { return false; }
+    s.flooded.set(true);
+    return true;
+}
+
+/// A stream's headers are all there.
+fn h2HeadersFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let s = said.s;
+    let own = h2Live(s, said.id) ?? { return Ok(); };
+    let object = streamObject(env, own) ?? { return Ok(); };
+    let state = h2Of(own);
+    let headers = state.headers.replace(Vector<H2Header>.create());
+    let text = state.headerText.replace(Vector<u8>.create());
+    h2Gave(s, state.headerLength.get());
+    state.headerLength.set(0);
+    let list = env.array(headers.length * 2)?;
+    let sensitive = env.array(0)?;
+    var hidden: u32 = 0;
+    for (i in 0..headers.length) {
+        let header = headers[i];
+        let valueAt = header.at + header.name;
+        let name = env.latin1(text.view()[header.at..valueAt])?;
+        list.setAt(truncate<u32>(i * 2), name)?;
+        list.setAt(truncate<u32>(i * 2 + 1), env.latin1(text.view()[valueAt..valueAt + header.value])?)?;
+        if (header.flags as u32 & NGHTTP2_NV_FLAG_NO_INDEX as u32 != 0) {
+            sensitive.setAt(hidden, name)?;
+            hidden += 1;
+        }
+    }
+    let flags = env.int32(h2Head(said.frame).flags as i32)?;
+    return h2Tell(env, s, H2_ON_HEADERS, [object, env.int32(said.id)?, env.int32(state.category.get())?, flags, list, sensitive][..]);
+}
+
+/// Safety: the frame is of the type, live in this call, with what it points to; so in the rest.
+unsafe fn h2PriorityFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    if (h2Field(env, said.s, H2_FIELD_PRIORITY, 0) == 0) { return Ok(); }
+    let spec = borrow Ptr.toBorrow(said.frame as *nghttp2_priority).pri_spec;
+    let arguments = [env.int32(said.id)?, env.int32(spec.stream_id)?, env.int32(spec.weight)?, env.boolean(spec.exclusive != 0)?];
+    return h2Tell(env, said.s, H2_ON_PRIORITY, arguments[..]);
+}
+
+/// Safety: as h2PriorityFrame.
+unsafe fn h2GoawayFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let frame = Ptr.toBorrow(said.frame as *nghttp2_goaway);
+    let extra = if (frame.opaque_data_len == 0) env.undefined()? else env.buffer(Slice.fromRaw(frame.opaque_data as *u8, frame.opaque_data_len))?;
+    return h2Tell(env, said.s, H2_ON_GOAWAY, [env.uint32(frame.error_code)?, env.int32(frame.last_stream_id)?, extra][..]);
+}
+
+/// Safety: as h2PriorityFrame.
+unsafe fn h2Text<region s>(env: Env<s>, text: *u8, length: usize) -> Result<Value<s>, Failure> => env.latin1(if (length == 0) "".bytes() else Slice.fromRaw(text, length));
+
+/// Safety: as h2PriorityFrame.
+unsafe fn h2AltsvcFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    if (h2Field(env, said.s, H2_FIELD_BITS, 0) & H2_BIT_ALTSVC == 0) { return Ok(); }
+    let service = Ptr.toBorrow(Ptr.toBorrow(said.frame as *nghttp2_extension).payload as *nghttp2_ext_altsvc);
+    let origin = h2Text(env, service.origin as *u8, service.origin_len)?;
+    let value = h2Text(env, service.field_value as *u8, service.field_value_len)?;
+    return h2Tell(env, said.s, H2_ON_ALTSVC, [env.int32(said.id)?, origin, value][..]);
+}
+
+/// Safety: as h2PriorityFrame.
+unsafe fn h2OriginFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let origins = Ptr.toBorrow(Ptr.toBorrow(said.frame as *nghttp2_extension).payload as *nghttp2_ext_origin);
+    let list = env.array(origins.nov)?;
+    for (i in 0..origins.nov) {
+        let entry = Ptr.toBorrow((origins.ov as *nghttp2_origin_entry).add(i));
+        list.setAt(truncate<u32>(i), h2Text(env, entry.origin as *u8, entry.origin_len)?)?;
+    }
+    return h2Tell(env, said.s, H2_ON_ORIGIN, [list][..]);
+}
+
+/// The answer to the oldest ping, or a ping of the peer's.
+/// Safety: as h2PriorityFrame.
+unsafe fn h2PingFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let s = said.s;
+    let payload = Ptr.toBorrow(said.frame as *nghttp2_ping).opaque_data;
+    if (h2Head(said.frame).flags as u32 & NGHTTP2_FLAG_ACK as u32 == 0) {
+        if (h2Field(env, s, H2_FIELD_BITS, 0) & H2_BIT_PING == 0) { return Ok(); }
+        return h2Tell(env, s, H2_ON_PING, [env.buffer(payload[..])?][..]);
+    }
+    let ping = h2Oldest(borrow s.pings) ?? { return h2Tell(env, s, H2_ON_ERROR, [env.int32(NGHTTP2_ERR_PROTO as i32)?][..]); };
+    h2Gave(s, H2_PING_SIZE);
+    return h2Answered(env, Some(s), borrow ping, true, Some(env.buffer(payload[..])?));
+}
+
+/// The peer's settings, or its answer to the oldest of the session's.
+/// Safety: as h2PriorityFrame.
+unsafe fn h2SettingsFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let s = said.s;
+    if (h2Head(said.frame).flags as u32 & NGHTTP2_FLAG_ACK as u32 != 0) {
+        let settings = h2Oldest(borrow s.settings) ?? { return h2Tell(env, s, H2_ON_ERROR, [env.int32(NGHTTP2_ERR_PROTO as i32)?][..]); };
+        h2Gave(s, H2_SETTINGS_SIZE);
+        return h2Answered(env, Some(s), borrow settings, true, null);
+    }
+    var bits: u8 = 0;
+    if (h2Fields(env, s) is Some(fields)) {
+        fields[H2_FIELD_BITS] = fields[H2_FIELD_BITS] & ~H2_BIT_UP_TO_DATE;
+        bits = fields[H2_FIELD_BITS];
+    }
+    let frame = Ptr.toBorrow(said.frame as *nghttp2_settings);
+    {
+        var guard = s.remoteCustom.write();
+        let custom = guard.data();
+        if (custom.length != 0) {
+            for (i in 0..frame.niv) {
+                let entry = Ptr.toBorrow((frame.iv as *nghttp2_settings_entry).add(i));
+                if (entry.settings_id < truncate<i32>(H2_SETTINGS_KNOWN)) { continue; }
+                for (j in 0..custom.length) {
+                    if (custom[j].id % H2_UNSET == entry.settings_id) {
+                        custom[j] = H2Setting { id: entry.settings_id, value: entry.value };
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (bits & H2_BIT_SETTINGS == 0) { return Ok(); }
+    return h2Tell(env, s, H2_ON_SETTINGS, []);
+}
+
+/// A frame that is not what the protocol lets it be.
+@callback
+fn h2OnInvalidFrame(ng: *mut nghttp2_session, frame: *nghttp2_frame, error: i32, data: *mut void) -> i32 {
+    var said = h2Said(h2At(data as *mut H2Session), H2_SAYS_INVALID, 0);
+    said.code = error;
+    return h2Say(borrow said);
+}
+
+/// Safety: nghttp2 says of a number whether it is an error that ends a session.
+fn h2SaysInvalid(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    if (said.s.logs != 0) {
+        let count = said.s.invalid.get();
+        let most = h2Limit(env, said.s, H2_FIELD_INVALID);
+        let code = said.code;
+        h2Log(said.s, $"invalid frame received ({count}/{most}), code: {code}");
+    }
+    if (h2TooInvalid(env, said.s)) {
+        said.answer.set(1);
+        return Ok();
+    }
+    let code = said.code;
+    if (unsafe { nghttp2_is_fatal(code) } == 0 && code != NGHTTP2_ERR_STREAM_CLOSED as i32 && code != NGHTTP2_ERR_PROTO as i32) { return Ok(); }
+    return h2Tell(env, said.s, H2_ON_ERROR, [env.int32(code)?][..]);
+}
+
+/// A frame that nghttp2 had to send and did not.
+@callback
+fn h2OnNotSent(ng: *mut nghttp2_session, frame: *nghttp2_frame, error: i32, data: *mut void) -> i32 {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    if (error == NGHTTP2_ERR_SESSION_CLOSING as i32 || error == NGHTTP2_ERR_STREAM_CLOSED as i32 || error == NGHTTP2_ERR_STREAM_CLOSING as i32) {
+        if (h2Live(s, h2FrameId(frame)) is Some(own)) { h2HeadersBegin(s, h2Of(own), h2Of(own).category.get()); }
+        if (h2Head(frame).type_ as u32 != NGHTTP2_GOAWAY as u32) { return 0; }
+    }
+    var said = h2Said(s, H2_SAYS_NOT_SENT, h2Head(frame).stream_id);
+    said.frame = frame;
+    said.code = error;
+    return h2Say(borrow said);
+}
+
+fn h2SaysNotSent(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    if (said.s.logs != 0) {
+        let type_ = h2Head(said.frame).type_;
+        let code = said.code;
+        h2Log(said.s, $"frame type {type_} was not sent, code: {code}");
+    }
+    let arguments = [env.int32(said.id)?, env.int32(h2Head(said.frame).type_ as i32)?, env.uint32(h2Reason(said.code))?];
+    return h2Tell(env, said.s, H2_ON_FRAME_ERROR, arguments[..]);
+}
+
+/// The code of the protocol's for an error of nghttp2's.
+fn h2Reason(error: i32) -> u32 {
+    if (error == NGHTTP2_ERR_STREAM_CLOSED as i32) { return NGHTTP2_STREAM_CLOSED as u32; }
+    if (error == NGHTTP2_ERR_HEADER_COMP as i32) { return NGHTTP2_COMPRESSION_ERROR as u32; }
+    if (error == NGHTTP2_ERR_FRAME_SIZE_ERROR as i32) { return NGHTTP2_FRAME_SIZE_ERROR as u32; }
+    if (error == NGHTTP2_ERR_FLOW_CONTROL as i32) { return NGHTTP2_FLOW_CONTROL_ERROR as u32; }
+    if (error == NGHTTP2_ERR_REFUSED_STREAM as i32) { return NGHTTP2_REFUSED_STREAM as u32; }
+    if (error == NGHTTP2_ERR_PROTO as i32 || error == NGHTTP2_ERR_HTTP_HEADER as i32 || error == NGHTTP2_ERR_HTTP_MESSAGING as i32) { return NGHTTP2_PROTOCOL_ERROR as u32; }
+    return NGHTTP2_INTERNAL_ERROR as u32;
+}
+
+@callback
+fn h2OnSent(ng: *mut nghttp2_session, frame: *nghttp2_frame, data: *mut void) -> i32 {
+    let numbers = borrow h2At(data as *mut H2Session).numbers;
+    numbers.framesSent.set(numbers.framesSent.get() + 1.0);
+    return 0;
+}
+
+/// A stream is closed to nghttp2: lib/ says whether it destroys it itself.
+@callback
+fn h2OnClosed(ng: *mut nghttp2_session, id: i32, code: u32, data: *mut void) -> i32 {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    let own = h2Live(s, id) ?? { return 0; };
+    h2Of(own).code.set(code);
+    if (s.logs != 0) {
+        h2Log(s, $"stream {id} closed with code: {code}");
+        h2StreamLog(own, $"closed with code {code}");
+    }
+    let _ = h2Say(borrow h2Said(s, H2_SAYS_CLOSED, id));
+    return 0;
+}
+
+fn h2SaysClosed(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let own = h2Live(said.s, said.id) ?? { return Ok(); };
+    let answer = h2TellStream(env, said.s, own, H2_ON_CLOSE, [env.uint32(h2Of(own).code.get())?][..])?;
+    if (answer is Some(value)) {
+        if (value.kind()? != Kind.Boolean || value.asBool()?) { return Ok(); }
+    }
+    return h2Destroy(env, said.s, own);
+}
+
+/// Data of a stream's.
+/// Safety: as h2Schedule; the window's bookkeeping may be done here.
+@callback
+fn h2OnData(ng: *mut nghttp2_session, flags: u8, id: i32, bytes: *u8, length: usize, data: *mut void) -> i32 {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    if (length == 0) { return 0; }
+    let _ = unsafe { nghttp2_session_consume_connection(ng, length) };
+    if (h2Live(s, id) is null) { return 0; }
+    var said = h2Said(s, H2_SAYS_DATA, id);
+    said.bytes = bytes;
+    said.length = length;
+    return h2Say(borrow said);
+}
+
+/// Gives a stream's listeners its data. What it is not read of is not said to have been, so the peer stops at the
+/// window's end. While the session writes, the rest of its input waits.
+/// Safety: as h2Schedule; `length` bytes at `bytes` are of the input, live until the callback returns.
+fn h2SaysData(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let s = said.s;
+    let own = h2Live(s, said.id) ?? { return Ok(); };
+    let state = h2Of(own);
+    state.received.set(state.received.get() + round<f64>(said.length));
+    var at: usize = 0;
+    while (at < said.length) {
+        let count = h2Give(env, s, own, unsafe { said.bytes.add(at) }, said.length - at)?;
+        at += count;
+        if (own.reading.get()) { let _ = unsafe { nghttp2_session_consume_stream(s.raw.get(), said.id, count) }; }
+        else { state.unread.set(state.unread.get() + count); }
+        if (s.waiting.get() > H2_ENOUGH || state.available.get() > H2_ENOUGH) { let _ = h2Send(env, s)?; }
+    }
+    if (!s.writing.get()) { return Ok(); }
+    if (!s.stopped.get()) { h2ReadUnder(s, false); }
+    s.paused.set(true);
+    said.answer.set(NGHTTP2_ERR_PAUSE as i32);
+    return Ok();
+}
+
+/// Gives the listeners some of the data; how much. JavaScript, when no other listens, gets a part of one ArrayBuffer with
+/// all that came at once, as Node has it.
+/// Safety: as h2SaysData; the room is the listeners', of the size they said, and is written before any JavaScript runs.
+fn h2Give(env: Env, s: borrow H2Session, own: borrow LibuvStream, bytes: *u8, length: usize) -> Result<usize, Failure> {
+    own.looped.set(s.looped.get());
+    let last = unsafe { EdgeCeeStreamPart(own.stream, PART_OWN_LISTENER) } as *mut StreamListener;
+    let first = unsafe { (streamListeners(own) as *StreamListeners).read() }.current;
+    if (first == last) {
+        own.bytesRead.set(own.bytesRead.get() + round<f64>(length));
+        let object = streamObject(env, own) ?? { return Ok(length); };
+        let buffer = h2InputBuffer(env, s)?;
+        let offset = bytes as usize - s.inputBase.get() as usize;
+        let told = streamDeliver(env, own, object, truncate<i32>(length), Some(buffer), truncate<i32>(offset));
+        if (!(told is Err(Failure.Pending))) { let _ = told?; }
+        h2Settle(env, s)?;
+        return Ok(length);
+    }
+    let room = streamAsk(own, length);
+    if (room.base.isNull() || room.len == 0) {
+        streamHand(own, UV_ENOBUFS as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+        h2Settle(env, s)?;
+        return Ok(length);
+    }
+    let count = least(length, room.len);
+    unsafe { let _ = memmove(room.base as *mut void, bytes as *void, count); }
+    own.bytesRead.set(own.bytesRead.get() + round<f64>(count));
+    streamHand(own, truncate<isize>(count), room);
+    h2Settle(env, s)?;
+    return Ok(count);
+}
+
+/// The ArrayBuffer of the read that nghttp2 is taking, made for the first of its data; made again when JavaScript has
+/// given it away.
+/// Safety: the read's bytes are live while nghttp2 has them, and are copied before any JavaScript runs.
+fn h2InputBuffer<region s>(env: Env<s>, s: borrow H2Session) -> Result<Value<s>, Failure> {
+    let length = s.inputLength.get();
+    let before = match (s.inputBuffer.read().data()) {
+        Some(held) => Some(held.value(env)?),
+        null => null,
+    };
+    if (before is Some(buffer)) {
+        if (!buffer.detached()?) { return Ok(buffer); }
+    }
+    let buffer = env.arrayBuffer(length)?;
+    if (unsafe { buffer.contents()? } is Some(memory)) {
+        if (memory.length >= length) { unsafe { let _ = memmove(memory.ptr as *mut void, s.inputBase.get() as *void, length); } }
+    }
+    let _ = s.inputBuffer.replace(Some(Reference.of(buffer)?));
+    return Ok(buffer);
+}
+
+/// How long a frame becomes with its padding.
+@callback
+fn h2OnPadding(ng: *mut nghttp2_session, frame: *nghttp2_frame, most: usize, data: *mut void) -> isize {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    let length = h2Head(frame).length;
+    if (s.padding == H2_PAD_MOST) { return truncate<isize>(most); }
+    if (s.padding != H2_PAD_ALIGNED) { return truncate<isize>(length); }
+    let over = (length + H2_HEAD) % 8;
+    return truncate<isize>(if (over == 0) length else least(most, length + 8 - over));
+}
+
+@callback
+fn h2OnError(ng: *mut nghttp2_session, code: i32, message: *CChar, length: usize, data: *mut void) -> i32 {
+    if (code != NGHTTP2_ERR_SETTINGS_EXPECTED as i32) { return 0; }
+    var said = h2Said(h2At(data as *mut H2Session), H2_SAYS_ERROR, 0);
+    said.code = NGHTTP2_ERR_PROTO as i32;
+    let _ = h2Say(borrow said);
+    return 0;
+}
+
+/// A frame of a stream's data goes out: its head, its padding, and what the stream was given to write.
+/// Safety: nghttp2 gives the head's nine bytes; the frame is one of data.
+@callback
+fn h2OnSendData(ng: *mut nghttp2_session, frame: *mut nghttp2_frame, head: *u8, length: usize, source: *mut nghttp2_data_source, data: *mut void) -> i32 {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    let own = h2Find(s, h2Head(frame as *nghttp2_frame).stream_id) ?? { return 0; };
+    let padding = unsafe { Ptr.toBorrow(frame as *nghttp2_data) }.padlen;
+    if (!h2Piece(s, unsafe { Slice.fromRaw(head, H2_HEAD) }, true)) { return NGHTTP2_ERR_CALLBACK_FAILURE as i32; }
+    if (padding > 0 && !h2Piece(s, [truncate<u8>(padding - 1)][..], true)) { return NGHTTP2_ERR_CALLBACK_FAILURE as i32; }
+    if (!h2PiecesOf(s, h2Of(own), length)) { return NGHTTP2_ERR_CALLBACK_FAILURE as i32; }
+    if (padding > 0) {
+        let none = [0u8; 256];
+        if (!h2Piece(s, none[0..least(padding - 1, 256)], false)) { return NGHTTP2_ERR_CALLBACK_FAILURE as i32; }
+    }
+    return 0;
+}
+
+// Making a session.
+
+/// nghttp2's callbacks, for the call that makes a session; null when there is no memory.
+/// Safety: nghttp2 fills in one that is this call's; the caller deletes it.
+unsafe fn h2CallbacksMade(padding: bool) -> *mut nghttp2_session_callbacks {
+    var made = 0 as *mut nghttp2_session_callbacks;
+    if (nghttp2_session_callbacks_new(borrow mut made as *mut *mut nghttp2_session_callbacks) != 0) { return 0 as *mut nghttp2_session_callbacks; }
+    nghttp2_session_callbacks_set_on_begin_headers_callback(made, h2OnBeginHeaders);
+    nghttp2_session_callbacks_set_on_header_callback(made, h2OnHeader);
+    nghttp2_session_callbacks_set_on_invalid_header_callback(made, h2OnInvalidHeader);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(made, h2OnFrame);
+    nghttp2_session_callbacks_set_on_stream_close_callback(made, h2OnClosed);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(made, h2OnData);
+    nghttp2_session_callbacks_set_on_frame_not_send_callback(made, h2OnNotSent);
+    nghttp2_session_callbacks_set_error_callback2(made, h2OnError);
+    nghttp2_session_callbacks_set_send_data_callback(made, h2OnSendData);
+    nghttp2_session_callbacks_set_on_invalid_frame_recv_callback(made, h2OnInvalidFrame);
+    nghttp2_session_callbacks_set_on_frame_send_callback(made, h2OnSent);
+    if (padding) { nghttp2_session_callbacks_set_select_padding_callback(made, h2OnPadding); }
+    return made;
+}
+
+/// Has nghttp2 make the session's; false when it could not.
+/// Safety: nghttp2 copies the callbacks, the options and the allocator, and keeps the box's address, which outlives it.
+unsafe fn h2Made(raw: *mut H2Session, option: *mut nghttp2_option) -> bool {
+    let s = h2At(raw);
+    let callbacks = h2CallbacksMade(s.padding != H2_PAD_NONE);
+    if (callbacks.isNull()) { return false; }
+    var memory: nghttp2_mem;
+    memory.mem_user_data = raw as *mut void;
+    memory.malloc = h2Malloc;
+    memory.free = h2Free;
+    memory.calloc = h2Calloc;
+    memory.realloc = h2Realloc;
+    var made = 0 as *mut nghttp2_session;
+    let out = borrow mut made as *mut *mut nghttp2_session;
+    let mem = borrow mut memory as *mut nghttp2_mem;
+    let error = if (s.server) nghttp2_session_server_new3(out, callbacks as *nghttp2_session_callbacks, raw as *mut void, option as *nghttp2_option, mem)
+        else nghttp2_session_client_new3(out, callbacks as *nghttp2_session_callbacks, raw as *mut void, option as *nghttp2_option, mem);
+    nghttp2_session_callbacks_del(callbacks);
+    if (error != 0) { return false; }
+    s.raw.set(made);
+    return true;
+}

@@ -1,0 +1,598 @@
+import napi;
+
+// A stream of an HTTP/2 session (http2_session.cee), Http2Stream, as Node's node_http2.cc has it. It is a stream of the
+// stream base as any other (libuv_stream.cee), without a handle: it is written to and read as they are, by lib/, by a
+// stream pipe, or by whatever listens to it.
+//
+// What is written waits here until nghttp2 asks for it, as much as the peer's windows let go; a write is over when the
+// stream under the session has written its last byte. nghttp2 asks with h2OnSource, and h2PiecesOf then moves the bytes
+// into what the session sends.
+//
+// A session keeps the object of each of its streams until the stream is destroyed. The stream is gone in the check phase
+// after that, when it lets go of what was still to be written, unless some of it is with the stream under the session:
+// then it goes with its object. Its state keeps the session's box, so that it can always ask.
+
+/// request()'s and respond()'s options.
+const H2_EMPTY_PAYLOAD: u32 = 1;
+const H2_GET_TRAILERS: u32 = 2;
+
+fn h2Has(options: i32, option: u32) -> bool => truncate<u32>(options) & option != 0;
+
+/// The most that a stream's headers may come to, whatever the session's settings say.
+const H2_HEADERS_MOST: usize = 16777215;
+
+/// Where a header is in its stream's text: its name, and its value after it.
+struct H2Header { at: usize; name: usize; value: usize; flags: u8; }
+
+/// A write that waits: its pieces from `at` on, what keeps their memory, and its request.
+struct H2Write {
+    bufs: Vector<UvBuf>;
+    at: usize;
+    kept: Reference?;
+    pieces: KeptPieces;
+    request: H2Request;
+}
+
+/// What a stream has of its own, beside the stream base's: a box that goes with its state.
+struct H2StreamState {
+    /// The session, of whose box this is a holder.
+    session: *mut H2Session;
+    id: i32;
+    category: Cell<i32>;
+    /// The code it was closed with, or is to be reset with.
+    code: Cell<u32>;
+    destroyed: Cell<bool>;
+    writable: Cell<bool>;
+    /// JavaScript is asked for trailers at the end.
+    trailers: Cell<bool>;
+
+    /// The headers that have come, until all have; what they count for; and how many there may be.
+    headers: RefCell<Vector<H2Header>>;
+    headerText: RefCell<Vector<u8>>;
+    headerLength: Cell<usize>;
+    headersMost: usize;
+
+    /// The bytes that came while it was not read, which the peer has not been told were taken.
+    unread: Cell<usize>;
+    /// What waits to be sent, and its bytes.
+    queue: RefCell<Vector<H2Write>>;
+    available: Cell<usize>;
+
+    start: u64;
+    firstHeader: Cell<u64>;
+    firstSent: Cell<u64>;
+    received: Cell<f64>;
+    sent: Cell<f64>;
+}
+
+/// The state of a stream of HTTP/2's.
+/// Safety: such a stream has it from when it is made until its own state goes.
+fn h2Of<region h>(own: borrow(h) LibuvStream) -> borrow(h) H2StreamState => unsafe { Ptr.toBorrow(own.http2.get() as *H2StreamState) };
+
+/// The session of a stream.
+fn h2Whose<region h>(own: borrow(h) LibuvStream) -> borrow(h) H2Session => h2At(h2Of(own).session);
+
+/// Whether there is nothing to be asked of nghttp2 for the stream any more.
+fn h2Over(own: borrow LibuvStream) -> bool => h2Of(own).destroyed.get() || h2Whose(own).raw.get().isNull();
+
+/// The stream's state goes: its part of it does, and its hold of the session.
+/// Safety: the caller frees the state next, and uses neither again.
+fn h2StreamDropped(own: borrow LibuvStream) {
+    let raw = own.http2.get();
+    own.http2.set(0 as *mut H2StreamState);
+    if (raw.isNull()) { return; }
+    own.http2.set(raw);
+    h2StreamLog(own, $"tearing down stream");
+    own.http2.set(0 as *mut H2StreamState);
+    let session = unsafe { Ptr.toBorrow(raw as *H2StreamState) }.session;
+    let freed: Box<H2StreamState> = unsafe { Box.fromRaw(raw) };
+    h2LetGo(session);
+}
+
+/// What the stream was to write goes, and with it what that keeps.
+fn h2QueueDropped(own: borrow LibuvStream) {
+    let _ = h2Of(own).queue.replace(Vector<H2Write>.create());
+}
+
+// Making one.
+
+/// The class, kept under this.
+struct H2StreamKey {}
+
+/// Makes the session's stream of that id: its object, which the session keeps from now.
+/// Safety: the boxes are as H2StreamState and LibuvStream say; nghttp2's session is live, as whoever calls has seen.
+fn h2StreamMade<region s>(env: Env<s>, s: borrow H2Session, id: i32, category: i32, options: i32) -> Result<Value<s>, Failure> {
+    let class_ = kept<H2StreamKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No Http2Stream class")); };
+    let object = class_.construct([])?;
+    let session = s as *H2Session as *mut H2Session;
+    let most = unsafe { nghttp2_session_get_local_settings(s.raw.get(), NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE) };
+    let state = Box.create(H2StreamState {
+        session: session,
+        id: id,
+        category: Cell.create(category),
+        code: Cell<u32>.create(0),
+        destroyed: Cell.create(false),
+        writable: Cell.create(!h2Has(options, H2_EMPTY_PAYLOAD)),
+        trailers: Cell.create(h2Has(options, H2_GET_TRAILERS)),
+        headers: RefCell<Vector<H2Header>>.create(Vector<H2Header>.create()),
+        headerText: RefCell<Vector<u8>>.create(Vector<u8>.create()),
+        headerLength: Cell<usize>.create(0),
+        headersMost: least(most as usize, H2_HEADERS_MOST),
+        unread: Cell<usize>.create(0),
+        queue: RefCell<Vector<H2Write>>.create(Vector<H2Write>.create()),
+        available: Cell<usize>.create(0),
+        start: hrtime(),
+        firstHeader: Cell<u64>.create(0),
+        firstSent: Cell<u64>.create(0),
+        received: Cell<f64>.create(0.0),
+        sent: Cell<f64>.create(0.0),
+    })?;
+    let own = streamNew(env, object, STREAM_HTTP2)?;
+    own.http2.set(Box.intoRaw(state));
+    s.holders.set(s.holders.get() + 1);
+    if (s.logs != 0) { h2Log(s, $"Adding stream: {id}"); }
+    own.phase.set(STREAM_OPEN);
+    streamResource(env, own, object)?;
+    if (s.raw.get().isNull()) { return Err(h2StateLost(env)); }
+    let held = H2Held { state: own as *LibuvStream as *mut LibuvStream, object: Reference.of(object)? };
+    var count: usize = 0;
+    {
+        var guard = s.streams.write();
+        let _ = guard.data().put(id, held)?;
+        count = guard.data().length();
+    }
+    s.numbers.streams.set(s.numbers.streams.get() + 1);
+    if (count > s.numbers.most.get()) { s.numbers.most.set(count); }
+    h2Took(s, H2_STREAM_SIZE);
+    return Ok(object);
+}
+
+fn h2StateLost(env: Env) -> Failure => env.throwError("ERR_INVALID_STATE", "Invalid state: The HTTP/2 stream or its session is destroyed");
+
+// Headers.
+
+/// The stream's headers begin again.
+fn h2HeadersBegin(s: borrow H2Session, state: borrow H2StreamState, category: i32) {
+    h2Gave(s, state.headerLength.get());
+    state.headerLength.set(0);
+    let _ = state.headers.replace(Vector<H2Header>.create());
+    let _ = state.headerText.replace(Vector<u8>.create());
+    state.category.set(category);
+}
+
+/// Adds a header; false when it is one too many, or there is no memory.
+fn h2HeaderAdd(s: borrow H2Session, state: borrow H2StreamState, name: Slice<u8>, value: Slice<u8>, flags: u8) -> bool {
+    let length = name.length + value.length + 32;
+    if (!h2Room(s, length) || state.headers.read().data().length == s.mostPairs as usize || state.headerLength.get() + length > state.headersMost) { return false; }
+    var guard = state.headerText.write();
+    let text = guard.data();
+    let at = text.length;
+    if (text.extend(name) is Err(_) || text.extend(value) is Err(_)) { return false; }
+    if (state.headers.write().data().push(H2Header { at: at, name: name.length, value: value.length, flags: flags }) is Err(_)) { return false; }
+    if (state.firstHeader.get() == 0) { state.firstHeader.set(hrtime()); }
+    state.headerLength.set(state.headerLength.get() + length);
+    h2Took(s, length);
+    return true;
+}
+
+// Telling JavaScript.
+
+/// One of lib/'s functions, on the stream's object, in the stream's async context: what it answered, and null when it
+/// threw.
+/// Safety: the env is live.
+fn h2TellStream<region s>(env: Env<s>, s: borrow H2Session, own: borrow LibuvStream, which: u32, arguments: Slice<Value>) -> Result<Value<s>?, Failure> {
+    let object = streamObject(env, own) ?? { return Ok(null); };
+    let held = (match (own.context.read().data()) {
+        Some(context) => Some(context.again()),
+        null => null,
+    }) ?? { return Ok(null); };
+    let function = h2Function(env, which)?;
+    if (function.kind()? != Kind.Function) { return Ok(null); }
+    let looped = s.looped.get();
+    s.looped.set(false);
+    let answer = if (!looped) function.callIn(held.context(), object, arguments, null, Thrown.Pending)
+        else function.callIn(held.context(), object, arguments, null, Thrown.Reported);
+    s.looped.set(looped);
+    if (answer is Err(Failure.Pending) || unsafe { env.host().unwinding() }) {
+        h2Settle(env, s)?;
+        return Ok(null);
+    }
+    return answer;
+}
+
+// Reading.
+
+/// Has the stream read, or stop, as streamReadBegin and streamReadEnd. What came meanwhile, and went to its listeners
+/// all the same, the peer hears of now.
+/// Safety: nghttp2's session is live while the stream is not over.
+fn h2ReadAsk(own: borrow LibuvStream, start: bool) -> i32 {
+    if (h2Over(own)) { return UV_EINVAL as i32; }
+    if (!start) {
+        h2StreamLog(own, $"reading stopped");
+        return 0;
+    }
+    let state = h2Of(own);
+    own.reading.set(true);
+    h2StreamLog(own, $"reading starting");
+    let unread = state.unread.get();
+    state.unread.set(0);
+    let asked = H2Asked { own: own, unread: unread };
+    let s: borrow H2Session = h2Whose(own);
+    let _ = unsafe { s.host.reenter(borrow asked) };
+    return 0;
+}
+
+struct H2Asked<region h> { own: borrow(h) LibuvStream; unread: usize; }
+
+impl<region h> Entry for H2Asked<h> {
+    /// Safety: as h2ReadAsk.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let s: borrow H2Session = h2Whose(this.own);
+        let entered = h2Enter(s);
+        let _ = unsafe { nghttp2_session_consume_stream(s.raw.get(), h2Of(this.own).id, this.unread) };
+        return h2Exit(env, s, entered);
+    }
+}
+
+// Writing.
+
+/// Puts a write in the queue, as streamWriteTo: over when all of it is written. What is neither in `kept` nor in `owned`
+/// is the caller's for this call only, and is copied. A stream whose writing side is shut answers UV_EOF.
+/// Safety: each piece is `len` bytes at `base`, live until JavaScript runs, by when piecesKept keeps it;
+/// nghttp2's session is live while the stream is not over.
+fn h2WriteOut<region s>(
+    env: Env<s>,
+    own: borrow LibuvStream,
+    handle: Value<s>,
+    request: Value<s>?,
+    bufs: SliceMut<UvBuf>,
+    kept: Value<s>?,
+    owned: Vector<u8>,
+    total: usize,
+) -> Result<StreamWritten, Failure> {
+    streamWrote(own, total);
+    if (bufs.length == 0) { return Ok(StreamWritten { error: 0, bytes: 0, waits: false }); }
+    let pieces = piecesKept(env, kept, owned, mut bufs[..])?;
+    var list = Vector<UvBuf>.withCapacity(bufs.length)?;
+    for (i in 0..bufs.length) { list.push(UvBuf { base: bufs[i].base, len: bufs[i].len })?; }
+    let object = match (request) {
+        Some(given) => given,
+        null => streamReqMade(env)?,
+    };
+    let req = streamIdleRequest(env, object)?;
+    let keeps = match (kept) {
+        Some(value) => Some(Reference.of(value)?),
+        null => null,
+    };
+    let of = H2Request { request: Reference.of(object)?, stream: Reference.of(handle)?, id: 0.0 };
+    streamReqStart(object, req, PROVIDER_WRITEWRAP, own.asyncId.get())?;
+    let state = h2Of(own);
+    let s: borrow H2Session = h2Whose(own);
+    if (h2Over(own) || !state.writable.get()) {
+        streamReqEnd(req);
+        return Ok(StreamWritten { error: UV_EOF as i32, bytes: total, waits: false });
+    }
+    let entered = h2Enter(s);
+    let write = H2Write { bufs: list, at: 0, kept: keeps, pieces: pieces, request: H2Request { request: of.request, stream: of.stream, id: req.id.get() } };
+    if (state.queue.write().data().push(write) is Err(failure)) {
+        streamReqEnd(req);
+        h2Exit(env, s, entered)?;
+        return Err(Failure.OutOfMemory(failure));
+    }
+    if (s.logs != 0) {
+        let count = bufs.length;
+        h2StreamLog(own, $"queuing {count} buffers to send");
+    }
+    state.available.set(state.available.get() + total);
+    h2Took(s, total);
+    let _ = unsafe { nghttp2_session_resume_data(s.raw.get(), state.id) };
+    h2Exit(env, s, entered)?;
+    return Ok(StreamWritten { error: 0, bytes: total, waits: true });
+}
+
+/// Shuts the writing side: at once, which 1 says, so that no request is made. What was written before still goes.
+/// Safety: as h2WriteOut.
+fn h2ShutdownOut(env: Env, own: borrow LibuvStream) -> Result<i32, Failure> {
+    if (h2Over(own)) { return Ok(UV_EPIPE as i32); }
+    let s: borrow H2Session = h2Whose(own);
+    let entered = h2Enter(s);
+    h2Of(own).writable.set(false);
+    h2StreamLog(own, $"writable side shutdown");
+    let _ = unsafe { nghttp2_session_resume_data(s.raw.get(), h2Of(own).id) };
+    h2Exit(env, s, entered)?;
+    return Ok(1);
+}
+
+/// Goes past the empty pieces at the head of the queue; whether the write there is then all sent.
+fn h2HeadOver(state: borrow H2StreamState) -> bool {
+    var guard = state.queue.write();
+    let queue = guard.data();
+    if (queue.length == 0) { return false; }
+    while (queue[0].at < queue[0].bufs.length && queue[0].bufs[queue[0].at].len == 0) { queue[0].at += 1; }
+    return queue[0].at == queue[0].bufs.length;
+}
+
+/// The writes at the head of the queue that have nothing more to send are over.
+fn h2SaysEmpty(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let own = h2Find(said.s, said.id) ?? { return Ok(); };
+    let state = h2Of(own);
+    while (h2HeadOver(state)) {
+        let over = h2WriteTaken(state) ?? { return Ok(); };
+        h2Written(env, said.s, borrow over.request, 0)?;
+    }
+    return Ok();
+}
+
+fn h2WriteTaken(state: borrow H2StreamState) -> H2Write? {
+    var guard = state.queue.write();
+    if (guard.data().length == 0) { return null; }
+    return Some(guard.data().remove(0));
+}
+
+/// nghttp2 could send `length` bytes more of the stream: its listeners may have some.
+/// Safety: the stream is live, and this is the env's thread.
+fn h2SaysWants(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let own = h2Find(said.s, said.id) ?? { return Ok(); };
+    own.looped.set(said.s.looped.get());
+    let _ = unsafe { streamListenersWantWrite(streamListeners(own), said.length) };
+    return h2Settle(env, said.s);
+}
+
+/// All has been sent but the trailers.
+fn h2SaysTrailers(env: Env, said: borrow H2Said) -> Result<void, Failure> {
+    let own = h2Find(said.s, said.id) ?? { return Ok(); };
+    h2StreamLog(own, $"let javascript know we are ready for trailers");
+    h2Of(own).trailers.set(false);
+    let _ = h2TellStream(env, said.s, own, H2_ON_TRAILERS, [])?;
+    return Ok();
+}
+
+/// nghttp2 asks how much of a stream's data it can have, at most `length` bytes: it says when it sends them, to
+/// h2OnSendData. With nothing to send, it asks again once it is told to.
+/// Safety: nghttp2 gives its flags to write; the stream is live for this call, as h2Find says.
+@callback
+fn h2OnSource(ng: *mut nghttp2_session, id: i32, buf: *mut u8, length: usize, flags: *mut u32, source: *mut nghttp2_data_source, data: *mut void) -> isize {
+    let s: borrow H2Session = h2At(data as *mut H2Session);
+    let own = h2Find(s, id) ?? { return 0; };
+    let state = h2Of(own);
+    if (state.firstSent.get() == 0) { state.firstSent.set(hrtime()); }
+    while (true) {
+        if (h2HeadOver(state)) { let _ = h2Say(borrow h2Said(s, H2_SAYS_EMPTY, id)); }
+        let amount = least(state.available.get(), length);
+        if (amount > 0) {
+            unsafe { flags.write((flags as *u32).read() | NGHTTP2_DATA_FLAG_NO_COPY as u32); }
+            state.available.set(state.available.get() - amount);
+            state.sent.set(state.sent.get() + round<f64>(amount));
+            h2Gave(s, amount);
+            if (state.available.get() == 0 && !state.writable.get()) { h2SourceOver(s, state, flags); }
+            return truncate<isize>(amount);
+        }
+        if (!state.writable.get()) {
+            h2SourceOver(s, state, flags);
+            return 0;
+        }
+        var said = h2Said(s, H2_SAYS_WANTS, id);
+        said.length = length;
+        let _ = h2Say(borrow said);
+        if (length == 0 || (state.available.get() == 0 && state.writable.get())) { return NGHTTP2_ERR_DEFERRED as i32 as isize; }
+    }
+    return 0;
+}
+
+/// There is no more data; whether that ends the stream is for its trailers to say.
+/// Safety: as h2OnSource.
+fn h2SourceOver(s: borrow H2Session, state: borrow H2StreamState, flags: *mut u32) {
+    var bits = NGHTTP2_DATA_FLAG_EOF as u32;
+    if (state.trailers.get()) { bits = bits | NGHTTP2_DATA_FLAG_NO_END_STREAM as u32; }
+    unsafe { flags.write((flags as *u32).read() | bits); }
+    if (state.trailers.get()) { let _ = h2Say(borrow h2Said(s, H2_SAYS_TRAILERS, state.id)); }
+}
+
+/// Moves `length` bytes from the head of the queue into what the session sends; a write that ends in it goes along.
+/// False when there is no memory.
+/// Safety: the pieces' memory is kept by their write until it has been copied here.
+fn h2PiecesOf(s: borrow H2Session, state: borrow H2StreamState, length: usize) -> bool {
+    var left = length;
+    while (left > 0) {
+        var guard = state.queue.write();
+        let queue = guard.data();
+        if (queue.length == 0) { return true; }
+        let at = queue[0].at;
+        if (at == queue[0].bufs.length) {
+            if (s.ending.write().data().push(queue.remove(0).request) is Err(_)) { return false; }
+            continue;
+        }
+        let piece = UvBuf { base: queue[0].bufs[at].base, len: queue[0].bufs[at].len };
+        let count = least(piece.len, left);
+        if (!h2Piece(s, if (count == 0) "".bytes() else unsafe { Slice.fromRaw(piece.base as *u8, count) }, false)) { return false; }
+        left -= count;
+        if (count == piece.len) {
+            queue[0].at = at + 1;
+            if (at + 1 == queue[0].bufs.length) {
+                if (s.ending.write().data().push(queue.remove(0).request) is Err(_)) { return false; }
+            }
+        } else {
+            queue[0].bufs[at] = UvBuf { base: unsafe { (piece.base as *mut u8).add(count) } as *mut CChar, len: piece.len - count };
+        }
+    }
+    return true;
+}
+
+// Its end.
+
+/// Resets the stream with a code: at once, or after what is being sent. One that is cancelled within something that may
+/// have more to send waits for that.
+fn h2Reset(env: Env, s: borrow H2Session, own: borrow LibuvStream, code: u32) -> Result<void, Failure> {
+    let state = h2Of(own);
+    state.code.set(code);
+    if ((s.scoped.get() && code == NGHTTP2_CANCEL as u32) || h2Send(env, s)?) {
+        s.resets.write().data().push(state.id)?;
+        return Ok();
+    }
+    return h2ResetNow(env, s, own);
+}
+
+/// Resets the stream before nghttp2 does with a code of its own, as it will at the end of the callback that this is in;
+/// while something is being sent nghttp2's comes first, as in Node.
+fn h2ResetFor(env: Env, s: borrow H2Session, own: borrow LibuvStream, code: u32) -> Result<void, Failure> {
+    let state = h2Of(own);
+    state.code.set(code);
+    if (!s.sending.get()) { return h2ResetNow(env, s, own); }
+    s.resets.write().data().push(state.id)?;
+    return Ok();
+}
+
+/// Safety: nghttp2's session is live while the stream is not over.
+fn h2ResetNow(env: Env, s: borrow H2Session, own: borrow LibuvStream) -> Result<void, Failure> {
+    if (h2Over(own)) { return Ok(); }
+    let state = h2Of(own);
+    let entered = h2Enter(s);
+    if (state.id == s.handled.get()) { s.closers.set(true); }
+    let _ = unsafe { nghttp2_submit_rst_stream(s.raw.get(), truncate<u8>(NGHTTP2_FLAG_NONE), state.id, state.code.get()) };
+    return h2Exit(env, s, entered);
+}
+
+/// Destroys the stream: the session has it no more, and it is gone in the check phase.
+fn h2Destroy(env: Env, s: borrow H2Session, own: borrow LibuvStream) -> Result<void, Failure> {
+    let state = h2Of(own);
+    if (h2Over(own)) { return Ok(); }
+    let object = streamObject(env, own) ?? { return Ok(); };
+    h2StreamLog(own, $"destroying stream");
+    if (h2ResetWaits(s, state.id)) { h2ResetNow(env, s, own)?; }
+    h2Soon(env, H2Soon { what: H2_SOON_GONE, object: Reference.of(object)?, ping: null })?;
+    state.destroyed.set(true);
+    let held = s.streams.write().data().remove(borrow state.id);
+    if (held is Some(_)) { h2Gave(s, H2_STREAM_SIZE); }
+    let streams = s.numbers.streams.get();
+    if (streams != 0) { s.numbers.average.set(toF64((hrtime() - state.start) / streams) / 1000000.0); }
+    return h2StreamStatistics(env, state);
+}
+
+/// Whether the stream is to be reset after what is being sent.
+fn h2ResetWaits(s: borrow H2Session, id: i32) -> bool {
+    for (waiting in s.resets.read().data().view()) { if (waiting == id) { return true; } }
+    return false;
+}
+
+/// A stream that was destroyed is gone: what it had to write is cancelled, its listeners hear, and its async resource
+/// ends. When the stream under the session still has some of what it wrote, it goes with its object instead.
+/// Safety: the stream is live while its object is held, which the check phase does.
+fn h2StreamGone(env: Env, object: Value) -> Result<void, Failure> {
+    let own = streamFound(object)? ?? { return Ok(); };
+    if (streamGone(own)) { return Ok(); }
+    let state = h2Of(own);
+    let s: borrow H2Session = h2Whose(own);
+    let turn = h2Begin(s, true);
+    var told: Result<void, Failure> = Ok();
+    while (told is Ok(_)) {
+        let write = h2WriteTaken(state) ?? { break; };
+        told = h2Written(env, s, borrow write.request, UV_ECANCELED as i32);
+    }
+    h2Gave(s, state.available.get() + state.headerLength.get());
+    state.available.set(0);
+    state.headerLength.set(0);
+    let ended = h2End(env, s, turn, told);
+    if (!h2WritesOf(env, s, own)?) {
+        own.phase.set(STREAM_GONE);
+        unsafe { EdgeCeeStreamClosed(own.stream); }
+        let _ = own.context.take();
+    }
+    return ended;
+}
+
+/// Whether the stream under the session still writes something of this stream's.
+fn h2WritesOf(env: Env, s: borrow H2Session, own: borrow LibuvStream) -> Result<bool, Failure> {
+    let ending = s.ending.read();
+    for (request in ending.data().view()) {
+        if (streamFound(request.stream.value(env)?)? is Some(other)) { if (other.stream == own.stream) { return Ok(true); } }
+    }
+    return Ok(false);
+}
+
+// For performance.
+
+/// The numbers of a stream, or a session, at its end, for an observer that hears of them in the check phase.
+struct H2Measured { session: bool; server: bool; start: f64; duration: f64; numbers: [f64; 8]; }
+
+const H2_ENTRY_TYPE: u32 = 2;
+
+/// Safety: the env is live.
+fn h2Observed(env: Env) -> bool => unsafe { hasObserver(env.raw() as *mut napi_env__, H2_ENTRY_TYPE) };
+
+fn h2Measure(env: Env, session: bool, server: bool, start: u64, numbers: [f64; 8]) -> Result<void, Failure> {
+    let began = toF64(start) / 1000000.0;
+    let measured = H2Measured {
+        session: session,
+        server: server,
+        start: began - toF64(processMarks().origin) / 1000000.0,
+        duration: toF64(hrtime()) / 1000000.0 - began,
+        numbers: numbers,
+    };
+    let queue = immediatesFor(env)?;
+    let raw = Box.intoRaw(Box.create(measured)?);
+    immediatesAdd(queue, raw as *mut void, h2MeasuredRun);
+    return Ok();
+}
+
+/// Safety: `data` is a H2Measured's box, freed here, once.
+fn h2MeasuredRun(host: Host, data: *mut void, live: bool) {
+    let measured: Box<H2Measured> = unsafe { Box.fromRaw(data as *mut H2Measured) };
+    if (live) { unsafe { host.enter(borrow H2MeasuredNow { measured: borrow measured }); } }
+}
+
+struct H2MeasuredNow<region h> { measured: borrow(h) H2Measured; }
+
+const H2_STREAM_NUMBERS: usize = 6;
+const H2_SESSION_NUMBERS: usize = 8;
+
+fn h2NumberName(session: bool, index: usize) -> CStr<static> => if (session) match (index) {
+    0 => c"bytesWritten",
+    1 => c"bytesRead",
+    2 => c"framesReceived",
+    3 => c"framesSent",
+    4 => c"maxConcurrentStreams",
+    5 => c"pingRTT",
+    6 => c"streamAverageDuration",
+    _ => c"streamCount",
+} else match (index) {
+    0 => c"bytesRead",
+    1 => c"bytesWritten",
+    2 => c"id",
+    3 => c"timeToFirstByte",
+    4 => c"timeToFirstByteSent",
+    _ => c"timeToFirstHeader",
+};
+
+impl<region h> Entry for H2MeasuredNow<h> {
+    /// Safety: the env is live, and the details a value of this scope.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let measured = this.measured;
+        if (!h2Observed(env)) { return Ok(); }
+        let details = env.object()?;
+        let count = if (measured.session) H2_SESSION_NUMBERS else H2_STREAM_NUMBERS;
+        for (i in 0..count) { details.set(h2NumberName(measured.session, i), env.number(measured.numbers[i])?)?; }
+        if (measured.session) { details.set(c"type", env.string(if (measured.server) "server" else "client")?)?; }
+        let name = if (measured.session) c"Http2Session" else c"Http2Stream";
+        unsafe { emitEntry(env.raw() as *mut napi_env__, name.ptr(), c"http2".ptr(), measured.start, measured.duration, details.handle() as *mut napi_value__); }
+        return Ok();
+    }
+}
+
+/// A time as a stream's entry has it: the milliseconds since the stream began, and for one that never came the same sum,
+/// as Node makes it. Node keeps no time of a stream's first byte.
+fn h2Since(state: borrow H2StreamState, time: u64) -> f64 => toF64(time.wrappingSub(state.start)) / 1000000.0;
+
+fn h2StreamStatistics(env: Env, state: borrow H2StreamState) -> Result<void, Failure> {
+    if (!h2Observed(env)) { return Ok(); }
+    let numbers = [state.received.get(), state.sent.get(), round<f64>(state.id), h2Since(state, 0), h2Since(state, state.firstSent.get()),
+        h2Since(state, state.firstHeader.get()), 0.0, 0.0];
+    return h2Measure(env, false, false, state.start, numbers);
+}
+
+fn h2SessionStatistics(env: Env, s: borrow H2Session) -> Result<void, Failure> {
+    if (!h2Observed(env)) { return Ok(); }
+    let of = borrow s.numbers;
+    let numbers = [of.sent.get(), of.received.get(), of.framesReceived.get(), of.framesSent.get(), round<f64>(of.most.get()),
+        of.pingTime.get(), of.average.get(), toF64(of.streams.get())];
+    return h2Measure(env, true, s.server, of.start, numbers);
+}

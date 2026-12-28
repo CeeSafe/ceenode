@@ -45,6 +45,7 @@ same js_stream "$N" js-stream-dump.js
 same stream_pipe "$N" stream-pipe-dump.js
 same FileHandle "$N" file-handle-dump.js
 same tls_wrap "$N" tls-dump.js
+same http2 "$N" http2-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -90,14 +91,16 @@ misuse handle-life-misuse.js
 misuse stream-pipe-misuse.js
 misuse file-handle-misuse.js
 misuse tls-misuse.js
+misuse http2-misuse.js
+misuse stream-under-misuse.js
 # test-os-fast needs V8's --allow-natives-syntax, which Edge.js ignores: it fails on the C++ build as well.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
 # Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
 # test-module-loading-globalpaths fails on Node too, in this container.
-# Of perf_hooks' tests, four fail on both builds, for want of what is not in this binding: test-perf-hooks-histogram posts
+# Of perf_hooks' tests, three fail on both builds, for want of what is not in this binding: test-perf-hooks-histogram posts
 # a histogram (Edge.js's C++ messaging), test-perf-hooks-histogram-fast-calls needs --allow-natives-syntax,
-# test-performance-gc needs GC callbacks (N-API has none), and test-http2-perf_hooks gets zero counts from Edge.js's
-# C++ http2. The sequential ones time the loop, so they run one at a time.
+# and test-performance-gc needs GC callbacks (N-API has none). The sequential ones time the loop, so they run one at a
+# time.
 # fs.watch's sequential and pummel tests run one at a time too, as they share the system's inotify limits.
 # Of the URL tests, test-whatwg-url-canparse needs
 # --allow-natives-syntax, as test-perf-hooks-histogram-fast-calls does. Of the uv binding's, test-fs-error-messages fails
@@ -151,12 +154,13 @@ misuse tls-misuse.js
 # process's streams on pipes and files, and the async hooks of pipes, their connections and their requests. Of them
 # test-child-process-ipc-next-tick fails on the C++ build most of the time and passes here: what a message's listener
 # threw was left pending over a step of Edge.js's loop, and the next read ended with it, which the patch mends.
-# test-http2-pipe-named-pipe
-# is HTTP/2 over a pipe, which Edge.js's C++ reads through the stream base.
+# test-http2-pipe-named-pipe is HTTP/2 over a pipe.
 # The tcp_wrap binding's are net's again, and what runs over its sockets: http and https, which are above, tls and
-# http2, with the async hooks of the handles, their connections and their requests. Of them four fail on both builds:
-# test-http2-client-destroy, test-http2-createwritereq, test-tls-cnnic-whitelist and, at times, test-tls-connect-abort-controller.
-# Those of tls_wrap are tls's, https's and http2's again.
+# http2, with the async hooks of the handles, their connections and their requests. Of them two fail on both builds:
+# test-tls-cnnic-whitelist and, at times, test-tls-connect-abort-controller.
+# Those of tls_wrap are tls's, https's and http2's again. The http2 binding's are http2's, in both folders, with a
+# file's as a response and its entries in perf_hooks; four of them fail on the C++ build at times or always, and pass here:
+# test-http2-client-destroy, test-http2-createwritereq, test-http2-perf_hooks and test-http2-pipe.
 # The stream_wrap binding's, with the writing of the handles, are those of writes, ends and shutdowns over net, tls,
 # http and http2, which are above, of streams wrapped in JavaScript, and the async hooks of the two requests. Those
 # of the handles' reading are the same tests: every one that reads a socket, a pipe or a terminal, net's and tls's
@@ -206,7 +210,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-async-wrap[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(filehandle|fs-filehandle|fs-promises-file-handle|fs-read-stream-file-handle|http2-respond-file|worker-message-port-transfer-filehandle|fs-promises)[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
-  } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$|test-http2-perf_hooks$' \
+  } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
   | grep -vE 'test-whatwg-url-canparse$|test-trace-events-api$|test-zlib-unused-weak$' \
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
@@ -215,7 +219,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-buffer-write-fast$|test-buffer-constructor-node-modules-paths$' \
   | grep -vE 'test-process-(hrtime|hrtime-bigint|load-env-file|execve-permission-fail|versions)$|test-dotenv-(node-options|edge-cases)$' \
   | grep -vE 'pseudo-tty/test-(fatal-error|start-trace-sigint|trace-sigint)$|test-stdin-pause-resume$|test-stdio-pipe-redirect$' \
-  | grep -vE 'test-http2-(client-destroy|createwritereq)$|test-tls-(cnnic-whitelist|connect-abort-controller)$' \
+  | grep -vE 'test-tls-(cnnic-whitelist|connect-abort-controller)$' \
   | grep -vE 'test-http-agent-domain-reused-gc$|test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
   | grep -vE 'test-async-wrap-uncaughtexception$' \
   | sort -u \

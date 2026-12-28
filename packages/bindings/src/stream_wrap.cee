@@ -9,8 +9,7 @@ import napi;
 // stream triggered, and is kept alive; before and after, getAsyncId() answers -1 and getProviderType() 0. Their
 // prototypes are over AsyncWrap.prototype, the one a stream's and a connection's request share.
 //
-// Edge.js's C++ streams (HTTP/2) make their requests
-// through the functions exported here. The array is the env's own and its memory V8's: its address is asked for each
+// Edge.js's stream base makes requests through the functions exported here. The array is the env's own and its memory V8's: its address is asked for each
 // time and never kept, so an array that JavaScript has detached is written by nobody.
 
 const PROVIDER_SHUTDOWNWRAP: i32 = 35;

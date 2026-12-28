@@ -204,8 +204,7 @@ sub("tests/runners/test_3_node_dropin_subset_phase02.cc", "    EdgeProcessWrapFo
     "    if (&EdgeProcessWrapForceKillTrackedChildren != nullptr) EdgeProcessWrapForceKillTrackedChildren();\n")
 # process_wrap: a stdio entry's handle is one of Edge.js's streams, whose libuv stream CeeSafe gets by this C name.
 sub("src/edge_stream_base.h", "uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value);\n",
-    'extern "C" uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value);\n'
-    'extern "C" int32_t EdgeCeeStreamBaseReading(EdgeStreamBase* base);  // 1 or 0 for a stream whose class is CeeSafe\'s; -1\n')
+    'extern "C" uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value);\n')
 sub("src/edge_stream_base.cc", "uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value) {\n",
     'extern "C" uv_stream_t* EdgeStreamBaseGetLibuvStream(napi_env env, napi_value value) {\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitBlockList(napi_env env);\n",
@@ -358,26 +357,18 @@ extern "C" void EdgeFsReqCallbackComplete(napi_env env, napi_value req, size_t a
 """)
 sub("src/internal_binding/binding_initializers.h", "napi_value InitPerformance(napi_env env);\n",
     'extern "C" napi_value InitPerformance(napi_env env);  // or CeeSafe\'s\n')
-# perf_hooks: http2's two calls get C names, and the runtime marks Node's milestones through a third, which the C++
-# binding takes and ignores (it keeps its own times).
+# perf_hooks: the runtime marks Node's milestones through a C function, which the C++ binding takes and ignores (it keeps
+# its own times).
 sub("src/internal_binding/binding_performance.h", """#include "node_api.h"
-
-namespace internal_binding {
-
-bool PerformanceHasObserver(napi_env env, uint32_t type_index);
-void PerformanceEmitEntry(napi_env env,""", """#include <stdint.h>
+""", """#include <stdint.h>
 
 #include "node_api.h"
 
 // A milestone of perf_hooks, at `ns` on uv_hrtime's clock: with a null env the process's (1 TIME_ORIGIN, 3 NODE_START,
-// 4 V8_START), with one the env's (2 ENVIRONMENT, 5 LOOP_START, 6 LOOP_EXIT). C names: binding_performance.cc defines
-// these, or CeeSafe does (EDGE_CEESAFE_BINDINGS).
+// 4 V8_START), with one the env's (2 ENVIRONMENT, 5 LOOP_START, 6 LOOP_EXIT). A C name: binding_performance.cc defines
+// it, or CeeSafe does (EDGE_CEESAFE_BINDINGS).
 extern "C" void EdgePerformanceMark(napi_env env, uint32_t milestone, uint64_t ns);
-
-namespace internal_binding {
-
-extern "C" bool PerformanceHasObserver(napi_env env, uint32_t type_index);
-extern "C" void PerformanceEmitEntry(napi_env env,""")
+""")
 p = root / "src/internal_binding/binding_performance.cc"
 p.write_text(p.read_text(encoding="utf8") + """
 // The runtime's milestones are for CeeSafe's binding; this one keeps its own times.
@@ -750,6 +741,12 @@ bool CeeSafeConsumerRead(EdgeStreamListener* listener, ssize_t nread, const uv_b
   return true;
 }
 
+// Whether the consumer is in its stream's list still: the stream's own listener is before it there. A stream that goes
+// once no JavaScript may run clears that, and tells nobody.
+bool CeeSafeConsumerListed(const CeeSafeConsumer* consumer) {
+  return consumer->base != nullptr && consumer->listener.previous != nullptr;
+}
+
 void CeeSafeConsumerClose(EdgeStreamListener* listener) {
   static_cast<CeeSafeConsumer*>(listener->data)->base = nullptr;
 }
@@ -782,7 +779,7 @@ extern "C" void* EdgeStreamConsume(napi_env env,
 
 // Whether the stream still has the consumer: false once it has closed.
 extern "C" bool EdgeStreamConsumed(void* token) {
-  return token != nullptr && static_cast<CeeSafeConsumer*>(token)->base != nullptr;
+  return token != nullptr && CeeSafeConsumerListed(static_cast<CeeSafeConsumer*>(token));
 }
 
 // Takes the consumer off its stream, if that is still open, and frees it, at once or after the read it is in.
@@ -790,7 +787,7 @@ extern "C" void EdgeStreamUnconsume(void* token) {
   auto* consumer = static_cast<CeeSafeConsumer*>(token);
   if (consumer == nullptr || consumer->released) return;
   consumer->released = true;
-  if (consumer->base != nullptr) (void)EdgeStreamBaseRemoveListener(consumer->base, &consumer->listener);
+  if (CeeSafeConsumerListed(consumer)) (void)EdgeStreamBaseRemoveListener(consumer->base, &consumer->listener);
   consumer->base = nullptr;
   if (consumer->depth == 0) delete consumer;
 }
@@ -800,58 +797,6 @@ extern "C" void EdgeStreamUnconsume(void* token) {
 # A stream made here has the base, for its list of listeners, and the handle's memory; CeeSafe makes the handle in it,
 # and the handle's life is CeeSafe's: its states, its async resource, its place among the active handles and its
 # closing. The stream is freed with CeeSafe's state of the handle.
-# Edge.js's HTTP/2 reads the stream under a session by the handle's own readStart() and readStop(), called by name,
-# and by a `reading` that Edge.js's C++ handles keep on themselves; it counts on a second start being no error. Node's
-# handles, and so CeeSafe's, answer UV_EALREADY to a second start and keep no `reading`: for those it goes through the
-# stream base, which knows whether libuv reads.
-H2 = "src/internal_binding/binding_http2.cc"
-sub(H2, """bool IsParentReading(Http2SessionWrap* session) {
-  if (session == nullptr || session->env == nullptr) return false;
-""", """// The parent's readStart() or readStop(); through the stream base for a parent whose class is CeeSafe's.
-bool CallParentRead(Http2SessionWrap* session, napi_value parent, bool start, int32_t* rc) {
-  if (EdgeCeeStreamBaseReading(session->parent_stream_base) >= 0) {
-    *rc = start ? EdgeStreamBaseReadStart(session->parent_stream_base)
-                : EdgeStreamBaseReadStop(session->parent_stream_base);
-    return true;
-  }
-  return CallNamedIntMethod(session->env, parent, start ? "readStart" : "readStop", 0, nullptr, rc);
-}
-
-bool IsParentReading(Http2SessionWrap* session) {
-  if (session == nullptr || session->env == nullptr) return false;
-  const int32_t reads = EdgeCeeStreamBaseReading(session->parent_stream_base);
-  if (reads >= 0) return reads == 1;
-""")
-sub(H2, """  if (CallNamedIntMethod(session->env, parent, "readStart", 0, nullptr, &rc) &&
-      (rc == 0 || rc == UV_EALREADY)) {
-    session->parent_reading_stopped = false;
-  }
-}
-
-void MaybeStopParentReading(""", """  if (CallParentRead(session, parent, true, &rc) &&
-      (rc == 0 || rc == UV_EALREADY)) {
-    session->parent_reading_stopped = false;
-  }
-}
-
-void MaybeStopParentReading(""")
-sub(H2, """  if (CallNamedIntMethod(session->env, parent, "readStop", 0, nullptr, &rc) && rc == 0) {""",
-    """  if (CallParentRead(session, parent, false, &rc) && rc == 0) {""")
-sub(H2, """  if (CallNamedIntMethod(session->env, parent, "readStart", 0, nullptr, &rc) &&
-      (rc == 0 || rc == UV_EALREADY)) {
-    session->parent_reading_stopped = false;
-  }
-}
-
-void RunDeferredSessionFlushTask(""", """  if (CallParentRead(session, parent, true, &rc) &&
-      (rc == 0 || rc == UV_EALREADY)) {
-    session->parent_reading_stopped = false;
-  }
-}
-
-void RunDeferredSessionFlushTask(""")
-sub(H2, """  (void)CallNamedIntMethod(env, argv[0], "readStart", 0, nullptr, &ignored);""",
-    """  (void)CallParentRead(wrap, argv[0], true, &ignored);""")
 # Three of the base's own answers are made Node's: among the active resources a TTY is "TTYWrap" and a pipe that is a
 # server "PipeWrap", as every pipe; and a write of nothing is done at once, with no request.
 # And a handle that has closed lets go of its onread and its read buffer, as Node's wrap is gone by then.
@@ -982,8 +927,7 @@ p.write_text(p.read_text(encoding="utf8").rstrip("\n") + r"""
 // CeeSafe's writeBuffer, for a write that Edge.js's C++ makes to one of these streams.
 extern "C" int32_t EdgeCeeStreamWriteDirect(napi_env env, napi_value handle, napi_value req, napi_value payload,
                                             bool* waits);
-// CeeSafe's reading of the stream whose object is `wrapper`: stops it (0) or starts it (1), with libuv's answer, or
-// asks whether libuv reads it (2).
+// CeeSafe's reading of the stream whose object is `wrapper`: stops it (0) or starts it (1), with libuv's answer.
 extern "C" int32_t EdgeCeeStreamReadFor(napi_env env, napi_value wrapper, int32_t how);
 // CeeSafe's shutdown, for one of a consumer of the stream.
 extern "C" int32_t EdgeCeeStreamShutdownDirect(napi_env env, napi_value wrapper, napi_value req);
@@ -1009,7 +953,7 @@ struct CeeSafeStream {
 
 constexpr int32_t kCeeSafeStreamInJs = 6;
 constexpr int32_t kCeeSafeStreamFile = 7;
-constexpr int32_t kCeeSafeStreamTls = 8;
+constexpr int32_t kCeeSafeStreamHttp2 = 9;
 
 CeeSafeStream* CeeSafeStreamOf(void* stream) {
   return static_cast<CeeSafeStream*>(stream);
@@ -1030,7 +974,7 @@ uv_stream_t* CeeSafeStreamGetStream(EdgeStreamBase* base) {
   return stream != nullptr && stream->open ? &stream->uv.stream : nullptr;
 }
 
-// Reading that Edge.js's C++ starts and stops on a stream it consumes (HTTP/2's): CeeSafe's, where a
+// Reading that Edge.js's C++ starts and stops on a stream it consumes (a stream pipe's calls come so too): CeeSafe's, where a
 // stream that reads already is no error to it, as with the C++ handles.
 int CeeSafeStreamOpRead(EdgeStreamBase* base, int32_t how) {
   auto* self = CeeSafeStreamOfBase(base);
@@ -1049,7 +993,7 @@ int CeeSafeStreamOpReadStop(EdgeStreamBase* base) {
   return CeeSafeStreamOpRead(base, 0);
 }
 
-// A write that Edge.js's C++ makes to a stream under it (HTTP/2's): CeeSafe's, as the
+// A write that a consumer makes to a stream (a stream pipe): CeeSafe's, as the
 // handle's own writeBuffer.
 int CeeSafeStreamOpWriteBuffer(EdgeStreamBase* base, napi_value req_obj, napi_value payload, bool* async_out) {
   if (async_out != nullptr) *async_out = false;
@@ -1085,11 +1029,11 @@ uv_stream_t* CeeSafeStreamSendHandle(napi_env env, napi_value value) {
 }  // namespace
 
 // Makes a stream for a handle of the kind: 0 a TTY, 1 a pipe, 2 a pipe that is a server, 3 a pipe made for IPC, 4 a TCP
-// socket, 5 a TCP server, 6 a stream in JavaScript, 7 a file, 8 TLS. Its handle's memory is zeroed, for CeeSafe to make the
+// socket, 5 a TCP server, 6 a stream in JavaScript, 7 a file, 8 TLS, 9 one of an HTTP/2 session. Its handle's memory is zeroed, for CeeSafe to make the
 // handle in, and its list of listeners is CeeSafe's to make. The base is set up here
 // and not by EdgeStreamBaseInit, which takes an async id: the handle's async resource is CeeSafe's.
 extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
-  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamTls) return nullptr;
+  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamHttp2) return nullptr;
   auto* stream = new (std::nothrow) CeeSafeStream();
   if (stream == nullptr) return nullptr;
   std::memset(&stream->uv, 0, sizeof(stream->uv));
@@ -1102,8 +1046,8 @@ extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
       : kind == 4 ? kEdgeProviderTcpWrap
       : kind == 5 ? kEdgeProviderTcpServerWrap
       : kind == kCeeSafeStreamInJs ? kEdgeProviderJsStream
-      : kind == kCeeSafeStreamFile ? kEdgeProviderNone
-      : kind == kCeeSafeStreamTls ? kEdgeProviderTlsWrap
+      : kind == kCeeSafeStreamFile || kind == kCeeSafeStreamHttp2 ? kEdgeProviderNone
+      : kind > kCeeSafeStreamFile ? kEdgeProviderTlsWrap
       : kEdgeProviderPipeWrap;
   return stream;
 }
@@ -1201,16 +1145,6 @@ extern "C" void EdgeCeeStreamFree(void* stream) {
 
 extern "C" EdgeStreamBase* EdgeCeeStreamBase(void* stream) {
   return stream != nullptr ? &CeeSafeStreamOf(stream)->base : nullptr;
-}
-
-// For Edge.js's C++ that reads a stream it consumes (HTTP/2): 1 when the base is one of these streams and libuv reads
-// it, 0 when it is one and libuv does not, -1 for any other base. The handle keeps no `reading` of its own, as Node's.
-extern "C" int32_t EdgeCeeStreamBaseReading(EdgeStreamBase* base) {
-  if (base == nullptr || base->ops != &kCeeSafeStreamOps) return -1;
-  if (base->env == nullptr || base->closing || base->closed) return 0;
-  edge::HandleScope scope(base->env);
-  if (!scope.is_open()) return 0;
-  return EdgeCeeStreamReadFor(base->env, EdgeStreamBaseGetWrapper(base), 2);
 }
 
 // The writing is CeeSafe's. It asks for the libuv handle of an object to send.
@@ -1311,56 +1245,10 @@ sub("src/edge_stream_base.cc", """  if (handle == nullptr) {
     StreamBaseDetach(base);
     if (base->active_handle_token != nullptr) {
 """)
-# An HTTP/2 stream has what it is given to write until its session has sent it: the write runs until then, and its end
-# goes to the stream's listeners, a pipe's among them, as Node's, and not past them to the request's oncomplete.
-sub("src/internal_binding/binding_http2.cc", "  std::deque<napi_ref> pending_parent_write_req_refs;\n", """  struct WrittenReq {
-    napi_ref ref = nullptr;
-    int32_t stream_id = 0;
-    bool shutdown = false;
-  };
-  std::deque<WrittenReq> pending_parent_write_req_refs;
-""")
-sub("src/internal_binding/binding_http2.cc", """    napi_ref req_ref = session->pending_parent_write_req_refs.front();
-    session->pending_parent_write_req_refs.pop_front();
-""", """    Http2SessionWrap::WrittenReq written = session->pending_parent_write_req_refs.front();
-    session->pending_parent_write_req_refs.pop_front();
-""")
-sub("src/internal_binding/binding_http2.cc", """    CompleteReqRef(session->env, &req_ref, 0);
-  }
-""", """    auto stream = session->streams.find(written.stream_id);
-    if (stream != session->streams.end() && stream->second != nullptr) {
-      CompleteStreamReq(stream->second, &written.ref, 0, written.shutdown);
-    } else {
-      CompleteReqRef(session->env, &written.ref, 0);
-    }
-  }
-""")
-sub("src/internal_binding/binding_http2.cc", "        session->pending_parent_write_req_refs.push_back(chunk.req_ref);\n",
-    "        session->pending_parent_write_req_refs.push_back({chunk.req_ref, stream->id, false});\n")
-sub("src/internal_binding/binding_http2.cc", "    session->pending_parent_write_req_refs.push_back(stream->shutdown_req_ref);\n",
-    "    session->pending_parent_write_req_refs.push_back({stream->shutdown_req_ref, stream->id, true});\n")
-sub("src/internal_binding/binding_http2.cc", """  (void)nghttp2_session_resume_data(wrap->session->session, wrap->id);
-  MaybeScheduleSessionFlush(wrap->session);
-  return 0;
-}
-
-const EdgeStreamBaseOps kHttp2StreamOps""", """  (void)nghttp2_session_resume_data(wrap->session->session, wrap->id);
-  MaybeScheduleSessionFlush(wrap->session);
-  if (async_out != nullptr) *async_out = req_obj != nullptr;
-  return 0;
-}
-
-const EdgeStreamBaseOps kHttp2StreamOps""")
-p = root / "src/internal_binding/binding_http2.cc"
-p.write_text(p.read_text(encoding="utf8").rstrip("\n") + """
-
-// For CeeSafe's stream_pipe: whether the stream says itself when it wants more to write (on_wants_write), as these do.
-extern "C" bool EdgeCeeStreamBaseWantsWrite(EdgeStreamBase* base) {
-  return base != nullptr && base->ops == &internal_binding::kHttp2StreamOps;
-}
-""", encoding="utf8")
 sub("src/internal_binding/binding_initializers.h", "napi_value InitStreamPipe(napi_env env);\n",
     'extern "C" napi_value InitStreamPipe(napi_env env);  // or CeeSafe\'s\n')
+sub("src/internal_binding/binding_initializers.h", "napi_value InitHttp2(napi_env env);\n",
+    'extern "C" napi_value InitHttp2(napi_env env);  // or CeeSafe\'s\n')
 sub("src/edge_pipe_wrap.h", """napi_value EdgeInstallPipeWrapBinding(napi_env env);
 uv_stream_t* EdgePipeWrapGetStream(napi_env env, napi_value value);
 EdgeStreamBase* EdgePipeWrapGetStreamBase(napi_env env, napi_value value);
@@ -1623,6 +1511,53 @@ sub("src/edge_util.cc", """    if (napi_create_string_utf8(env, value.c_str(), v
     }
 """)
 
+# What N-API lacks for CeeSafe's bindings, for each engine: beside the providers in napi/, which is another repository, and
+# not in src/, where nothing may know the engine.
+(root / "ceesafe").mkdir(exist_ok=True)
+(root / "ceesafe/napi_memory_v8.cc").write_text("""// An extension of the V8 provider's: a share in the memory of an ArrayBuffer. The object, which is all that a reference or
+// a buffer lease keeps, has the memory no more once it is transferred.
+#include "node_api.h"
+
+#include <memory>
+#include <utility>
+
+#include <v8.h>
+
+v8::Local<v8::Value> napi_v8_unwrap_value(napi_value value);
+
+extern "C" void* EdgeCeeMemoryHold(napi_env, napi_value value, bool* shrinks) {
+  *shrinks = false;
+  if (value == nullptr) return nullptr;
+  v8::Local<v8::Value> raw = napi_v8_unwrap_value(value);
+  if (raw.IsEmpty()) return nullptr;
+  std::shared_ptr<v8::BackingStore> store;
+  if (raw->IsSharedArrayBuffer()) {
+    store = raw.As<v8::SharedArrayBuffer>()->GetBackingStore();
+  } else if (raw->IsArrayBuffer()) {
+    store = raw.As<v8::ArrayBuffer>()->GetBackingStore();
+  } else if (raw->IsArrayBufferView()) {
+    store = raw.As<v8::ArrayBufferView>()->Buffer()->GetBackingStore();
+  }
+  if (store == nullptr) return nullptr;
+  // Shared memory only grows.
+  *shrinks = store->IsResizableByUserJavaScript() && !store->IsShared();
+  return new std::shared_ptr<v8::BackingStore>(std::move(store));
+}
+
+extern "C" void EdgeCeeMemoryRelease(void* held) {
+  delete static_cast<std::shared_ptr<v8::BackingStore>*>(held);
+}
+""", encoding="utf8")
+(root / "ceesafe/napi_memory.cc").write_text("""// For the other providers, which have no share to give: the bindings copy instead.
+#include "node_api.h"
+
+extern "C" void* EdgeCeeMemoryHold(napi_env, napi_value, bool* shrinks) {
+  *shrinks = false;
+  return nullptr;
+}
+
+extern "C" void EdgeCeeMemoryRelease(void*) {}
+""", encoding="utf8")
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
 
@@ -1657,6 +1592,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_dir.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_http2.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_stream_pipe.cc"
@@ -1678,8 +1614,19 @@ if(EDGE_CEESAFE_BINDINGS)
   else()
     target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
   endif()
-  # zlib's binding, icu's, cares_wrap and tls_wrap call the libraries Edge.js builds.
-  target_link_libraries(ceesafe_bindings INTERFACE OpenSSL::SSL OpenSSL::Crypto zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares)
+  # Compiled as the provider is, for its engine's headers.
+  if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc)
+    target_link_libraries(ceesafe_napi PUBLIC napi_v8)
+    target_include_directories(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,COMPILE_DEFINITIONS>)
+  else()
+    add_library(ceesafe_napi STATIC ceesafe/napi_memory.cc)
+    target_link_libraries(ceesafe_napi PUBLIC napi_quickjs)
+  endif()
+  target_link_libraries(ceesafe_bindings INTERFACE ceesafe_napi)
+  # zlib's binding, icu's, cares_wrap, tls_wrap and http2 call the libraries Edge.js builds.
+  target_link_libraries(ceesafe_bindings INTERFACE OpenSSL::SSL OpenSSL::Crypto zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares edge_nghttp2)
   target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
   # The bindings in the module loader's file that CeeSafe has.
   target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)

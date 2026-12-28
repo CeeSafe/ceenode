@@ -283,6 +283,12 @@ unsafe fn streamListenerPut(list: *mut StreamListeners, listener: *mut StreamLis
     list.write(StreamListeners { current: listener, env: if (held.env.isNull()) own.env else held.env });
 }
 
+/// Whether a listener that is not a stream's own is in a stream's list: the stream's own is always before it there, and a
+/// list that it leaves, or that ends with its stream, clears that. That a stream is gone is to be asked here: its
+/// listeners are not told once no JavaScript may run, as when a worker is being terminated.
+/// Safety: the listener is live.
+fn listenerListed(listener: *mut StreamListener) -> bool => !unsafe { listenerBefore(listener) }.isNull();
+
 /// Takes the listener out of the list, wherever in it it is; false when it is not in it.
 /// Safety: as above.
 @export("EdgeRemoveStreamListener")
@@ -349,6 +355,20 @@ unsafe fn streamPassAfterWrite(listener: *mut StreamListener, request: *mut napi
 unsafe fn streamPassAfterShutdown(listener: *mut StreamListener, request: *mut napi_value__, status: i32) -> bool {
     let rest = listenerPassing(listener);
     return streamGiveOver(rest.env, rest.current, HEARS_AFTER_SHUTDOWN, request as *mut void, status);
+}
+
+/// The stream goes with the env: its list is empty from now, and nobody is told.
+/// Safety: as above.
+unsafe fn streamListenersForgotten(list: *mut StreamListeners) {
+    if (list.isNull()) { return; }
+    let held = (list as *StreamListeners).read();
+    list.write(StreamListeners { current: 0 as *mut StreamListener, env: held.env });
+    var listener = held.current;
+    while (!listener.isNull()) {
+        let next = listenerBefore(listener);
+        listenerPutBefore(listener, 0 as *mut StreamListener);
+        listener = next;
+    }
 }
 
 /// The stream is gone: its list is empty from now, and each listener that wants to know is told, still with the one

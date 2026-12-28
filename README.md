@@ -40,6 +40,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `stream_pipe` (one native stream piped into another, as `http2`'s `respondWithFile()` and `respondWithFD()` do) | `binding_stream_pipe.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `fs`'s `FileHandle` (what `fs.promises.open()` gives: its reading as a stream under `readableWebStream()` and `http2`'s `respondWithFile()`, `close()`, and the warning of one that is collected while open); the rest of `fs` is still C++ | the class in `binding_fs.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `tls_wrap` (`tls`, and so `https` and `http2` over it: handshakes, sessions and tickets, ALPN, SNI, OCSP, pre-shared keys, client certificates, what `getPeerCertificate()`, `getCipher()` and the like say, and TLS over any stream, TLS among them); its secure contexts are still C++ | `edge_tls_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `http2` (`http2`: sessions and streams of clients and servers over any stream, headers, trailers, server push, flow control, padding, priorities, pings, settings, ALTSVC, ORIGIN and GOAWAY, and its entries in `perf_hooks`) | `binding_http2.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -56,9 +57,10 @@ With these bindings Node's suite gives the C++ build's totals (332 fail, 321 ski
 of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal`, `-fatal-streaming` and
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), and
-`test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), so 309, and a
-few more or fewer as races are lost or won (299 in the last run, with `tls_wrap`). The tests that differ from run
-to run are races that the C++ build has as well: `test-http2-pipe`, `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
+`test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), and three of http2's
+(`test-http2-client-destroy`, `test-http2-createwritereq` and `test-http2-perf_hooks`), so 306, and a
+few more or fewer as races are lost or won (294 in the last run, with `http2`). The tests that differ from run
+to run are races that the C++ build has as well: `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
 fixtures below fill the cap),
@@ -82,7 +84,7 @@ Known gaps:
   attach and its event loop call `EdgePerformanceMark`, which the C++ binding ignores. The time origin is the process's
   start as Edge.js's first static sees it, so `nodeStart` is the time to `main()`. There are no `gc` entries, since
   N-API has no GC callbacks, and the event-loop histogram has HandleWrap's methods but not AsyncWrap's (`getAsyncId`,
-  `asyncReset`, `getProviderType`). Edge.js's C++ http2 sends its entries with zero counts.
+  `asyncReset`, `getProviderType`).
 - `fs_event_wrap` has Node's prototypes (`FSEvent.prototype` with `start` and `initialized`, under HandleWrap's) and
   is an async resource from `new`, as in Node; AsyncWrap's methods are missing, so `sequential/test-async-wrap-getasyncid`
   fails, as on the C++ build. Where Node stops the process (a second `start`, too few arguments, a path that is neither
@@ -257,7 +259,7 @@ Known gaps:
   one flat prototype, and properties on each handle; of the test's 180 lines of output it differs from Node on 77. The
   class and the libuv handle are CeeSafe's, and the writing, the reading, the closing and the async resource are
   `stream_wrap`'s, below. The patch gives Edge.js's stream base, in C++, a small C interface, where a stream holds the
-  base, by which its HTTP/2 knows a stream, and the handle's memory.
+  base, by which a consumer knows a stream, and the handle's memory.
   `fd` is libuv's own descriptor, not the one given. Raw mode is libuv's `UV_TTY_MODE_RAW_VT`, as Node's, and
   `setRawMode` and `setBlocking` take `true` and nothing else for yes. A handle answers by its state as Node's does:
   while it closes, with libuv's errors; in its close callback, with `UV_EINVAL` or libuv's; after it, with nothing,
@@ -284,10 +286,8 @@ Known gaps:
   `UV_EBADF` for `fchmod`; after its close callback, nothing. Three things are made Node's in Edge.js's stream base,
   for every stream: a pipe that is a server is `PipeWrap` among the active resources; `onread` is the object's own,
   under a private symbol, there before the handle is made and after it has gone; and a handle that is closed lets go
-  of the caller's buffer that it read into, as Node's wrap is gone by then. Edge.js's HTTP/2, in C++, read the stream under a session by the handle's own `readStart()`
-  and `readStop()` and by a `reading` that its C++ handles kept on themselves, and counted on a second start being
-  no error; Node's handles answer `UV_EALREADY` to that and keep no `reading`, as these do, so for these the patch
-  takes it through the stream base to the handle, which knows whether libuv reads. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it
+  of the caller's buffer that it read into, as Node's wrap is gone by then.
+  Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it
   throws; `connect` on a server and a second `connect` while one waits, which libuv has no place for, answer
   `UV_EINVAL` and `UV_EALREADY`. Not Node's: Edge.js's two async id symbols on a handle and a request, and the
   process's own streams left out of the active resources, as for a TTY.
@@ -306,8 +306,7 @@ Known gaps:
   `UV_EINVAL` for `bind`, `listen` and `connect`, `UV_EBADF` for `open` and the names, libuv's 0 for the options and
   0 for `reset`; after it, `UV_EBADF` for everything. A handle made where no async resource runs is triggered by 0,
   as Node's, where Edge.js's stream base said 1; and a close callback stays on the object under `handle_onclose`
-  once it has run. Edge.js's HTTP/2, in C++, read the socket under it by the handle's own `readStart()` and
-  `readStop()`; for these handles the patch takes it through the stream base. Where Node stops the process on
+  once it has run. Where Node stops the process on
   misuse (arguments of the wrong kinds, counts or values) it throws. Not Node's: a `reset()` that libuv refuses, of a
   handle with no socket or one that is shutting down, answers libuv's error as Node's does and then closes the
   handle, with no callback; `connect` on a handle that
@@ -331,16 +330,14 @@ Known gaps:
   C++ called JavaScript's `Buffer.from` by name for every string and every chunk. Everything of a `writev` that can
   run JavaScript, an element's getter or a chunk's `toString`, runs before an address is taken, and a handle it
   closed answers as a closed one. What libuv has still to write is kept until it is done: bytes encoded from a
-  string are the request's own, and a buffer is kept by a reference to its object. When libuv is done, the stream's listeners are told,
-  TLS and Edge.js's HTTP/2, in C++, among them; HTTP/2's own writes to the stream under it come here by one C
-  function. The array's address is asked of V8 each time it is written, and never kept. Where Node stops the process
+  string are the request's own, and a buffer's memory is held (below). When libuv is done, the stream's listeners are told,
+  TLS and HTTP/2 among them. The array's address is asked of V8 each time it is written, and never kept. Where Node stops the process
   on misuse (arguments of the wrong kinds, counts or values) it throws, and a `writev` of no chunks writes nothing
   and answers 0; a request object is refused (a `TypeError`) only when a request is needed:
   what is no `WriteWrap` or `ShutdownWrap`, and one that has not finished, its own `oncomplete` included. On a pipe
   made for IPC anything that is an object or a function, and no open handle, is `UV_EINVAL` as the handle to send.
   As Node's, a failed request has no `error` property unless there is a message for it, where Edge.js's C++ made one
-  `undefined`. Not held by a write that waits: the memory of a buffer that JavaScript transfers to another
-  `ArrayBuffer` meanwhile; the write holds the buffer's object, and N-API has no way to hold the memory itself. One thing is mended in Edge.js's loop, in the
+  `undefined`. One thing is mended in Edge.js's loop, in the
   patch: what a tick threw after an immediate was left pending over the loop's next step, where the first callback,
   a read's, ended with it and what was read was lost; a write that libuv takes at once puts several messages into
   one read, which is how `test-child-process-ipc-next-tick` found it (it fails on the C++ build most of the time).
@@ -393,6 +390,13 @@ Known gaps:
   going to the process; what `onread` or an `oncomplete` throws goes to the JavaScript that called the stream, as
   Node's does. A request's end is told by the stream it was given to, whichever stream it is finished on.
   Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws.
+- What native code reads or writes after the call that was given a buffer (a write that waits, what an HTTP/2 stream has
+  still to send, a file's read into a buffer of the user's) has a share in the buffer's memory (`memory.cee`): the object
+  does not keep it once JavaScript transfers it to another thread, and N-API can keep no more than the object. The share is
+  a small extension of the N-API provider's for V8 (`ceesafe/napi_memory_v8.cc`, which the patch makes, beside `src/`, where
+  Edge.js lets nothing know the engine). With another engine, and for a buffer that JavaScript can shrink, a write copies.
+- What is over a stream (TLS, an HTTP/2 session, a pipe, the HTTP parser) asks the list whether the stream is there still:
+  a stream that goes in a worker that is being terminated tells nobody.
 - `FileHandle` follows Node's node_file.cc, on the same stream state too: `close()` gives one promise however often it is
   called, settled in an async resource of its own (`FILEHANDLECLOSEREQ`); a read is a request of at most 64 KiB, from
   the offset and to the length that the handle was made with, each with an async resource (`FSREQCALLBACK`) that the
@@ -405,9 +409,7 @@ Known gaps:
 - `stream_pipe` follows Node's stream_pipe.cc: a pipe is an async resource (`STREAMPIPE`) and a listener of both its
   streams. It asks the sink how much it wants where the sink says so, as HTTP/2 does, reads that much, writes it, and
   goes on when that is written; at the source's end it shuts the sink, and `onunpipe` is called in the check phase.
-  The streams are any of Edge.js's, HTTP/2 streams in C++ among them. A stream that closes under a
-  pipe ends the pipe, and `start()` on one that has ended throws. Two things are Node's in Edge.js's HTTP/2, in the
-  patch: a write waits until the session has sent it, and its end goes to the stream's listeners.
+  A stream that closes under a pipe ends the pipe, and `start()` on one that has ended throws.
 - `tls_wrap` follows Node's crypto_tls.cc, over the OpenSSL that Edge.js builds: a `TLSWrap` is one more stream on the
   same state as a socket's, with no handle, and a listener of the stream under it, which is any of these: a socket, a
   pipe, a stream in JavaScript or another `TLSWrap`. The memory BIOs between OpenSSL and that stream, the parser of a
@@ -417,6 +419,17 @@ Known gaps:
   it included: OpenSSL's part is freed only when no call to it is under way. What a callback throws goes to the
   JavaScript that called, once the work is done, or to the process when the event loop did. Where Node
   stops the process on misuse (arguments of the wrong kinds, counts or values, a connection that is destroyed) this throws.
+- `http2` follows Node's node_http2.cc, over the nghttp2 that Edge.js builds: a session is a listener of the stream under
+  it, which is any of these, and each of its streams is one more stream on the same state as a socket's. What the peer
+  sends goes to nghttp2, whose callbacks become lib/'s; a stream's data are parts of the one ArrayBuffer that the
+  socket's read filled, as in Node. What nghttp2 has to send, with the streams' data, goes in one write, and a stream's
+  write is over when that is. nghttp2 is not given more within its own callbacks, nor made to send there what could
+  close the stream it is at, which it goes on with after: a GOAWAY, or that stream's reset, goes once it has done with
+  what was read, where Node's goes at once. A callback may destroy the session: nghttp2's part is
+  freed only when no call to it is under way. A session's memory is counted by an allocator of its own, against
+  `maxSessionMemory`. The constants (`http2_constants.cee`) are written by `gen-http2.py` from Node's own binding. Where
+  Node stops the process on misuse (arguments of the wrong kinds, counts or values, a stream that is destroyed) this
+  throws or does nothing.
 - Edge.js ran `process.nextTick`'s queue and the microtasks after the callback scope that ends with them had closed, so
   a native callback made from within a tick was an outermost one, and ran the queue again in the middle of that tick.
   The patch keeps the scope open meanwhile, as Node does. TLS over a stream in JavaScript, made from within a tick, failed

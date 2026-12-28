@@ -194,6 +194,21 @@ const main = async () => {
   }
   await drop();
 
+  // Transferred, or given back, while libuv reads into it.
+  for (let i = 0; i < 40; i++) {
+    const h = make();
+    const memory = i % 2 ? new ArrayBuffer(1 << 20) : new ArrayBuffer(1 << 20, { maxByteLength: 1 << 21 });
+    h.useUserBuffer(new Uint8Array(memory));
+    h.onread = () => { h.readStop(); };
+    h.readStart();
+    if (i % 2) structuredClone(memory, { transfer: [memory] }); else memory.resize(0);
+    globalThis.gc();
+    const others = Array.from({ length: 4 }, () => new Uint8Array(1 << 20));
+    await settle(1);
+    for (const other of others) assert(other.every((byte) => byte === 0), 'a read went into memory that was freed');
+  }
+  await drop();
+
   // A pipe from a file, whose handle closes, is released or is collected meanwhile.
   for (const act of ['none', 'releaseFD', 'shutdown', 'drop']) {
     let h = make();
