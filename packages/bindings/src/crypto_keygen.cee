@@ -1,0 +1,449 @@
+import napi;
+
+// The jobs that make keys and that write them for Web Crypto, as Node's crypto_keygen.h, with what crypto_rsa.cc,
+// crypto_dsa.cc, crypto_ec.cc and crypto_dh.cc have of it. A pair is told in the forms that the job was asked for, made
+// on JavaScript's thread once the key is there; one that cannot be written so is the job's error. OpenSSL's search for a
+// key's primes is given up when the env ends, as the search for a prime is.
+
+/// How OpenSSL is to be asked for a pair.
+enum KeyPlan { Rsa(RsaPlan), Dsa(DsaPlan), Ec(EcPlan), Kind(i32), DhGroup(DhGroupPlan), DhSize(DhSizePlan) }
+
+struct RsaPlan { pss: bool; bits: u32; exponent: u32; md: *evp_md_st; mask: *evp_md_st; salt: i32; }
+
+/// `divisor` is -1 for OpenSSL's own.
+struct DsaPlan { bits: u32; divisor: i32; }
+
+struct EcPlan { curve: i32; encoding: i32; }
+
+struct DhGroupPlan { prime: BigNumber; generator: i32; }
+
+struct DhSizePlan { bits: i32; generator: i32; }
+
+struct KeyPairWork { plan: KeyPlan; public_: KeyForm; private_: KeyForm; made: RefCell<EvpKey?>; }
+
+/// kKeyVariantRSA_PSS.
+const RSA_VARIANT_PSS: u32 = 1;
+
+/// OpenSSL's callback at each step of its search for a key, which can end it.
+/// Safety: the context's data is the JobStop of the search that it is in.
+@callback
+fn keyStep(ctx: *mut evp_pkey_ctx_st) -> i32 {
+    let data = unsafe { EVP_PKEY_CTX_get_app_data(ctx) };
+    return if (!data.isNull() && unsafe { Ptr.toBorrow(data as *JobStop) }.asked()) 0 else 1;
+}
+
+/// Safety: the context is live, and `stop` outlives its use.
+fn keyStops(work: borrow KeyWork, stop: borrow JobStop) {
+    unsafe {
+        EVP_PKEY_CTX_set_app_data(work.raw, stop as *JobStop as *mut JobStop as *mut void);
+        EVP_PKEY_CTX_set_cb(work.raw, keyStep);
+    }
+}
+
+/// The context that is to make the key from here on: ready, or with nothing inside when OpenSSL refuses.
+fn noWork() -> KeyWork => KeyWork { raw: 0 as *mut evp_pkey_ctx_st };
+
+/// Safety: the context is live.
+fn keygenReady(work: KeyWork) -> KeyWork => if (!work.raw.isNull() && unsafe { EVP_PKEY_keygen_init(work.raw) } == 1) work else noWork();
+
+/// Safety: as keygenReady.
+fn paramgenReady(id: i32) -> KeyWork {
+    let work = KeyWork.ofKind(id);
+    return if (!work.raw.isNull() && unsafe { EVP_PKEY_paramgen_init(work.raw) } == 1) work else noWork();
+}
+
+/// What goes on from the parameters that a context makes.
+/// Safety: the context is live; the parameters that OpenSSL gives are owned here.
+fn keygenAfter(work: borrow KeyWork, stop: borrow JobStop) -> KeyWork {
+    keyStops(work, stop);
+    var raw = 0 as *mut evp_pkey_st;
+    if (unsafe { EVP_PKEY_paramgen(work.raw, borrow mut raw as *mut *mut evp_pkey_st) } != 1) { return noWork(); }
+    let parameters = EvpKey.of(raw) ?? { return noWork(); };
+    return keygenReady(KeyWork.ofKey(borrow parameters));
+}
+
+/// Safety: the context is live, and OpenSSL takes the exponent only when it succeeds; the digests are its constants.
+fn rsaWork(plan: borrow RsaPlan) -> KeyWork {
+    let work = keygenReady(KeyWork.ofKind(if (plan.pss) EVP_PKEY_RSA_PSS else EVP_PKEY_RSA));
+    if (work.raw.isNull() || unsafe { EVP_PKEY_CTX_set_rsa_keygen_bits(work.raw, truncate<i32>(plan.bits)) } != 1) { return noWork(); }
+    if (plan.exponent != 0x10001) {
+        var exponent = BigNumber.made();
+        if (exponent.raw.isNull() || unsafe { BN_set_word(exponent.raw, plan.exponent as u64) } != 1) { return noWork(); }
+        if (unsafe { EVP_PKEY_CTX_set_rsa_keygen_pubexp(work.raw, exponent.raw) } != 1) { return noWork(); }
+        exponent.given();
+    }
+    if (!plan.pss) { return work; }
+    if (!plan.md.isNull() && unsafe { EVP_PKEY_CTX_set_rsa_pss_keygen_md(work.raw, plan.md) } <= 0) { return noWork(); }
+    // OpenSSL would take SHA-1 for the mask, whatever the digest is.
+    let mask = if (plan.mask.isNull()) plan.md else plan.mask;
+    if (!mask.isNull() && unsafe { EVP_PKEY_CTX_set_rsa_pss_keygen_mgf1_md(work.raw, mask) } <= 0) { return noWork(); }
+    let salt = if (plan.salt < 0 && !plan.md.isNull()) unsafe { EVP_MD_get_size(plan.md) } else plan.salt;
+    if (salt >= 0 && unsafe { EVP_PKEY_CTX_set_rsa_pss_keygen_saltlen(work.raw, salt) } <= 0) { return noWork(); }
+    return work;
+}
+
+/// Safety: the context is live.
+fn dsaWork(plan: borrow DsaPlan, stop: borrow JobStop) -> KeyWork {
+    let work = paramgenReady(EVP_PKEY_DSA);
+    if (work.raw.isNull() || unsafe { EVP_PKEY_CTX_set_dsa_paramgen_bits(work.raw, truncate<i32>(plan.bits)) } != 1) { return noWork(); }
+    if (plan.divisor != -1 && unsafe { EVP_PKEY_CTX_set_dsa_paramgen_q_bits(work.raw, plan.divisor) } != 1) { return noWork(); }
+    return keygenAfter(borrow work, stop);
+}
+
+/// Safety: as dsaWork.
+fn ecWork(plan: borrow EcPlan, stop: borrow JobStop) -> KeyWork {
+    match (plan.curve) {
+        NID_ED25519 | NID_ED448 | EVP_PKEY_X25519 | EVP_PKEY_X448 => { return keygenReady(KeyWork.ofKind(plan.curve)); }
+        _ => {}
+    }
+    let work = paramgenReady(EVP_PKEY_EC);
+    if (work.raw.isNull() || unsafe { EVP_PKEY_CTX_set_ec_paramgen_curve_nid(work.raw, plan.curve) } != 1) { return noWork(); }
+    if (unsafe { EVP_PKEY_CTX_set_ec_param_enc(work.raw, plan.encoding) } != 1) { return noWork(); }
+    return keygenAfter(borrow work, stop);
+}
+
+/// Safety: OpenSSL has the numbers once it has taken them, and the parameters once they are assigned.
+fn dhGroupWork(plan: borrow DhGroupPlan) -> KeyWork {
+    var prime = BigNumber { raw: unsafe { BN_dup(plan.prime.raw as *bignum_st) } };
+    var generator = BigNumber.made();
+    if (prime.raw.isNull() || generator.raw.isNull() || unsafe { BN_set_word(generator.raw, truncate<u64>(plan.generator as i64)) } != 1) { return noWork(); }
+    var dh = DhParts { raw: unsafe { DH_new() } };
+    if (dh.raw.isNull() || unsafe { DH_set0_pqg(dh.raw, prime.raw, 0 as *mut bignum_st, generator.raw) } != 1) { return noWork(); }
+    prime.given();
+    generator.given();
+    let parameters = EvpKey.of(unsafe { EVP_PKEY_new() }) ?? { return noWork(); };
+    if (unsafe { EVP_PKEY_assign(parameters.ptr() as *mut evp_pkey_st, EVP_PKEY_DH, dh.raw as *mut void) } != 1) { return noWork(); }
+    let _ = dh.given();
+    return keygenReady(KeyWork.ofKey(borrow parameters));
+}
+
+/// Safety: as dsaWork.
+fn dhSizeWork(plan: borrow DhSizePlan, stop: borrow JobStop) -> KeyWork {
+    let work = paramgenReady(EVP_PKEY_DH);
+    if (work.raw.isNull() || unsafe { EVP_PKEY_CTX_set_dh_paramgen_prime_len(work.raw, plan.bits) } != 1) { return noWork(); }
+    if (unsafe { EVP_PKEY_CTX_set_dh_paramgen_generator(work.raw, plan.generator) } != 1) { return noWork(); }
+    return keygenAfter(borrow work, stop);
+}
+
+/// Safety: the context is live, and the key that OpenSSL gives is owned here.
+fn keyPairWorked(own: borrow KeyPairWork, stop: borrow JobStop) -> bool {
+    let work = match (borrow own.plan) {
+        KeyPlan.Rsa(plan) => rsaWork(plan),
+        KeyPlan.Dsa(plan) => dsaWork(plan, stop),
+        KeyPlan.Ec(plan) => ecWork(plan, stop),
+        KeyPlan.Kind(id) => keygenReady(KeyWork.ofKind(*id)),
+        KeyPlan.DhGroup(plan) => dhGroupWork(plan),
+        KeyPlan.DhSize(plan) => dhSizeWork(plan, stop),
+    };
+    if (work.raw.isNull()) { return false; }
+    keyStops(borrow work, stop);
+    var raw = 0 as *mut evp_pkey_st;
+    if (unsafe { EVP_PKEY_keygen(work.raw, borrow mut raw as *mut *mut evp_pkey_st) } <= 0) { return false; }
+    let made = EvpKey.of(raw);
+    let there = match (borrow made) { Some(_) => true, null => false };
+    let _ = own.made.replace(made);
+    return there;
+}
+
+/// [public, private], each in its form.
+fn keyPairResult<region s>(env: Env<s>, own: borrow KeyPairWork) -> Result<Value<s>, Failure> {
+    let key = (match (own.made.read().data()) { Some(made) => Some(made.shared()), null => null }) ?? { return Err(keyKindWrong(env)); };
+    let both = env.array(2)?;
+    both.setAt(0, keyEncoded(env, KeyData.pair(KEY_PUBLIC, key.shared()), borrow own.public_)?)?;
+    both.setAt(1, keyEncoded(env, KeyData.pair(KEY_PRIVATE, key), borrow own.private_)?)?;
+    return Ok(both);
+}
+
+/// Begins a job that makes a pair, whose forms are in the arguments from `at`.
+fn keyPairJob(call: Call, plan: KeyPlan, at: usize) -> Result<void, Failure> {
+    let public_ = formGiven(call, at, FormUse.Generate)?;
+    let private_ = secretFormGiven(call, at + 2, FormUse.Generate)?;
+    return jobMade(call, PROVIDER_KEYPAIRGENREQUEST, CryptoWork.KeyPair(KeyPairWork { plan: plan, public_: public_, private_: private_, made: RefCell<EvpKey?>.create(null) }));
+}
+
+fn uintGiven(value: Value) -> Result<u32, Failure> => if (uint32Valued(value)?) value.asUint32() else Err(cryptoMisuse(value.env(), "The argument must be an unsigned integer"));
+
+fn intGiven(value: Value) -> Result<i32, Failure> => if (int32Valued(value)?) value.asInt32() else Err(cryptoMisuse(value.env(), "The argument must be an integer"));
+
+/// The digest of an argument, or null for undefined.
+fn digestGiven(value: Value, prefix: StringView) -> Result<*evp_md_st, Failure> {
+    if (value.kind()? == Kind.Undefined) { return Ok(0 as *evp_md_st); }
+    let name = cryptoName(value, "The digest must be a string")?;
+    let md = digestNamed(name.view());
+    if (!md.isNull()) { return Ok(md); }
+    var message = Vector<u8>.create();
+    joined(borrow mut message, [prefix.bytes(), upToZero(name.view())][..])?;
+    return Err(cryptoThrown(value.env(), "ERR_CRYPTO_INVALID_DIGEST", message.view()));
+}
+
+/// new RsaKeyPairGenJob(mode, variant, bits, exponent, …forms), or for RSA-PSS (mode, variant, bits, exponent, digest,
+/// mask's digest, salt's length, …forms).
+fn rsaPairMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let variant = uintGiven(call.argument(1))?;
+    var plan = RsaPlan { pss: variant == RSA_VARIANT_PSS, bits: uintGiven(call.argument(2))?, exponent: uintGiven(call.argument(3))?, md: 0 as *evp_md_st, mask: 0 as *evp_md_st, salt: -1 };
+    if (!plan.pss) { return keyPairJob(call, KeyPlan.Rsa(plan), 4); }
+    plan.md = digestGiven(call.argument(4), "Invalid digest: ")?;
+    plan.mask = digestGiven(call.argument(5), "Invalid MGF1 digest: ")?;
+    if (call.argument(6).kind()? != Kind.Undefined) {
+        plan.salt = intGiven(call.argument(6))?;
+        if (plan.salt < 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "salt length is out of range")); }
+    }
+    return keyPairJob(call, KeyPlan.Rsa(plan), 7);
+}
+
+/// new DsaKeyPairGenJob(mode, bits, divisor's bits or -1, …forms).
+fn dsaPairMade(call: Call) -> Result<void, Failure> {
+    let _ = jobLater(call)?;
+    let plan = DsaPlan { bits: uintGiven(call.argument(1))?, divisor: intGiven(call.argument(2))? };
+    if (plan.divisor < -1) { return Err(cryptoMisuse(call.env(), "The \"divisorLength\" argument must be -1 or more")); }
+    return keyPairJob(call, KeyPlan.Dsa(plan), 3);
+}
+
+/// new EcKeyPairGenJob(mode, curve, encoding of its parameters, …forms).
+fn ecPairMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let name = cryptoName(call.argument(1), "The \"namedCurve\" argument must be a string")?;
+    let encoding = intGiven(call.argument(2))?;
+    let curve = curveNamed(name.view());
+    if (curve == NID_undef) { return Err(curveWrong(env)); }
+    if (encoding != OPENSSL_EC_NAMED_CURVE && encoding != OPENSSL_EC_EXPLICIT_CURVE) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "Invalid param_encoding specified")); }
+    return keyPairJob(call, KeyPlan.Ec(EcPlan { curve: curve, encoding: encoding }), 3);
+}
+
+/// new NidKeyPairGenJob(mode, OpenSSL's number of the kind, …forms).
+fn kindPairMade(call: Call) -> Result<void, Failure> {
+    let _ = jobLater(call)?;
+    return keyPairJob(call, KeyPlan.Kind(intGiven(call.argument(1))?), 2);
+}
+
+/// The prime of a group of this name, in any case, which ends with a zero byte; none inside for no such group.
+/// Safety: a new number, or null.
+fn groupPrime(name: Slice<u8>) -> BigNumber {
+    let none = 0 as *mut bignum_st;
+    let text = upToZero(name);
+    if (text.length != name.length - 1) { return BigNumber { raw: none }; }
+    return BigNumber { raw: unsafe {
+        if (sameName(text, "modp1")) BN_get_rfc2409_prime_768(none)
+        else if (sameName(text, "modp2")) BN_get_rfc2409_prime_1024(none)
+        else if (sameName(text, "modp5")) BN_get_rfc3526_prime_1536(none)
+        else if (sameName(text, "modp14")) BN_get_rfc3526_prime_2048(none)
+        else if (sameName(text, "modp15")) BN_get_rfc3526_prime_3072(none)
+        else if (sameName(text, "modp16")) BN_get_rfc3526_prime_4096(none)
+        else if (sameName(text, "modp17")) BN_get_rfc3526_prime_6144(none)
+        else if (sameName(text, "modp18")) BN_get_rfc3526_prime_8192(none)
+        else none
+    } };
+}
+
+/// new DhKeyPairGenJob(mode, group's name, …forms), or (mode, prime or its bits, generator, …forms).
+fn dhPairMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let first = call.argument(1);
+    if (isString(first)?) {
+        let name = cryptoName(first, "The \"group\" argument must be a string")?;
+        let prime = groupPrime(name.view());
+        if (prime.raw.isNull()) { return Err(env.throwError("ERR_CRYPTO_UNKNOWN_DH_GROUP", "Unknown DH group")); }
+        return keyPairJob(call, KeyPlan.DhGroup(DhGroupPlan { prime: prime, generator: 2 }), 2);
+    }
+    if (int32Valued(first)?) {
+        let bits = first.asInt32()?;
+        if (bits < 0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "Invalid prime size")); }
+        return keyPairJob(call, KeyPlan.DhSize(DhSizePlan { bits: bits, generator: intGiven(call.argument(2))? }), 3);
+    }
+    let bytes = cryptoInput(first, "prime is too big")?;
+    let prime = BigNumber.of(bytes.view());
+    return keyPairJob(call, KeyPlan.DhGroup(DhGroupPlan { prime: prime, generator: intGiven(call.argument(2))? }), 3);
+}
+
+struct RsaPairClass {}
+struct DsaPairClass {}
+struct EcPairClass {}
+struct KindPairClass {}
+struct DhPairClass {}
+
+impl Methods for RsaPairClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for DsaPairClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for EcPairClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for KindPairClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for DhPairClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for RsaPairClass {
+    fn name() -> CStr<static> => c"RsaKeyPairGenJob";
+    fn construct(call: Call) -> Result<void, Failure> => rsaPairMade(call);
+}
+
+impl Class for DsaPairClass {
+    fn name() -> CStr<static> => c"DsaKeyPairGenJob";
+    fn construct(call: Call) -> Result<void, Failure> => dsaPairMade(call);
+}
+
+impl Class for EcPairClass {
+    fn name() -> CStr<static> => c"EcKeyPairGenJob";
+    fn construct(call: Call) -> Result<void, Failure> => ecPairMade(call);
+}
+
+impl Class for KindPairClass {
+    fn name() -> CStr<static> => c"NidKeyPairGenJob";
+    fn construct(call: Call) -> Result<void, Failure> => kindPairMade(call);
+}
+
+impl Class for DhPairClass {
+    fn name() -> CStr<static> => c"DhKeyPairGenJob";
+    fn construct(call: Call) -> Result<void, Failure> => dhPairMade(call);
+}
+
+// A secret key.
+
+struct SecretKeyWork { size: usize; }
+
+/// new SecretKeyGenJob(mode, bits).
+fn secretKeyMade(call: Call) -> Result<void, Failure> {
+    let _ = jobLater(call)?;
+    let bits = uintGiven(call.argument(1))?;
+    return jobMade(call, PROVIDER_KEYGENREQUEST, CryptoWork.SecretKey(SecretKeyWork { size: (bits / 8) as usize }));
+}
+
+/// Safety: the room is the job's own.
+fn secretKeyWorked(own: borrow SecretKeyWork, out: borrow mut SecretBytes) -> bool {
+    *out = match (SecretBytes.zeros(own.size)) { Ok(room) => room, Err(_) => { return false; } };
+    let room = out.bytes.viewMut();
+    return unsafe { randomInto(if (room.length == 0) 0 as *mut u8 else room.ptr, room.length) };
+}
+
+struct SecretKeyJobClass {}
+
+impl Methods for SecretKeyJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for SecretKeyJobClass {
+    fn name() -> CStr<static> => c"SecretKeyGenJob";
+    fn construct(call: Call) -> Result<void, Failure> => secretKeyMade(call);
+}
+
+// The export jobs.
+
+/// kWebCryptoKeyFormatRaw and the others.
+const WEB_RAW: u32 = 0;
+const WEB_PKCS8: u32 = 1;
+const WEB_SPKI: u32 = 2;
+const WEB_JWK: u32 = 3;
+
+/// What an export came to, in the job's number when there is nothing to give.
+const EXPORT_FAILED: i32 = 0;
+const EXPORT_WRONG_KEY: i32 = 1;
+
+/// Which of the export jobs it is.
+enum ExportOf { Rsa, Dh, Ec }
+
+struct KeyExportWork { of: ExportOf; format: u32; data: KeyData; }
+
+/// new RSAKeyExportJob(mode, format, handle, variant), and new DHKeyExportJob and ECKeyExportJob(mode, format, handle).
+fn keyExportMade(call: Call, of: ExportOf) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let format = uintGiven(call.argument(1))?;
+    let data = keyGiven(call.argument(2))?;
+    if (data.kind == KEY_SECRET) { return Err(keyKindWrong(env)); }
+    let known = match (of) {
+        ExportOf.Rsa => format <= WEB_JWK,
+        ExportOf.Dh => format == WEB_PKCS8 || format == WEB_SPKI,
+        ExportOf.Ec => format <= WEB_SPKI,
+    };
+    if (!known) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"format\" argument is none that this key is exported in")); }
+    if (of is ExportOf.Rsa) { let _ = uintGiven(call.argument(3))?; }
+    return jobMade(call, PROVIDER_KEYEXPORTREQUEST, CryptoWork.KeyExport(KeyExportWork { of: of, format: format, data: data }));
+}
+
+fn keyExportWorked(work: borrow KeyExportWork, out: borrow mut SecretBytes, number: borrow mut i32) -> bool {
+    *number = EXPORT_FAILED;
+    let key = match (borrow work.data.matter) { KeyMatter.Pair(key) => key.shared(), KeyMatter.Secret(_) => { return false; } };
+    let isEc = match (work.of) { ExportOf.Ec => true, _ => false };
+    if (work.format == WEB_RAW) { return isEc && rawExported(borrow key, work.data.kind, out, number); }
+    if (work.format == WEB_JWK) { return false; }
+    if ((work.format == WEB_PKCS8) != (work.data.kind == KEY_PRIVATE)) {
+        *number = EXPORT_WRONG_KEY;
+        return false;
+    }
+    if (work.format == WEB_PKCS8) { return pkcs8Exported(borrow key, out); }
+    if (isEc && keyId(borrow key) == EVP_PKEY_EC) {
+        let whole = wholeKey(borrow key) ?? { return false; };
+        return spkiExported(borrow whole, out);
+    }
+    return spkiExported(borrow key, out);
+}
+
+/// A copy of what was written; false when nothing was.
+fn exported(bio: borrow MemoryBio, out: borrow mut SecretBytes) -> bool {
+    *out = match (SecretBytes.of(bio.bytes())) { Ok(own) => own, Err(_) => { return false; } };
+    return out.view().length != 0;
+}
+
+/// Safety: the structure is owned here, and the BIO is live.
+fn pkcs8Exported(key: borrow EvpKey, out: borrow mut SecretBytes) -> bool {
+    let bio = MemoryBio.create();
+    let info = Pkcs8Info { raw: unsafe { EVP_PKEY2PKCS8(key.ptr()) } };
+    if (bio.raw.isNull() || info.raw.isNull() || unsafe { i2d_PKCS8_PRIV_KEY_INFO_bio(bio.raw, info.raw as *pkcs8_priv_key_info_st) } != 1) { return false; }
+    return exported(borrow bio, out);
+}
+
+/// Safety: as pkcs8Exported.
+fn spkiExported(key: borrow EvpKey, out: borrow mut SecretBytes) -> bool {
+    let bio = MemoryBio.create();
+    if (bio.raw.isNull() || unsafe { i2d_PUBKEY_bio(bio.raw, key.ptr()) } != 1) { return false; }
+    return exported(borrow bio, out);
+}
+
+/// The public key of a curve, made again so that its point is written with both coordinates, whatever it was read from.
+/// Safety: what is OpenSSL's is owned here; the group and the point are the key's own.
+fn wholeKey(key: borrow EvpKey) -> EvpKey? {
+    unsafe {
+        let ec = EVP_PKEY_get0_EC_KEY(key.ptr());
+        if (ec.isNull()) { return null; }
+        let group = EC_KEY_get0_group(ec);
+        let bytes = wholePoint(group, EC_KEY_get0_public_key(ec)) ?? { return null; };
+        let again = EcKey { raw: EC_KEY_new() };
+        let point = EcPoint { raw: EC_POINT_new(group) };
+        if (again.raw.isNull() || point.raw.isNull() || EC_KEY_set_group(again.raw, group) != 1) { return null; }
+        let given = bytes.view();
+        if (EC_POINT_oct2point(group, point.raw, given.ptr, given.length, 0 as *mut bignum_ctx) != 1 || EC_KEY_set_public_key(again.raw, point.raw as *ec_point_st) != 1) { return null; }
+        let made = EvpKey.of(EVP_PKEY_new()) ?? { return null; };
+        return if (EVP_PKEY_set1_EC_KEY(made.ptr() as *mut evp_pkey_st, again.raw) == 1) Some(made) else null;
+    }
+}
+
+/// The point of a public key of a curve, or the bytes of another kind's key.
+/// Safety: as wholeKey.
+fn rawExported(key: borrow EvpKey, kind: i32, out: borrow mut SecretBytes, number: borrow mut i32) -> bool {
+    let ec = unsafe { EVP_PKEY_get0_EC_KEY(key.ptr()) };
+    if (ec.isNull() || kind != KEY_PUBLIC) { *number = EXPORT_WRONG_KEY; }
+    if (!ec.isNull() && kind != KEY_PUBLIC) { return false; }
+    let bytes = if (ec.isNull()) rawKey(key, kind == KEY_PRIVATE) else unsafe { wholePoint(EC_KEY_get0_group(ec), EC_KEY_get0_public_key(ec)) };
+    *out = bytes ?? { return false; };
+    return true;
+}
+
+struct RsaExportClass {}
+struct DhExportClass {}
+struct EcExportClass {}
+
+impl Methods for RsaExportClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for DhExportClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for EcExportClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for RsaExportClass {
+    fn name() -> CStr<static> => c"RSAKeyExportJob";
+    fn construct(call: Call) -> Result<void, Failure> => keyExportMade(call, ExportOf.Rsa);
+}
+
+impl Class for DhExportClass {
+    fn name() -> CStr<static> => c"DHKeyExportJob";
+    fn construct(call: Call) -> Result<void, Failure> => keyExportMade(call, ExportOf.Dh);
+}
+
+impl Class for EcExportClass {
+    fn name() -> CStr<static> => c"ECKeyExportJob";
+    fn construct(call: Call) -> Result<void, Failure> => keyExportMade(call, ExportOf.Ec);
+}

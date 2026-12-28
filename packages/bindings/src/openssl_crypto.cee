@@ -144,6 +144,12 @@ struct BigNumber {
     fn of(bytes: Slice<u8>) -> BigNumber => BigNumber { raw: unsafe { BN_bin2bn(bytes.ptr, truncate<i32>(bytes.length), 0 as *mut bignum_st) } };
 
     /// Safety: a new number, or null.
+    fn made() -> BigNumber => BigNumber { raw: unsafe { BN_new() } };
+
+    /// Leaves the number to OpenSSL, which has taken it.
+    fn given(borrow mut this) { this.raw = 0 as *mut bignum_st; }
+
+    /// Safety: as made.
     fn secret() -> BigNumber => BigNumber { raw: unsafe { BN_secure_new() } };
 
     /// Safety: the number is live.

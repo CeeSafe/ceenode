@@ -1,10 +1,10 @@
 import napi;
 
 // `internalBinding('crypto')`, as far as it is CeeSafe's: digests and HMAC (crypto_hash.cee), random bytes and primes
-// (crypto_random.cee), whose jobs are in crypto_job.cee, and here what Node's crypto_util.cc and crypto_timing.cc have:
+// (crypto_random.cee), keys (crypto_keys.cee), what makes and exports them (crypto_keygen.cee), ciphers
+// (crypto_cipher.cee), and signatures (crypto_sig.cee), whose jobs are in crypto_job.cee, and here what Node's crypto_util.cc and crypto_timing.cc have:
 // the FIPS switch, engines, OpenSSL's secure heap, its security level, and timingSafeEqual(). Edge.js's C++ makes the
-// binding, with the rest (ciphers, keys, signatures, key exchange, derivation, certificates, secure contexts), and has
-// these put on it.
+// binding, with the rest (key exchange, derivation, certificates, secure contexts), and has these put on it.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 
 /// timingSafeEqual(a, b): whether two buffers of one length are the same, told in the same time wherever they differ.
@@ -165,6 +165,14 @@ impl Methods for CryptoFunctions {
         8 => Method { name: c"secureBuffer", call: secureBuffer },
         9 => Method { name: c"secureHeapUsed", call: secureHeapUsed },
         10 => Method { name: c"getOpenSSLSecLevelCrypto", call: getSecurityLevel },
+        11 => Method { name: c"createNativeKeyObjectClass", call: nativeKeyClass },
+        12 => Method { name: c"getSSLCiphers", call: getSslCiphers },
+        13 => Method { name: c"getCiphers", call: getCiphers },
+        14 => Method { name: c"publicEncrypt", call: publicEncrypt },
+        15 => Method { name: c"privateDecrypt", call: privateDecrypt },
+        16 => Method { name: c"privateEncrypt", call: privateEncrypt },
+        17 => Method { name: c"publicDecrypt", call: publicDecrypt },
+        18 => Method { name: c"getCipherInfo", call: getCipherInfo },
         _ => null,
     };
 }
@@ -192,6 +200,28 @@ fn cryptoPart<region s>(env: Env<s>, binding: Value<s>) -> Result<Value<s>, Fail
     jobClass<RandomJobClass>(binding)?;
     jobClass<PrimeJobClass>(binding)?;
     jobClass<CheckPrimeJobClass>(binding)?;
+    let handle = classOf<KeyHandleClass>(env)?;
+    binding.set(c"KeyObjectHandle", handle)?;
+    keep<KeyHandleClass>(handle)?;
+    keyConstants(binding)?;
+    jobClass<RsaPairClass>(binding)?;
+    jobClass<DsaPairClass>(binding)?;
+    jobClass<EcPairClass>(binding)?;
+    jobClass<KindPairClass>(binding)?;
+    jobClass<DhPairClass>(binding)?;
+    jobClass<SecretKeyJobClass>(binding)?;
+    jobClass<RsaExportClass>(binding)?;
+    jobClass<DhExportClass>(binding)?;
+    jobClass<EcExportClass>(binding)?;
+    binding.set(c"CipherBase", classOf<CipherClass>(env)?)?;
+    jobClass<AesJobClass>(binding)?;
+    jobClass<ChachaJobClass>(binding)?;
+    jobClass<RsaJobClass>(binding)?;
+    cipherConstants(binding)?;
+    binding.set(c"Sign", classOf<SignClass>(env)?)?;
+    binding.set(c"Verify", classOf<VerifyClass>(env)?)?;
+    jobClass<SignJobClass>(binding)?;
+    signConstants(binding)?;
     caresConstant(binding, c"kCryptoJobAsync", truncate<i32>(CRYPTO_JOB_ASYNC))?;
     caresConstant(binding, c"kCryptoJobSync", truncate<i32>(CRYPTO_JOB_SYNC))?;
     return Ok(binding);

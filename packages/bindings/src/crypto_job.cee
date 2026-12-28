@@ -16,7 +16,18 @@ const CRYPTO_JOB_SYNC: u32 = 1;
 const CRYPTO_MOST: usize = 0x7fffffff;
 
 /// What a job does, with its arguments.
-enum CryptoWork { Hash(HashWork), Hmac(HmacWork), Random(RandomWork), Prime(PrimeWork), CheckPrime(CheckPrimeWork) }
+enum CryptoWork {
+    Hash(HashWork),
+    Hmac(HmacWork),
+    Random(RandomWork),
+    Prime(PrimeWork),
+    CheckPrime(CheckPrimeWork),
+    KeyPair(KeyPairWork),
+    SecretKey(SecretKeyWork),
+    KeyExport(KeyExportWork),
+    Cipher(CipherWork),
+    Sign(SignWork),
+}
 
 /// Whether the work is to be given up: the env ends, or, for work on JavaScript's own thread, JavaScript is stopped.
 struct JobStop {
@@ -53,6 +64,11 @@ impl JobRun {
             CryptoWork.Random(work) => randomWorked(work),
             CryptoWork.Prime(work) => primeWorked(work, stop),
             CryptoWork.CheckPrime(work) => checkPrimeWorked(work, stop, borrow mut this.number),
+            CryptoWork.KeyPair(work) => keyPairWorked(work, stop),
+            CryptoWork.SecretKey(work) => secretKeyWorked(work, borrow mut this.out),
+            CryptoWork.KeyExport(work) => keyExportWorked(work, borrow mut this.out, borrow mut this.number),
+            CryptoWork.Cipher(work) => cipherWorked(work, borrow mut this.out, borrow mut this.number),
+            CryptoWork.Sign(work) => signWorked(work, borrow mut this.out, borrow mut this.number),
         };
         if (!this.done) {
             var next = unsafe { ERR_get_error() };
@@ -71,12 +87,42 @@ impl JobRun {
         CryptoWork.Random(work) => randomResult(env, object, work),
         CryptoWork.Prime(work) => primeResult(env, work),
         CryptoWork.CheckPrime(_) => env.boolean(this.number != 0),
+        CryptoWork.KeyPair(work) => keyPairResult(env, work),
+        CryptoWork.SecretKey(_) => handleMade(env, KeyData.secret(SecretBytes.of(this.out.view())?)?),
+        CryptoWork.KeyExport(_) | CryptoWork.Cipher(_) => cryptoArrayBuffer(env, this.out.view()),
+        CryptoWork.Sign(work) => if (work.verify) env.boolean(this.number != 0) else cryptoArrayBuffer(env, this.out.view()),
+    };
+
+    /// What is said of a failure that OpenSSL has no error for.
+    fn failed(borrow this) -> StringView<static> => match (borrow this.work) {
+        CryptoWork.KeyPair(_) | CryptoWork.SecretKey(_) => "Key generation job failed",
+        CryptoWork.Cipher(_) => if (this.number == CIPHER_WRONG_KEY) "Invalid key type" else "Cipher job failed",
+        CryptoWork.KeyExport(_) => if (this.number == EXPORT_WRONG_KEY) "Invalid key type" else "Cipher job failed",
+        _ => "Deriving bits failed",
+    };
+
+    /// Whether a result that cannot be made is the job's error, rather than an exception of its own.
+    fn tellsAll(borrow this) -> bool => match (borrow this.work) {
+        CryptoWork.KeyPair(_) | CryptoWork.SecretKey(_) => true,
+        _ => false,
+    };
+
+    /// Throws what a job that runs at once does when it fails, if that is not to give the error.
+    fn thrown(borrow this, env: Env) -> Result<void, Failure> => match (borrow this.work) {
+        CryptoWork.Sign(_) => if (this.done) Ok() else Err(signThrown(env, this.number, this.errors.view())),
+        _ => Ok(),
     };
 
     /// What run() and ondone give: the error, or undefined with the result after it.
     fn answer<region s>(borrow this, env: Env<s>, object: Value<s>) -> Result<JobAnswer<s>, Failure> {
-        if (this.done) { return Ok(JobAnswer { error: env.undefined()?, result: this.result(env, object)? }); }
-        return Ok(JobAnswer { error: errorOfList(env, this.errors.view(), "Deriving bits failed")?, result: env.undefined()? });
+        if (!this.done) { return Ok(JobAnswer { error: errorOfList(env, this.errors.view(), this.failed())?, result: env.undefined()? }); }
+        match (this.result(env, object)) {
+            Ok(result) => { return Ok(JobAnswer { error: env.undefined()?, result: result }); }
+            Err(failure) => {
+                if (!this.tellsAll()) { return Err(failure); }
+                return Ok(JobAnswer { error: fsCaught(env, failure)?, result: env.undefined()? });
+            }
+        }
     }
 }
 
@@ -163,7 +209,7 @@ fn jobRun(call: Call) -> Result<Value, Failure> {
         return env.undefined();
     }
     run.run(borrow JobStop { gone: AtomicBool.create(false), here: Some(env.host()) });
-    let answer = run.answer(env, object);
+    let answer = match (run.thrown(env)) { Ok(_) => run.answer(env, object), Err(failure) => Err(failure) };
     let _ = job.run.replace(Some(run));
     let told = answer?;
     let both = env.array(2)?;

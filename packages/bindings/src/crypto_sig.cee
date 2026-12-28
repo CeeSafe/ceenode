@@ -1,0 +1,375 @@
+import napi;
+
+// Signatures, as Node's crypto_sig.cc: the Sign and Verify classes under createSign() and createVerify(), and SignJob,
+// under crypto.sign(), crypto.verify() and subtle's.
+
+/// kSigEncDER and kSigEncP1363: how a DSA or ECDSA signature is written.
+const SIG_DER: i32 = 0;
+const SIG_P1363: i32 = 1;
+
+/// kSignJobModeSign and kSignJobModeVerify.
+const SIGN_MAKE: u32 = 0;
+const SIGN_CHECK: u32 = 1;
+
+/// What a Sign or a Verify owns: the digest of what it has been given, from init() until sign() or verify().
+struct SignState { context: RefCell<DigestContext?>; }
+
+/// The two classes have methods of one another's names, and may not have each other's objects.
+struct VerifyState { sign: SignState; }
+
+/// Node's SignBase::Error.
+enum SignError { Digest, NotBegun, Malformed, Context, Begin, Update, Private, Public }
+
+fn signFailed(env: Env, error: SignError) -> Failure => signError(env, error, null);
+
+/// Throws what Node's CheckThrow does. OpenSSL's errors are those of a job, the first first, or in the queue.
+/// Safety: OpenSSL's queue is this thread's.
+fn signError(env: Env, error: SignError, errors: Slice<u64>?) -> Failure {
+    let code = "ERR_CRYPTO_OPERATION_FAILED";
+    let message = match (error) {
+        SignError.Digest => { return env.throwTypeError("ERR_CRYPTO_INVALID_DIGEST", "Invalid digest"); }
+        SignError.NotBegun => { return env.throwError("ERR_CRYPTO_INVALID_STATE", "Not initialised"); }
+        SignError.Malformed => { return env.throwError(code, "Malformed signature"); }
+        SignError.Context => { return env.throwError(code, "Context parameter is unsupported"); }
+        SignError.Begin => "EVP_SignInit_ex failed",
+        SignError.Update => "EVP_SignUpdate failed",
+        SignError.Private => "PEM_read_bio_PrivateKey failed",
+        SignError.Public => "PEM_read_bio_PUBKEY failed",
+    };
+    if (errors is Some(list)) {
+        if (list.length == 0) { return env.throwError(code, message); }
+        return match (unsafe { cryptoErrorWith(env, list[0], null, list[1..list.length]) }) { Ok(made) => env.throw_(made), Err(failure) => failure };
+    }
+    let first = unsafe { ERR_get_error() };
+    return if (first == 0) env.throwError(code, message) else unsafe { cryptoFailure(env, first, null) };
+}
+
+fn signState(call: Call, verify: bool) -> Result<borrow SignState, Failure> {
+    if (verify) { return Ok(borrow Native.of<VerifyState>(call.receiver())?.sign); }
+    return Native.of<SignState>(call.receiver());
+}
+
+/// init(digest).
+fn signBegin(call: Call, verify: bool) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = signState(call, verify)?;
+    let name = cryptoName(call.argument(0), "The \"algorithm\" argument must be a string")?;
+    if (!(state.context.read().data() is null)) { return Err(env.throwError("ERR_INVALID_STATE", "Already initialised")); }
+    let quiet = Quiet.now();
+    let md = digestNamed(name.view());
+    if (md.isNull()) { return Err(signFailed(env, SignError.Digest)); }
+    let context = DigestContext.create();
+    if (!context.begin(md)) { return Err(signFailed(env, SignError.Begin)); }
+    let _ = state.context.replace(Some(context));
+    return env.undefined();
+}
+
+/// update(data, encoding).
+fn signUpdate(call: Call, verify: bool) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = signState(call, verify)?;
+    let given = updateGiven(call)?;
+    let quiet = Quiet.now();
+    // The context is let go of before an error is made, which can run JavaScript.
+    let took = (match (state.context.read().data()) { Some(context) => Some(context.update(givenBytes(borrow given))), null => null })
+        ?? { return Err(signFailed(env, SignError.NotBegun)); };
+    return if (took) env.undefined() else Err(signFailed(env, SignError.Update));
+}
+
+fn signInit(call: Call) -> Result<Value, Failure> => signBegin(call, false);
+fn verifyInit(call: Call) -> Result<Value, Failure> => signBegin(call, true);
+fn signMore(call: Call) -> Result<Value, Failure> => signUpdate(call, false);
+fn verifyMore(call: Call) -> Result<Value, Failure> => signUpdate(call, true);
+
+/// The padding, the salt's length and the signature's form, in the arguments from `at`.
+struct SignForm { padding: i32; salt: i32?; form: i32; }
+
+fn signForm(call: Call, at: usize, key: borrow EvpKey) -> Result<SignForm, Failure> {
+    let env = call.env();
+    let padding = call.argument(at);
+    let salt = call.argument(at + 1);
+    return Ok(SignForm {
+        padding: if (padding.kind()? == Kind.Undefined) signPadding(key) else intGiven(padding)?,
+        salt: if (salt.kind()? == Kind.Undefined) null else Some(intGiven(salt)?),
+        form: signWritten(env, intGiven(call.argument(at + 2))?)?,
+    });
+}
+
+fn signWritten(env: Env, form: i32) -> Result<i32, Failure> =>
+    if (form != SIG_DER && form != SIG_P1363) Err(env.throwRangeError("ERR_OUT_OF_RANGE", "invalid signature encoding")) else Ok(form);
+
+/// The digest that a context comes to, as its size; null when OpenSSL fails. A digest that has no size of its own,
+/// SHAKE's, cannot be signed, and the error is the one that Node gives.
+/// Safety: the context is live, and no digest of a size has more bytes than there is room for; OpenSSL's queue is this
+/// thread's.
+fn signDigest(context: borrow DigestContext, room: borrow mut [u8; 64]) -> usize? {
+    let size = unsafe { EVP_MD_CTX_get_size_ex(context.raw as *evp_md_ctx_st) };
+    if (size < 0 || truncate<usize>(size as i64) > DIGEST_MOST) {
+        unsafe {
+            ERR_new();
+            ERR_set_error(ERR_LIB_CRYPTO, ERR_R_MALLOC_FAILURE, 0 as *CChar);
+        }
+        return null;
+    }
+    if (unsafe { EVP_DigestFinal_ex(context.raw, borrow mut room[0] as *mut u8, 0 as *mut u32) } != 1) { return null; }
+    return Some(truncate<usize>(size as i64));
+}
+
+/// FIPS 186-4's sizes for DSA, which only count when OpenSSL is to do as FIPS says.
+/// Safety: the key is live, and its numbers its own.
+fn dsaAllowed(key: borrow EvpKey) -> bool {
+    if (keyId(key) != EVP_PKEY_DSA || unsafe { EVP_default_properties_is_fips_enabled(0 as *mut ossl_lib_ctx_st) } != 1) { return true; }
+    unsafe {
+        let dsa = EVP_PKEY_get0_DSA(key.ptr());
+        if (dsa.isNull()) { return false; }
+        var p = 0 as *bignum_st;
+        var q = 0 as *bignum_st;
+        DSA_get0_pqg(dsa, borrow mut p as *mut *bignum_st, borrow mut q as *mut *bignum_st, 0 as *mut *bignum_st);
+        if (p.isNull() || q.isNull()) { return false; }
+        let l = BN_num_bits(p);
+        let n = BN_num_bits(q);
+        return (l == 1024 && n == 160) || (l == 2048 && (n == 224 || n == 256)) || (l == 3072 && n == 256);
+    }
+}
+
+/// The signature in the numbers' form, for a key that has such; as it is otherwise, and when it cannot be.
+fn signatureAs(key: borrow EvpKey, form: i32, signature: SecretBytes) -> SecretBytes {
+    if (form != SIG_P1363) { return signature; }
+    let size = pairSize(key) ?? { return signature; };
+    return pairOfDer(signature.view(), size) ?? signature;
+}
+
+/// sign(key, format, encoding, passphrase, padding, salt's length, the signature's form): a Buffer, after which there is
+/// nothing to sign.
+/// Safety: OpenSSL's queue is this thread's; it writes as many bytes as the key's signatures have at most.
+fn signEnd(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = signState(call, false)?;
+    let quiet = Quiet.now();
+    let data = privateOrHandle(call, 0)?;
+    let key = pairOf(env, borrow data)?;
+    if (signsWhole(keyId(borrow key))) { return Err(env.throwError("ERR_CRYPTO_UNSUPPORTED_OPERATION", "Unsupported crypto operation")); }
+    let how = signForm(call, 4, borrow key)?;
+    let context = state.context.replace(null) ?? { return Err(signFailed(env, SignError.NotBegun)); };
+    if (!dsaAllowed(borrow key)) { return Err(signFailed(env, SignError.Private)); }
+    var digest = [0u8; 64];
+    let length = signDigest(borrow context, borrow mut digest) ?? { return Err(signFailed(env, SignError.Private)); };
+    let most = unsafe { EVP_PKEY_get_size(key.ptr()) };
+    var out = SecretBytes.zeros(if (most < 0) 0 else truncate<usize>(most as i64))?;
+    var size = out.view().length;
+    let work = KeyWork.ofKey(borrow key);
+    let made = !work.raw.isNull() && size != 0 && unsafe {
+        EVP_PKEY_sign_init(work.raw) > 0
+            && signPadded(borrow key, work.raw, how.padding, how.salt)
+            && EVP_PKEY_CTX_set_signature_md(work.raw, EVP_MD_CTX_get0_md(context.raw as *evp_md_ctx_st)) == 1
+            && EVP_PKEY_sign(work.raw, out.bytes.viewMut().ptr, borrow mut size as *mut usize, borrow digest[0] as *u8, length) == 1
+    };
+    if (!made) { return Err(signFailed(env, SignError.Private)); }
+    out.bytes.resize(size, 0)?;
+    return env.buffer(signatureAs(borrow key, how.form, out).view());
+}
+
+/// verify(key, format, encoding, passphrase, signature, padding, salt's length, the signature's form): whether it is
+/// right.
+/// Safety: OpenSSL's queue is this thread's; it reads the digest and the signature in the call.
+fn verifyEnd(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = signState(call, true)?;
+    let quiet = Quiet.now();
+    let data = eitherGiven(call, 0)?;
+    let key = pairOf(env, borrow data)?;
+    if (signsWhole(keyId(borrow key))) { return Err(env.throwError("ERR_CRYPTO_UNSUPPORTED_OPERATION", "Unsupported crypto operation")); }
+    var signature = cryptoInput(call.argument(4), "buffer is too big")?;
+    let how = signForm(call, 5, borrow key)?;
+    if (how.form == SIG_P1363 && pairSize(borrow key) is Some(size)) {
+        signature = derOfPair(signature.view(), size) ?? { return Err(signFailed(env, SignError.Malformed)); };
+    }
+    let context = state.context.replace(null) ?? { return Err(signFailed(env, SignError.NotBegun)); };
+    var digest = [0u8; 64];
+    let length = signDigest(borrow context, borrow mut digest) ?? { return Err(signFailed(env, SignError.Public)); };
+    let work = KeyWork.ofKey(borrow key);
+    if (work.raw.isNull()) { return env.boolean(false); }
+    let begun = unsafe { EVP_PKEY_verify_init(work.raw) };
+    // The kind cannot verify at all.
+    if (begun == -2) { return Err(signFailed(env, SignError.Public)); }
+    return env.boolean(begun > 0 && unsafe {
+        signPadded(borrow key, work.raw, how.padding, how.salt)
+            && EVP_PKEY_CTX_set_signature_md(work.raw, EVP_MD_CTX_get0_md(context.raw as *evp_md_ctx_st)) == 1
+            && EVP_PKEY_verify(work.raw, dataOf(signature.view()), signature.view().length, borrow digest[0] as *u8, length) == 1
+    });
+}
+
+struct SignClass {}
+struct VerifyClass {}
+
+impl Methods for SignClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"init", call: signInit },
+        1 => Method { name: c"update", call: signMore },
+        2 => Method { name: c"sign", call: signEnd },
+        _ => null,
+    };
+}
+
+impl Methods for VerifyClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"init", call: verifyInit },
+        1 => Method { name: c"update", call: verifyMore },
+        2 => Method { name: c"verify", call: verifyEnd },
+        _ => null,
+    };
+}
+
+impl Class for SignClass {
+    fn name() -> CStr<static> => c"Sign";
+
+    fn construct(call: Call) -> Result<void, Failure> => Native.attach(call.receiver(), SignState { context: RefCell<DigestContext?>.create(null) });
+}
+
+impl Class for VerifyClass {
+    fn name() -> CStr<static> => c"Verify";
+
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), VerifyState { sign: SignState { context: RefCell<DigestContext?>.create(null) } });
+}
+
+// The job.
+
+/// `md` is null for the key's own way; `context` is what some kinds take beside the message.
+struct SignWork { verify: bool; key: KeyData; data: SecretBytes; md: *evp_md_st; padding: i32; salt: i32?; form: i32; context: SecretBytes; signature: SecretBytes; }
+
+/// new SignJob(mode, kSignJobModeSign or Verify, key, format, encoding, passphrase, data, digest, salt's length, padding,
+/// the signature's form, context, signature).
+fn signJobMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let way = uintGiven(call.argument(1))?;
+    if (way > SIGN_CHECK) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"signMode\" argument must be kSignJobModeSign or kSignJobModeVerify")); }
+    let quiet = Quiet.now();
+    let verify = way == SIGN_CHECK;
+    let data = if (verify) eitherGiven(call, 2)? else privateOrHandle(call, 2)?;
+    let key = pairOf(env, borrow data)?;
+    var work = SignWork {
+        verify: verify,
+        key: data,
+        data: cryptoInput(call.argument(6), "data is too big")?,
+        md: 0 as *evp_md_st,
+        padding: signPadding(borrow key),
+        salt: null,
+        form: SIG_DER,
+        context: SecretBytes.none(),
+        signature: SecretBytes.none(),
+    };
+    if (isString(call.argument(7))?) {
+        let name = cryptoName(call.argument(7), "")?;
+        work.md = digestNamed(name.view());
+        if (work.md.isNull()) { return Err(invalidDigest(env, name.view())); }
+    }
+    if (int32Valued(call.argument(8))?) { work.salt = Some(call.argument(8).asInt32()?); }
+    if (uint32Valued(call.argument(9))?) { work.padding = intGiven(call.argument(9))?; }
+    if (uint32Valued(call.argument(10))?) { work.form = signWritten(env, call.argument(10).toInt32()?)?; }
+    if (call.argument(11).kind()? != Kind.Undefined) {
+        let tooLong = "context string must be at most 255 bytes";
+        work.context = cryptoInput(call.argument(11), tooLong)?;
+        if (work.context.view().length > 255) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", tooLong)); }
+    }
+    if (verify) {
+        work.signature = cryptoInput(call.argument(12), "signature is too big")?;
+        if (work.form == SIG_P1363 && signsPair(keyId(borrow key)) && pairSize(borrow key) is Some(size)) {
+            // One of another size is wrong, as is none.
+            work.signature = derOfPair(work.signature.view(), size) ?? SecretBytes.none();
+        }
+    }
+    return jobMade(call, PROVIDER_SIGNREQUEST, CryptoWork.Sign(work));
+}
+
+/// Why a job could not sign, or could not begin to verify, as its number.
+const SIGN_NO_CONTEXT: i32 = 1;
+const SIGN_UNBEGUN: i32 = 2;
+const SIGN_KEY: i32 = 3;
+
+/// What a job that runs at once throws, rather than gives.
+fn signThrown(env: Env, number: i32, errors: Slice<u64>) -> Failure => signError(env, match (number) {
+    SIGN_NO_CONTEXT => SignError.Context,
+    SIGN_UNBEGUN => SignError.Begin,
+    _ => SignError.Private,
+}, Some(errors));
+
+/// Signs, or sets the number to whether the signature is right.
+/// Safety: the context is live, and has the inner one, which it frees; OpenSSL reads the parameters as it begins, and
+/// writes as many bytes as it said it would at most.
+fn signWorked(work: borrow SignWork, out: borrow mut SecretBytes, number: borrow mut i32) -> bool {
+    *number = SIGN_KEY;
+    let key = match (borrow work.key.matter) { KeyMatter.Pair(pair) => pair, KeyMatter.Secret(_) => { return false; } };
+    let id = keyId(key);
+    let context = DigestContext.create();
+    if (context.raw.isNull()) { return false; }
+    let data = work.data.view();
+    var inner = 0 as *mut evp_pkey_ctx_st;
+    let extra = work.context.view();
+    if (extra.length != 0 && id != NID_ED448 && !signsByStandard(id)) {
+        *number = SIGN_NO_CONTEXT;
+        return false;
+    }
+    unsafe {
+        let place = borrow mut inner as *mut *mut evp_pkey_ctx_st;
+        let pair = key.ptr() as *mut evp_pkey_st;
+        let none = 0 as *CChar;
+        var begun: i32 = 0;
+        if (extra.length != 0) {
+            let parameter = SecretParameter.of(c"context-string", extra);
+            let library = 0 as *mut ossl_lib_ctx_st;
+            let list = parameter.raw as *ossl_param_st;
+            if (!list.isNull()) {
+                begun = if (work.verify) EVP_DigestVerifyInit_ex(context.raw, place, none, library, none, pair, list)
+                    else EVP_DigestSignInit_ex(context.raw, place, none, library, none, pair, list);
+            }
+        } else {
+            let engine = 0 as *mut engine_st;
+            begun = if (work.verify) EVP_DigestVerifyInit(context.raw, place, work.md, engine, pair) else EVP_DigestSignInit(context.raw, place, work.md, engine, pair);
+        }
+        if (begun == 0) {
+            *number = SIGN_UNBEGUN;
+            return false;
+        }
+        if (!signPadded(key, inner, work.padding, work.salt)) { return false; }
+        if (work.verify) {
+            let signature = work.signature.view();
+            *number = if (EVP_DigestVerify(context.raw, dataOf(signature), signature.length, dataOf(data), data.length) == 1) 1 else 0;
+            return true;
+        }
+        let whole = signsWhole(id);
+        var size: usize = 0;
+        let room = borrow mut size as *mut usize;
+        if (whole) {
+            if (EVP_DigestSign(context.raw, 0 as *mut u8, room, dataOf(data), data.length) == 0) { return false; }
+        } else if (EVP_DigestSignUpdate(context.raw, dataOf(data) as *void, data.length) == 0 || EVP_DigestSignFinal(context.raw, 0 as *mut u8, room) == 0) {
+            return false;
+        }
+        var made = match (SecretBytes.zeros(size)) { Ok(bytes) => bytes, Err(_) => { return false; } };
+        let to = made.bytes.viewMut().ptr;
+        if ((if (whole) EVP_DigestSign(context.raw, to, room, dataOf(data), data.length) else EVP_DigestSignFinal(context.raw, to, room)) == 0) { return false; }
+        if (made.bytes.resize(size, 0) is Err(_)) { return false; }
+        *out = if (signsPair(id)) signatureAs(key, work.form, made) else made;
+    }
+    return true;
+}
+
+struct SignJobClass {}
+
+impl Methods for SignJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for SignJobClass {
+    fn name() -> CStr<static> => c"SignJob";
+
+    fn construct(call: Call) -> Result<void, Failure> => signJobMade(call);
+}
+
+/// The binding's numbers for signatures.
+fn signConstants(binding: Value) -> Result<void, Failure> {
+    caresConstant(binding, c"kSignJobModeSign", truncate<i32>(SIGN_MAKE))?;
+    caresConstant(binding, c"kSignJobModeVerify", truncate<i32>(SIGN_CHECK))?;
+    caresConstant(binding, c"kSigEncDER", SIG_DER)?;
+    caresConstant(binding, c"kSigEncP1363", SIG_P1363)?;
+    return caresConstant(binding, c"RSA_PKCS1_PSS_PADDING", RSA_PSS);
+}

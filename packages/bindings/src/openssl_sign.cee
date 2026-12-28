@@ -1,0 +1,160 @@
+import napi;
+
+// What the crypto binding calls of OpenSSL to sign and verify; and the two forms of a DSA or ECDSA signature. As
+// openssl_keys.cee.
+
+@header("openssl/evp.h", "openssl/ec.h", "openssl/rsa.h")
+extern "C" {
+    struct ECDSA_SIG_st;
+
+    fn EVP_DigestSignInit(ctx: *mut evp_md_ctx_st, inner: *mut *mut evp_pkey_ctx_st, md: *evp_md_st, engine: *mut engine_st, key: *mut evp_pkey_st) -> i32;
+    fn EVP_DigestVerifyInit(ctx: *mut evp_md_ctx_st, inner: *mut *mut evp_pkey_ctx_st, md: *evp_md_st, engine: *mut engine_st, key: *mut evp_pkey_st) -> i32;
+    fn EVP_DigestSignInit_ex(
+        ctx: *mut evp_md_ctx_st,
+        inner: *mut *mut evp_pkey_ctx_st,
+        digest: *CChar,
+        library: *mut ossl_lib_ctx_st,
+        query: *CChar,
+        key: *mut evp_pkey_st,
+        parameters: *ossl_param_st,
+    ) -> i32;
+    fn EVP_DigestVerifyInit_ex(
+        ctx: *mut evp_md_ctx_st,
+        inner: *mut *mut evp_pkey_ctx_st,
+        digest: *CChar,
+        library: *mut ossl_lib_ctx_st,
+        query: *CChar,
+        key: *mut evp_pkey_st,
+        parameters: *ossl_param_st,
+    ) -> i32;
+    fn EVP_DigestSign(ctx: *mut evp_md_ctx_st, out: *mut u8, size: *mut usize, data: *u8, length: usize) -> i32;
+    fn EVP_DigestSignUpdate(ctx: *mut evp_md_ctx_st, data: *void, length: usize) -> i32;
+    fn EVP_DigestSignFinal(ctx: *mut evp_md_ctx_st, out: *mut u8, size: *mut usize) -> i32;
+    fn EVP_DigestVerify(ctx: *mut evp_md_ctx_st, signature: *u8, size: usize, data: *u8, length: usize) -> i32;
+    fn EVP_PKEY_verify_init(ctx: *mut evp_pkey_ctx_st) -> i32;
+    fn EVP_PKEY_verify(ctx: *mut evp_pkey_ctx_st, signature: *u8, size: usize, data: *u8, length: usize) -> i32;
+    fn EVP_PKEY_CTX_set_signature_md(ctx: *mut evp_pkey_ctx_st, md: *evp_md_st) -> i32;
+    fn EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx: *mut evp_pkey_ctx_st, length: i32) -> i32;
+    fn EVP_PKEY_get_size(key: *evp_pkey_st) -> i32;
+    fn EVP_PKEY_get_base_id(key: *evp_pkey_st) -> i32;
+
+    fn ECDSA_SIG_new() -> *mut ECDSA_SIG_st;
+    fn ECDSA_SIG_free(signature: *mut ECDSA_SIG_st);
+    fn ECDSA_SIG_get0_r(signature: *ECDSA_SIG_st) -> *bignum_st;
+    fn ECDSA_SIG_get0_s(signature: *ECDSA_SIG_st) -> *bignum_st;
+    fn ECDSA_SIG_set0(signature: *mut ECDSA_SIG_st, r: *mut bignum_st, s: *mut bignum_st) -> i32;
+    fn d2i_ECDSA_SIG(into: *mut *mut ECDSA_SIG_st, data: *mut *u8, length: i64) -> *mut ECDSA_SIG_st;
+    fn i2d_ECDSA_SIG(signature: *ECDSA_SIG_st, out: *mut *mut u8) -> i32;
+    fn EC_GROUP_order_bits(group: *ec_group_st) -> i32;
+}
+
+/// EVP_MAX_MD_SIZE.
+const DIGEST_MOST: usize = 64;
+
+/// Whether the key's kind signs a message only as a whole.
+fn signsWhole(id: i32) -> bool {
+    if (id == NID_ED25519 || id == NID_ED448) { return true; }
+    return signsByStandard(id);
+}
+
+/// Whether the kind is ML-DSA or SLH-DSA.
+fn signsByStandard(id: i32) -> bool {
+    var i: usize = 0;
+    while (postQuantum(i) is Some(kind)) {
+        if (kind.id == id) { return id != NID_ML_KEM_512 && id != NID_ML_KEM_768 && id != NID_ML_KEM_1024; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Whether the kind's signature is of two numbers.
+fn signsPair(id: i32) -> bool => id == EVP_PKEY_EC || id == EVP_PKEY_DSA;
+
+/// EVP_PKEY_RSA2, the number that some certificates have for RSA.
+const RSA_ALSO: i32 = 19;
+
+/// The padding of RSA's signature, and the salt's length for PSS; nothing for other kinds. False when OpenSSL fails.
+/// Safety: `inner` is null or a live context for signing or verifying with `key`.
+unsafe fn signPadded(key: borrow EvpKey, inner: *mut evp_pkey_ctx_st, padding: i32, salt: i32?) -> bool {
+    let id = keyId(key);
+    if (id != EVP_PKEY_RSA && id != RSA_ALSO && id != EVP_PKEY_RSA_PSS) { return true; }
+    if (inner.isNull() || EVP_PKEY_CTX_set_rsa_padding(inner, padding) <= 0) { return false; }
+    return match (salt) {
+        Some(length) => padding != RSA_PSS || EVP_PKEY_CTX_set_rsa_pss_saltlen(inner, length) > 0,
+        null => true,
+    };
+}
+
+/// RSA_PKCS1_PSS_PADDING.
+const RSA_PSS: i32 = 6;
+
+/// How a key signs unless it is told.
+fn signPadding(key: borrow EvpKey) -> i32 => if (keyId(key) == EVP_PKEY_RSA_PSS) RSA_PSS else RSA_PKCS1;
+
+/// A DSA or ECDSA signature as OpenSSL has it.
+struct PairSignature {
+    raw: *mut ECDSA_SIG_st;
+
+    /// Safety: the signature is this one's own, or null.
+    drop { unsafe { ECDSA_SIG_free(this.raw); } }
+}
+
+/// How many bytes each of the two numbers of this key's signatures has; null for a kind that has none.
+/// Safety: the key is live, and what is asked of it its own.
+fn pairSize(key: borrow EvpKey) -> usize? {
+    unsafe {
+        let id = EVP_PKEY_get_base_id(key.ptr());
+        var bits: i32 = 0;
+        if (id == EVP_PKEY_DSA) {
+            let dsa = EVP_PKEY_get0_DSA(key.ptr());
+            if (dsa.isNull()) { return null; }
+            let none = 0 as *mut *bignum_st;
+            var q = 0 as *bignum_st;
+            DSA_get0_pqg(dsa, none, borrow mut q as *mut *bignum_st, none);
+            if (!q.isNull()) { bits = BN_num_bits(q); }
+        } else if (id == EVP_PKEY_EC) {
+            let ec = EVP_PKEY_get0_EC_KEY(key.ptr());
+            let group = if (ec.isNull()) 0 as *ec_group_st else EC_KEY_get0_group(ec);
+            if (!group.isNull()) { bits = EC_GROUP_order_bits(group); }
+        }
+        return if (bits <= 0) null else Some((truncate<usize>(bits as i64) + 7) / 8);
+    }
+}
+
+/// A signature in DER as the two numbers, one after the other, each of `size` bytes (IEEE P1363); null when it is no such
+/// signature, or a number has more.
+/// Safety: OpenSSL reads the bytes in the call; the numbers are the signature's own, and written to as much room as is said.
+fn pairOfDer(der: Slice<u8>, size: usize) -> SecretBytes? {
+    var data = der.ptr;
+    let signature = PairSignature { raw: unsafe { d2i_ECDSA_SIG(0 as *mut *mut ECDSA_SIG_st, borrow mut data as *mut *u8, truncate<i64>(der.length)) } };
+    if (signature.raw.isNull()) { return null; }
+    var out = match (SecretBytes.zeros(size * 2)) { Ok(room) => room, Err(_) => { return null; } };
+    let room = out.bytes.viewMut().ptr;
+    let length = truncate<i32>(size);
+    unsafe {
+        if (BN_bn2binpad(ECDSA_SIG_get0_r(signature.raw as *ECDSA_SIG_st), room, length) <= 0) { return null; }
+        if (BN_bn2binpad(ECDSA_SIG_get0_s(signature.raw as *ECDSA_SIG_st), room.add(size), length) <= 0) { return null; }
+    }
+    return Some(out);
+}
+
+/// The two numbers as a signature in DER; null when they are not of `size` bytes each.
+/// Safety: the signature takes the numbers once both are there; OpenSSL writes as many bytes as it said it would.
+fn derOfPair(pair: Slice<u8>, size: usize) -> SecretBytes? {
+    if (pair.length != size * 2) { return null; }
+    var r = BigNumber.of(pair[0..size]);
+    var s = BigNumber.of(pair[size..pair.length]);
+    let signature = PairSignature { raw: unsafe { ECDSA_SIG_new() } };
+    if (signature.raw.isNull() || r.raw.isNull() || s.raw.isNull()) { return null; }
+    unsafe {
+        if (ECDSA_SIG_set0(signature.raw, r.raw, s.raw) != 1) { return null; }
+        r.given();
+        s.given();
+        let length = i2d_ECDSA_SIG(signature.raw as *ECDSA_SIG_st, 0 as *mut *mut u8);
+        if (length <= 0) { return null; }
+        var out = match (SecretBytes.zeros(truncate<usize>(length as i64))) { Ok(room) => room, Err(_) => { return null; } };
+        var room = out.bytes.viewMut().ptr;
+        if (i2d_ECDSA_SIG(signature.raw as *ECDSA_SIG_st, borrow mut room as *mut *mut u8) != length) { return null; }
+        return Some(out);
+    }
+}

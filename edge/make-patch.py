@@ -214,39 +214,6 @@ sub("src/internal_binding/binding_initializers.h", "napi_value InitBlob(napi_env
 # blob: Node's stream reads on while the queue is empty, as its reader gives a step with no bytes between parts;
 # Edge.js's C++ reader gives none, and its JavaScript stops at an empty queue.
 sub("lib/internal/blob.js", "            if (c.desiredSize <= 0) {", "            if (c.desiredSize < 0) {")
-# Cipher.update(): Node's refusal of data that, with a block, is past an int. The C++ buffer binding could not make a
-# buffer that long, which is how Edge.js passed Node's test of it; CeeSafe's makes one, as Node does.
-sub("src/internal_binding/binding_crypto.cc", """napi_value CipherBaseUpdate(napi_env env, napi_callback_info info) {
-""", """// Node's CipherBase::Update: whether the data, with a block, is past an int; then an error is pending.
-static bool CipherUpdateTooLong(napi_env env, CipherBaseWrap* wrap, size_t size) {
-  int block = 1;
-  if (wrap->aead_ctx != nullptr) {
-    block = EVP_CIPHER_CTX_block_size(wrap->aead_ctx);
-  } else if (const EVP_CIPHER* cipher = EVP_get_cipherbyname(wrap->algorithm.c_str())) {
-    block = EVP_CIPHER_block_size(cipher);
-  }
-  if (block < 1) block = 1;
-  if (size <= static_cast<size_t>(INT_MAX) - static_cast<size_t>(block)) return false;
-  napi_throw_error(env, nullptr, "Trying to add data in unsupported state");
-  return true;
-}
-
-napi_value CipherBaseUpdate(napi_env env, napi_callback_info info) {
-""")
-sub("src/internal_binding/binding_crypto.cc", """    if (argc < 1 || argv[0] == nullptr) return BytesToBuffer(env, {});
-    std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
-""", """    if (argc < 1 || argv[0] == nullptr) return BytesToBuffer(env, {});
-    std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
-    if (CipherUpdateTooLong(env, wrap, bytes.size())) return nullptr;
-""")
-sub("src/internal_binding/binding_crypto.cc", """  if (argc >= 1 && argv[0] != nullptr) {
-    std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
-    if (wrap->ccm_mode) {
-""", """  if (argc >= 1 && argv[0] != nullptr) {
-    std::vector<uint8_t> bytes = ValueToBytesWithEncoding(env, argv[0], argc >= 2 ? argv[1] : nullptr);
-    if (CipherUpdateTooLong(env, wrap, bytes.size())) return nullptr;
-    if (wrap->ccm_mode) {
-""")
 sub("src/internal_binding/binding_initializers.h", "napi_value InitSymbols(napi_env env);\n",
     'extern "C" napi_value InitSymbols(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitConfig(napi_env env);\n",
@@ -1361,10 +1328,9 @@ sub("src/edge_errors_binding.cc", """        t == napi_function) {
     if (fatal_exception != nullptr && t == napi_function) {
       napi_value from_promise_value = nullptr;
 """)
-# messaging: what a message has of a key or a certificate. Their objects are tagged, so that no other passes for one.
+# messaging: what a message has of a certificate. Its object is tagged, so that no other passes for one.
 sub("src/internal_binding/binding_crypto.cc", """napi_value X509HandleConstructor(napi_env env, napi_callback_info info) {
-""", """constexpr napi_type_tag kKeyObjectTag = {0x2f7be1909d5c4a63, 0xb46a8d1ec7f25093};
-constexpr napi_type_tag kX509Tag = {0x81d3c6f45a0e472b, 0x9e2750bd36fa148c};
+""", """constexpr napi_type_tag kX509Tag = {0x81d3c6f45a0e472b, 0x9e2750bd36fa148c};
 
 napi_value X509HandleConstructor(napi_env env, napi_callback_info info) {
 """)
@@ -1378,76 +1344,55 @@ sub("src/internal_binding/binding_crypto.cc", """  if (napi_wrap(env, this_arg, 
   }
   napi_type_tag_object(env, this_arg, &kX509Tag);
 """)
-sub("src/internal_binding/binding_crypto.cc", """    if (napi_wrap(env, this_arg, wrap, NativeKeyObjectFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
-      delete wrap;
-      return Undefined(env);
-    }
-""", """    if (napi_wrap(env, this_arg, wrap, NativeKeyObjectFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
-      delete wrap;
-      return Undefined(env);
-    }
-    napi_type_tag_object(env, this_arg, &kKeyObjectTag);
-""")
 sub("src/internal_binding/binding_crypto.cc", """napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
-""", """// For CeeSafe's messaging: a certificate, or a key's type and bytes.
+""", """// For CeeSafe's messaging: a certificate.
 struct SentCrypto {
   ncrypto::X509Pointer cert;
-  int32_t key_type = kKeyTypeSecret;
-  std::vector<uint8_t> key_data;
 };
 
-static bool HasTag(napi_env env, napi_value value, const napi_type_tag* tag) {
-  bool tagged = false;
-  return napi_check_object_type_tag(env, value, tag, &tagged) == napi_ok && tagged;
-}
-
 extern "C" bool EdgeCeeCryptoSends(napi_env env, napi_value value) {
-  return HasTag(env, value, &kKeyObjectTag) || HasTag(env, value, &kX509Tag);
+  bool tagged = false;
+  return napi_check_object_type_tag(env, value, &kX509Tag, &tagged) == napi_ok && tagged;
 }
 
 extern "C" void EdgeCeeCryptoSentFree(void* data) {
-  auto* sent = static_cast<SentCrypto*>(data);
-  if (sent != nullptr) OPENSSL_cleanse(sent->key_data.data(), sent->key_data.size());
-  delete sent;
+  delete static_cast<SentCrypto*>(data);
 }
 
 extern "C" void* EdgeCeeCryptoSend(napi_env env, napi_value value) {
+  X509HandleWrap* wrap = EdgeCeeCryptoSends(env, value) ? UnwrapX509Handle(env, value) : nullptr;
+  if (wrap == nullptr || !wrap->cert) return nullptr;
   auto sent = std::make_unique<SentCrypto>();
-  if (HasTag(env, value, &kX509Tag)) {
-    X509HandleWrap* wrap = UnwrapX509Handle(env, value);
-    if (wrap == nullptr || !wrap->cert) return nullptr;
-    sent->cert = wrap->cert.view().clone();
-    return sent->cert ? sent.release() : nullptr;
-  }
-  if (!HasTag(env, value, &kKeyObjectTag)) return nullptr;
-  NativeKeyObjectWrap* wrap = UnwrapNativeKeyObject(env, value);
-  if (wrap == nullptr ||
-      !ExtractNormalizedKeyCloneData(wrap->key_type, wrap->native_pkey, wrap->key_data, wrap->key_passphrase,
-                                     wrap->has_key_passphrase, &sent->key_type, &sent->key_data)) {
-    return nullptr;
-  }
-  return sent.release();
+  sent->cert = wrap->cert.view().clone();
+  return sent->cert ? sent.release() : nullptr;
 }
 
 // The object, or null with an exception pending.
 extern "C" napi_value EdgeCeeCryptoReceive(napi_env env, void* data) {
   auto* sent = static_cast<SentCrypto*>(data);
   napi_value out = nullptr;
-  if (sent->cert) {
-    napi_value ignored = nullptr;
-    // The class is the crypto binding's, which this thread may not have asked for yet.
-    if (GetBinding(env) != nullptr || EdgeRequireBuiltin(env, "internal/crypto/x509", &ignored)) {
-      out = CreateX509HandleValue(env, std::move(sent->cert));
-    }
-  } else {
-    out = InstantiateKeyObjectFromCloneData(env, sent->key_type, sent->key_data);
+  napi_value ignored = nullptr;
+  // The class is the crypto binding's, which this thread may not have asked for yet.
+  if (GetBinding(env) != nullptr || EdgeRequireBuiltin(env, "internal/crypto/x509", &ignored)) {
+    out = CreateX509HandleValue(env, std::move(sent->cert));
   }
   if (out != nullptr && !IsUndefined(env, out)) return out;
   bool pending = false;
   if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
-    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone key object");
+    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone a certificate");
   }
   return nullptr;
+}
+
+// For CeeSafe's keys: lib/'s classes of them are made when it is loaded. False with an exception pending when it fails.
+extern "C" bool EdgeCeeKeysLoaded(napi_env env) {
+  napi_value ignored = nullptr;
+  if (EdgeRequireBuiltin(env, "internal/crypto/keys", &ignored)) return true;
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
+    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone key object");
+  }
+  return false;
 }
 
 napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
@@ -1471,34 +1416,158 @@ extern "C" SSL_CTX* EdgeCeeSecureContext(napi_env env, napi_value value) {
 
 napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
 """)
-# crypto: CeeSafe puts its part on the binding first, so that Edge.js's adds only what is missing. A KeyObjectHandle is
-# tagged, for CeeSafe to take a secret key's bytes from.
-sub("src/internal_binding/binding_crypto.cc", """  napi_wrap(env, this_arg, wrap, KeyObjectFinalize, nullptr, &wrap->wrapper_ref);
-  return this_arg;
-}
-""", """  if (napi_wrap(env, this_arg, wrap, KeyObjectFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
-    delete wrap;
-    return nullptr;
+# crypto: CeeSafe puts its part on the binding first, so that Edge.js's adds only what is missing. Keys are CeeSafe's,
+# and what is still Edge.js's (key exchange and derivation, certificates) looks into their handles by HeldKey.
+sub("src/internal_binding/binding_crypto.cc", """KeyObjectWrap* UnwrapKeyObject(napi_env env, napi_value this_arg) {
+""", """// A handle's key, as the code here has always had it, for as long as this lives; null for any other value.
+class HeldKey {
+ public:
+  HeldKey(napi_env env, napi_value value) {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    held_ = value != nullptr && EdgeCeeKeyLook(env, value, &wrap_.key_type, &wrap_.native_pkey, &data, &size);
+    if (size != 0) wrap_.key_data.assign(data, data + size);
   }
-  napi_type_tag_object(env, this_arg, &kKeyHandleTag);
-  return this_arg;
-}
+  ~HeldKey() {
+    EVP_PKEY_free(wrap_.native_pkey);
+    OPENSSL_cleanse(wrap_.key_data.data(), wrap_.key_data.size());
+  }
+  HeldKey(const HeldKey&) = delete;
+  HeldKey& operator=(const HeldKey&) = delete;
+  KeyObjectWrap* get() { return held_ ? &wrap_ : nullptr; }
 
-// For CeeSafe's HMAC: the bytes of a secret key's handle, which stay its own; false for any other value.
-extern "C" bool EdgeCeeSecretKey(napi_env env, napi_value value, const uint8_t** data, size_t* size) {
-  bool tagged = false;
-  if (napi_check_object_type_tag(env, value, &kKeyHandleTag, &tagged) != napi_ok || !tagged) return false;
-  KeyObjectWrap* wrap = UnwrapKeyObject(env, value);
-  if (wrap == nullptr || wrap->key_type != kKeyTypeSecret) return false;
-  *data = wrap->key_data.data();
-  *size = wrap->key_data.size();
+ private:
+  KeyObjectWrap wrap_;
+  bool held_ = false;
+};
+
+KeyObjectWrap* UnwrapKeyObject(napi_env env, napi_value this_arg) {
+""")
+sub("src/internal_binding/binding_crypto.cc", """  if (value != nullptr) {
+    napi_value export_fn = nullptr;
+    napi_valuetype t = napi_undefined;
+""", """  if (EdgeCryptoKeyBytes(env, value, &out)) return out;
+  if (value != nullptr) {
+    napi_value export_fn = nullptr;
+    napi_valuetype t = napi_undefined;
+""")
+sub("src/crypto/edge_crypto_binding.h", """typedef struct evp_pkey_st EVP_PKEY;
+""", """typedef struct evp_pkey_st EVP_PKEY;
+
+// CeeSafe's: whether a value is a key's handle, and what it has: its type, and a reference to a key of OpenSSL's, which is
+// then the caller's, or a secret key's bytes, which stay the handle's; and a new handle, or null with an exception pending.
+extern "C" bool EdgeCeeKeyLook(
+    napi_env env, napi_value value, int32_t* type, EVP_PKEY** pkey, const uint8_t** data, size_t* size);
+extern "C" napi_value EdgeCeeKeyHandle(napi_env env, int32_t type, EVP_PKEY* pkey);
+
+// Whether a value is a key's handle, and its key: a secret one's bytes, or another in PEM.
+bool EdgeCryptoKeyBytes(napi_env env, napi_value value, std::vector<uint8_t>* out);
+""")
+sub("src/crypto/edge_crypto_binding.h", """#include <cstdint>
+""", """#include <cstdint>
+#include <vector>
+""")
+sub("src/crypto/edge_crypto_binding.cc", """namespace edge::crypto {
+namespace {
+""", """bool EdgeCryptoKeyBytes(napi_env env, napi_value value, std::vector<uint8_t>* out) {
+  int32_t type = 0;
+  EVP_PKEY* pkey = nullptr;
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  if (value == nullptr || !EdgeCeeKeyLook(env, value, &type, &pkey, &data, &size)) return false;
+  out->clear();
+  if (pkey == nullptr) {
+    if (size != 0) out->assign(data, data + size);
+    return true;
+  }
+  ncrypto::EVPKeyPointer key(pkey);
+  ncrypto::BIOPointer bio(BIO_new(BIO_s_mem()));
+  char* text = nullptr;
+  if (bio && (type == 2 ? PEM_write_bio_PKCS8PrivateKey(bio.get(), pkey, nullptr, nullptr, 0, nullptr, nullptr)
+                        : PEM_write_bio_PUBKEY(bio.get(), pkey)) == 1) {
+    const long length = BIO_get_mem_data(bio.get(), &text);
+    if (length > 0) out->assign(text, text + length);
+  }
   return true;
 }
-""")
-sub("src/internal_binding/binding_crypto.cc", """napi_value KeyObjectCtor(napi_env env, napi_callback_info info) {
-""", """constexpr napi_type_tag kKeyHandleTag = {0x5c0e94b7a1d3682f, 0xe3174f6b8d29c05a};
 
-napi_value KeyObjectCtor(napi_env env, napi_callback_info info) {
+namespace edge::crypto {
+namespace {
+""")
+sub("src/crypto/edge_crypto_binding.cc", """    if (Acquire(env, value, true)) return true;
+""", """    if (Acquire(env, value, true) || EdgeCryptoKeyBytes(env, value, &owned_)) return true;
+""")
+sub("src/internal_binding/binding_crypto.cc", """  KeyObjectWrap* wrap = UnwrapKeyObject(env, handle);
+  if (wrap == nullptr) {
+""", """  HeldKey held(env, handle);
+  KeyObjectWrap* wrap = held.get();
+  if (wrap == nullptr) {
+""")
+sub("src/internal_binding/binding_crypto.cc", """  if (KeyObjectWrap* wrap = UnwrapKeyObject(env, key_value)) {
+""", """  HeldKey held(env, key_value);
+  if (KeyObjectWrap* wrap = held.get()) {
+""")
+sub("src/internal_binding/binding_crypto.cc", """  KeyObjectWrap* public_wrap = UnwrapKeyObject(env, GetRefValue(env, wrap->args[0]));
+  KeyObjectWrap* private_wrap = UnwrapKeyObject(env, GetRefValue(env, wrap->args[1]));
+""", """  HeldKey public_held(env, GetRefValue(env, wrap->args[0]));
+  HeldKey private_held(env, GetRefValue(env, wrap->args[1]));
+  KeyObjectWrap* public_wrap = public_held.get();
+  KeyObjectWrap* private_wrap = private_held.get();
+""")
+sub("src/internal_binding/binding_crypto.cc", """  KeyObjectWrap* key_wrap = UnwrapKeyObject(env, GetRefValue(env, wrap->args[1]));
+  if (key_wrap == nullptr) {
+""", """  HeldKey held(env, GetRefValue(env, wrap->args[1]));
+  KeyObjectWrap* key_wrap = held.get();
+  if (key_wrap == nullptr) {
+""")
+sub("src/internal_binding/binding_crypto.cc", """  if (pkey == nullptr) return Undefined(env);
+  napi_value binding = GetBinding(env);
+  if (binding == nullptr) return Undefined(env);
+  napi_value ctor = nullptr;
+  if (napi_get_named_property(env, binding, "KeyObjectHandle", &ctor) != napi_ok || ctor == nullptr) {
+    return Undefined(env);
+  }
+  napi_valuetype ctor_type = napi_undefined;
+  if (napi_typeof(env, ctor, &ctor_type) != napi_ok || ctor_type != napi_function) return Undefined(env);
+
+  napi_value handle = nullptr;
+  if (napi_new_instance(env, ctor, 0, nullptr, &handle) != napi_ok || handle == nullptr) return Undefined(env);
+
+  KeyObjectWrap* wrap = UnwrapKeyObject(env, handle);
+  if (wrap == nullptr || EVP_PKEY_up_ref(pkey) != 1) return Undefined(env);
+  wrap->key_type = key_type;
+  wrap->key_data.clear();
+  wrap->key_passphrase.clear();
+  wrap->has_key_passphrase = false;
+  wrap->native_pkey = pkey;
+  return handle;
+}
+""", """  napi_value handle = pkey != nullptr ? EdgeCeeKeyHandle(env, key_type, pkey) : nullptr;
+  return handle != nullptr ? handle : Undefined(env);
+}
+""")
+# Edge.js passes a certificate's key for its passphrase.
+sub("src/internal_binding/binding_crypto.cc", """  EVP_PKEY* pkey = GetAsymmetricKeyFromValue(env, nullptr, argv[0], true, &error_code, &error_message);
+  if (pkey == nullptr) return Undefined(env);
+  ncrypto::EVPKeyPointer key(pkey);
+  napi_value out = nullptr;
+  napi_get_boolean(env, wrap->cert.view().checkPrivateKey(key), &out);
+""", """  EVP_PKEY* pkey = GetAsymmetricKeyFromValue(env, argv[0], nullptr, true, &error_code, &error_message);
+  if (pkey == nullptr) return Undefined(env);
+  ncrypto::EVPKeyPointer key(pkey);
+  napi_value out = nullptr;
+  napi_get_boolean(env, wrap->cert.view().checkPrivateKey(key), &out);
+""")
+sub("src/internal_binding/binding_crypto.cc", """  EVP_PKEY* pkey = GetAsymmetricKeyFromValue(env, nullptr, argv[0], true, &error_code, &error_message);
+  if (pkey == nullptr) return Undefined(env);
+  ncrypto::EVPKeyPointer key(pkey);
+  napi_value out = nullptr;
+  napi_get_boolean(env, wrap->cert.view().checkPublicKey(key), &out);
+""", """  EVP_PKEY* pkey = GetAsymmetricKeyFromValue(env, argv[0], nullptr, false, &error_code, &error_message);
+  if (pkey == nullptr) return Undefined(env);
+  ncrypto::EVPKeyPointer key(pkey);
+  napi_value out = nullptr;
+  napi_get_boolean(env, wrap->cert.view().checkPublicKey(key), &out);
 """)
 sub("src/internal_binding/binding_crypto.cc", """napi_value InitCrypto(napi_env env) {
   napi_value out = EdgeInstallCryptoBinding(env);

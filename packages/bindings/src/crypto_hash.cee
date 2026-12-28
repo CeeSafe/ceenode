@@ -7,11 +7,6 @@ import napi;
 // A digest is looked up by name once for an env: the env keeps what OpenSSL fetched, with a number that lib/ asks for it
 // by from then on, for each of its names.
 
-extern "C" {
-    /// The bytes of a secret KeyObjectHandle, Edge.js's C++ still: false for any other value. They are the handle's.
-    fn EdgeCeeSecretKey(env: *mut void, value: *mut void, data: *mut *u8, size: *mut usize) -> bool;
-}
-
 // The env's digests.
 
 struct DigestCache {
@@ -96,10 +91,9 @@ fn digestAsked<region s>(env: Env<s>, name: Value<s>, id: Value<s>, numbers: Val
     if (id.kind()? != Kind.Number) { return Err(cryptoMisuse(env, "The \"algorithmId\" argument must be an integer")); }
     let number = id.asInt32()?;
     if (number != -1) {
-        let guard = cache.mds.read();
-        let mds = guard.data();
-        if (number < 0 || truncate<usize>(number as i64) >= mds.length) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"algorithmId\" argument is not a digest's")); }
-        return Ok(mds[truncate<usize>(number as i64)] as *evp_md_st);
+        let known = cache.mds.read().data().length;
+        if (number < 0 || truncate<usize>(number as i64) >= known) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"algorithmId\" argument is not a digest's")); }
+        return Ok(cache.mds.read().data()[truncate<usize>(number as i64)] as *evp_md_st);
     }
     let text = cryptoName(name, "The \"algorithm\" argument must be a string")?;
     if (!objectLike(numbers)?) { return Err(cryptoMisuse(env, "The \"algorithmCache\" argument must be an object")); }
@@ -469,16 +463,13 @@ fn secretKey(value: Value) -> Result<SecretBytes, Failure> {
     return keyHandleBytes(value);
 }
 
-/// Safety: as secretKey.
 fn keyHandleBytes(value: Value) -> Result<SecretBytes, Failure> {
     let env = value.env();
-    var data = 0 as *u8;
-    var size: usize = 0;
-    if (!objectLike(value)? || !unsafe { EdgeCeeSecretKey(env.raw(), value.handle(), borrow mut data as *mut *u8, borrow mut size as *mut usize) }) {
+    if (!objectLike(value)? || Native.find<KeyHandle>(value)? is null) {
         return Err(cryptoMisuse(env, "The \"key\" argument must be a string, a Buffer or a secret key's handle"));
     }
-    if (size == 0) { return Ok(SecretBytes.none()); }
-    return Ok(SecretBytes.of(unsafe { Slice.fromRaw(data, size) })?);
+    let data = keyIn(value)?;
+    return Ok(SecretBytes.of(secretOf(env, borrow data)?.get().view())?);
 }
 
 /// init(algorithm, key).

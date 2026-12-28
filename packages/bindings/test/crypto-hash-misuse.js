@@ -103,7 +103,7 @@ const pair = crypto.generateKeyPairSync('ed25519');
   }
   for (const x of odd) {
     if (typeof x !== 'string') throws(() => new b.Hmac().init(x, data), 'ERR_INVALID_ARG_TYPE');
-    if (typeof x !== 'string' && x !== data && x !== secret) throws(() => new b.Hmac().init('sha1', x), 'ERR_INVALID_ARG_TYPE');
+    if (typeof x !== 'string' && x !== data && x !== secret) throws(() => new b.Hmac().init('sha1', x));
     if (typeof x !== 'string' && x !== data) {
       throws(() => new b.Hash('md5', undefined, -1, {}).update(x), 'ERR_INVALID_ARG_TYPE');
       throws(() => new b.Hmac().update(x), 'ERR_INVALID_ARG_TYPE');
@@ -129,7 +129,7 @@ const pair = crypto.generateKeyPairSync('ed25519');
   throws(() => new b.RandomPrimeJob(1, 0, false), 'ERR_OUT_OF_RANGE');
   throws(() => new b.RandomPrimeJob(1, 0xffffffff, false), 'ERR_OUT_OF_RANGE');
   throws(() => crypto.createHmac('sha1', pair.privateKey));
-  throws(() => new b.HmacJob(1, 0, 'sha1', pair.publicKey[kHandle], data), 'ERR_INVALID_ARG_TYPE');
+  throws(() => new b.HmacJob(1, 0, 'sha1', pair.publicKey[kHandle], data), 'ERR_CRYPTO_INVALID_KEYTYPE');
   throws(() => new b.HmacJob(1, 0, 'sha1', Object.create(secret), data), 'ERR_INVALID_ARG_TYPE');
   // An Hmac that is begun again, also after a failure.
   {

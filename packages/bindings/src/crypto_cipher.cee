@@ -1,0 +1,766 @@
+import napi;
+
+// Encryption, as Node's crypto_cipher.cc: CipherBase under createCipheriv() and createDecipheriv(), publicEncrypt() and
+// the like with a pair's key, the lists of ciphers, and the jobs under subtle.encrypt() and decrypt(), of crypto_aes.cc,
+// crypto_chacha20_poly1305.cc and crypto_rsa.cc.
+
+/// Node's kNoAuthTagLength.
+const NO_TAG: u32 = 0xffffffff;
+
+const TAG_UNKNOWN: u8 = 0;
+const TAG_GIVEN: u8 = 1;
+const TAG_MADE: u8 = 2;
+
+/// The longest tag of any of the ciphers.
+const TAG_MOST: usize = 16;
+
+/// What a CipherBase owns.
+struct CipherState {
+    encrypt: bool;
+    /// EVP_CIPH_GCM_MODE or another, and whether the cipher authenticates.
+    mode: i32;
+    seals: bool;
+    /// Until final().
+    context: RefCell<CipherContext?>;
+    tagLength: Cell<u32>;
+    tagState: Cell<u8>;
+    tag: Cell<[u8; 16]>;
+    /// The longest message for CCM with this IV.
+    most: usize;
+    /// CCM found the message false in update(), which final() says.
+    failed: Cell<bool>;
+}
+
+impl CipherState {
+    /// The context, until final(). It is OpenSSL's memory, and stays while no JavaScript runs.
+    fn live(borrow this) -> *mut evp_cipher_ctx_st => match (this.context.read().data()) {
+        Some(context) => context.raw,
+        null => 0 as *mut evp_cipher_ctx_st,
+    };
+
+    /// The size of the cipher's blocks, until final().
+    fn block(borrow this) -> usize? => match (this.context.read().data()) { Some(context) => Some(context.block()), null => null };
+
+    /// CipherContext.update; false after final(). The context is let go of by the time that an error is made, as that can
+    /// run JavaScript, by a setter of Error's prototype.
+    /// Safety: as CipherContext.update.
+    unsafe fn step(borrow this, data: Slice<u8>, out: *mut u8, size: borrow mut usize) -> bool => match (this.context.read().data()) {
+        Some(context) => context.update(data, out, size),
+        null => false,
+    };
+}
+
+fn ivWrong(env: Env) -> Failure => env.throwTypeError("ERR_CRYPTO_INVALID_IV", "Invalid initialization vector");
+
+fn tagLengthWrong(env: Env, length: u32) -> Failure => match (numberedMessage("Invalid authentication tag length: ", length)) {
+    Ok(message) => cryptoThrown(env, "ERR_CRYPTO_INVALID_AUTH_TAG", message.view()),
+    Err(failure) => failure,
+};
+
+/// `text` and a number after it.
+fn numberedMessage(text: StringView, number: u32) -> Result<Vector<u8>, Failure> {
+    var message = Vector<u8>.create();
+    message.extend(text.bytes())?;
+    var digits = [0u8; 10];
+    var at: usize = 10;
+    var left = number;
+    loop {
+        at -= 1;
+        digits[at] = 48 + truncate<u8>(left % 10);
+        left /= 10;
+        if (left == 0) { break; }
+    }
+    message.extend(digits[at..10])?;
+    return Ok(message);
+}
+
+/// new CipherBase(encrypt, cipher, key, iv or null, tag's length or -1).
+/// Safety: OpenSSL's queue is this thread's; the key and the IV are copies, of the lengths that the context is told or that
+/// are the cipher's own.
+fn cipherMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    if (call.count() != 5) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "CipherBase takes five arguments")); }
+    let way = call.argument(0);
+    let encrypt = way.kind()? == Kind.Boolean && way.asBool()?;
+    let name = cryptoName(call.argument(1), "The \"cipher\" argument must be a string")?;
+    let key = secretKey(call.argument(2))?;
+    if (key.view().length > CRYPTO_MOST) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "key is too big")); }
+    let given = call.argument(3);
+    let iv = if (given.kind()? == Kind.Null) SecretBytes.none() else cryptoInput(given, "iv is too big")?;
+    let asked = call.argument(4);
+    let tagLength = if (uint32Valued(asked)?) asked.asUint32()? else if (int32Valued(asked)? && asked.asInt32()? == -1) NO_TAG
+        else { return Err(cryptoMisuse(env, "The \"authTagLength\" argument must be an unsigned integer or -1")); };
+
+    let quiet = Quiet.now();
+    let cipher = cipherNamed(name.view());
+    if (cipher.isNull()) { return Err(env.throwError("ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher")); }
+    let mode = cipherMode(cipher);
+    let seals = cipherSeals(cipher);
+    let length = iv.view().length;
+    let expected = cipherIvLength(cipher);
+    if (length == 0 && expected != 0) { return Err(ivWrong(env)); }
+    if (!seals && length != 0 && length != expected) { return Err(ivWrong(env)); }
+    // OpenSSL lets longer ones pass at times: CVE-2019-1543.
+    if (mode == EVP_CIPH_STREAM_CIPHER && seals && length > 12) { return Err(ivWrong(env)); }
+
+    let context = CipherContext.create();
+    let none = 0 as *u8;
+    if (mode == EVP_CIPH_WRAP_MODE && !context.raw.isNull()) { unsafe { EVP_CIPHER_CTX_set_flags(context.raw, EVP_CIPHER_CTX_FLAG_WRAP_ALLOW); } }
+    if (!unsafe { context.begin(cipher, none, none, encrypt) }) { return Err(cipherUnready(env)); }
+    var known = NO_TAG;
+    var most = CRYPTO_MOST;
+    if (seals) {
+        if (!context.ivLength(length)) { return Err(ivWrong(env)); }
+        if (mode == EVP_CIPH_GCM_MODE) {
+            if (tagLength != NO_TAG && !gcmTagLength(tagLength as usize)) { return Err(tagLengthWrong(env, tagLength)); }
+            known = tagLength;
+        } else {
+            known = tagLength;
+            if (known == NO_TAG) {
+                if (mode != EVP_CIPH_STREAM_CIPHER) {
+                    var message = Vector<u8>.create();
+                    joined(borrow mut message, ["authTagLength required for ".bytes(), upToZero(name.view())][..])?;
+                    return Err(cryptoThrown(env, "ERR_CRYPTO_INVALID_AUTH_TAG", message.view()));
+                }
+                known = truncate<u32>(TAG_MOST);
+            }
+            if (mode == EVP_CIPH_CCM_MODE && !encrypt && fipsOn()) {
+                return Err(env.throwError("ERR_CRYPTO_UNSUPPORTED_OPERATION", "CCM encryption not supported in FIPS mode"));
+            }
+            if (!context.tagLength(known as usize)) { return Err(tagLengthWrong(env, known)); }
+            if (mode == EVP_CIPH_CCM_MODE) { most = if (length == 13) 65535 else if (length == 12) 16777215 else CRYPTO_MOST; }
+        }
+    }
+    if (!context.keyLength(key.view().length)) { return Err(env.throwRangeError("ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length")); }
+    if (!unsafe { context.begin(0 as *evp_cipher_st, dataOf(key.view()), dataOf(iv.view()), encrypt) }) { return Err(cipherUnready(env)); }
+    return Native.attach(call.receiver(), CipherState {
+        encrypt: encrypt,
+        mode: mode,
+        seals: seals,
+        context: RefCell<CipherContext?>.create(Some(context)),
+        tagLength: Cell.create(known),
+        tagState: Cell.create(TAG_UNKNOWN),
+        tag: Cell.create([0u8; 16]),
+        most: most,
+        failed: Cell.create(false),
+    });
+}
+
+/// Safety: OpenSSL's queue is this thread's.
+fn cipherUnready(env: Env) -> Failure => unsafe { cryptoFailure(env, ERR_peek_error(), Some("Failed to initialize cipher")) };
+
+fn messageTooLong(env: Env) -> Failure => env.throwRangeError("ERR_CRYPTO_INVALID_MESSAGELEN", "Invalid message length");
+
+/// What update() writes to on the stack: more goes to the Buffer that it gives.
+const CIPHER_SMALL: usize = 1024;
+
+/// Without OpenSSL's reason, which Node lets go of.
+/// Safety: OpenSSL's queue is this thread's.
+fn updateFailed(env: Env) -> Failure {
+    unsafe {
+        ERR_clear_error();
+        return cryptoFailure(env, 0, Some("Trying to add data in unsupported state"));
+    }
+}
+
+/// update(data, encoding): a Buffer of what is ready.
+/// Safety: the context is live, and the data where it is, as no JavaScript runs; what is written to has room for as much as
+/// OpenSSL may write, which is the data and, unless the cipher works by the byte, a block, or for wrapping what it says.
+fn cipherUpdate(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = Native.of<CipherState>(call.receiver())?;
+    let given = updateGiven(call)?;
+    let data = givenBytes(borrow given);
+    let quiet = Quiet.now();
+    let block = state.block() ?? { return Err(updateFailed(env)); };
+    if (state.mode == EVP_CIPH_CCM_MODE && data.length > state.most) { return Err(messageTooLong(env)); }
+    if (data.length + block > CRYPTO_MOST) { return Err(updateFailed(env)); }
+    var room = if (block == 1) data.length else data.length + block;
+    var size: usize = 0;
+    if (state.encrypt && state.mode == EVP_CIPH_WRAP_MODE) {
+        if (!unsafe { state.step(data, 0 as *mut u8, borrow mut size) }) { return Err(updateFailed(env)); }
+        if (size > room) { room = size; }
+    }
+    if (room <= CIPHER_SMALL) {
+        var small = [0u8; 1024];
+        let done = unsafe { state.step(data, borrow mut small[0] as *mut u8, borrow mut size) };
+        cipherDone(env, state, done)?;
+        return env.buffer(small[0..size]);
+    }
+    let made = unsafe { env.bufferOf(room)? };
+    let done = unsafe { state.step(data, made.bytes.ptr, borrow mut size) };
+    cipherDone(env, state, done)?;
+    return if (size == room) Ok(made.view) else env.buffer(made.bytes[0..size]);
+}
+
+/// A message that CCM finds false is no failure until final().
+fn cipherDone(env: Env, state: borrow CipherState, done: bool) -> Result<void, Failure> {
+    if (done) { return Ok(); }
+    if (state.encrypt || state.mode != EVP_CIPH_CCM_MODE) { return Err(updateFailed(env)); }
+    state.failed.set(true);
+    return Ok();
+}
+
+/// final(): a Buffer of the rest, after which there is only the tag to ask for.
+/// Safety: the context is live, and there is room for a block, and for the longest tag; OpenSSL's queue is this thread's.
+fn cipherFinal(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = Native.of<CipherState>(call.receiver())?;
+    let quiet = Quiet.now();
+    let context = state.context.replace(null) ?? { return Err(env.throwError("ERR_CRYPTO_INVALID_STATE", "Invalid state")); };
+    var last = [0u8; 32];
+    var size: usize = 0;
+    var done = !state.failed.get();
+    if (state.encrypt || state.mode != EVP_CIPH_CCM_MODE) {
+        done = context.block() <= EVP_MAX_BLOCK_LENGTH && unsafe { context.end(borrow mut last[0] as *mut u8, borrow mut size) };
+        if (done && state.encrypt && state.seals) {
+            if (state.tagLength.get() == NO_TAG) { state.tagLength.set(truncate<u32>(TAG_MOST)); }
+            var tag = [0u8; 16];
+            let length = state.tagLength.get() as usize;
+            done = length <= TAG_MOST && unsafe { context.tagMade(borrow mut tag[0] as *mut u8, length) };
+            state.tag.set(tag);
+            if (done) { state.tagState.set(TAG_MADE); }
+        }
+    }
+    if (done) { return env.buffer(last[0..size]); }
+    let message = if (state.seals) "Unsupported state or unable to authenticate data" else "Unsupported state";
+    return Err(unsafe { cryptoFailure(env, ERR_peek_error(), Some(message)) });
+}
+
+/// setAutoPadding(on): whether it could be set.
+/// Safety: the context is live.
+fn cipherPadding(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = Native.of<CipherState>(call.receiver())?;
+    let on = call.argument(0);
+    let pad = call.count() < 1 || (on.kind()? == Kind.Boolean && on.asBool()?);
+    let context = state.live();
+    if (context.isNull()) { return env.boolean(false); }
+    let quiet = Quiet.now();
+    return env.boolean(unsafe { EVP_CIPHER_CTX_set_padding(context, if (pad) 1 else 0) } != 0);
+}
+
+/// getAuthTag(): a Buffer, after final() has made one; undefined otherwise.
+fn cipherTag(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = Native.of<CipherState>(call.receiver())?;
+    if (state.tagState.get() != TAG_MADE) { return env.undefined(); }
+    let tag = state.tag.get();
+    return env.buffer(tag[0..(state.tagLength.get() as usize)]);
+}
+
+/// Kept once an env has warned of short tags.
+struct ShortTagWarned {}
+
+/// setAuthTag(tag): whether it could be set, which is once, to decrypt.
+/// Safety: the tag is copied before JavaScript runs, which the warning can.
+fn cipherTagGiven(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = Native.of<CipherState>(call.receiver())?;
+    if (state.live().isNull() || !state.seals || state.encrypt || state.tagState.get() != TAG_UNKNOWN) { return env.boolean(false); }
+    let tag = cryptoInput(call.argument(0), "buffer is too big")?;
+    let length = tag.view().length;
+    let known = state.tagLength.get();
+    let fits = known as usize == length || (state.mode == EVP_CIPH_GCM_MODE && known == NO_TAG);
+    if (!fits || (state.mode == EVP_CIPH_GCM_MODE && !gcmTagLength(length)) || length > TAG_MOST) { return Err(tagLengthWrong(env, truncate<u32>(length))); }
+    if (state.mode == EVP_CIPH_GCM_MODE && known == NO_TAG && length != TAG_MOST && kept<ShortTagWarned>(env)? is null) {
+        keep<ShortTagWarned>(env.object()?)?;
+        emitDeprecation(
+            env,
+            "Using AES-GCM authentication tags of less than 128 bits without specifying the authTagLength option when initializing decryption is deprecated.",
+            "DEP0182",
+        )?;
+    }
+    let quiet = Quiet.now();
+    let guard = state.context.read();
+    let context = guard.data() ?? { return env.boolean(false); };
+    state.tagLength.set(truncate<u32>(length));
+    if (!context.tagGiven(tag.view())) { return env.boolean(false); }
+    state.tagState.set(TAG_GIVEN);
+    return env.boolean(true);
+}
+
+/// setAAD(data, length of the message or -1): whether OpenSSL took what is only to be authenticated.
+/// Safety: the context is live, and the data where it is, as no JavaScript runs; nothing is written.
+fn cipherExtra(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = Native.of<CipherState>(call.receiver())?;
+    let message = call.argument(1);
+    if (call.count() != 2 || !int32Valued(message)?) { return Err(cryptoMisuse(env, "The \"plaintextLength\" argument must be an integer")); }
+    let length = message.asInt32()?;
+    let data = unsafe { cryptoBytes(call.argument(0), "The \"buffer\" argument must be an ArrayBuffer, a Buffer, a TypedArray or a DataView")? };
+    if (data.length > CRYPTO_MOST) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "buffer is too big")); }
+    let context = state.live();
+    if (context.isNull() || !state.seals) { return env.boolean(false); }
+    let quiet = Quiet.now();
+    let nowhere = 0 as *mut u8;
+    var size: usize = 0;
+    if (state.mode == EVP_CIPH_CCM_MODE) {
+        if (length < 0) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "options.plaintextLength required for CCM mode with AAD")); }
+        if (truncate<usize>(length as i64) > state.most) { return Err(messageTooLong(env)); }
+        var told: i32 = 0;
+        if (unsafe { EVP_CipherUpdate(context, nowhere, borrow mut told as *mut i32, 0 as *u8, length) } != 1) { return env.boolean(false); }
+    }
+    return env.boolean(unsafe { state.step(data[0..data.length], nowhere, borrow mut size) });
+}
+
+struct CipherClass {}
+
+impl Methods for CipherClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"update", call: cipherUpdate },
+        1 => Method { name: c"final", call: cipherFinal },
+        2 => Method { name: c"setAutoPadding", call: cipherPadding },
+        3 => Method { name: c"getAuthTag", call: cipherTag },
+        4 => Method { name: c"setAuthTag", call: cipherTagGiven },
+        5 => Method { name: c"setAAD", call: cipherExtra },
+        _ => null,
+    };
+}
+
+impl Class for CipherClass {
+    fn name() -> CStr<static> => c"CipherBase";
+
+    fn construct(call: Call) -> Result<void, Failure> => cipherMade(call);
+}
+
+// What there is.
+
+/// Safety: `data` is getCiphers' list, and the names C strings, or null; what is fetched is let go of.
+@callback
+fn cipherListed(cipher: *evp_cipher_st, from: *CChar, to: *CChar, data: *mut void) {
+    if (from.isNull()) { return; }
+    let list = unsafe { Ptr.toBorrowMut(data as *mut DigestNames) };
+    unsafe {
+        let known = EVP_get_cipherbyname(from);
+        if (known.isNull()) { return; }
+        let fetched = EVP_CIPHER_fetch(0 as *mut ossl_lib_ctx_st, EVP_CIPHER_get0_name(known), 0 as *CChar);
+        if (fetched.isNull()) { return; }
+        EVP_CIPHER_free(fetched);
+    }
+    if (bytesFrom(unsafe { cBytes(from) }) is Ok(name)) { let _ = list.names.push(name); }
+}
+
+/// getCiphers(): the names of those that can be fetched.
+/// Safety: OpenSSL calls back in this call alone.
+fn getCiphers(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let quiet = Quiet.now();
+    var all = DigestNames { names: Vector<Vector<u8>>.create() };
+    unsafe { EVP_CIPHER_do_all_sorted(cipherListed, borrow mut all as *mut DigestNames as *mut void); }
+    let list = env.array(all.names.length)?;
+    for (i in 0..all.names.length) { list.setAt(truncate<u32>(i), env.latin1(all.names[i].view())?)?; }
+    return Ok(list);
+}
+
+/// getSSLCiphers(): the names of those that a connection has by default, and TLS 1.3's.
+/// Safety: the connection and its context are made here, and freed; the names are constants.
+fn getSslCiphers(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let quiet = Quiet.now();
+    let ctx = unsafe { SSL_CTX_new(TLS_method()) };
+    if (ctx.isNull()) { return Err(unsafe { cryptoFailure(env, ERR_peek_error(), Some("SSL_CTX_new")) }); }
+    let ssl = unsafe { SSL_new(ctx) };
+    unsafe { SSL_CTX_free(ctx); }
+    if (ssl.isNull()) { return Err(unsafe { cryptoFailure(env, ERR_peek_error(), Some("SSL_new")) }); }
+    let listed = sslCiphers(env, ssl);
+    unsafe { SSL_free(ssl); }
+    return listed;
+}
+
+/// Safety: the connection is live.
+fn sslCiphers<region s>(env: Env<s>, ssl: *mut ssl_st) -> Result<Value<s>, Failure> {
+    let list = env.array(0)?;
+    var count: u32 = 0;
+    loop {
+        let name = unsafe { SSL_get_cipher_list(ssl as *ssl_st, truncate<i32>(count)) };
+        if (name.isNull()) { break; }
+        list.setAt(count, env.latin1(unsafe { cText(name) })?)?;
+        count += 1;
+    }
+    let newer = ["tls_aes_256_gcm_sha384", "tls_chacha20_poly1305_sha256", "tls_aes_128_gcm_sha256", "tls_aes_128_ccm_8_sha256", "tls_aes_128_ccm_sha256"];
+    for (i in 0..newer.length) { list.setAt(count + truncate<u32>(i), env.string(newer[i])?)?; }
+    return Ok(list);
+}
+
+/// getCipherInfo(object, name or number, key's length, IV's length): the object, with what the cipher is; undefined when
+/// there is none, or it does not take those lengths.
+/// Safety: the cipher is a constant of OpenSSL's, and the context live.
+fn getCipherInfo(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let info = call.argument(0);
+    if (!objectLike(info)?) { return Err(cryptoMisuse(env, "The \"info\" argument must be an object")); }
+    let quiet = Quiet.now();
+    let asked = call.argument(1);
+    let cipher = if (int32Valued(asked)?) cipherNumbered(asked.asInt32()?) else cipherNamed(cryptoName(asked, "The \"nameOrNid\" argument must be a string or an integer")?.view());
+    if (cipher.isNull()) { return env.undefined(); }
+    let mode = cipherMode(cipher);
+    let nid = unsafe { EVP_CIPHER_get_nid(cipher) };
+    let block = unsafe { EVP_CIPHER_get_block_size(cipher) };
+    var ivLength = unsafe { EVP_CIPHER_get_iv_length(cipher) };
+    var keyLength = unsafe { EVP_CIPHER_get_key_length(cipher) };
+    let keyAsked = int32Valued(call.argument(2))?;
+    let ivAsked = int32Valued(call.argument(3))?;
+    if (keyAsked || ivAsked) {
+        let context = CipherContext.create();
+        if (!unsafe { context.begin(cipher, 0 as *u8, 0 as *u8, true) }) { return env.undefined(); }
+        if (keyAsked) {
+            keyLength = call.argument(2).asInt32()?;
+            if (unsafe { EVP_CIPHER_CTX_set_key_length(context.raw, keyLength) } <= 0) { return env.undefined(); }
+        }
+        if (ivAsked) {
+            let length = call.argument(3).asInt32()?;
+            let fits = match (mode) {
+                EVP_CIPH_CCM_MODE => length >= 7 && length <= 13,
+                EVP_CIPH_GCM_MODE => true,
+                EVP_CIPH_OCB_MODE => unsafe { EVP_CIPHER_CTX_ctrl(context.raw, EVP_CTRL_AEAD_SET_IVLEN, length, 0 as *mut void) } > 0,
+                _ => length == ivLength,
+            };
+            if (!fits) { return env.undefined(); }
+            ivLength = length;
+        }
+    }
+    info.set(c"mode", env.string(modeName(mode))?)?;
+    info.set(c"name", env.latin1(unsafe { cText(OBJ_nid2sn(nid)) })?)?;
+    info.set(c"nid", env.int32(nid)?)?;
+    if (mode != EVP_CIPH_STREAM_CIPHER) { info.set(c"blockSize", env.int32(block)?)?; }
+    if (ivLength != 0) { info.set(c"ivLength", env.int32(ivLength)?)?; }
+    info.set(c"keyLength", env.int32(keyLength)?)?;
+    return Ok(info);
+}
+
+fn modeName(mode: i32) -> StringView<static> => match (mode) {
+    EVP_CIPH_CCM_MODE => "ccm",
+    EVP_CIPH_CFB_MODE => "cfb",
+    EVP_CIPH_CBC_MODE => "cbc",
+    EVP_CIPH_CTR_MODE => "ctr",
+    EVP_CIPH_ECB_MODE => "ecb",
+    EVP_CIPH_GCM_MODE => "gcm",
+    EVP_CIPH_OCB_MODE => "ocb",
+    EVP_CIPH_OFB_MODE => "ofb",
+    EVP_CIPH_WRAP_MODE => "wrap",
+    EVP_CIPH_XTS_MODE => "xts",
+    EVP_CIPH_STREAM_CIPHER => "stream",
+    _ => "{unknown}",
+};
+
+// With a pair's key.
+
+const RSA_PKCS1: i32 = 1;
+const RSA_OAEP: i32 = 4;
+
+/// (key, format, encoding, passphrase, data, padding, OAEP's digest, OAEP's label): a Buffer.
+/// Safety: OpenSSL's queue is this thread's.
+fn keyedCipher(call: Call, way: KeyedWay) -> Result<Value, Failure> {
+    let env = call.env();
+    let quiet = Quiet.now();
+    let given = eitherGiven(call, 0)?;
+    let key = pairOf(env, borrow given)?;
+    let data = cryptoInput(call.argument(4), "buffer is too long")?;
+    var form = KeyedForm { padding: call.argument(5).toInt32()?, md: 0 as *evp_md_st, label: SecretBytes.none() };
+    if (way is KeyedWay.Decrypt && form.padding == RSA_PKCS1) {
+        let work = KeyWork.ofKey(borrow key);
+        if (work.raw.isNull() || !keyedBegin(borrow work, way)) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) }); }
+        // Without it, whether the padding is right could be told by the answer (Bleichenbacher's attack).
+        if (unsafe { EVP_PKEY_CTX_ctrl_str(work.raw, c"rsa_pkcs1_implicit_rejection".ptr(), c"1".ptr()) } <= 0) {
+            return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "RSA_PKCS1_PADDING is no longer supported for private decryption"));
+        }
+    }
+    if (isString(call.argument(6))?) {
+        form.md = digestNamed(cryptoName(call.argument(6), "")?.view());
+        if (form.md.isNull()) { return Err(env.throwError("ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used")); }
+    }
+    if (call.argument(7).kind()? != Kind.Undefined) { form.label = cryptoInput(call.argument(7), "oaepLabel is too big")?; }
+    var out = SecretBytes.none();
+    if (!keyedWorked(borrow key, way, borrow form, false, data.view(), borrow mut out)) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) }); }
+    return env.buffer(out.view());
+}
+
+fn publicEncrypt(call: Call) -> Result<Value, Failure> => keyedCipher(call, KeyedWay.Encrypt);
+fn privateDecrypt(call: Call) -> Result<Value, Failure> => keyedCipher(call, KeyedWay.Decrypt);
+fn privateEncrypt(call: Call) -> Result<Value, Failure> => keyedCipher(call, KeyedWay.Sign);
+fn publicDecrypt(call: Call) -> Result<Value, Failure> => keyedCipher(call, KeyedWay.Recover);
+
+// The jobs.
+
+/// kWebCryptoCipherEncrypt and kWebCryptoCipherDecrypt.
+const WEB_ENCRYPT: u32 = 0;
+const WEB_DECRYPT: u32 = 1;
+
+/// kKeyVariantRSA_OAEP.
+const RSA_VARIANT_OAEP: u32 = 2;
+
+/// The IV that wrapping a key has (RFC 3394).
+static WRAP_IV: [u8; 8] = [0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6];
+
+struct CipherWork { of: CipherOf; encrypt: bool; key: KeyData; input: SecretBytes; }
+
+enum CipherOf { Sealed(SealPlan), Counted(SealPlan), Keyed(KeyedForm) }
+
+/// `length` is the counter's bits, or how many bytes of the tag there are to be; `extra` is only authenticated.
+struct SealPlan { cipher: *evp_cipher_st; length: u32; iv: SecretBytes; extra: SecretBytes; tag: SecretBytes; }
+
+/// The mode, the key and the data, which each of the jobs begins with: (mode, kWebCryptoCipherEncrypt or Decrypt, handle,
+/// data, …).
+struct CipherAsked { encrypt: bool; key: KeyData; input: SecretBytes; }
+
+fn cipherAsked(call: Call) -> Result<CipherAsked, Failure> {
+    let _ = jobLater(call)?;
+    let way = uintGiven(call.argument(1))?;
+    if (way > WEB_DECRYPT) { return Err(call.env().throwTypeError("ERR_INVALID_ARG_VALUE", "The \"cipherMode\" argument must be kWebCryptoCipherEncrypt or kWebCryptoCipherDecrypt")); }
+    let key = keyGiven(call.argument(2))?;
+    return Ok(CipherAsked { encrypt: way == WEB_ENCRYPT, key: key, input: cryptoInput(call.argument(3), "data is too large")? });
+}
+
+fn cipherJob(call: Call, asked: CipherAsked, of: CipherOf) -> Result<void, Failure> =>
+    jobMade(call, PROVIDER_CIPHERREQUEST, CryptoWork.Cipher(CipherWork { of: of, encrypt: asked.encrypt, key: asked.key, input: asked.input }));
+
+fn tagWrong(env: Env, message: StringView) -> Failure => env.throwRangeError("ERR_CRYPTO_INVALID_TAG_LENGTH", message);
+
+/// What may be left out: the bytes of an argument that has some.
+/// Safety: only whether there are bytes is asked.
+fn extraGiven(value: Value, tooBig: StringView) -> Result<SecretBytes, Failure> =>
+    if (unsafe { value.anyContents()? } is null) Ok(SecretBytes.none()) else cryptoInput(value, tooBig);
+
+/// new AESCipherJob(…, variant, iv, counter's length, or tag's, or tag, additional data).
+/// Safety: only whether there are bytes is asked of the tag.
+fn aesJobMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let asked = cipherAsked(call)?;
+    if (asked.key.kind != KEY_SECRET) { return Err(keyKindWrong(env)); }
+    let variant = aesVariant(uintGiven(call.argument(4))?) ?? { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"variant\" argument must be one of kKeyVariantAES's")); };
+    let cipher = cipherNamed(variant.cipher.bytes());
+    if (cipher.isNull()) { return Err(env.throwError("ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher")); }
+    var plan = SealPlan { cipher: cipher, length: 0, iv: SecretBytes.none(), extra: SecretBytes.none(), tag: SecretBytes.none() };
+    let mode = cipherMode(cipher);
+    if (mode == EVP_CIPH_WRAP_MODE) {
+        plan.iv = SecretBytes.of(borrow WRAP_IV[0..8])?;
+    } else {
+        plan.iv = cryptoInput(call.argument(5), "iv is too big")?;
+        let third = call.argument(6);
+        if (mode == EVP_CIPH_CTR_MODE) {
+            plan.length = uintGiven(third)?;
+            if (plan.iv.view().length != 16 || plan.length == 0 || plan.length > 128) { return Err(env.throwTypeError("ERR_CRYPTO_INVALID_COUNTER", "Invalid counter")); }
+        } else if (mode == EVP_CIPH_GCM_MODE || mode == EVP_CIPH_OCB_MODE) {
+            if (asked.encrypt) {
+                if (!uint32Valued(third)? || third.asUint32()? > 128) { return Err(tagWrong(env, "Invalid taglength")); }
+                plan.length = third.asUint32()?;
+            } else {
+                if (unsafe { third.anyContents()? } is null) { return Err(tagWrong(env, "Invalid taglength")); }
+                plan.tag = cryptoInput(third, "tagLength is too big")?;
+            }
+            plan.extra = extraGiven(call.argument(7), "additionalData is too big")?;
+        }
+    }
+    let length = plan.iv.view().length;
+    if (if (mode == EVP_CIPH_OCB_MODE) (length == 0 || length > 15) else length < cipherIvLength(cipher)) { return Err(ivWrong(env)); }
+    return cipherJob(call, asked, if (mode == EVP_CIPH_CTR_MODE) CipherOf.Counted(plan) else CipherOf.Sealed(plan));
+}
+
+/// A kKeyVariantAES: the constant's name, and the cipher's.
+struct AesVariant<region r> { constant: CStr<r>; cipher: StringView<r>; }
+
+fn aesVariant(index: u32) -> AesVariant<static>? => match (index) {
+    0 => AesVariant { constant: c"kKeyVariantAES_CTR_128", cipher: "aes-128-ctr\0" },
+    1 => AesVariant { constant: c"kKeyVariantAES_CTR_192", cipher: "aes-192-ctr\0" },
+    2 => AesVariant { constant: c"kKeyVariantAES_CTR_256", cipher: "aes-256-ctr\0" },
+    3 => AesVariant { constant: c"kKeyVariantAES_CBC_128", cipher: "aes-128-cbc\0" },
+    4 => AesVariant { constant: c"kKeyVariantAES_CBC_192", cipher: "aes-192-cbc\0" },
+    5 => AesVariant { constant: c"kKeyVariantAES_CBC_256", cipher: "aes-256-cbc\0" },
+    6 => AesVariant { constant: c"kKeyVariantAES_GCM_128", cipher: "aes-128-gcm\0" },
+    7 => AesVariant { constant: c"kKeyVariantAES_GCM_192", cipher: "aes-192-gcm\0" },
+    8 => AesVariant { constant: c"kKeyVariantAES_GCM_256", cipher: "aes-256-gcm\0" },
+    9 => AesVariant { constant: c"kKeyVariantAES_KW_128", cipher: "id-aes128-wrap\0" },
+    10 => AesVariant { constant: c"kKeyVariantAES_KW_192", cipher: "id-aes192-wrap\0" },
+    11 => AesVariant { constant: c"kKeyVariantAES_KW_256", cipher: "id-aes256-wrap\0" },
+    12 => AesVariant { constant: c"kKeyVariantAES_OCB_128", cipher: "aes-128-ocb\0" },
+    13 => AesVariant { constant: c"kKeyVariantAES_OCB_192", cipher: "aes-192-ocb\0" },
+    14 => AesVariant { constant: c"kKeyVariantAES_OCB_256", cipher: "aes-256-ocb\0" },
+    _ => null,
+};
+
+/// new ChaCha20Poly1305CipherJob(…, iv, tag's length, or tag, additional data).
+/// Safety: only whether there are bytes is asked of the tag.
+fn chachaJobMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let asked = cipherAsked(call)?;
+    if (asked.key.kind != KEY_SECRET) { return Err(keyKindWrong(env)); }
+    let cipher = cipherNumbered(NID_chacha20_poly1305);
+    if (cipher.isNull()) { return Err(env.throwError("ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher")); }
+    var plan = SealPlan { cipher: cipher, length: truncate<u32>(TAG_MOST), iv: cryptoInput(call.argument(4), "iv is too large")?, extra: SecretBytes.none(), tag: SecretBytes.none() };
+    if (plan.iv.view().length != 12) { return Err(ivWrong(env)); }
+    if (call.count() > 5) {
+        let tag = call.argument(5);
+        if (asked.encrypt) {
+            if (!uint32Valued(tag)?) { return Err(tagWrong(env, "Tag length must be a number")); }
+            if (tag.asUint32()? as usize != TAG_MOST) { return Err(tagWrong(env, "Invalid tag length for ChaCha20-Poly1305")); }
+        } else {
+            if (unsafe { tag.anyContents()? } is null) { return Err(tagWrong(env, "Authentication tag must be a buffer")); }
+            plan.tag = cryptoInput(tag, "tag is too large")?;
+            if (plan.tag.view().length != TAG_MOST) { return Err(tagWrong(env, "Invalid authentication tag length")); }
+        }
+    }
+    plan.extra = extraGiven(call.argument(6), "additional data is too large")?;
+    return cipherJob(call, asked, CipherOf.Sealed(plan));
+}
+
+/// new RSACipherJob(…, kKeyVariantRSA_OAEP, digest, label).
+fn rsaJobMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let asked = cipherAsked(call)?;
+    if (asked.key.kind != (if (asked.encrypt) KEY_PUBLIC else KEY_PRIVATE)) { return Err(keyKindWrong(env)); }
+    if (uintGiven(call.argument(4))? != RSA_VARIANT_OAEP) { return Err(keyKindWrong(env)); }
+    let name = cryptoName(call.argument(5), "The \"hash\" argument must be a string")?;
+    let md = digestNamed(name.view());
+    if (md.isNull()) { return Err(invalidDigest(env, name.view())); }
+    return cipherJob(call, asked, CipherOf.Keyed(KeyedForm { padding: RSA_OAEP, md: md, label: extraGiven(call.argument(6), "label is too big")? }));
+}
+
+/// Set as a job's number when the key is of the wrong length.
+const CIPHER_WRONG_KEY: i32 = 1;
+
+fn cipherWorked(work: borrow CipherWork, out: borrow mut SecretBytes, number: borrow mut i32) -> bool {
+    *number = 0;
+    let input = work.input.view();
+    if (borrow work.of is CipherOf.Keyed(form)) {
+        return match (borrow work.key.matter) {
+            KeyMatter.Pair(key) => keyedWorked(key, if (work.encrypt) KeyedWay.Encrypt else KeyedWay.Decrypt, form, true, input, out),
+            KeyMatter.Secret(_) => false,
+        };
+    }
+    let secret = match (borrow work.key.matter) { KeyMatter.Secret(bytes) => bytes.clone(), KeyMatter.Pair(_) => { return false; } };
+    let key = secret.get().view();
+    return match (borrow work.of) {
+        CipherOf.Counted(plan) => countedWorked(plan, work.encrypt, key, input, out),
+        CipherOf.Sealed(plan) => sealedWorked(plan, work.encrypt, key, input, out, number),
+        CipherOf.Keyed(_) => false,
+    };
+}
+
+/// Safety: the room is for the input, a block and the tag; the key and the IV are of the lengths that the context is told,
+/// or for CBC and for wrapping no shorter than the cipher's own.
+fn sealedWorked(plan: borrow SealPlan, encrypt: bool, key: Slice<u8>, input: Slice<u8>, out: borrow mut SecretBytes, number: borrow mut i32) -> bool {
+    let mode = cipherMode(plan.cipher);
+    let chacha = mode == EVP_CIPH_STREAM_CIPHER;
+    let ocb = mode == EVP_CIPH_OCB_MODE;
+    let seals = cipherSeals(plan.cipher);
+    if (chacha && key.length != 32) {
+        *number = CIPHER_WRONG_KEY;
+        return false;
+    }
+    let context = CipherContext.create();
+    let none = 0 as *u8;
+    if (mode == EVP_CIPH_WRAP_MODE && !context.raw.isNull()) { unsafe { EVP_CIPHER_CTX_set_flags(context.raw, EVP_CIPHER_CTX_FLAG_WRAP_ALLOW); } }
+    if (!unsafe { context.begin(plan.cipher, none, none, encrypt) }) { return false; }
+    let iv = plan.iv.view();
+    if (seals && !chacha && !context.ivLength(iv.length)) { return false; }
+    if (!context.keyLength(key.length) || !unsafe { context.begin(0 as *evp_cipher_st, dataOf(key), dataOf(iv), encrypt) }) { return false; }
+    let sealed = seals && encrypt;
+    let tag = if (sealed) plan.length as usize else 0;
+    if (sealed && ocb && !context.tagLength(tag)) { return false; }
+    if (seals && !encrypt) {
+        let given = plan.tag.view();
+        if (chacha && given.length != TAG_MOST) { return false; }
+        if (ocb && !context.tagLength(given.length)) { return false; }
+        if (!context.tagGiven(given)) { return false; }
+    }
+    var size: usize = 0;
+    if (plan.extra.view().length != 0 && !unsafe { context.update(plan.extra.view(), 0 as *mut u8, borrow mut size) }) { return false; }
+    *out = match (SecretBytes.zeros(input.length + context.block() + tag + EVP_MAX_BLOCK_LENGTH)) { Ok(room) => room, Err(_) => { return false; } };
+    let room = out.bytes.viewMut();
+    var total: usize = 0;
+    if (input.length != 0 || chacha) {
+        if (!unsafe { context.update(input, room.ptr, borrow mut size) }) { return false; }
+        total = size;
+    }
+    if (!unsafe { context.end(room.ptr.add(total), borrow mut size) }) { return false; }
+    total += size;
+    if (sealed) {
+        if (total + tag > room.length || !unsafe { context.tagMade(room.ptr.add(total), tag) }) { return false; }
+        total += tag;
+    }
+    return out.bytes.resize(total, 0) is Ok(_);
+}
+
+/// CTR, whose counter is the last `length` bits of the IV and goes round within them, where OpenSSL's is all of it.
+/// Safety: there is as much room as input, and the first part is within both.
+fn countedWorked(plan: borrow SealPlan, encrypt: bool, key: Slice<u8>, input: Slice<u8>, out: borrow mut SecretBytes) -> bool {
+    let iv = plan.iv.view();
+    if (iv.length != 16 || plan.length == 0 || plan.length > 128) { return false; }
+    let blocks = (input.length as u64 + 15) / 16;
+    // More blocks than the counter has values would have some of them with the same.
+    if (plan.length < 64 && blocks > (1u64 << plan.length)) { return false; }
+    // How many blocks there are before the counter is 0 again, if that is within the input: the counter's bits, turned over,
+    // and one.
+    var left: u64 = 0;
+    var far = false;
+    for (i in 0u32..16) {
+        let bits = if (plan.length >= (i + 1) * 8) 8 else if (plan.length <= i * 8) 0 else plan.length - i * 8;
+        let mask = if (bits == 8) 0xffu8 else truncate<u8>((1u32 << bits) - 1);
+        let turned = ~iv[(15 - i) as usize] & mask;
+        if (i < 7) { left |= (turned as u64) << (i * 8); } else if (turned != 0) { far = true; }
+    }
+    left += 1;
+    *out = match (SecretBytes.zeros(input.length)) { Ok(room) => room, Err(_) => { return false; } };
+    let room = out.bytes.viewMut();
+    if (far || left >= blocks) { return unsafe { countedStep(plan.cipher, encrypt, key, iv, input, room.ptr) }; }
+    let first = truncate<usize>(left * 16);
+    if (!unsafe { countedStep(plan.cipher, encrypt, key, iv, input[0..first], room.ptr) }) { return false; }
+    var again = [0u8; 16];
+    for (i in 0u32..16) {
+        let bits = if (plan.length >= (i + 1) * 8) 8 else if (plan.length <= i * 8) 0 else plan.length - i * 8;
+        let mask = if (bits == 8) 0xffu8 else truncate<u8>((1u32 << bits) - 1);
+        again[(15 - i) as usize] = iv[(15 - i) as usize] & ~mask;
+    }
+    return unsafe { countedStep(plan.cipher, encrypt, key, again[..], input[first..input.length], room.ptr.add(first)) };
+}
+
+/// Safety: `room` is as long as the input, as a cipher that works by the byte writes as many as it reads; the IV has 16
+/// bytes, and the key no fewer than OpenSSL reads.
+unsafe fn countedStep(cipher: *evp_cipher_st, encrypt: bool, key: Slice<u8>, iv: Slice<u8>, input: Slice<u8>, room: *mut u8) -> bool {
+    if (key.length < truncate<usize>(EVP_CIPHER_get_key_length(cipher) as i64)) { return false; }
+    let context = CipherContext.create();
+    if (!context.begin(cipher, key.ptr, iv.ptr, encrypt)) { return false; }
+    var size: usize = 0;
+    if (input.length != 0 && !context.update(input, room, borrow mut size)) { return false; }
+    var last = [0u8; 32];
+    var more: usize = 0;
+    return context.end(borrow mut last[0] as *mut u8, borrow mut more) && size + more == input.length;
+}
+
+struct AesJobClass {}
+struct ChachaJobClass {}
+struct RsaJobClass {}
+
+impl Methods for AesJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for ChachaJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for RsaJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for AesJobClass {
+    fn name() -> CStr<static> => c"AESCipherJob";
+    fn construct(call: Call) -> Result<void, Failure> => aesJobMade(call);
+}
+
+impl Class for ChachaJobClass {
+    fn name() -> CStr<static> => c"ChaCha20Poly1305CipherJob";
+    fn construct(call: Call) -> Result<void, Failure> => chachaJobMade(call);
+}
+
+impl Class for RsaJobClass {
+    fn name() -> CStr<static> => c"RSACipherJob";
+    fn construct(call: Call) -> Result<void, Failure> => rsaJobMade(call);
+}
+
+/// The binding's numbers for ciphers.
+fn cipherConstants(binding: Value) -> Result<void, Failure> {
+    var i: u32 = 0;
+    while (aesVariant(i) is Some(variant)) {
+        caresConstant(binding, variant.constant, truncate<i32>(i))?;
+        i += 1;
+    }
+    caresConstant(binding, c"kWebCryptoCipherEncrypt", truncate<i32>(WEB_ENCRYPT))?;
+    caresConstant(binding, c"kWebCryptoCipherDecrypt", truncate<i32>(WEB_DECRYPT))?;
+    caresConstant(binding, c"kKeyVariantRSA_SSA_PKCS1_v1_5", 0)?;
+    caresConstant(binding, c"kKeyVariantRSA_PSS", truncate<i32>(RSA_VARIANT_PSS))?;
+    return caresConstant(binding, c"kKeyVariantRSA_OAEP", truncate<i32>(RSA_VARIANT_OAEP));
+}

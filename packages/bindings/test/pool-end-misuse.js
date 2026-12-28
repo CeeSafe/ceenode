@@ -1,8 +1,8 @@
 'use strict';
 // Workers that end while libuv's pool still has requests of theirs: file operations, file handles, directories, blobs,
-// watchers of stats, lookups, compression, digests, random bytes and primes. libuv can be done with those when the
-// worker's env is gone, and nothing of the env may be touched then; when something is, the heap is corrupted and the
-// process ends by a signal.
+// watchers of stats, lookups, compression, digests, random bytes, primes, keys, ciphers and signatures. libuv can be
+// done with those when the worker's env is gone, and nothing of the env may be touched then; when something is, the heap is
+// corrupted and the process ends by a signal.
 // Run with --expose-internals. PARTS=handle,watch runs only those; ROUNDS is how many workers each has.
 const { Worker, isMainThread, workerData } = require('worker_threads');
 const fs = require('fs');
@@ -12,7 +12,7 @@ const path = require('path');
 if (isMainThread) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-end-'));
   for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(dir, `f${i}`), 'x'.repeat(1000));
-  const all = 'stat,promise,readdir,mkdirp,read,open,handle,stream,opendir,blob,watch,lookup,names,gzip,hash,random,prime';
+  const all = 'stat,promise,readdir,mkdirp,read,open,handle,stream,opendir,blob,watch,lookup,names,gzip,hash,random,prime,keys,cipher,sign';
   const parts = (process.env.PARTS || all).split(',');
   const rounds = Number(process.env.ROUNDS || 0);
   const ways = ['terminate', 'spin', 'exit', 'throw'];
@@ -67,7 +67,11 @@ if (isMainThread) {
     hash: () => crypto.subtle.digest('SHA-256', buffer).then(again, again),
     random: () => require('crypto').randomFill(new Uint8Array(1 << 16), again),
     prime: () => require('crypto').generatePrime(1024, { safe: true }, again),
+    keys: () => require('crypto').generateKeyPair('rsa', { modulusLength: 1024 }, () => crypto.subtle.generateKey('X25519', true, ['deriveKey']).then((pair) => crypto.subtle.exportKey('spki', pair.publicKey)).then(again, again)),
+    cipher: () => crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['encrypt']).then((key) => crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, buffer)).then(again, again),
+    sign: () => { const { sign, verify, generateKeyPairSync } = require('crypto'); pair ??= generateKeyPairSync('rsa', { modulusLength: 2048 }); sign('sha256', buffer, pair.privateKey, (error, signature) => verify('sha256', buffer, pair.publicKey, signature, again)); },
   };
+  let pair;
   function again() { parts[part](); }
   for (let i = 0; i < (part === 'watch' ? 1 : 6); i++) again();
   if (how === 'spin') { const end = Date.now() + 100; while (Date.now() < end); }

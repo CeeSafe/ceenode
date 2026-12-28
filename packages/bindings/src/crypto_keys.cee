@@ -1,0 +1,1154 @@
+import napi;
+
+// Keys, as Node's crypto_keys.cc: KeyObjectHandle, which lib/ has every key by, and the class under KeyObject, by which a
+// key goes in a message. A key is a secret one's bytes, or a reference to one of OpenSSL's; it is never changed, so that
+// handles, jobs and messages share it. What is thrown for a key that cannot be read or written is OpenSSL's first error.
+// Edge.js's C++ (ciphers, signatures, key exchange, certificates) gets to keys by the exports at the end.
+
+const KEY_SECRET: i32 = 0;
+const KEY_PUBLIC: i32 = 1;
+const KEY_PRIVATE: i32 = 2;
+
+/// kKeyFormatDER and the others.
+const FORMAT_DER: i32 = 0;
+const FORMAT_PEM: i32 = 1;
+const FORMAT_JWK: i32 = 2;
+
+/// kKeyEncodingPKCS1 and the others.
+const ENCODING_PKCS1: i32 = 0;
+const ENCODING_PKCS8: i32 = 1;
+const ENCODING_SPKI: i32 = 2;
+const ENCODING_SEC1: i32 = 3;
+
+enum KeyMatter { Secret(Arc<SecretBytes>), Pair(EvpKey) }
+
+/// A key, and what it is taken for: the public key of a pair may have the private one's matter.
+struct KeyData { kind: i32; matter: KeyMatter; }
+
+impl KeyData {
+    fn secret(bytes: SecretBytes) -> Result<KeyData, AllocError> => Ok(KeyData { kind: KEY_SECRET, matter: KeyMatter.Secret(Arc.create(bytes)?) });
+
+    fn pair(kind: i32, key: EvpKey) -> KeyData => KeyData { kind: kind, matter: KeyMatter.Pair(key) };
+
+    fn shared(borrow this) -> KeyData => this.taken(this.kind);
+
+    /// The same key, taken for another kind of the pair's.
+    fn taken(borrow this, kind: i32) -> KeyData => match (borrow this.matter) {
+        KeyMatter.Secret(bytes) => KeyData { kind: KEY_SECRET, matter: KeyMatter.Secret(bytes.clone()) },
+        KeyMatter.Pair(key) => KeyData.pair(kind, key.shared()),
+    };
+}
+
+/// What a KeyObjectHandle owns: its key, once init() or another has given it one.
+struct KeyHandle { data: RefCell<KeyData?>; }
+
+/// What an object of the class under KeyObject owns: its handle's key.
+struct NativeKey { data: KeyData?; }
+
+fn keyKindWrong(env: Env) -> Failure => env.throwRangeError("ERR_CRYPTO_INVALID_KEYTYPE", "Invalid key type");
+
+/// The key of a handle.
+fn keyIn(handle: Value) -> Result<KeyData, Failure> {
+    let own = Native.of<KeyHandle>(handle)?;
+    let data = match (own.data.read().data()) { Some(data) => Some(data.shared()), null => null };
+    return Ok(data ?? { return Err(handle.env().throwError("ERR_INVALID_STATE", "The key handle has no key")); });
+}
+
+/// The key of an argument that is to be a handle.
+fn keyGiven(value: Value) -> Result<KeyData, Failure> {
+    if (!objectLike(value)? || Native.find<KeyHandle>(value)? is null) { return Err(cryptoMisuse(value.env(), "The \"key\" argument must be a KeyObjectHandle")); }
+    return keyIn(value);
+}
+
+/// The pair's key that `data` has.
+fn pairOf(env: Env, data: borrow KeyData) -> Result<EvpKey, Failure> => match (borrow data.matter) {
+    KeyMatter.Pair(key) => Ok(key.shared()),
+    KeyMatter.Secret(_) => Err(keyKindWrong(env)),
+};
+
+fn secretOf(env: Env, data: borrow KeyData) -> Result<Arc<SecretBytes>, Failure> => match (borrow data.matter) {
+    KeyMatter.Secret(bytes) => Ok(bytes.clone()),
+    KeyMatter.Pair(_) => Err(keyKindWrong(env)),
+};
+
+/// Gives the receiver a key.
+fn keySet(call: Call, data: KeyData) -> Result<void, Failure> {
+    let _ = Native.of<KeyHandle>(call.receiver())?.data.replace(Some(data));
+    return Ok();
+}
+
+/// A new handle with this key.
+fn handleMade<region s>(env: Env<s>, data: KeyData) -> Result<Value<s>, Failure> {
+    let class_ = kept<KeyHandleClass>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The crypto binding is not set up")); };
+    let handle = class_.construct([][..])?;
+    let _ = Native.of<KeyHandle>(handle)?.data.replace(Some(data));
+    return Ok(handle);
+}
+
+// Forms.
+
+/// What a key is to be read from or written in: its format and encoding, and for a private key the cipher and the
+/// passphrase; or, of one that is generated, a handle instead.
+struct KeyForm { handle: bool; format: i32; encoding: i32; cipher: *evp_cipher_st; pass: SecretBytes?; }
+
+/// What the form is for.
+enum FormUse { Input, Export, Generate }
+
+fn formMisuse(env: Env) -> Failure => env.throwTypeError("ERR_INVALID_ARG_VALUE", "The key's format, type, cipher and passphrase do not go together");
+
+/// The format and the encoding, in the arguments from `at`.
+fn formGiven(call: Call, at: usize, use_: FormUse) -> Result<KeyForm, Failure> {
+    let env = call.env();
+    var form = KeyForm { handle: false, format: FORMAT_DER, encoding: ENCODING_PKCS1, cipher: 0 as *evp_cipher_st, pass: null };
+    let format = call.argument(at);
+    let encoding = call.argument(at + 1);
+    let generating = match (use_) { FormUse.Generate => true, _ => false };
+    if (generating && format.kind()? == Kind.Undefined) {
+        if (encoding.kind()? != Kind.Undefined) { return Err(formMisuse(env)); }
+        form.handle = true;
+        return Ok(form);
+    }
+    if (!int32Valued(format)?) { return Err(formMisuse(env)); }
+    form.format = format.asInt32()?;
+    if (form.format < FORMAT_DER || form.format > FORMAT_JWK) { return Err(formMisuse(env)); }
+    if (int32Valued(encoding)?) {
+        form.encoding = encoding.asInt32()?;
+        if (form.encoding < ENCODING_PKCS1 || form.encoding > ENCODING_SEC1) { return Err(formMisuse(env)); }
+        return Ok(form);
+    }
+    let free = match (use_) {
+        FormUse.Input => form.format == FORMAT_PEM,
+        FormUse.Generate => form.format == FORMAT_JWK,
+        FormUse.Export => false,
+    };
+    return if (free && nullish(encoding)?) Ok(form) else Err(formMisuse(env));
+}
+
+/// As formGiven, with a private key's cipher, unless it is read, and its passphrase.
+/// Safety: a cipher found by name is OpenSSL's constant; the passphrase is copied before any JavaScript runs.
+fn secretFormGiven(call: Call, at: usize, use_: FormUse) -> Result<KeyForm, Failure> {
+    let env = call.env();
+    let reading = match (use_) { FormUse.Input => true, _ => false };
+    var form = formGiven(call, at, use_)?;
+    if (form.handle) { return Ok(form); }
+    var next = at + 2;
+    if (!reading) {
+        let cipher = call.argument(next);
+        if (cipher.kind()? == Kind.String) {
+            let name = cryptoName(cipher, "The \"cipher\" argument must be a string")?;
+            form.cipher = unsafe { EVP_get_cipherbyname(name.view().ptr as *CChar) };
+            if (form.cipher.isNull()) { return Err(env.throwError("ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher")); }
+        } else if (!nullish(cipher)?) { return Err(formMisuse(env)); }
+        next += 1;
+    }
+    let pass = call.argument(next);
+    if (unsafe { pass.anyContents()? } is Some(bytes)) {
+        if (!reading && form.cipher.isNull()) { return Err(formMisuse(env)); }
+        if (bytes.length > CRYPTO_MOST) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "passphrase is too big")); }
+        form.pass = Some(SecretBytes.of(bytes)?);
+        return Ok(form);
+    }
+    return if (nullish(pass)? && form.cipher.isNull()) Ok(form) else Err(formMisuse(env));
+}
+
+// Reading.
+
+/// A key that was read; or none, for want of a passphrase, or because it is not this kind of text at all, or for `error`,
+/// OpenSSL's, which is 0 when it gave none.
+struct KeyRead { key: EvpKey?; locked: bool; known: bool; error: u64; }
+
+fn keyUnread(known: bool, error: u64) -> KeyRead => KeyRead { key: null, locked: false, known: known, error: error };
+
+/// OpenSSL asks for a passphrase: `given` is the form's, or null when there is none, which it is told.
+/// Safety: `buffer` has room for `size` bytes, and `given` is null or a SecretBytes that outlives the call that asks.
+@callback
+fn passphraseAsked(buffer: *mut CChar, size: i32, writing: i32, given: *mut void) -> i32 {
+    if (given.isNull()) { return -1; }
+    let pass = unsafe { Ptr.toBorrow(given as *SecretBytes) }.view();
+    if (size < 0 || pass.length > truncate<usize>(size as i64)) { return -1; }
+    let room = unsafe { SliceMut.fromRaw(buffer as *mut u8, pass.length) };
+    room.copyFrom(pass);
+    return truncate<i32>(pass.length);
+}
+
+fn passGiven(form: borrow KeyForm) -> *mut void => match (borrow form.pass) {
+    Some(pass) => pass as *SecretBytes as *mut SecretBytes as *mut void,
+    null => 0 as *mut void,
+};
+
+/// The structures of a public key that PEM has a name for.
+enum PublicText { Spki, Rsa, Certificate }
+
+/// Safety: OpenSSL reads `length` bytes at `data` in the call; what it allocates is owned here.
+unsafe fn publicOf(text: PublicText, data: *u8, length: i64) -> EvpKey? {
+    var at = data;
+    let from = borrow mut at as *mut *u8;
+    return match (text) {
+        PublicText.Spki => EvpKey.of(d2i_PUBKEY(0 as *mut *mut evp_pkey_st, from, length)),
+        PublicText.Rsa => EvpKey.of(d2i_PublicKey(EVP_PKEY_RSA, 0 as *mut *mut evp_pkey_st, from, length)),
+        PublicText.Certificate => {
+            let cert = d2i_X509(0 as *mut *mut x509_st, from, length);
+            if (cert.isNull()) { return null; }
+            let key = EvpKey.of(X509_get_pubkey(cert));
+            X509_free(cert);
+            key
+        }
+    };
+}
+
+/// A public key in PEM: the first of its texts that is there and can be read. The errors of one that cannot be stay in
+/// OpenSSL's queue, for the private key that is tried next.
+/// Safety: the BIO reads the bytes while they are borrowed, and what PEM_bytes_read_bio allocates is wiped and freed here.
+fn publicFromPem(bytes: Slice<u8>) -> KeyRead {
+    let bio = unsafe { MemoryBio.over(bytes) };
+    if (bio.raw.isNull()) { return keyUnread(true, 0); }
+    for (i in 0usize..3) {
+        let _ = bio.again();
+        let text = match (i) { 0 => PublicText.Spki, 1 => PublicText.Rsa, _ => PublicText.Certificate };
+        let name = match (i) { 0 => c"PUBLIC KEY", 1 => c"RSA PUBLIC KEY", _ => c"CERTIFICATE" };
+        var data = 0 as *mut u8;
+        var length: i64 = 0;
+        let _ = unsafe { ERR_set_mark() };
+        let found = unsafe { PEM_bytes_read_bio(borrow mut data as *mut *mut u8, borrow mut length as *mut i64, 0 as *mut *mut CChar, name.ptr(), bio.raw, passphraseAsked, 0 as *mut void) } == 1;
+        let _ = unsafe { ERR_pop_to_mark() };
+        if (!found) { continue; }
+        let key = unsafe { publicOf(text, data as *u8, length) };
+        unsafe {
+            OPENSSL_cleanse(data as *mut void, truncate<usize>(length));
+            CRYPTO_free(data as *mut void, 0 as *CChar, 0);
+        }
+        if (key is Some(own)) { return KeyRead { key: Some(own), locked: false, known: true, error: 0 }; }
+    }
+    return keyUnread(false, 0);
+}
+
+/// A public key in DER.
+/// Safety: OpenSSL reads the bytes in the call.
+fn publicFromDer(encoding: i32, bytes: Slice<u8>) -> KeyRead {
+    let key = match (encoding) {
+        ENCODING_PKCS1 => unsafe { publicOf(PublicText.Rsa, bytes.ptr, truncate<i64>(bytes.length as u64)) },
+        ENCODING_SPKI => unsafe { publicOf(PublicText.Spki, bytes.ptr, truncate<i64>(bytes.length as u64)) },
+        _ => null,
+    };
+    return KeyRead { key: key, locked: false, known: true, error: 0 };
+}
+
+/// What OpenSSL made of a private key. Any error in its queue is the key's, even when there is one.
+/// Safety: OpenSSL's queue is this thread's.
+fn privateRead(key: EvpKey?, given: bool) -> KeyRead {
+    let error = unsafe { ERR_peek_error() };
+    if (error != 0) {
+        let locked = errorLibrary(error) == ERR_LIB_PEM && truncate<i32>(error & 0x7fffff) == PEM_R_BAD_PASSWORD_READ && !given;
+        return KeyRead { key: null, locked: locked, known: true, error: error };
+    }
+    return KeyRead { key: key, locked: false, known: true, error: 0 };
+}
+
+/// ncrypto's TryParsePrivateKey.
+/// Safety: the BIO reads the bytes while they are borrowed, and the form outlives the calls that ask for its passphrase.
+fn privateFrom(form: borrow KeyForm, bytes: Slice<u8>) -> KeyRead {
+    let bio = unsafe { MemoryBio.over(bytes) };
+    if (bio.raw.isNull()) { return keyUnread(true, 0); }
+    let none = 0 as *mut *mut evp_pkey_st;
+    let given = match (borrow form.pass) { Some(_) => true, null => false };
+    if (form.format == FORMAT_PEM) {
+        return privateRead(EvpKey.of(unsafe { PEM_read_bio_PrivateKey(bio.raw, none, passphraseAsked, passGiven(form)) }), given);
+    }
+    if (form.format != FORMAT_DER) { return keyUnread(true, 0); }
+    if (form.encoding == ENCODING_PKCS1 || form.encoding == ENCODING_SEC1) { return privateRead(EvpKey.of(unsafe { d2i_PrivateKey_bio(bio.raw, none) }), false); }
+    if (form.encoding != ENCODING_PKCS8) { return keyUnread(true, unsafe { ERR_peek_error() }); }
+    if (pkcs8Encrypted(bytes)) {
+        return privateRead(EvpKey.of(unsafe { d2i_PKCS8PrivateKey_bio(bio.raw, none, passphraseAsked, passGiven(form)) }), given);
+    }
+    let info = Pkcs8Info { raw: unsafe { d2i_PKCS8_PRIV_KEY_INFO_bio(bio.raw, 0 as *mut *mut pkcs8_priv_key_info_st) } };
+    if (info.raw.isNull()) { return keyUnread(true, unsafe { ERR_peek_error() }); }
+    return privateRead(EvpKey.of(unsafe { EVP_PKCS82PKEY(info.raw as *pkcs8_priv_key_info_st) }), false);
+}
+
+/// The contents of an ASN.1 sequence at the beginning of the bytes, as far as they are there; null for anything else.
+fn sequenceIn<region r>(bytes: Slice<r, u8>) -> Slice<r, u8>? {
+    if (bytes.length < 2 || bytes[0] != 0x30) { return null; }
+    if ((bytes[1] & 0x80) == 0) { return Some(bytes[2..(2 + least(bytes.length - 2, bytes[1] as usize))]); }
+    let count = (bytes[1] & 0x7f) as usize;
+    if (count + 2 > bytes.length || count > 8) { return null; }
+    var length: usize = 0;
+    for (i in 0..count) { length = (length << 8) | (bytes[2 + i] as usize); }
+    return Some(bytes[(2 + count)..(2 + count + least(bytes.length - 2 - count, length))]);
+}
+
+/// A private key's own sequence begins with a number, and an encrypted one's with its algorithm.
+fn pkcs8Encrypted(bytes: Slice<u8>) -> bool => match (sequenceIn(bytes)) {
+    Some(inside) => inside.length >= 1 && inside[0] != 2,
+    null => false,
+};
+
+/// RSA's private key begins with a version, 0 or 1, and its public key with the modulus.
+fn rsaPrivateDer(bytes: Slice<u8>) -> bool => match (sequenceIn(bytes)) {
+    Some(inside) => inside.length >= 3 && inside[0] == 2 && inside[1] == 1 && (inside[2] & 0xfe) == 0,
+    null => false,
+};
+
+/// The key, or what to throw for there being none.
+/// Safety: OpenSSL's queue is this thread's.
+fn keyFound(env: Env, read: KeyRead, message: StringView) -> Result<EvpKey, Failure> {
+    let error = read.error;
+    if (read.locked) { return Err(env.throwTypeError("ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key")); }
+    if (read.key is Some(key)) { return Ok(key); }
+    return Err(unsafe { cryptoFailure(env, error, Some(message)) });
+}
+
+fn privateFound(env: Env, form: borrow KeyForm, bytes: Slice<u8>) -> Result<EvpKey, Failure> => keyFound(env, privateFrom(form, bytes), "Failed to read private key");
+
+/// The private key in the arguments from `at`: its data, format, encoding and passphrase.
+/// Safety: the data is copied before any JavaScript runs.
+fn privateGiven(call: Call, at: usize) -> Result<KeyData, Failure> {
+    let env = call.env();
+    let value = call.argument(at);
+    let bytes = if (value.kind()? == Kind.String) SecretBytes { bytes: value.utf8()? } else cryptoInput(value, "keyData is too big")?;
+    let form = secretFormGiven(call, at + 1, FormUse.Input)?;
+    return Ok(KeyData.pair(KEY_PRIVATE, privateFound(env, borrow form, bytes.view())?));
+}
+
+/// The same, or a handle of a private key.
+/// Safety: only whether there are bytes is asked.
+fn privateOrHandle(call: Call, at: usize) -> Result<KeyData, Failure> {
+    let value = call.argument(at);
+    if (value.kind()? == Kind.String || !(unsafe { value.anyContents()? } is null)) { return privateGiven(call, at); }
+    let data = keyGiven(value)?;
+    return if (data.kind == KEY_PRIVATE) Ok(data) else Err(keyKindWrong(call.env()));
+}
+
+/// The key in the arguments from `at`, public or private: a handle, or as privateGiven.
+/// Safety: as privateGiven.
+fn eitherGiven(call: Call, at: usize) -> Result<KeyData, Failure> {
+    let env = call.env();
+    let value = call.argument(at);
+    if (unsafe { value.anyContents()? } is null) {
+        let data = keyGiven(value)?;
+        return if (data.kind == KEY_SECRET) Err(keyKindWrong(env)) else Ok(data);
+    }
+    let bytes = cryptoInput(value, "keyData is too big")?;
+    let form = secretFormGiven(call, at + 1, FormUse.Input)?;
+    let asPublic = match (form.format) {
+        FORMAT_PEM => true,
+        FORMAT_DER => form.encoding == ENCODING_SPKI || (form.encoding == ENCODING_PKCS1 && !rsaPrivateDer(bytes.view())),
+        _ => { return Err(formMisuse(env)); }
+    };
+    if (asPublic) {
+        let read = if (form.format == FORMAT_PEM) publicFromPem(bytes.view()) else publicFromDer(form.encoding, bytes.view());
+        if (read.known) { return Ok(KeyData.pair(KEY_PUBLIC, keyFound(env, read, "Failed to read asymmetric key")?)); }
+    }
+    return Ok(KeyData.pair(KEY_PRIVATE, privateFound(env, borrow form, bytes.view())?));
+}
+
+// Writing.
+
+/// What the calls that write a private key take of a passphrase: never null, or OpenSSL would ask for one.
+fn passBytes(form: borrow KeyForm) -> Slice<u8> => match (borrow form.pass) {
+    Some(pass) => if (pass.view().length == 0) borrow EMPTY_BYTES[0..0] else pass.view(),
+    null => borrow EMPTY_BYTES[0..0],
+};
+
+/// Writes a private key; false when OpenSSL fails, or the encoding is not for this kind.
+/// Safety: OpenSSL reads the key and the passphrase in the call, and does not ask, having one.
+fn privateWritten(bio: borrow MemoryBio, key: borrow EvpKey, form: borrow KeyForm) -> bool {
+    let pass = passBytes(form);
+    let size = truncate<i32>(pass.length);
+    let text = form.format == FORMAT_PEM;
+    let nobody = 0 as *mut void;
+    unsafe {
+        if (form.encoding == ENCODING_PKCS8) { return pkcs8Written(bio, key, form, pass); }
+        if (form.encoding == ENCODING_PKCS1) {
+            if (keyId(key) != EVP_PKEY_RSA) { return false; }
+            let rsa = EVP_PKEY_get0_RSA(key.ptr());
+            if (rsa.isNull()) { return false; }
+            return (if (text) PEM_write_bio_RSAPrivateKey(bio.raw, rsa, form.cipher, pass.ptr, size, passphraseAsked, nobody) else i2d_RSAPrivateKey_bio(bio.raw, rsa)) == 1;
+        }
+        if (form.encoding != ENCODING_SEC1 || keyId(key) != EVP_PKEY_EC) { return false; }
+        let ec = EVP_PKEY_get0_EC_KEY(key.ptr());
+        if (ec.isNull()) { return false; }
+        return (if (text) PEM_write_bio_ECPrivateKey(bio.raw, ec, form.cipher, pass.ptr, size, passphraseAsked, nobody) else i2d_ECPrivateKey_bio(bio.raw, ec)) == 1;
+    }
+}
+
+/// PEM_write_bio_PKCS8PrivateKey, and the like for DER: those ask for a passphrase, having one, if they are told whom.
+/// Safety: OpenSSL reads the key, and copies the passphrase, in the call; the cipher's name is its constant.
+unsafe fn pkcs8Written(bio: borrow MemoryBio, key: borrow EvpKey, form: borrow KeyForm, pass: Slice<u8>) -> bool {
+    let none = 0 as *CChar;
+    let kind = if (form.format == FORMAT_PEM) c"PEM" else c"DER";
+    let encoder = KeyEncoder { raw: OSSL_ENCODER_CTX_new_for_pkey(key.ptr(), EVP_PKEY_KEYPAIR, kind.ptr(), c"PrivateKeyInfo".ptr(), none) };
+    if (encoder.raw.isNull()) { return false; }
+    if (OSSL_ENCODER_CTX_get_num_encoders(encoder.raw) == 0) { return pkcs8Assembled(bio, key, form, pass); }
+    if (!form.cipher.isNull()) {
+        if (OSSL_ENCODER_CTX_set_cipher(encoder.raw, EVP_CIPHER_get0_name(form.cipher), none) != 1) { return false; }
+        if (OSSL_ENCODER_CTX_set_passphrase(encoder.raw, pass.ptr, pass.length) != 1) { return false; }
+    }
+    return OSSL_ENCODER_to_bio(encoder.raw, bio.raw) == 1;
+}
+
+/// The same of a key that no provider has, which is one put together of its parts.
+/// Safety: as pkcs8Written; the structures are owned here.
+unsafe fn pkcs8Assembled(bio: borrow MemoryBio, key: borrow EvpKey, form: borrow KeyForm, pass: Slice<u8>) -> bool {
+    let text = form.format == FORMAT_PEM;
+    let info = Pkcs8Info { raw: EVP_PKEY2PKCS8(key.ptr()) };
+    if (info.raw.isNull()) { return false; }
+    if (form.cipher.isNull()) {
+        let plain = info.raw as *pkcs8_priv_key_info_st;
+        return (if (text) PEM_write_bio_PKCS8_PRIV_KEY_INFO(bio.raw, plain) else i2d_PKCS8_PRIV_KEY_INFO_bio(bio.raw, plain)) == 1;
+    }
+    let encrypted = PKCS8_encrypt(-1, form.cipher, pass.ptr as *CChar, truncate<i32>(pass.length), 0 as *mut u8, 0, 0, info.raw);
+    if (encrypted.isNull()) { return false; }
+    let written = (if (text) PEM_write_bio_PKCS8(bio.raw, encrypted as *X509_sig_st) else i2d_PKCS8_bio(bio.raw, encrypted as *X509_sig_st)) == 1;
+    X509_SIG_free(encrypted);
+    return written;
+}
+
+/// Safety: as privateWritten.
+fn publicWritten(bio: borrow MemoryBio, key: borrow EvpKey, form: borrow KeyForm) -> bool {
+    let text = form.format == FORMAT_PEM;
+    unsafe {
+        if (form.encoding != ENCODING_PKCS1) { return (if (text) PEM_write_bio_PUBKEY(bio.raw, key.ptr()) else i2d_PUBKEY_bio(bio.raw, key.ptr())) == 1; }
+        let rsa = EVP_PKEY_get0_RSA(key.ptr());
+        if (rsa.isNull()) { return false; }
+        return (if (text) PEM_write_bio_RSAPublicKey(bio.raw, rsa) else i2d_RSAPublicKey_bio(bio.raw, rsa)) == 1;
+    }
+}
+
+/// A pair's key, written: PEM as a string, DER as a Buffer.
+/// Safety: OpenSSL's queue is this thread's.
+fn keyWritten<region s>(env: Env<s>, data: borrow KeyData, form: borrow KeyForm) -> Result<Value<s>, Failure> {
+    let key = pairOf(env, data)?;
+    let quiet = Quiet.now();
+    let secret = data.kind == KEY_PRIVATE;
+    let failed = if (secret) "Failed to encode private key" else "Failed to encode public key";
+    if (form.format == FORMAT_JWK) { return Err(if (secret) unsafe { cryptoFailure(env, 0, Some(failed)) } else formMisuse(env)); }
+    let bio = MemoryBio.create();
+    if (bio.raw.isNull() || !(if (secret) privateWritten(borrow bio, borrow key, form) else publicWritten(borrow bio, borrow key, form))) {
+        let error = unsafe { ERR_peek_error() };
+        unsafe { ERR_clear_error(); }
+        return Err(unsafe { cryptoFailure(env, error, Some(failed)) });
+    }
+    return if (form.format == FORMAT_PEM) env.latin1(bio.bytes()) else env.buffer(bio.bytes());
+}
+
+/// What is given of a key that was generated: a handle, a JWK, or as keyWritten.
+fn keyEncoded<region s>(env: Env<s>, data: KeyData, form: borrow KeyForm) -> Result<Value<s>, Failure> {
+    if (form.handle) { return handleMade(env, data); }
+    if (form.format != FORMAT_JWK) { return keyWritten(env, borrow data, form); }
+    let jwk = env.object()?;
+    jwkWritten(env, borrow data, jwk, false)?;
+    return Ok(jwk);
+}
+
+// JSON Web Keys.
+
+fn jwkSet(jwk: Value, name: CStr, bytes: Slice<u8>) -> Result<void, Failure> => jwk.set(name, sliceText(jwk.env(), BASE64URL, bytes)?);
+
+/// A number, big-endian, in `size` bytes, or in as many as it needs for 0.
+/// Safety: the number is live, and OpenSSL writes `size` bytes at most.
+fn jwkNumber(jwk: Value, name: CStr, number: *bignum_st, size: usize) -> Result<void, Failure> {
+    if (number.isNull()) { return Err(jwk.env().throwError("ERR_CRYPTO_OPERATION_FAILED", "The key lacks a part")); }
+    let bits = truncate<usize>(unsafe { BN_num_bits(number) } as i64);
+    var room = SecretBytes.zeros(if (size == 0) (bits + 7) / 8 else size)?;
+    if (room.view().length != 0) {
+        let out = room.bytes.viewMut();
+        if (unsafe { BN_bn2binpad(number, out.ptr, truncate<i32>(out.length)) } < 0) { return Err(jwk.env().throwError("ERR_CRYPTO_OPERATION_FAILED", "The key lacks a part")); }
+    }
+    return jwkSet(jwk, name, room.view());
+}
+
+fn jwkRaw(jwk: Value, name: CStr, bytes: SecretBytes?) -> Result<void, Failure> {
+    let own = bytes ?? { return Err(jwk.env().throwError("ERR_CRYPTO_OPERATION_FAILED", "The key lacks a part")); };
+    return jwkSet(jwk, name, own.view());
+}
+
+/// Puts a key's parts on `jwk`, in Node's order. `pss` allows an RSA-PSS key, for which there is no JWK that says so.
+/// JavaScript may run at each, by a setter.
+fn jwkWritten(env: Env, data: borrow KeyData, jwk: Value, pss: bool) -> Result<void, Failure> {
+    let quiet = Quiet.now();
+    if (borrow data.matter is KeyMatter.Secret(bytes)) {
+        let encoded = sliceText(env, BASE64URL, bytes.get().view())?;
+        jwk.set(c"kty", env.string("oct")?)?;
+        return jwk.set(c"k", encoded);
+    }
+    let key = pairOf(env, data)?;
+    let secret = data.kind == KEY_PRIVATE;
+    let id = keyId(borrow key);
+    return match (id) {
+        EVP_PKEY_RSA => rsaJwk(env, borrow key, secret, jwk),
+        EVP_PKEY_RSA_PSS => if (pss) rsaJwk(env, borrow key, secret, jwk) else Err(jwkKindWrong(env)),
+        EVP_PKEY_EC => ecJwk(env, borrow key, secret, jwk),
+        NID_ED25519 => rawJwk(env, borrow key, secret, jwk, "Ed25519"),
+        NID_ED448 => rawJwk(env, borrow key, secret, jwk, "Ed448"),
+        EVP_PKEY_X25519 => rawJwk(env, borrow key, secret, jwk, "X25519"),
+        EVP_PKEY_X448 => rawJwk(env, borrow key, secret, jwk, "X448"),
+        NID_ML_DSA_44 => seedJwk(env, borrow key, secret, jwk, "ML-DSA-44"),
+        NID_ML_DSA_65 => seedJwk(env, borrow key, secret, jwk, "ML-DSA-65"),
+        NID_ML_DSA_87 => seedJwk(env, borrow key, secret, jwk, "ML-DSA-87"),
+        _ => Err(jwkKindWrong(env)),
+    };
+}
+
+fn jwkKindWrong(env: Env) -> Failure => env.throwError("ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE", "Unsupported JWK Key Type.");
+
+/// Safety: the numbers are the key's own, which lives in this call.
+fn rsaJwk(env: Env, key: borrow EvpKey, secret: bool, jwk: Value) -> Result<void, Failure> {
+    let rsa = unsafe { EVP_PKEY_get0_RSA(key.ptr()) };
+    if (rsa.isNull()) { return Err(keyKindWrong(env)); }
+    let none = 0 as *bignum_st;
+    var n = none;
+    var e = none;
+    var d = none;
+    unsafe { RSA_get0_key(rsa, borrow mut n as *mut *bignum_st, borrow mut e as *mut *bignum_st, borrow mut d as *mut *bignum_st); }
+    jwk.set(c"kty", env.string("RSA")?)?;
+    jwkNumber(jwk, c"n", n, 0)?;
+    jwkNumber(jwk, c"e", e, 0)?;
+    if (!secret) { return Ok(); }
+    var p = none;
+    var q = none;
+    var dp = none;
+    var dq = none;
+    var qi = none;
+    unsafe {
+        RSA_get0_factors(rsa, borrow mut p as *mut *bignum_st, borrow mut q as *mut *bignum_st);
+        RSA_get0_crt_params(rsa, borrow mut dp as *mut *bignum_st, borrow mut dq as *mut *bignum_st, borrow mut qi as *mut *bignum_st);
+    }
+    jwkNumber(jwk, c"d", d, 0)?;
+    jwkNumber(jwk, c"p", p, 0)?;
+    jwkNumber(jwk, c"q", q, 0)?;
+    jwkNumber(jwk, c"dp", dp, 0)?;
+    jwkNumber(jwk, c"dq", dq, 0)?;
+    return jwkNumber(jwk, c"qi", qi, 0);
+}
+
+/// Safety: as rsaJwk.
+fn ecJwk(env: Env, key: borrow EvpKey, secret: bool, jwk: Value) -> Result<void, Failure> {
+    let ec = unsafe { EVP_PKEY_get0_EC_KEY(key.ptr()) };
+    if (ec.isNull()) { return Err(keyKindWrong(env)); }
+    let group = unsafe { EC_KEY_get0_group(ec) };
+    let size = (truncate<usize>(unsafe { EC_GROUP_get_degree(group) } as i64) + 7) / 8;
+    let x = BigNumber.made();
+    let y = BigNumber.made();
+    if (unsafe { EC_POINT_get_affine_coordinates(group, EC_KEY_get0_public_key(ec), x.raw, y.raw, 0 as *mut bignum_ctx) } != 1) {
+        return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("Failed to get elliptic-curve point coordinates")) });
+    }
+    jwk.set(c"kty", env.string("EC")?)?;
+    jwkNumber(jwk, c"x", x.raw as *bignum_st, size)?;
+    jwkNumber(jwk, c"y", y.raw as *bignum_st, size)?;
+    let nid = unsafe { EC_GROUP_get_curve_name(group) };
+    let curve = match (nid) {
+        NID_X9_62_prime256v1 => "P-256",
+        NID_secp256k1 => "secp256k1",
+        NID_secp384r1 => "P-384",
+        NID_secp521r1 => "P-521",
+        _ => {
+            var message = Vector<u8>.create();
+            joined(borrow mut message, ["Unsupported JWK EC curve: ".bytes(), unsafe { cText(OBJ_nid2sn(nid)) }, ".".bytes()][..])?;
+            return Err(errorNamed(env, "ERR_CRYPTO_JWK_UNSUPPORTED_CURVE", message));
+        }
+    };
+    jwk.set(c"crv", env.string(curve)?)?;
+    return if (secret) jwkNumber(jwk, c"d", unsafe { EC_KEY_get0_private_key(ec) }, size) else Ok();
+}
+
+/// Throws an Error whose message is ASCII that is not a constant.
+fn errorNamed(env: Env, code: StringView, message: Vector<u8>) -> Failure => match (String.fromUtf8(message)) {
+    Ok(text) => env.throwError(code, text.view()),
+    Err(_) => env.throwError(code, ""),
+};
+
+fn rawJwk(env: Env, key: borrow EvpKey, secret: bool, jwk: Value, curve: StringView) -> Result<void, Failure> {
+    jwk.set(c"crv", env.string(curve)?)?;
+    if (secret) { jwkRaw(jwk, c"d", rawKey(key, true))?; }
+    jwkRaw(jwk, c"x", rawKey(key, false))?;
+    return jwk.set(c"kty", env.string("OKP")?);
+}
+
+fn seedJwk(env: Env, key: borrow EvpKey, secret: bool, jwk: Value, name: StringView) -> Result<void, Failure> {
+    if (secret) {
+        let seed = rawSeedOf(key, 32) ?? { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "key does not have an available seed")); };
+        jwkSet(jwk, c"priv", seed.view())?;
+    }
+    jwk.set(c"kty", env.string("AKP")?)?;
+    jwk.set(c"alg", env.string(name)?)?;
+    return jwkRaw(jwk, c"pub", rawKey(key, false));
+}
+
+fn jwkInvalid(env: Env, message: StringView) -> Failure => env.throwTypeError("ERR_CRYPTO_INVALID_JWK", message);
+
+/// The bytes of a part of a JWK, a string in either alphabet of base64.
+/// Safety: the text's copy is wiped, as nothing reads it after this.
+fn jwkBytes(value: Value) -> Result<SecretBytes, Failure> {
+    var text = value.asUtf16()?;
+    var room = SecretBytes.zeros(base64DecodedSize(text.view()))?;
+    let size = base64Decode(room.bytes.viewMut(), text.view());
+    let own = text.viewMut();
+    if (own.length != 0) { unsafe { OPENSSL_cleanse(own.ptr as *mut void, own.length * 2); } }
+    room.bytes.resize(size, 0)?;
+    return Ok(room);
+}
+
+fn jwkPart(value: Value) -> Result<BigNumber, Failure> => Ok(BigNumber.of(jwkBytes(value)?.view()));
+
+fn isString(value: Value) -> Result<bool, Failure> => Ok(value.kind()? == Kind.String);
+
+/// A part of a JWK. When its getter throws, that is forgotten for `message`.
+fn jwkGet<region s>(jwk: Value<s>, name: CStr, message: StringView) -> Result<Value<s>, Failure> {
+    match (jwk.get(name)) {
+        Ok(value) => { return Ok(value); }
+        Err(failure) => {
+            let _ = fsCaught(jwk.env(), failure)?;
+            return Err(jwkInvalid(jwk.env(), message));
+        }
+    }
+}
+
+/// A part that has to be a string.
+fn jwkText<region s>(jwk: Value<s>, name: CStr, message: StringView) -> Result<Value<s>, Failure> {
+    let value = jwkGet(jwk, name, message)?;
+    return if (isString(value)?) Ok(value) else Err(jwkInvalid(jwk.env(), message));
+}
+
+/// Safety: OpenSSL has the numbers once a call that takes them succeeds, and the key once it is assigned.
+fn rsaFromJwk(env: Env, jwk: Value) -> Result<KeyData, Failure> {
+    let wrong = "Invalid JWK RSA key";
+    let n = jwkGet(jwk, c"n", wrong)?;
+    let e = jwkGet(jwk, c"e", wrong)?;
+    let d = jwkGet(jwk, c"d", wrong)?;
+    let secret = isString(d)?;
+    if (!isString(n)? || !isString(e)? || (!secret && d.kind()? != Kind.Undefined)) { return Err(jwkInvalid(env, wrong)); }
+    var rsa = RsaParts { raw: unsafe { RSA_new() } };
+    if (rsa.raw.isNull()) { return Err(jwkInvalid(env, wrong)); }
+    {
+        var first = jwkPart(n)?;
+        var second = jwkPart(e)?;
+        if (first.raw.isNull() || second.raw.isNull() || unsafe { RSA_set0_key(rsa.raw, first.raw, second.raw, 0 as *mut bignum_st) } != 1) { return Err(jwkInvalid(env, wrong)); }
+        first.given();
+        second.given();
+    }
+    if (secret) {
+        let parts = [jwkGet(jwk, c"p", wrong)?, jwkGet(jwk, c"q", wrong)?, jwkGet(jwk, c"dp", wrong)?, jwkGet(jwk, c"dq", wrong)?, jwkGet(jwk, c"qi", wrong)?];
+        for (i in 0..parts.length) { if (!isString(parts[i])?) { return Err(jwkInvalid(env, wrong)); } }
+        var own = jwkPart(d)?;
+        var p = jwkPart(parts[0])?;
+        var q = jwkPart(parts[1])?;
+        var dp = jwkPart(parts[2])?;
+        var dq = jwkPart(parts[3])?;
+        var qi = jwkPart(parts[4])?;
+        if (own.raw.isNull() || unsafe { RSA_set0_key(rsa.raw, 0 as *mut bignum_st, 0 as *mut bignum_st, own.raw) } != 1) { return Err(jwkInvalid(env, wrong)); }
+        own.given();
+        if (unsafe { RSA_set0_factors(rsa.raw, p.raw, q.raw) } != 1) { return Err(jwkInvalid(env, wrong)); }
+        p.given();
+        q.given();
+        if (unsafe { RSA_set0_crt_params(rsa.raw, dp.raw, dq.raw, qi.raw) } != 1) { return Err(jwkInvalid(env, wrong)); }
+        dp.given();
+        dq.given();
+        qi.given();
+    }
+    let key = EvpKey.of(unsafe { EVP_PKEY_new() }) ?? { return Err(jwkInvalid(env, wrong)); };
+    if (unsafe { EVP_PKEY_assign(key.ptr() as *mut evp_pkey_st, EVP_PKEY_RSA, rsa.raw as *mut void) } != 1) { return Err(jwkInvalid(env, wrong)); }
+    let _ = rsa.given();
+    return Ok(KeyData.pair(if (secret) KEY_PRIVATE else KEY_PUBLIC, key));
+}
+
+/// Safety: OpenSSL copies the numbers, and takes a reference to the key.
+fn ecFromJwk(env: Env, jwk: Value, curve: Value) -> Result<KeyData, Failure> {
+    let wrong = "Invalid JWK EC key";
+    let name = cryptoName(curve, "The \"namedCurve\" argument must be a string")?;
+    let nid = curveNamed(name.view());
+    if (nid == NID_undef) { return Err(curveWrong(env)); }
+    let x = jwk.get(c"x")?;
+    let y = jwk.get(c"y")?;
+    let d = jwk.get(c"d")?;
+    let secret = isString(d)?;
+    if (!isString(x)? || !isString(y)? || (!secret && d.kind()? != Kind.Undefined)) { return Err(jwkInvalid(env, wrong)); }
+    let ec = EcKey { raw: unsafe { EC_KEY_new_by_curve_name(nid) } };
+    if (ec.raw.isNull()) { return Err(jwkInvalid(env, wrong)); }
+    let first = jwkPart(x)?;
+    let second = jwkPart(y)?;
+    if (unsafe { EC_KEY_set_public_key_affine_coordinates(ec.raw, first.raw, second.raw) } != 1) { return Err(jwkInvalid(env, wrong)); }
+    if (secret) {
+        let own = jwkPart(d)?;
+        if (unsafe { EC_KEY_set_private_key(ec.raw, own.raw as *bignum_st) } != 1) { return Err(jwkInvalid(env, wrong)); }
+    }
+    let key = EvpKey.of(unsafe { EVP_PKEY_new() }) ?? { return Err(jwkInvalid(env, wrong)); };
+    if (unsafe { EVP_PKEY_set1_EC_KEY(key.ptr() as *mut evp_pkey_st, ec.raw) } != 1) { return Err(jwkInvalid(env, wrong)); }
+    return Ok(KeyData.pair(if (secret) KEY_PRIVATE else KEY_PUBLIC, key));
+}
+
+fn curveWrong(env: Env) -> Failure => env.throwTypeError("ERR_CRYPTO_INVALID_CURVE", "Invalid EC curve name");
+
+// KeyObjectHandle's methods.
+
+/// init(kKeyTypeSecret, bytes), or init(kKeyTypePublic or kKeyTypePrivate, data, format, encoding, passphrase). A handle
+/// keeps the key that it has when this throws.
+fn keyInit(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _ = Native.of<KeyHandle>(call.receiver())?;
+    let kind = call.argument(0);
+    let quiet = Quiet.now();
+    let data = match (if (int32Valued(kind)?) kind.asInt32()? else -1) {
+        KEY_SECRET => KeyData.secret(cryptoInput(call.argument(1), "The key is too big")?)?,
+        KEY_PUBLIC => eitherGiven(call, 1)?.taken(KEY_PUBLIC),
+        KEY_PRIVATE => privateGiven(call, 1)?,
+        _ => { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"type\" argument must be kKeyTypeSecret, kKeyTypePublic or kKeyTypePrivate")); }
+    };
+    keySet(call, data)?;
+    return env.undefined();
+}
+
+/// getSymmetricKeySize().
+fn keySize(call: Call) -> Result<Value, Failure> {
+    let data = keyIn(call.receiver())?;
+    let bytes = secretOf(call.env(), borrow data)?;
+    return call.env().uint32(truncate<u32>(bytes.get().view().length));
+}
+
+/// getAsymmetricKeyType().
+fn keyKind(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let data = keyIn(call.receiver())?;
+    let key = pairOf(env, borrow data)?;
+    return match (keyKindName(keyId(borrow key))) { Some(name) => env.string(name), null => env.undefined() };
+}
+
+/// checkEcKeyData(): whether a key's point is on its curve, and a private one's number goes with it.
+/// Safety: the context is live.
+fn keyChecked(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let data = keyIn(call.receiver())?;
+    let key = pairOf(env, borrow data)?;
+    if (keyId(borrow key) != EVP_PKEY_EC) { return Err(keyKindWrong(env)); }
+    let quiet = Quiet.now();
+    let work = KeyWork.ofKey(borrow key);
+    if (work.raw.isNull()) { return env.boolean(false); }
+    return env.boolean((if (data.kind == KEY_PRIVATE) unsafe { EVP_PKEY_check(work.raw) } else unsafe { EVP_PKEY_public_check_quick(work.raw) }) == 1);
+}
+
+/// export(): a secret key's bytes; export(format, encoding) of a public key, with a cipher and a passphrase after them of
+/// a private one.
+fn keyExport(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let data = keyIn(call.receiver())?;
+    if (borrow data.matter is KeyMatter.Secret(bytes)) { return env.buffer(bytes.get().view()); }
+    let form = if (data.kind == KEY_PRIVATE) secretFormGiven(call, 0, FormUse.Export)? else formGiven(call, 0, FormUse.Export)?;
+    return keyWritten(env, borrow data, borrow form);
+}
+
+/// exportJwk(object, pss): the object, with the key's parts.
+fn keyExportJwk(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let data = keyIn(call.receiver())?;
+    let jwk = call.argument(0);
+    if (!objectLike(jwk)?) { return Err(cryptoMisuse(env, "The \"target\" argument must be an object")); }
+    let pss = call.argument(1);
+    if (pss.kind()? != Kind.Boolean) { return Err(cryptoMisuse(env, "The \"handleRsaPss\" argument must be a boolean")); }
+    jwkWritten(env, borrow data, jwk, pss.asBool()?)?;
+    return Ok(jwk);
+}
+
+/// initJwk(jwk, curve): the type of the key. The curve is for a key of kind EC.
+fn keyInitJwk(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _ = Native.of<KeyHandle>(call.receiver())?;
+    let jwk = call.argument(0);
+    if (!objectLike(jwk)?) { return Err(cryptoMisuse(env, "The \"jwk\" argument must be an object")); }
+    let quiet = Quiet.now();
+    let name = jwkText(jwk, c"kty", "Invalid JWK format")?.utf8()?;
+    var data: KeyData? = null;
+    if (bytesAre(name.view(), "oct")) {
+        data = Some(KeyData.secret(jwkBytes(jwkText(jwk, c"k", "Invalid JWK secret key format")?)?)?);
+    } else if (bytesAre(name.view(), "RSA")) {
+        data = Some(rsaFromJwk(env, jwk)?);
+    } else if (bytesAre(name.view(), "EC")) {
+        data = Some(ecFromJwk(env, jwk, call.argument(1))?);
+    }
+    let made = data ?? {
+        var message = Vector<u8>.create();
+        joined(borrow mut message, [upToZero(name.view()), " is not a supported JWK key type".bytes()][..])?;
+        return Err(cryptoThrown(env, "ERR_CRYPTO_INVALID_JWK", message.view()));
+    };
+    let kind = made.kind;
+    keySet(call, made)?;
+    return env.int32(kind);
+}
+
+/// initECRaw(curve, point): whether the point is one of the curve's.
+/// Safety: OpenSSL copies the point, and has the key once it is assigned.
+fn keyInitEcRaw(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _ = Native.of<KeyHandle>(call.receiver())?;
+    let name = cryptoName(call.argument(0), "The \"curve\" argument must be a string")?;
+    let bytes = cryptoInput(call.argument(1), "buffer is too big")?;
+    let quiet = Quiet.now();
+    var ec = EcKey { raw: unsafe { EC_KEY_new_by_curve_name(OBJ_txt2nid(name.view().ptr as *CChar)) } };
+    if (ec.raw.isNull()) { return env.boolean(false); }
+    let group = unsafe { EC_KEY_get0_group(ec.raw as *ec_key_st) };
+    let point = EcPoint { raw: unsafe { EC_POINT_new(group) } };
+    let given = bytes.view();
+    if (point.raw.isNull() || unsafe { EC_POINT_oct2point(group, point.raw, given.ptr, given.length, 0 as *mut bignum_ctx) } != 1) { return env.boolean(false); }
+    if (unsafe { EC_KEY_set_public_key(ec.raw, point.raw as *ec_point_st) } != 1) { return env.boolean(false); }
+    let key = EvpKey.of(unsafe { EVP_PKEY_new() }) ?? { return env.boolean(false); };
+    if (unsafe { EVP_PKEY_assign(key.ptr() as *mut evp_pkey_st, EVP_PKEY_EC, ec.raw as *mut void) } != 1) { return env.boolean(false); }
+    let _ = ec.given();
+    keySet(call, KeyData.pair(KEY_PUBLIC, key))?;
+    return env.boolean(true);
+}
+
+/// The arguments of initEDRaw and initPqcRaw: (name, bytes, type).
+struct RawGiven { name: Vector<u8>; bytes: SecretBytes; kind: i32; }
+
+fn rawGiven(call: Call) -> Result<RawGiven, Failure> {
+    let _ = Native.of<KeyHandle>(call.receiver())?;
+    let name = cryptoName(call.argument(0), "The \"name\" argument must be a string")?;
+    let bytes = cryptoInput(call.argument(1), "keyData is too big")?;
+    let kind = call.argument(2);
+    let number = if (int32Valued(kind)?) kind.asInt32()? else -1;
+    if (number != KEY_PUBLIC && number != KEY_PRIVATE) { return Err(call.env().throwTypeError("ERR_INVALID_ARG_VALUE", "The \"type\" argument must be kKeyTypePublic or kKeyTypePrivate")); }
+    return Ok(RawGiven { name: name, bytes: bytes, kind: number });
+}
+
+/// Gives the receiver the key, and says whether there is one.
+fn rawTaken(call: Call, kind: i32, key: EvpKey?) -> Result<Value, Failure> {
+    let own = key ?? { return call.env().boolean(false); };
+    keySet(call, KeyData.pair(kind, own))?;
+    return call.env().boolean(true);
+}
+
+/// initEDRaw(name, bytes, type).
+/// Safety: OpenSSL copies the bytes in the call.
+fn keyInitEdRaw(call: Call) -> Result<Value, Failure> {
+    let given = rawGiven(call)?;
+    let name = upToZero(given.name.view());
+    let id = if (bytesAre(name, "Ed25519")) NID_ED25519 else if (bytesAre(name, "Ed448")) NID_ED448 else if (bytesAre(name, "X25519")) EVP_PKEY_X25519 else if (bytesAre(name, "X448")) EVP_PKEY_X448 else 0;
+    if (id == 0) { return Err(keyKindWrong(call.env())); }
+    let quiet = Quiet.now();
+    let bytes = given.bytes.view();
+    let none = 0 as *mut engine_st;
+    let raw = if (given.kind == KEY_PRIVATE) unsafe { EVP_PKEY_new_raw_private_key(id, none, bytes.ptr, bytes.length) } else unsafe { EVP_PKEY_new_raw_public_key(id, none, bytes.ptr, bytes.length) };
+    return rawTaken(call, given.kind, EvpKey.of(raw));
+}
+
+/// initPqcRaw(name, bytes, type): the public key, or the seed of a private one.
+/// Safety: as keyInitEdRaw.
+fn keyInitPqcRaw(call: Call) -> Result<Value, Failure> {
+    let given = rawGiven(call)?;
+    let name = upToZero(given.name.view());
+    var id = 0;
+    for (i in 0usize..18) {
+        if (postQuantum(i) is Some(kind) && seedSize(kind.id) is Some(_) && bytesAre(name, kind.name)) { id = kind.id; }
+    }
+    if (id == 0) { return Err(keyKindWrong(call.env())); }
+    let quiet = Quiet.now();
+    let bytes = given.bytes.view();
+    if (given.kind == KEY_PRIVATE) { return rawTaken(call, KEY_PRIVATE, keyOfSeed(id, bytes)); }
+    return rawTaken(call, KEY_PUBLIC, EvpKey.of(unsafe { EVP_PKEY_new_raw_public_key(id, 0 as *mut engine_st, bytes.ptr, bytes.length) }));
+}
+
+/// rawPublicKey().
+fn keyRawPublic(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let data = keyIn(call.receiver())?;
+    let key = pairOf(env, borrow data)?;
+    let quiet = Quiet.now();
+    let bytes = rawKey(borrow key, false) ?? { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Failed to get raw public key")); };
+    return env.buffer(bytes.view());
+}
+
+/// rawSeed().
+fn keyRawSeed(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let data = keyIn(call.receiver())?;
+    let key = pairOf(env, borrow data)?;
+    let size = seedSize(keyId(borrow key)) ?? { return Err(keyKindWrong(env)); };
+    if (data.kind != KEY_PRIVATE) { return Err(keyKindWrong(env)); }
+    let quiet = Quiet.now();
+    let bytes = rawSeedOf(borrow key, size) ?? { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Failed to get raw seed")); };
+    return env.buffer(bytes.view());
+}
+
+/// equals(other): of a handle of the same type.
+/// Safety: both keys live in this call, and secret ones are compared in the same time wherever they differ.
+fn keyEquals(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let one = keyIn(call.receiver())?;
+    let two = keyGiven(call.argument(0))?;
+    if (one.kind != two.kind) { return Err(keyKindWrong(env)); }
+    if (one.kind == KEY_SECRET) {
+        let first = secretOf(env, borrow one)?;
+        let second = secretOf(env, borrow two)?;
+        let a = first.get().view();
+        let b = second.get().view();
+        return env.boolean(a.length == b.length && (a.length == 0 || unsafe { CRYPTO_memcmp(a.ptr as *void, b.ptr as *void, a.length) } == 0));
+    }
+    let first = pairOf(env, borrow one)?;
+    let second = pairOf(env, borrow two)?;
+    let quiet = Quiet.now();
+    let same = unsafe { EVP_PKEY_eq(first.ptr(), second.ptr()) };
+    if (same == -2) { return Err(env.throwError("ERR_CRYPTO_UNSUPPORTED_OPERATION", "Unsupported crypto operation")); }
+    return env.boolean(same == 1);
+}
+
+/// keyDetail(object): the object, with what the key's size and kind are.
+fn keyDetail(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let data = keyIn(call.receiver())?;
+    let target = call.argument(0);
+    if (!objectLike(target)?) { return Err(cryptoMisuse(env, "The \"target\" argument must be an object")); }
+    if (borrow data.matter is KeyMatter.Secret(bytes)) {
+        target.set(c"length", env.number(truncate<u32>(bytes.get().view().length) as f64 * 8.0)?)?;
+        return Ok(target);
+    }
+    let key = pairOf(env, borrow data)?;
+    let quiet = Quiet.now();
+    match (keyId(borrow key)) {
+        EVP_PKEY_RSA | EVP_PKEY_RSA2 => { rsaDetail(env, borrow key, target, false)?; }
+        EVP_PKEY_RSA_PSS => { rsaDetail(env, borrow key, target, true)?; }
+        EVP_PKEY_DSA => { dsaDetail(env, borrow key, target)?; }
+        EVP_PKEY_EC => { ecDetail(env, borrow key, target)?; }
+        EVP_PKEY_DH => {}
+        _ => { return Err(keyKindWrong(env)); }
+    }
+    return Ok(target);
+}
+
+/// Safety: a live number.
+fn bitsOf<region s>(env: Env<s>, number: *bignum_st) -> Result<Value<s>, Failure> => env.number((if (number.isNull()) 0 else unsafe { BN_num_bits(number) }) as f64);
+
+/// Safety: the numbers and the parameters are the key's own, which lives in this call.
+fn rsaDetail(env: Env, key: borrow EvpKey, target: Value, pss: bool) -> Result<void, Failure> {
+    let rsa = unsafe { EVP_PKEY_get0_RSA(key.ptr()) };
+    if (rsa.isNull()) { return Err(keyKindWrong(env)); }
+    var n = 0 as *bignum_st;
+    var e = 0 as *bignum_st;
+    unsafe { RSA_get0_key(rsa, borrow mut n as *mut *bignum_st, borrow mut e as *mut *bignum_st, 0 as *mut *bignum_st); }
+    if (n.isNull() || e.isNull()) { return Err(keyKindWrong(env)); }
+    target.set(c"modulusLength", bitsOf(env, n)?)?;
+    var exponent = SecretBytes.zeros((truncate<usize>(unsafe { BN_num_bits(e) } as i64) + 7) / 8)?;
+    if (exponent.view().length != 0) {
+        let out = exponent.bytes.viewMut();
+        let _ = unsafe { BN_bn2binpad(e, out.ptr, truncate<i32>(out.length)) };
+    }
+    target.set(c"publicExponent", cryptoArrayBuffer(env, exponent.view())?)?;
+    if (!pss) { return Ok(); }
+    let given = unsafe { RSA_get0_pss_params(rsa) };
+    if (given.isNull()) { return Ok(); }
+    // What the parameters leave out is SHA-1, MGF1 with it, and 20.
+    let parameters = unsafe { Ptr.toBorrow(given) };
+    var salt: i64 = 20;
+    if (!parameters.saltLength.isNull() && unsafe { ASN1_INTEGER_get_int64(borrow mut salt as *mut i64, parameters.saltLength as *asn1_string_st) } != 1) { return Ok(); }
+    let sha1 = unsafe { cText(OBJ_nid2ln(NID_sha1)) };
+    let digest = if (parameters.hashAlgorithm.isNull()) sha1 else unsafe { cText(OBJ_nid2ln(algorithmOf(parameters.hashAlgorithm))) };
+    var mask = sha1;
+    if (!parameters.maskGenAlgorithm.isNull() && !parameters.maskHash.isNull() && algorithmOf(parameters.maskGenAlgorithm) == NID_mgf1) {
+        mask = unsafe { cText(OBJ_nid2ln(algorithmOf(parameters.maskHash))) };
+    }
+    target.set(c"hashAlgorithm", env.latin1(digest)?)?;
+    target.set(c"mgf1HashAlgorithm", env.latin1(mask)?)?;
+    return target.set(c"saltLength", env.int32(truncate<i32>(salt))?);
+}
+
+/// Safety: the algorithm is live and OpenSSL's.
+fn algorithmOf(algorithm: *mut X509_algor_st) -> i32 {
+    var object = 0 as *asn1_object_st;
+    unsafe { X509_ALGOR_get0(borrow mut object as *mut *asn1_object_st, 0 as *mut i32, 0 as *mut *void, algorithm as *X509_algor_st); }
+    return unsafe { OBJ_obj2nid(object) };
+}
+
+/// Safety: as rsaDetail.
+fn dsaDetail(env: Env, key: borrow EvpKey, target: Value) -> Result<void, Failure> {
+    let dsa = unsafe { EVP_PKEY_get0_DSA(key.ptr()) };
+    if (dsa.isNull()) { return Err(keyKindWrong(env)); }
+    var p = 0 as *bignum_st;
+    var q = 0 as *bignum_st;
+    unsafe { DSA_get0_pqg(dsa, borrow mut p as *mut *bignum_st, borrow mut q as *mut *bignum_st, 0 as *mut *bignum_st); }
+    target.set(c"modulusLength", bitsOf(env, p)?)?;
+    return target.set(c"divisorLength", bitsOf(env, q)?);
+}
+
+/// Safety: as rsaDetail; the curve's name is a constant.
+fn ecDetail(env: Env, key: borrow EvpKey, target: Value) -> Result<void, Failure> {
+    let ec = unsafe { EVP_PKEY_get0_EC_KEY(key.ptr()) };
+    if (ec.isNull()) { return Err(keyKindWrong(env)); }
+    let name = unsafe { cText(OBJ_nid2sn(EC_GROUP_get_curve_name(EC_KEY_get0_group(ec)))) };
+    return target.set(c"namedCurve", env.latin1(name)?);
+}
+
+struct KeyHandleClass {}
+
+impl Methods for KeyHandleClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"init", call: keyInit },
+        1 => Method { name: c"getSymmetricKeySize", call: keySize },
+        2 => Method { name: c"getAsymmetricKeyType", call: keyKind },
+        3 => Method { name: c"checkEcKeyData", call: keyChecked },
+        4 => Method { name: c"export", call: keyExport },
+        5 => Method { name: c"exportJwk", call: keyExportJwk },
+        6 => Method { name: c"initECRaw", call: keyInitEcRaw },
+        7 => Method { name: c"initEDRaw", call: keyInitEdRaw },
+        8 => Method { name: c"initPqcRaw", call: keyInitPqcRaw },
+        9 => Method { name: c"rawPublicKey", call: keyRawPublic },
+        10 => Method { name: c"rawSeed", call: keyRawSeed },
+        11 => Method { name: c"initJwk", call: keyInitJwk },
+        12 => Method { name: c"keyDetail", call: keyDetail },
+        13 => Method { name: c"equals", call: keyEquals },
+        _ => null,
+    };
+}
+
+impl Class for KeyHandleClass {
+    fn name() -> CStr<static> => c"";
+
+    fn construct(call: Call) -> Result<void, Failure> => Native.attach(call.receiver(), KeyHandle { data: RefCell<KeyData?>.create(null) });
+}
+
+/// The binding's numbers for keys, in Node's order.
+fn keyConstants(binding: Value) -> Result<void, Failure> {
+    caresConstant(binding, c"kWebCryptoKeyFormatRaw", truncate<i32>(WEB_RAW))?;
+    caresConstant(binding, c"kWebCryptoKeyFormatPKCS8", truncate<i32>(WEB_PKCS8))?;
+    caresConstant(binding, c"kWebCryptoKeyFormatSPKI", truncate<i32>(WEB_SPKI))?;
+    caresConstant(binding, c"kWebCryptoKeyFormatJWK", truncate<i32>(WEB_JWK))?;
+    caresConstant(binding, c"EVP_PKEY_ED25519", NID_ED25519)?;
+    caresConstant(binding, c"EVP_PKEY_ED448", NID_ED448)?;
+    var i: usize = 0;
+    while (postQuantum(i) is Some(kind)) {
+        caresConstant(binding, kind.constant, kind.id)?;
+        i += 1;
+    }
+    caresConstant(binding, c"EVP_PKEY_X25519", EVP_PKEY_X25519)?;
+    caresConstant(binding, c"EVP_PKEY_X448", EVP_PKEY_X448)?;
+    caresConstant(binding, c"kKeyEncodingPKCS1", ENCODING_PKCS1)?;
+    caresConstant(binding, c"kKeyEncodingPKCS8", ENCODING_PKCS8)?;
+    caresConstant(binding, c"kKeyEncodingSPKI", ENCODING_SPKI)?;
+    caresConstant(binding, c"kKeyEncodingSEC1", ENCODING_SEC1)?;
+    caresConstant(binding, c"kKeyFormatDER", FORMAT_DER)?;
+    caresConstant(binding, c"kKeyFormatPEM", FORMAT_PEM)?;
+    caresConstant(binding, c"kKeyFormatJWK", FORMAT_JWK)?;
+    caresConstant(binding, c"kKeyTypeSecret", KEY_SECRET)?;
+    caresConstant(binding, c"kKeyTypePublic", KEY_PUBLIC)?;
+    return caresConstant(binding, c"kKeyTypePrivate", KEY_PRIVATE);
+}
+
+// The class under KeyObject.
+
+struct NativeKeyClass {}
+
+impl Methods for NativeKeyClass { fn method(index: usize) -> Method<static>? => null; }
+
+impl Class for NativeKeyClass {
+    fn name() -> CStr<static> => c"";
+
+    /// new NativeKeyObject(handle).
+    fn construct(call: Call) -> Result<void, Failure> {
+        let handle = call.argument(0);
+        if (!objectLike(handle)? || Native.find<KeyHandle>(handle)? is null) { return Err(cryptoMisuse(call.env(), "The \"handle\" argument must be a KeyObjectHandle")); }
+        let own = Native.of<KeyHandle>(handle)?;
+        let data = match (own.data.read().data()) { Some(key) => Some(key.shared()), null => null };
+        return Native.attach(call.receiver(), NativeKey { data: data });
+    }
+}
+
+/// lib/'s classes for each type of key, which a key that arrives is made with.
+struct SecretKeyMaker {}
+struct PublicKeyMaker {}
+struct PrivateKeyMaker {}
+
+/// createNativeKeyObjectClass(callback): what callback(NativeKeyObject) gives, an array with the classes for secret,
+/// public and private keys after its first, which are kept.
+fn nativeKeyClass(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let callback = call.argument(0);
+    if (callback.kind()? != Kind.Function) { return Err(cryptoMisuse(env, "The \"callback\" argument must be of type function")); }
+    let given = callback.call(env.undefined()?, [classOf<NativeKeyClass>(env)?][..])?;
+    if (!objectLike(given)?) { return Err(cryptoMisuse(env, "The callback must give an array of classes")); }
+    let classes = [given.at(1)?, given.at(2)?, given.at(3)?];
+    for (i in 0..classes.length) { if (classes[i].kind()? != Kind.Function) { return Err(cryptoMisuse(env, "The callback must give an array of classes")); } }
+    keep<SecretKeyMaker>(classes[0])?;
+    keep<PublicKeyMaker>(classes[1])?;
+    keep<PrivateKeyMaker>(classes[2])?;
+    return Ok(given);
+}
+
+// In messages.
+
+/// What a message has of a KeyObject, or null for any other value, or one without a key.
+fn keySent(value: Value) -> Result<KeyData?, Failure> {
+    let own = Native.find<NativeKey>(value)? ?? { return Ok(null); };
+    return Ok(match (borrow own.data) { Some(data) => Some(data.shared()), null => null });
+}
+
+fn keyMaker<region s>(env: Env<s>, kind: i32) -> Result<Value<s>?, Failure> => match (kind) {
+    KEY_SECRET => kept<SecretKeyMaker>(env),
+    KEY_PUBLIC => kept<PublicKeyMaker>(env),
+    _ => kept<PrivateKeyMaker>(env),
+};
+
+/// The KeyObject of a key that has arrived, whose class lib/ makes first if this env has not used it yet.
+/// Safety: the env's main context is entered.
+fn keyArrived<region s>(env: Env<s>, data: KeyData) -> Result<Value<s>, Failure> {
+    if (keyMaker(env, data.kind)? is null && !unsafe { EdgeCeeKeysLoaded(env.raw()) }) { return Err(Failure.Pending); }
+    let class_ = keyMaker(env, data.kind)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The crypto binding is not set up")); };
+    return class_.construct([handleMade(env, data)?][..]);
+}
+
+extern "C" {
+    /// Edge.js's: has lib/'s internal/crypto/keys loaded; false with an exception pending when it cannot be.
+    fn EdgeCeeKeysLoaded(env: *mut void) -> bool;
+}
+
+// For Edge.js's C++.
+
+/// Whether a value is the handle of a key, and what it has: its type, and a reference to OpenSSL's key, which is then the
+/// caller's, or a secret key's bytes, which stay the handle's.
+/// Safety: the env and the value are live, and each address has room for what it is given.
+@export("EdgeCeeKeyLook")
+unsafe fn keyLook(env: *mut napi_env__, value: *mut napi_value__, kind: *mut i32, key: *mut *mut evp_pkey_st, data: *mut *u8, size: *mut usize) -> bool {
+    let found = inspect(env as *mut void, value as *mut void, keyAt);
+    if (found.isNull()) { return false; }
+    let own = borrow Ptr.toBorrow(found as *KeyHandle).data;
+    let guard = own.read();
+    match (guard.data()) {
+        Some(has) => {
+            kind.write(has.kind);
+            match (borrow has.matter) {
+                KeyMatter.Pair(pair) => {
+                    let _ = EVP_PKEY_up_ref(pair.raw as *mut evp_pkey_st);
+                    key.write(pair.raw as *mut evp_pkey_st);
+                }
+                KeyMatter.Secret(bytes) => {
+                    data.write(bytes.get().view().ptr);
+                    size.write(bytes.get().view().length);
+                }
+            }
+            return true;
+        }
+        null => { return false; }
+    }
+}
+
+/// Safety: what is found lives in the object, which the caller has.
+fn keyAt(value: Value) -> Result<*mut void, Failure> {
+    if (!objectLike(value)?) { return Ok(0 as *mut void); }
+    let own = Native.find<KeyHandle>(value)? ?? { return Ok(0 as *mut void); };
+    return Ok(own as *KeyHandle as *mut KeyHandle as *mut void);
+}
+
+/// What keyHandle is asked for.
+struct HandleAsked { kind: i32; key: *mut evp_pkey_st; }
+
+/// A new handle of a key of OpenSSL's, taken for a public or a private one; null with an exception pending when there
+/// cannot be one. The reference stays the caller's.
+/// Safety: enterWith's; the key is live.
+@export("EdgeCeeKeyHandle")
+unsafe fn keyHandle(env: *mut napi_env__, kind: i32, key: *mut evp_pkey_st) -> *mut napi_value__ {
+    let asked = HandleAsked { kind: kind, key: key };
+    return enterWith(env as *mut void, borrow asked as *HandleAsked as *mut HandleAsked as *mut void, keyHandleMade) as *mut napi_value__;
+}
+
+/// Safety: `data` is keyHandle's, live in this call.
+fn keyHandleMade(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asked = unsafe { Ptr.toBorrow(data as *HandleAsked) };
+    if (asked.key.isNull()) { return Err(keyKindWrong(env)); }
+    let _ = unsafe { EVP_PKEY_up_ref(asked.key) };
+    return handleMade(env, KeyData.pair(asked.kind, EvpKey { raw: asked.key as usize }));
+}

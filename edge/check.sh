@@ -49,6 +49,9 @@ same tls_wrap "$N" tls-dump.js
 same http2 "$N" http2-dump.js
 same messaging "$N" messaging-dump.js
 same "crypto's digests and random bytes" "$N" crypto-hash-dump.js fips
+same "crypto's keys" "$N" crypto-keys-dump.js
+same "crypto's ciphers" "$N" crypto-cipher-dump.js
+same "crypto's signatures" "$N" crypto-sig-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -99,6 +102,9 @@ misuse tls-misuse.js
 misuse http2-misuse.js
 misuse messaging-misuse.js
 misuse crypto-hash-misuse.js
+misuse crypto-keys-misuse.js
+misuse crypto-cipher-misuse.js
+misuse crypto-sig-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
@@ -144,7 +150,7 @@ misuse stream-under-misuse.js
 # -eval-typescript, as it has no TypeScript, and, outside messaging, -error-stack-getter-throws and
 # -stack-overflow-stack-size.
 # The buffer binding's are Buffer's, atob()'s and btoa()'s, and the string encodings', with the large buffers of pummel
-# and test-crypto-cipheriv-decipheriv, whose update() of 2 GiB the C++ build never came to, having no buffer that long.
+# and test-crypto-cipheriv-decipheriv, whose update() of 2 GiB is refused.
 # test-buffer-constructor-node-modules-paths
 # fails on the C++ build, whose child dies as a vm context is torn down (see the web-platform tests below).
 # The process_methods binding's are process's, with the usage of memory and of the processor, the files of variables
@@ -179,7 +185,7 @@ misuse stream-under-misuse.js
 # the async hooks of its requests and of StatWatcher;
 # test-module-version and test-module-print-timing (Edge.js has no trace events) fail on both builds.
 # The crypto binding's are all of crypto's and Web Crypto's, with the async hooks of its jobs and the web-platform tests
-# (below), though only digests, HMAC, random bytes, primes and the switches are CeeSafe's yet. Of them two fail on both
+# (below), though key exchange and derivation, certificates and secure contexts are C++ still. Of them two fail on both
 # builds: test-crypto-x509 and async-hooks/test-crypto-pbkdf2, as the C++'s jobs are no async resources.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap

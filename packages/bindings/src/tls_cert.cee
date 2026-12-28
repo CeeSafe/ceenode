@@ -399,14 +399,20 @@ unsafe fn cryptoFailure(env: Env, error: u64, message: StringView?) -> Failure =
 
 /// Safety: as cryptoFailure; OpenSSL's names are constants.
 unsafe fn cryptoError<region s>(env: Env<s>, error: u64, message: StringView?) -> Result<Value<s>, Failure> {
-    let text = if (error == 0 && message is Some(given)) env.string(given)? else errorText(env, error)?;
-    let made = env.errorWith(text)?;
     var rest = Vector<u64>.create();
     var next = ERR_get_error();
     while (next != 0) {
         rest.push(next)?;
         next = ERR_get_error();
     }
+    return cryptoErrorWith(env, error, message, rest.view());
+}
+
+/// The same with the others that there are, the first first.
+/// Safety: OpenSSL's names are constants.
+unsafe fn cryptoErrorWith<region s>(env: Env<s>, error: u64, message: StringView?, rest: Slice<u64>) -> Result<Value<s>, Failure> {
+    let text = if (error == 0 && message is Some(given)) env.string(given)? else errorText(env, error)?;
+    let made = env.errorWith(text)?;
     if (rest.length != 0) {
         let stack = env.array(0)?;
         for (i in 0..rest.length) { stack.setAt(truncate<u32>(i), errorText(env, rest[rest.length - 1 - i])?)?; }
