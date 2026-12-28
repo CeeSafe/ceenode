@@ -1,0 +1,316 @@
+import napi;
+
+// StatWatcher, internalBinding('fs')'s class under fs.watchFile(), as Node's node_stat_watcher.cc has it: libuv asks for a
+// file's stats at an interval and says when they change. onchange(status, stats) then finds the current ones in the
+// binding's array for stats, and the previous ones in its second half.
+//
+// A StatWatcher is a libuv handle and an async resource (STATWATCHER) from `new` to its close, held until then as Node
+// holds a handle, and listed by process.getActiveResourcesInfo() while it keeps the loop alive. Its close, hasRef, ref
+// and unref are HandleWrap's, over AsyncWrap.prototype.
+// Where Node stops the process on misuse (arguments of the wrong kinds or counts, a second start), this throws. On a
+// handle that is closing, start returns UV_EBADF.
+
+/// The libuv side of a StatWatcher: a box of its own, whose address libuv keeps from uv_fs_poll_init to the close
+/// callback. It is freed by whichever of the object's drop and the close callback is second.
+struct StatPoll {
+    uv: uv_fs_poll_s;
+    host: Host;
+    env: *mut void;
+    /// The handle in the box, set once the box has its address.
+    handle: Cell<*mut uv_fs_poll_s>;
+    bigint: bool;
+    phase: Cell<Phase>;
+    /// The object went before the handle had closed: the close callback frees this.
+    orphan: Cell<bool>;
+    /// The env's teardown closed it: no more JavaScript.
+    teardown: Cell<bool>;
+    /// The env's cleanup hook was added, which the close callback removes.
+    hooked: Cell<bool>;
+    /// The object, held while the handle is open, so that it lives as long as libuv may call back to it.
+    wrapper: RefCell<Reference?>;
+    onclose: RefCell<Reference?>;
+    async_: AsyncResource;
+    /// Edge.js's token for the handle in its list, or null.
+    token: Cell<*mut void>;
+}
+
+/// What the object owns.
+struct StatOwner {
+    poll: *mut StatPoll;
+
+    /// The object is gone: after the close, as the handle holds it while it is open, or at the env's teardown.
+    /// Safety: the box is live until it is freed here or by `statClosed`, whichever is second; `orphan` says which.
+    drop {
+        let poll = statAt(this.poll);
+        match (poll.phase.get()) {
+            Phase.Open => {
+                poll.orphan.set(true);
+                poll.async_.end();
+                statClose(poll);
+            }
+            Phase.Closing | Phase.Closed => { poll.orphan.set(true); }
+            _ => { let freed: Box<StatPoll> = unsafe { Box.fromRaw(this.poll) }; }
+        }
+    }
+}
+
+/// Safety: a StatPoll's box is live for its owner and for its handle, one of which the caller has.
+fn statAt<region h>(raw: *mut StatPoll) -> borrow(h) StatPoll => unsafe { Ptr.toBorrow(raw as *StatPoll) };
+
+fn statIn<region s>(owner: borrow(s) StatOwner) -> borrow(s) StatPoll => statAt(owner.poll);
+
+/// The StatWatcher that the call is on; V8's TypeError for any other receiver.
+fn statOf<region s>(call: Call<s>) -> Result<borrow(s) StatPoll, Failure> => Ok(statIn(Native.of<StatOwner>(call.receiver())?));
+
+/// Made and not closed, as Node's HandleWrap::IsAlive: closing counts.
+fn statAlive(poll: borrow StatPoll) -> bool => poll.phase.get() == Phase.Open || poll.phase.get() == Phase.Closing;
+
+/// Starts closing an open handle.
+/// Safety: the handle is the box's own, open; `statClosed` runs once, from the loop.
+fn statClose(poll: borrow StatPoll) {
+    poll.phase.set(Phase.Closing);
+    unsafe { uv_close(poll.handle.get() as *mut uv_handle_s, statClosed); }
+}
+
+/// Takes the handle off the list of active ones.
+/// Safety: the env is live, and the token is the handle's own, given back once.
+fn statUnlisted(poll: borrow StatPoll) {
+    let token = poll.token.get();
+    poll.token.set(0 as *mut void);
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveHandle(poll.env, token); } }
+}
+
+/// libuv is done with the handle, which can be long after its close: it waits for the stat that is on its way. The env
+/// may be gone by then, and so nothing of it is touched after its teardown.
+/// Safety: libuv calls this once, on the loop's thread, with the handle that `statClose` closed; its box is freed last.
+@callback
+fn statClosed(uv: *mut uv_handle_s) {
+    let raw = unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut StatPoll;
+    let poll = statAt(raw);
+    poll.phase.set(Phase.Closed);
+    // With the hook on, and not run, the env is live; without one, nothing was the env's yet.
+    if (poll.hooked.get() && !poll.teardown.get()) {
+        statUnlisted(poll);
+        unsafe { poll.host.removeCleanup(statTornDown, raw as *mut void); }
+        unsafe { poll.host.enter(borrow StatClosing { poll: poll }); }
+        poll.async_.end();
+    }
+    poll.phase.set(Phase.Gone);
+    if (poll.orphan.get()) { let freed: Box<StatPoll> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// close()'s function, with the object as `this`.
+struct StatClosing<region h> { poll: borrow(h) StatPoll; }
+
+impl<region h> Entry for StatClosing<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let onclose = this.poll.onclose.take();
+        let wrapper = this.poll.wrapper.take();
+        let function = onclose ?? { return Ok(); };
+        let object = wrapper ?? { return Ok(); };
+        let context = this.poll.async_.held() ?? { return Ok(); };
+        let _ = function.value(env)?.makeCallback(context.context(), object.value(env)?, [])?;
+        return Ok();
+    }
+}
+
+/// The env is being torn down: the handle closes, without JavaScript, and lets go of all that is the env's.
+/// Safety: `data` is the box that added this hook, which `statClosed` removes before it can be freed.
+@callback
+fn statTornDown(data: *mut void) {
+    let poll = statAt(data as *mut StatPoll);
+    poll.teardown.set(true);
+    if (poll.phase.get() == Phase.Open) { statClose(poll); }
+    statUnlisted(poll);
+    poll.async_.end();
+    let _ = poll.onclose.replace(null);
+    let _ = poll.wrapper.replace(null);
+}
+
+/// Whether the list of active handles shows it: Node lists one that keeps the loop alive until its close callback.
+/// Safety: Edge.js calls this with the box it was given, whose token `statClosed` gives back before it is freed.
+@callback
+fn statListed(data: *mut void) -> bool {
+    let poll = statAt(data as *mut StatPoll);
+    return statAlive(poll) && unsafe { uv_has_ref(poll.handle.get() as *uv_handle_s) } != 0;
+}
+
+/// The handle's entry in process._getActiveHandles(): its owner, lib/'s StatWatcher, or the object.
+/// Safety: as statListed; Edge.js calls this in a handle scope, on the env's thread.
+@callback
+fn statOwnerOf(env: *mut void, data: *mut void) -> *mut void => unsafe { enterWith(env, data, statOwner) };
+
+/// Safety: as statListed.
+fn statOwner(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let poll = statAt(data as *mut StatPoll);
+    let object = (match (poll.wrapper.read().data()) {
+        Some(wrapper) => Some(wrapper.value(env)?),
+        null => null,
+    }) ?? { return Err(Failure.Pending); };
+    let owner = object.property(perIsolate(env)?.get(c"owner_symbol")?)?;
+    return Ok(if (owner.kind()? == Kind.Undefined) object else owner);
+}
+
+/// The file's stats changed, or it cannot be seen any more, or can again.
+/// Safety: libuv calls this on the loop's thread with a started handle, which is open; the stats are its own, for the call.
+@callback
+fn statChanged(uv: *mut uv_fs_poll_s, status: i32, previous: *uv_stat_t, current: *uv_stat_t) {
+    let poll = statAt(unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut StatPoll);
+    if (poll.phase.get() != Phase.Open || poll.teardown.get()) { return; }
+    unsafe { poll.host.enter(borrow StatChange { poll: poll, status: status, previous: Ptr.toBorrow(previous), current: Ptr.toBorrow(current) }); }
+}
+
+struct StatChange<region h> { poll: borrow(h) StatPoll; status: i32; previous: borrow(h) uv_stat_t; current: borrow(h) uv_stat_t; }
+
+impl<region h> Entry for StatChange<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = (match (this.poll.wrapper.read().data()) {
+            Some(wrapper) => Some(wrapper.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let state = fsStateOf(env)?;
+        let stats = if (this.poll.bigint) state.bigStats.value(env)? else state.stats.value(env)?;
+        fsStatsPut(stats, 0, this.poll.bigint, this.current)?;
+        fsStatsPut(stats, FS_STATS, this.poll.bigint, this.previous)?;
+        let onchange = object.get(c"onchange")?;
+        if (onchange.kind()? != Kind.Function) { return Ok(); }
+        let context = this.poll.async_.held() ?? { return Ok(); };
+        let _ = onchange.makeCallback(context.context(), object, [env.int32(this.status)?, stats][..])?;
+        return Ok();
+    }
+}
+
+struct StatWatcherClass {}
+
+impl Class for StatWatcherClass {
+    fn name() -> CStr<static> => c"StatWatcher";
+
+    /// new StatWatcher(bigint): a handle that is not started.
+    /// Safety: the box is libuv's from uv_fs_poll_init until `statClosed`, and freed here when libuv refuses it.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let host = env.host();
+        let loop_ = host.eventLoop()? as *mut uv_loop_s;
+        let raw = Box.intoRaw(Box.create(StatPoll {
+            host: host,
+            env: unsafe { env.raw() },
+            handle: Cell.create(0 as *mut uv_fs_poll_s),
+            bigint: isTrue(call.argument(0))?,
+            phase: Cell.create(Phase.Open),
+            orphan: Cell.create(false),
+            teardown: Cell.create(false),
+            hooked: Cell.create(false),
+            wrapper: RefCell<Reference?>.create(null),
+            onclose: RefCell<Reference?>.create(null),
+            async_: AsyncResource.of(PROVIDER_STATWATCHER),
+            token: Cell.create(0 as *mut void),
+        })?);
+        let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_poll_s };
+        let made = unsafe { uv_fs_poll_init(loop_, uv) };
+        if (made != 0) {
+            let freed: Box<StatPoll> = unsafe { Box.fromRaw(raw) };
+            return Err(env.throw_(uvException(env, made, "uv_fs_poll_init", null, null)?));
+        }
+        unsafe { uv_handle_set_data(uv as *mut uv_handle_s, raw as *mut void); }
+        let poll = statAt(raw);
+        poll.handle.set(uv);
+        let object = call.receiver();
+        // An object that cannot take it drops the StatOwner, which closes the handle.
+        Native.attach(object, StatOwner { poll: raw })?;
+        unsafe { host.addCleanup(statTornDown, raw as *mut void)?; }
+        poll.hooked.set(true);
+        asyncResourceBegin(borrow poll.async_, object)?;
+        let _ = poll.wrapper.replace(Some(Reference.of(object)?));
+        poll.token.set(unsafe {
+            EdgeRegisterActiveHandle(env.raw(), object.handle(), c"StatWatcher".ptr(), statListed, statOwnerOf, raw as *mut void, 0 as *mut void)
+        });
+        return Ok();
+    }
+}
+
+impl Methods for StatWatcherClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"start", call: statStart },
+        _ => null,
+    };
+}
+
+/// start(filename, interval): nothing, or libuv's error.
+/// Safety: the handle is the box's, made; libuv copies the path.
+fn statStart(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let poll = statOf(call)?;
+    if (poll.phase.get() == Phase.Gone) { return env.undefined(); }
+    if (call.count() != 2) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "start() takes the filename and the interval")); }
+    let path = fsPath(env, call.argument(0))?;
+    let interval = exactUint32(call.argument(1))? ?? {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"interval\" argument must be a uint32"));
+    };
+    if (poll.phase.get() != Phase.Open) { return env.int32(UV_EBADF as i32); }
+    if (unsafe { uv_is_active(poll.handle.get() as *uv_handle_s) } != 0) {
+        return Err(env.throwError("ERR_INVALID_STATE", "The StatWatcher is already started"));
+    }
+    let error = unsafe { uv_fs_poll_start(poll.handle.get(), statChanged, path.view().ptr as *CChar, interval) };
+    return if (error == 0) env.undefined() else env.int32(error);
+}
+
+/// close(callback): the callback runs with the object as `this` once libuv is done. Only the first close counts.
+fn statCloseCall(call: Call) -> Result<Value, Failure> {
+    let poll = statOf(call)?;
+    if (poll.phase.get() == Phase.Open) {
+        let callback = call.argument(0);
+        if (callback.kind()? == Kind.Function) { let _ = poll.onclose.replace(Some(Reference.of(callback)?)); }
+        statClose(poll);
+    }
+    return call.env().undefined();
+}
+
+/// Safety: the handle is made and not closed, and libuv allows this while it is closing.
+fn statHasRef(call: Call) -> Result<Value, Failure> {
+    let poll = statOf(call)?;
+    if (poll.phase.get() == Phase.Gone) { return call.env().undefined(); }
+    return call.env().boolean(statAlive(poll) && unsafe { uv_has_ref(poll.handle.get() as *uv_handle_s) } != 0);
+}
+
+/// Safety: as statHasRef.
+fn statRef(call: Call) -> Result<Value, Failure> {
+    let poll = statOf(call)?;
+    if (statAlive(poll)) { unsafe { uv_ref(poll.handle.get() as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// Safety: as statHasRef.
+fn statUnref(call: Call) -> Result<Value, Failure> {
+    let poll = statOf(call)?;
+    if (statAlive(poll)) { unsafe { uv_unref(poll.handle.get() as *mut uv_handle_s); } }
+    return call.env().undefined();
+}
+
+/// HandleWrap, under StatWatcher.prototype.
+struct StatHandleWrap {}
+
+impl Methods for StatHandleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: statCloseCall },
+        1 => Method { name: c"hasRef", call: statHasRef },
+        2 => Method { name: c"ref", call: statRef },
+        3 => Method { name: c"unref", call: statUnref },
+        _ => null,
+    };
+}
+
+impl Class for StatHandleWrap {
+    fn name() -> CStr<static> => c"HandleWrap";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// The class, its methods before the constructor as Node's template has them, over HandleWrap's and AsyncWrap's.
+fn statWatcher<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let class_ = classOf<StatWatcherClass>(env)?;
+    let handleWrap = classOf<StatHandleWrap>(env)?;
+    requestInherit(env, handleWrap)?;
+    let object = env.global()?.get(c"Object")?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, handleWrap.get(c"prototype")?][..])?;
+    return Ok(class_);
+}

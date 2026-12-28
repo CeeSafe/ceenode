@@ -290,70 +290,13 @@ extern "C" size_t EdgeZstdSetPledgedSrcSize(ZSTD_CCtx_s* cctx, uint64_t size) {
   return ZSTD_CCtx_setPledgedSrcSize(cctx, size);
 }
 ''')
-# fs_dir: an FSReqCallback is tagged, so that C can tell one from any other object, and gets three C functions: the tag
-# checked, the request made active, and its oncomplete called in its async context, as Node's Resolve and Reject do.
-sub("src/internal_binding/binding_fs.cc", """struct FsReqCallbackWrap {
-  napi_env env = nullptr;
-  int64_t async_id = 0;
-  bool destroy_queued = false;
-};
-""", """struct FsReqCallbackWrap {
-  napi_env env = nullptr;
-  int64_t async_id = 0;
-  bool destroy_queued = false;
-};
-
-// Marks the objects whose wrap is an FsReqCallbackWrap, for C.
-const napi_type_tag kFsReqCallbackTag = {0x4653526571436262ULL, 0x6564676543656553ULL};
-""")
-sub("src/internal_binding/binding_fs.cc", """  if (napi_wrap(env, this_arg, wrap, FSReqCallbackFinalize, nullptr, nullptr) != napi_ok) {
-    delete wrap;
-    return this_arg;
-  }
-  EdgeAsyncWrapEmitInitString(
-      env, wrap->async_id, "FSREQCALLBACK", EdgeAsyncWrapExecutionAsyncId(env), this_arg);
-""", """  if (napi_wrap(env, this_arg, wrap, FSReqCallbackFinalize, nullptr, nullptr) != napi_ok) {
-    delete wrap;
-    return this_arg;
-  }
-  napi_type_tag_object(env, this_arg, &kFsReqCallbackTag);
-  EdgeAsyncWrapEmitInitString(
-      env, wrap->async_id, "FSREQCALLBACK", EdgeAsyncWrapExecutionAsyncId(env), this_arg);
-""")
-sub("src/internal_binding/binding_fs.cc", """  napi_set_named_property(env, binding, name, cls);
-  if (out_ref != nullptr) napi_create_reference(env, cls, 1, out_ref);
-}
-
-}  // namespace
-""", """  napi_set_named_property(env, binding, name, cls);
-  if (out_ref != nullptr) napi_create_reference(env, cls, 1, out_ref);
-}
-
-}  // namespace
-
-// C, for CeeSafe's fs_dir.
-extern "C" bool EdgeIsFsReqCallback(napi_env env, napi_value value) {
-  bool tagged = false;
-  return napi_check_object_type_tag(env, value, &kFsReqCallbackTag, &tagged) == napi_ok && tagged;
-}
-
-extern "C" void EdgeFsReqCallbackBegin(napi_env env, napi_value req) {
-  if (EdgeIsFsReqCallback(env, req)) TrackActiveRequest(env, req);
-}
-
-// Node's request stays active until its callback and the microtasks after it are done.
-extern "C" void EdgeFsReqCallbackComplete(napi_env env, napi_value req, size_t argc, napi_value* argv) {
-  if (!EdgeIsFsReqCallback(env, req)) return;
-  napi_value oncomplete = nullptr;
-  napi_valuetype type = napi_undefined;
-  if (napi_get_named_property(env, req, "oncomplete", &oncomplete) == napi_ok && oncomplete != nullptr &&
-      napi_typeof(env, oncomplete, &type) == napi_ok && type == napi_function) {
-    InvokeFsReqCallback(env, req, oncomplete, argc, argv);
-  } else {
-    QueueFsReqCallbackDestroy(UnwrapFsReqCallback(env, req));
-  }
-  UntrackActiveRequest(env, req);
-}
+# fs: the descriptors that a worker counts get C names.
+sub("src/internal_binding/binding_initializers.h", "napi_value InitFs(napi_env env);\n",
+    'extern "C" napi_value InitFs(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_worker_env.h", """void EdgeWorkerEnvAddUnmanagedFd(napi_env env, int fd);
+void EdgeWorkerEnvRemoveUnmanagedFd(napi_env env, int fd);
+""", """extern "C" void EdgeWorkerEnvAddUnmanagedFd(napi_env env, int fd);
+extern "C" void EdgeWorkerEnvRemoveUnmanagedFd(napi_env env, int fd);
 """)
 sub("src/internal_binding/binding_initializers.h", "napi_value InitPerformance(napi_env env);\n",
     'extern "C" napi_value InitPerformance(napi_env env);  // or CeeSafe\'s\n')
@@ -1156,37 +1099,7 @@ extern "C" napi_value EdgeCeeStreamExternal(void* stream) {
   return EdgeStreamBaseGetExternal(EdgeCeeStreamBase(stream));
 }
 """, encoding="utf8")
-# FileHandle is CeeSafe's: its C++ goes, and the class is asked for once FSReqCallback is there. A transfer takes the
-# descriptor out of the handle, and refuses one in use.
-p = root / "src/internal_binding/binding_fs.cc"
-text = p.read_text(encoding="utf8")
-def cut(start, end):
-    global text
-    assert text.count(start) == 1, start
-    a = text.index(start)
-    text = text[:a] + text[text.index(end, a):]
-cut("struct FileHandleReadReq;\n", "enum class AsyncFsResultKind {")
-cut("void HoldFileHandleRef(FileHandleWrap* wrap) {", "napi_value CreateUvExceptionValue(napi_env env, int errorno, const char* syscall);")
-cut("void FinishFileHandleClose(FileHandleCloseReq* close_req, int result) {", "struct StatWatcherWrap {")
-a = text.index('  EnsureClassProperty(env,\n                      binding,\n                      "FileHandle",')
-b = text.index("&state.file_handle_ctor_ref);\n", a) + len("&state.file_handle_ctor_ref);\n")
-text = text[:a] + """  if (state.file_handle_ctor_ref == nullptr) {
-    napi_value cls = EdgeCeeFileHandleClass(env, GetRefValue(env, state.fs_req_ctor_ref));
-    if (cls != nullptr) {
-      napi_set_named_property(env, binding, "FileHandle", cls);
-      napi_create_reference(env, cls, 1, &state.file_handle_ctor_ref);
-    }
-  }
-""" + text[b:]
-a = "enum class AsyncFsResultKind {"
-assert text.count(a) == 1 and text.count("\nnamespace {\n") == 1
-text = text.replace("\nnamespace {\n", """
-// CeeSafe's FileHandle class, given the binding's FSReqCallback.
-extern "C" napi_value EdgeCeeFileHandleClass(napi_env env, napi_value fs_req_callback);
-
-namespace {
-""")
-p.write_text(text, encoding="utf8")
+# FileHandle is CeeSafe's: a transfer takes the descriptor out of the handle, and refuses one in use.
 p = root / "src/internal_binding/binding_messaging.cc"
 text = p.read_text(encoding="utf8")
 a = text.index('  napi_value release_fd = GetNamed(env, handle, "releaseFD");')
@@ -1583,6 +1496,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_stream_listener.cc"
     "${EDGE_ROOT}/src/edge_js_stream.cc"
     "${EDGE_ROOT}/src/edge_tls_wrap.cc"
+    "${EDGE_ROOT}/src/edge_fs.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
@@ -1590,6 +1504,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_config.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_constants.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_fs.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_dir.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_http2.cc"

@@ -1,0 +1,66 @@
+import napi;
+
+// The async resource of an object that is no stream's: a request of the file system's, a watcher of a file's stats, an
+// HTTP/2 session, its ping, or its settings. AsyncWrap's methods (libuv_stream.cee) find it by the object.
+
+/// async_wrap's Providers numbers of the file system's.
+const PROVIDER_FSREQCALLBACK: i32 = 8;
+const PROVIDER_FSREQPROMISE: i32 = 9;
+const PROVIDER_STATWATCHER: i32 = 37;
+
+/// Its id is -1 once it is over.
+struct AsyncResource {
+    context: RefCell<StreamContext?>;
+    id: Cell<f64>;
+    provider: i32;
+    /// The native side of its object has gone, as Node's deletes its wrap.
+    gone: Cell<bool>;
+}
+
+impl AsyncResource {
+    fn of(provider: i32) -> AsyncResource =>
+        AsyncResource { context: RefCell<StreamContext?>.create(null), id: Cell<f64>.create(-1.0), provider: provider, gone: Cell.create(false) };
+
+    /// Another holder of the context, for a callback that runs in it; null when there is none.
+    fn held(borrow this) -> StreamContext? => match (this.context.read().data()) {
+        Some(context) => Some(context.again()),
+        null => null,
+    };
+
+    /// The resource is over, which is async_hooks' destroy, once whatever runs in it has ended, and its object has none
+    /// from now.
+    fn end(borrow this) {
+        this.gone.set(true);
+        this.id.set(-1.0);
+        let _ = this.context.replace(null);
+    }
+}
+
+/// The name that async_hooks has for a resource of the provider.
+fn asyncResourceType(provider: i32) -> StringView<static> => match (provider) {
+    PROVIDER_FSREQCALLBACK => "FSREQCALLBACK",
+    PROVIDER_FSREQPROMISE => "FSREQPROMISE",
+    PROVIDER_STATWATCHER => "STATWATCHER",
+    PROVIDER_HTTP2SESSION => "HTTP2SESSION",
+    PROVIDER_HTTP2PING => "HTTP2PING",
+    _ => "HTTP2SETTINGS",
+};
+
+/// Begins the resource, which is `resource` to async_hooks, and ends the one that was.
+/// Safety: the context is live when its id is read.
+fn asyncResourceBegin(async_: borrow AsyncResource, resource: Value) -> Result<void, Failure> {
+    let context = AsyncContext.of(resource, asyncResourceType(async_.provider))?;
+    async_.id.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+    let _ = async_.context.replace(Some(StreamContext.of(context)?));
+    return Ok();
+}
+
+/// The async resource of an object that has one here; null for any other value.
+/// Safety: an object keeps what it owns, for the scope.
+fn asyncResourceOf<region s>(value: Value<s>) -> Result<(borrow(s) AsyncResource)?, Failure> {
+    if (Native.find<FsRequest>(value)? is Some(request)) { return Ok(Some(borrow request.async_)); }
+    if (Native.find<StatOwner>(value)? is Some(owner)) { return Ok(Some(borrow statIn(owner).async_)); }
+    if (Native.find<H2Owner>(value)? is Some(owner)) { return Ok(Some(borrow h2In(owner).async_)); }
+    if (Native.find<H2Waiting>(value)? is Some(waiting)) { return Ok(Some(borrow waiting.async_)); }
+    return Ok(null);
+}

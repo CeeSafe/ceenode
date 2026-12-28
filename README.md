@@ -38,7 +38,8 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `stream_wrap` (the requests of a write and a shutdown, and the writing, the reading and the life of every socket, pipe and terminal: `socket.write()`, `end()`, `cork()`, `'data'`, `pause()`, the `onread` option's buffer, `destroy()` and `'close'`, `ref()` and `unref()`, what `async_hooks` and `process.getActiveResourcesInfo()` say of them, the handles a child process is sent, and what `http`, `tls` and `http2` write and read under them) | `edge_stream_wrap.cc`, `edge_stream_listener.cc`, and the writes, shutdowns, reads, closes and async resources of `edge_stream_base.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `js_stream` (a stream written in JavaScript under a native consumer: `tls.connect({ socket })` and `http2` over any `Duplex`) | `edge_js_stream.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `stream_pipe` (one native stream piped into another, as `http2`'s `respondWithFile()` and `respondWithFD()` do) | `binding_stream_pipe.cc` | Node 24.13.1: the same output, where the C++ differs |
-| `fs`'s `FileHandle` (what `fs.promises.open()` gives: its reading as a stream under `readableWebStream()` and `http2`'s `respondWithFile()`, `close()`, and the warning of one that is collected while open); the rest of `fs` is still C++ | the class in `binding_fs.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `fs`'s `FileHandle` (what `fs.promises.open()` gives: its reading as a stream under `readableWebStream()` and `http2`'s `respondWithFile()`, `close()`, and the warning of one that is collected while open) | the class in `binding_fs.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `fs` (`node:fs`: every operation, at once, with a callback or with a promise, on files, directories, links, modes, owners and times; `fs.readFileSync()` and `writeFileSync()` of text, `fs.cpSync()` and `fs.rmSync()`, `fs.watchFile()`, and how the module loader finds and reads files) | `binding_fs.cc`, `edge_fs.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `tls_wrap` (`tls`, and so `https` and `http2` over it: handshakes, sessions and tickets, ALPN, SNI, OCSP, pre-shared keys, client certificates, what `getPeerCertificate()`, `getCipher()` and the like say, and TLS over any stream, TLS among them); its secure contexts are still C++ | `edge_tls_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `http2` (`http2`: sessions and streams of clients and servers over any stream, headers, trailers, server push, flow control, padding, priorities, pings, settings, ALTSVC, ORIGIN and GOAWAY, and its entries in `perf_hooks`) | `binding_http2.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
@@ -58,8 +59,10 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 `-textdecoder-utf16-surrogates`), two of the HTTP parser's async hooks (`async-hooks/test-httpparser.request` and
 `.response`), two of blobs (`test-blob-createobjecturl`, `test-worker-message-mark-as-uncloneable`), and
 `test-dotenv`, and `test-accessor-properties` (the getters of a TTY's prototypes), and three of http2's
-(`test-http2-client-destroy`, `test-http2-createwritereq` and `test-http2-perf_hooks`), so 306, and a
-few more or fewer as races are lost or won (294 in the last run, with `http2`). The tests that differ from run
+(`test-http2-client-destroy`, `test-http2-createwritereq` and `test-http2-perf_hooks`), and six of fs's
+(`test-fs-error-messages`, `test-fs-filehandle`, `test-fs-promises-file-handle-close`, `test-fs-readdir-ucs2`,
+`test-fs-realpath-pipe` and `async-hooks/test-statwatcher`), so 300, and a
+few more or fewer as races are lost or won (286 in the last run, with `fs`). The tests that differ from run
 to run are races that the C++ build has as well: `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
@@ -116,7 +119,6 @@ Known gaps:
   replaces `Map` or `Map.prototype.set` does not change it. A code is read as Node reads it on x86-64: a number cut to
   an integer, with NaN, `undefined` and a number out of int32's range as -2147483648. Where Node stops the process (a
   code that is not negative, or an argument that is neither a number nor `undefined`) it throws.
-  `test-fs-error-messages` fails on both builds, in an error path of Edge.js's C++ `fs`.
 - `spawn_sync` runs the child on a loop of its own, as Node does, and reads the options in Node's order, with its checks
   and its errors (Edge.js's C++ returns EINVAL where Node throws a TypeError, takes strings and ArrayBuffers as input,
   refuses a function as the options, runs a child for stdio that Node refuses, and gives three outputs for one fd). Output is read in Node's 64 KiB chunks. Where Node
@@ -129,9 +131,8 @@ Known gaps:
 - `fs_dir` runs each request's `oncomplete` in the request's async context, before and after hooks and all, and makes
   a DirHandle an async resource of its own (`DIRHANDLE`), as Node does: Edge.js's C++ called back outside any context.
   Its errors are Node's: an `opendirSync()` error does not name the path, an `opendir()` one does, and a close gives
-  `null`. A handle dropped open is closed on garbage collection with Node's warning. Its requests are Edge.js's
-  `FSReqCallback`s, which the patch tags so that a request can be told from any other object; their async ids and
-  `process.getActiveResourcesInfo()` are Edge.js's. Where Node stops the process or works on freed memory (too few
+  `null`. A handle dropped open is closed on garbage collection with Node's warning. Its requests are the `fs`
+  binding's `FSReqCallback`s. Where Node stops the process or works on freed memory (too few
   arguments, a request that is not an `FSReqCallback`, a `bufferSize` that is not a number, a read or close after the
   close or while a request on the handle runs) it throws. Not here: AsyncWrap's methods under `DirHandle.prototype`, a
   promise for `kUsePromises` (lib/ never asks this binding for one), and the permission model's read check and trace
@@ -367,7 +368,9 @@ Known gaps:
   makes then is the one that stays, as Node's.
   The state is a box of the stream's own that libuv's handle points to: the object's collection and libuv's close
   callback come in either order, and the second of them frees it. When an env ends with handles open, a worker's
-  or the process's, each is closed without JavaScript. A handle's callbacks are called through N-API's callback
+  or the process's, each is closed without JavaScript. What libuv's pool still has then, of a file, a watcher of stats
+  or a lookup, can end after the env has: it lets go of all that is the env's at the teardown
+  (`pool-end-misuse.js` ends workers so). A handle's callbacks are called through N-API's callback
   scope, where Edge.js leaves what `process.nextTick`'s queue threw as the scope closed pending, and the next
   handle's callback was lost to it; the N-API package gives it to `uncaughtException` there and runs what is left
   of the queue, as Node does, for every binding's callbacks. The
@@ -406,6 +409,17 @@ Known gaps:
   an error for the process when it does not close. While libuv reads, the handle and the user's buffer are held.
   What `onread` throws goes to the process, or to the JavaScript whose call was answered at once.
   Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws.
+- `fs` follows Node's node_file.cc and node_stat_watcher.cc. With a callback or a promise an operation runs in libuv's
+  pool, with an async resource of its own (`FSREQCALLBACK`, `FSREQPROMISE`), where Edge.js's C++ did some at once. The
+  memory of a read or a write is held until libuv is done, whatever JavaScript does with its ArrayBuffer meanwhile; what
+  can shrink is read by way of a copy. A file that is opened for a worker that has ended is closed. `rmSync()` removes a
+  tree through the descriptors of its directories, so a directory swapped for a link meanwhile does not lead out of it.
+  `cpSync()` and `rmSync()` give the errors of Node's, which has them from C++'s `std::filesystem`; where one that Node
+  does not expect stops the process there, it is thrown here. A StatWatcher is a handle and an async resource
+  (`STATWATCHER`) from `new`. An `FSReqCallback` is in `process.getActiveResourcesInfo()` from when its operation begins,
+  where Node lists it from `new`; lib/ does both at once.
+  Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws. Not here: the
+  permission model's checks, trace events and `--trace-sync-io`, which Edge.js does not have.
 - `stream_pipe` follows Node's stream_pipe.cc: a pipe is an async resource (`STREAMPIPE`) and a listener of both its
   streams. It asks the sink how much it wants where the sink says so, as HTTP/2 does, reads that much, writes it, and
   goes on when that is written; at the source's end it shuts the sink, and `onunpipe` is called in the check phase.

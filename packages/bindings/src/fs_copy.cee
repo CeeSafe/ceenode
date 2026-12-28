@@ -1,0 +1,722 @@
+import napi;
+
+// What node:fs does with whole trees, at once: rmSync, cpSync's checks, its overwriting of a file and its copying of a
+// directory; and the module loader's legacyMainResolve. Node writes these with C++'s std::filesystem, whose errors are
+// errnos and reach JavaScript as "CODE, message 'path'" (errnoException), so what that library does in each case is done
+// here over the system's calls and libuv's.
+//
+// A tree is removed through the descriptors of its directories, none of which is opened through a symbolic link, so a
+// directory that is swapped for a link meanwhile does not lead out of it.
+// Where Node stops the process, on arguments of the wrong kinds or counts or on an error that it does not expect of the
+// file system, this throws.
+
+@header("dirent.h", "fcntl.h", "stddef.h", "unistd.h")
+extern "C" {
+    @ctype("DIR")
+    struct DirStream;
+    struct dirent { d_type: u8; }
+    @cvalue("offsetof(struct dirent, d_name)")
+    const DIRENT_NAME_AT: usize = 19;
+    fn fdopendir(fd: i32) -> *mut DirStream;
+    fn readdir(dir: *mut DirStream) -> *mut dirent;
+    fn dirfd(dir: *mut DirStream) -> i32;
+    fn closedir(dir: *mut DirStream) -> i32;
+    fn openat(at: i32, path: *CChar, flags: i32, ...) -> i32;
+    fn unlinkat(at: i32, path: *CChar, flags: i32) -> i32;
+    const AT_REMOVEDIR: i32 = 512;
+    const O_CLOEXEC: u32 = 524288;
+    const DT_UNKNOWN: u8 = 0;
+    const DT_DIR: u8 = 4;
+    const DT_REG: u8 = 8;
+    const DT_LNK: u8 = 10;
+}
+
+/// The mode that a directory is made with, less the process's mask.
+const MODE_DIRECTORY: i32 = 511;
+
+// Directories, entry by entry.
+
+/// An open directory.
+struct OpenDir {
+    raw: *mut DirStream;
+
+    /// Safety: the directory is this one's, closed only here, with its descriptor.
+    drop { let _ = unsafe { closedir(this.raw) }; }
+}
+
+/// An entry's name, a C string, and its kind, one of DT_*.
+struct DirEntry { name: Vector<u8>; kind: u8; }
+
+impl OpenDir {
+    /// The directory at a path, by its descriptor `at` for a relative one, or -100 (AT_FDCWD); null with errno set.
+    /// Safety: the path is a C string; the descriptor is the directory's once fdopendir has it.
+    fn open(at: i32, path: borrow Vector<u8>, flags: u32) -> OpenDir? {
+        let fd = unsafe { openat(at, path.view().ptr as *CChar, truncate<i32>(truncate<u32>(O_DIRECTORY) | flags | O_CLOEXEC)) };
+        if (fd < 0) { return null; }
+        let raw = unsafe { fdopendir(fd) };
+        if (raw.isNull()) {
+            let error = errno();
+            closeFile(fd);
+            errnoSet(error);
+            return null;
+        }
+        return Some(OpenDir { raw: raw });
+    }
+
+    /// Safety: the directory is open while this is.
+    fn descriptor(borrow this) -> i32 => unsafe { dirfd(this.raw) };
+
+    /// The next entry but "." and "..", in the file system's order; null at the end, or with errno set.
+    /// Safety: the entry is the directory's until the next call, and its name, a C string, is copied.
+    fn next(borrow this) -> Result<DirEntry?, Failure> {
+        loop {
+            errnoSet(0);
+            let entry = unsafe { readdir(this.raw) };
+            if (entry.isNull()) { return Ok(null); }
+            let name = unsafe { cBytes((entry as *u8).add(DIRENT_NAME_AT) as *CChar) };
+            if (name == ".".bytes() || name == "..".bytes()) { continue; }
+            let kind = unsafe { Ptr.toBorrow(entry as *dirent) }.d_type;
+            return Ok(Some(DirEntry { name: pathC(name)?, kind: kind }));
+        }
+    }
+}
+
+const AT_WORKING_DIRECTORY: i32 = -100;
+
+/// Safety: errno is this thread's.
+fn errnoSet(error: i32) { unsafe { __errno_location().write(error); } }
+
+// Paths. Those with a zero byte at the end, for the system, come from pathC and fsPath; the others have none.
+
+fn pathC(path: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.withCapacity(path.length + 1)?;
+    out.extend(path)?;
+    out.push(0)?;
+    return Ok(out);
+}
+
+const SLASH: u8 = '/' as u8;
+
+/// `name` in the directory, or itself when it is absolute, as std::filesystem's operator/.
+fn pathJoin(directory: Slice<u8>, name: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    if (name.length > 0 && name[0] == SLASH) { return bytesFrom(name); }
+    var out = bytesFrom(directory)?;
+    if (out.length > 0 && directory[directory.length - 1] != SLASH) { out.push(SLASH)?; }
+    out.extend(name)?;
+    return Ok(out);
+}
+
+/// std::filesystem's parent_path: "" for a lone name, the path itself for a root, and "a" for "a/".
+fn pathParent<region s>(path: Slice<s, u8>) -> Slice<s, u8> {
+    var end = path.length;
+    while (end > 0 && path[end - 1] != SLASH) { end -= 1; }
+    while (end > 0 && path[end - 1] == SLASH) { end -= 1; }
+    if (end > 0) { return path[0..end]; }
+    if (path.length > 0 && path[0] == SLASH) { return path[0..1]; }
+    return path[0..0];
+}
+
+/// A path's names, one after the other, without empty ones.
+struct PathNames<region s> { path: Slice<s, u8>; at: usize; }
+
+impl<region s> PathNames<s> {
+    fn of(path: Slice<s, u8>) -> PathNames<s> => PathNames { path: path, at: 0 };
+
+    fn next(borrow mut this) -> Slice<s, u8>? {
+        while (this.at < this.path.length && this.path[this.at] == SLASH) { this.at += 1; }
+        let start = this.at;
+        while (this.at < this.path.length && this.path[this.at] != SLASH) { this.at += 1; }
+        return if (this.at > start) Some(this.path[start..this.at]) else null;
+    }
+}
+
+fn pathRooted(path: Slice<u8>) -> bool => path.length > 0 && path[0] == SLASH;
+
+fn pathOpenEnded(path: Slice<u8>) -> bool => path.length > 0 && path[path.length - 1] == SLASH;
+
+/// Whether two are the same path as std::filesystem compares them, name by name.
+fn pathSame(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (pathRooted(a) != pathRooted(b) || pathOpenEnded(a) != pathOpenEnded(b)) { return false; }
+    var left = PathNames.of(a);
+    var right = PathNames.of(b);
+    loop {
+        match (left.next()) {
+            Some(name) => {
+                let other = right.next() ?? { return false; };
+                if (name != other) { return false; }
+            }
+            null => { return right.next() is null; }
+        }
+    }
+}
+
+/// Whether `inner` begins with all the names of `outer`, both absolute, from the working directory if they were not.
+/// Dots are names like others, as in Node.
+fn pathInside(outer: Slice<u8>, inner: Slice<u8>) -> Result<bool, Failure> {
+    let a = pathAbsolute(outer)?;
+    let b = pathAbsolute(inner)?;
+    var left = PathNames.of(a.view());
+    var right = PathNames.of(b.view());
+    while (left.next() is Some(name)) {
+        let other = right.next() ?? { return Ok(false); };
+        if (name != other) { return Ok(false); }
+    }
+    return Ok(true);
+}
+
+/// From the working directory, which is "" when the system cannot say.
+fn pathAbsolute(path: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    if (pathRooted(path)) { return bytesFrom(path); }
+    var directory = Vector<u8>.create();
+    let _ = workingDirectory(mut directory)?;
+    return pathJoin(directory.view(), path);
+}
+
+/// An absolute path without "." and "..", and without a slash at its end but for the root's.
+fn pathNormal(path: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.withCapacity(path.length + 1)?;
+    var names = PathNames.of(path);
+    while (names.next() is Some(name)) {
+        if (name == ".".bytes()) { continue; }
+        if (name == "..".bytes()) {
+            while (out.length > 0) {
+                let last = out.pop();
+                if (last == Some(SLASH)) { break; }
+            }
+            continue;
+        }
+        out.push(SLASH)?;
+        out.extend(name)?;
+    }
+    if (out.length == 0) { out.push(SLASH)?; }
+    return Ok(out);
+}
+
+/// std::filesystem's weakly_canonical, of an absolute path: what there is of it without symbolic links, and the rest
+/// without dots; or an errno.
+fn pathCanonical(path: Slice<u8>, into: borrow mut Vector<u8>) -> Result<i32, Failure> {
+    if (fsKind(pathC(path)?.view()) >= 0) { return pathRead(FsOp.Realpath, path, into); }
+    var there = Vector<u8>.create();
+    there.push(SLASH)?;
+    var names = PathNames.of(path);
+    var rest: Slice<u8>? = null;
+    while (names.next() is Some(name)) {
+        let longer = pathJoin(there.view(), name)?;
+        if (fsKind(pathC(longer.view())?.view()) < 0) {
+            rest = Some(name);
+            break;
+        }
+        there = longer;
+    }
+    var whole = Vector<u8>.create();
+    let error = pathRead(FsOp.Realpath, there.view(), mut whole)?;
+    if (error != 0) { return Ok(error); }
+    while (rest is Some(name)) {
+        whole.push(SLASH)?;
+        whole.extend(name)?;
+        rest = names.next();
+    }
+    into.extend(pathNormal(whole.view())?.view())?;
+    // A path that ended in a slash, or in dots, ends in a slash.
+    let last = path[(pathParent(path).length)..path.length];
+    let open = pathOpenEnded(path) || last == "/.".bytes() || last == "/..".bytes();
+    if (open && !pathOpenEnded(into.view())) { into.push(SLASH)?; }
+    return Ok(0);
+}
+
+/// What a link says, or the real path: 0, or an errno.
+/// Safety: as fsNow; the answer is libuv's until the request is cleaned up, and copied.
+fn pathRead(op: FsOp, path: Slice<u8>, into: borrow mut Vector<u8>) -> Result<i32, Failure> {
+    let work = FsWork.of(op, pathC(path)?);
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let error = unsafe { fsStart(0 as *mut uv_loop_s, raw, borrow work, fsAtOnce()) };
+    let copied: Result<void, AllocError> = if (error < 0) Ok() else into.extend(unsafe { cBytes(uv_fs_get_ptr(raw as *uv_fs_s) as *CChar) });
+    unsafe { uv_fs_req_cleanup(raw); }
+    copied?;
+    return Ok(if (error < 0) -error else 0);
+}
+
+/// Makes a link at `at` that says `target`: 0, or an errno.
+fn pathLink(target: Slice<u8>, at: Slice<u8>) -> Result<i32, Failure> {
+    var work = FsWork.of(FsOp.Symlink, pathC(target)?);
+    work.dest = pathC(at)?;
+    return Ok(-fsResult(borrow work));
+}
+
+/// What is at a path, or the errno that says why it cannot be seen.
+struct PathLook { error: i32; mode: u64; dev: u64; ino: u64; atime: f64; mtime: f64; }
+
+impl PathLook {
+    fn is(borrow this, format: i64) -> bool => this.error == 0 && this.mode & truncate<u64>(S_IFMT) == truncate<u64>(format);
+
+    /// Nothing is there, as std::filesystem's file_type::not_found.
+    fn none(borrow this) -> bool => this.error == ENOENT || this.error == ENOTDIR;
+
+    fn same(borrow this, other: borrow PathLook) -> bool => this.error == 0 && other.error == 0 && this.dev == other.dev && this.ino == other.ino;
+
+    /// Neither a file, a directory nor a link, of which std::filesystem compares no two.
+    fn other(borrow this) -> bool => this.error == 0 && !this.is(S_IFREG) && !this.is(S_IFDIR) && !this.is(S_IFLNK);
+}
+
+/// Safety: as fsNow; the stats are read before the request is cleaned up.
+fn pathLook(path: Slice<u8>, follow: bool) -> Result<PathLook, Failure> {
+    let work = FsWork.of(if (follow) FsOp.Stat else FsOp.Lstat, pathC(path)?);
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let error = unsafe { fsStart(0 as *mut uv_loop_s, raw, borrow work, fsAtOnce()) };
+    var look = PathLook { error: -error, mode: 0, dev: 0, ino: 0, atime: 0.0, mtime: 0.0 };
+    if (error == 0) {
+        let stat = unsafe { Ptr.toBorrow(uv_fs_get_statbuf(raw) as *uv_stat_t) };
+        look.mode = stat.st_mode;
+        look.dev = stat.st_dev;
+        look.ino = stat.st_ino;
+        look.atime = round<f64>(fsStatTime(stat, 10)) + round<f64>(fsStatTime(stat, 11)) / 1e9;
+        look.mtime = round<f64>(fsStatTime(stat, 12)) + round<f64>(fsStatTime(stat, 13)) / 1e9;
+    }
+    unsafe { uv_fs_req_cleanup(raw); }
+    return Ok(look);
+}
+
+/// std::filesystem's create_directories: 0, or an errno.
+fn pathMake(path: Slice<u8>) -> Result<i32, Failure> {
+    if (path.length == 0) { return Ok(EINVAL); }
+    var missing = Vector<usize>.create();
+    var at = path;
+    if (pathOpenEnded(at) && pathParent(at).length < at.length) { at = pathParent(at); }
+    while (at.length > 0) {
+        let look = pathLook(at, true)?;
+        if (look.is(S_IFDIR)) { break; }
+        if (look.error == 0) { return Ok(ENOTDIR); }
+        if (!look.none()) { return Ok(look.error); }
+        let parent = pathParent(at);
+        let name = at[parent.length..at.length];
+        if (name != "/.".bytes() && name != "/..".bytes()) { missing.push(at.length)?; }
+        if (parent.length == at.length) { break; }
+        at = parent;
+    }
+    while (missing.pop() is Some(length)) {
+        let error = pathMakeOne(path[0..length])?;
+        if (error != 0) { return Ok(error); }
+    }
+    return Ok(0);
+}
+
+/// A directory, unless there is one: 0, or an errno.
+fn pathMakeOne(path: Slice<u8>) -> Result<i32, Failure> {
+    var work = FsWork.of(FsOp.Mkdir, pathC(path)?);
+    work.mode = MODE_DIRECTORY;
+    let error = -fsResult(borrow work);
+    return Ok(if (error == EEXIST && fsKind(work.path.view()) == 1) 0 else error);
+}
+
+/// Removes a file, or a directory that is empty: 0, or an errno.
+fn pathRemove(path: Slice<u8>) -> Result<i32, Failure> {
+    var work = FsWork.of(FsOp.Unlink, pathC(path)?);
+    let error = -fsResult(borrow work);
+    if (error != EISDIR) { return Ok(error); }
+    work.op = FsOp.Rmdir;
+    return Ok(-fsResult(borrow work));
+}
+
+// Errors of cp's and rm's own.
+
+/// An Error with a code, whose message is these parts.
+fn copyRefused(env: Env, code: StringView, parts: Slice<Slice<u8>>) -> Result<Failure, Failure> {
+    var message = Vector<u8>.create();
+    for (part in parts) { message.extend(part)?; }
+    let text = env.decoded(message.view())?.asString()?;
+    return Ok(env.throwError(code, text.view()));
+}
+
+fn copyFailed(env: Env, error: i32, syscall: StringView, path: Slice<u8>) -> Result<Failure, Failure> =>
+    Ok(env.throw_(errnoException(env, error, syscall, null, Some(path))?));
+
+/// Throws when there is an error.
+fn copyChecked(env: Env, error: i32, path: Slice<u8>) -> Result<void, Failure> {
+    if (error == 0) { return Ok(); }
+    return Err(copyFailed(env, error, "cp", path)?);
+}
+
+fn copyArguments(call: Call, count: usize) -> Result<void, Failure> {
+    if (call.count() == count) { return Ok(); }
+    let message = String.format("{} arguments are needed, and there are {}", count, call.count())?;
+    return Err(call.env().throwTypeError("ERR_MISSING_ARGS", message.view()));
+}
+
+// rm.
+
+/// rmSync(path, maxRetries, recursive, retryDelay).
+/// Safety: uv_sleep only waits.
+fn fsRmSync(call: Call) -> Result<Value, Failure> {
+    copyArguments(call, 4)?;
+    let env = call.env();
+    let owned = fsPath(env, call.argument(0))?;
+    let path = upToZero(owned.view());
+    let look = pathLook(path, false)?;
+    if (look.none()) { return env.undefined(); }
+    var retries = fsInt32(env, call.argument(1), "The \"maxRetries\" argument must be an int32")?;
+    let recursive = isTrue(call.argument(2))?;
+    let delay = fsInt32(env, call.argument(3), "The \"retryDelay\" argument must be an int32")?;
+    if (look.is(S_IFDIR) && !recursive) { return Err(copyRefused(env, "ERR_FS_EISDIR", ["Path is a directory: ".bytes(), path][..])?); }
+    var error = look.error;
+    var turn: i64 = 1;
+    while (retries >= 0) {
+        error = if (recursive) treeRemove(owned.view())? else pathRemove(path)?;
+        if (error == 0 || error == ENOENT) { return env.undefined(); }
+        let passing = error == EBUSY || error == EMFILE || error == ENFILE || error == ENOTEMPTY || error == EPERM;
+        if (!passing) { break; }
+        if (delay > 0) { unsafe { uv_sleep(truncate<u32>(turn * delay as i64 / 1000 * 1000)); } }
+        retries -= 1;
+        turn += 1;
+    }
+    let known: StringView? = if (error == EPERM) Some("Operation not permitted: ")
+        else if (error == ENOTEMPTY) Some("Directory not empty: ")
+        else if (error == ENOTDIR) Some("Not a directory: ")
+        else if (error == EACCES) Some("Permission denied: ")
+        else null;
+    var message = Vector<u8>.create();
+    if (known is Some(start)) {
+        message.extend(start.bytes())?;
+        message.extend(path)?;
+        return Err(env.throw_(errnoException(env, error, "rm", Some(message.view()), Some(path))?));
+    }
+    message.extend("Unknown error: ".bytes())?;
+    message.extend(errnoText(error)?.view())?;
+    return Err(env.throw_(errnoException(env, UV_UNKNOWN as i32, "rm", Some(message.view()), Some(path))?));
+}
+
+/// A directory being emptied, and its name in the one before.
+struct TreeLevel { dir: OpenDir; name: Vector<u8>; }
+
+/// Removes whatever is at the path, and what is in it: 0, or an errno. The path is a C string.
+/// Safety: each name is a C string, relative to a directory that is open.
+fn treeRemove(path: Slice<u8>) -> Result<i32, Failure> {
+    let bare = upToZero(path);
+    let nofollow = truncate<u32>(O_NOFOLLOW);
+    let root = OpenDir.open(AT_WORKING_DIRECTORY, borrow pathC(bare)?, nofollow) ?? {
+        let error = errno();
+        if (error == ENOTDIR || error == ELOOP) { return pathRemove(bare); }
+        return Ok(if (error == ENOENT) 0 else error);
+    };
+    var levels = Vector<TreeLevel>.create();
+    levels.push(TreeLevel { dir: root, name: Vector<u8>.create() })?;
+    while (levels.length > 0) {
+        let here = levels.view()[levels.length - 1].dir.descriptor();
+        let entry = levels.view()[levels.length - 1].dir.next()? ?? {
+            let error = errno();
+            if (error != 0) { return Ok(error); }
+            let done = levels.pop() ?? { break; };
+            if (levels.length == 0) { break; }
+            let above = levels.view()[levels.length - 1].dir.descriptor();
+            if (unsafe { unlinkat(above, done.name.view().ptr as *CChar, AT_REMOVEDIR) } != 0 && errno() != ENOENT) { return Ok(errno()); }
+            continue;
+        };
+        if (entry.kind != DT_DIR) {
+            if (unsafe { unlinkat(here, entry.name.view().ptr as *CChar, 0) } == 0 || errno() == ENOENT) { continue; }
+            if (errno() != EISDIR) { return Ok(errno()); }
+        }
+        match (OpenDir.open(here, borrow entry.name, nofollow)) {
+            Some(dir) => { levels.push(TreeLevel { dir: dir, name: entry.name })?; }
+            null => {
+                let error = errno();
+                if (error == ENOENT) { continue; }
+                if (error != ENOTDIR && error != ELOOP) { return Ok(error); }
+                if (unsafe { unlinkat(here, entry.name.view().ptr as *CChar, 0) } != 0 && errno() != ENOENT) { return Ok(errno()); }
+            }
+        }
+    }
+    return pathRemove(bare);
+}
+
+// cp.
+
+/// cpSyncCheckPaths(src, dest, dereference, recursive): throws when src cannot be copied to dest, and otherwise makes
+/// the directory that dest is to be in. Node takes src itself with `dereference` and what it leads to without.
+fn fsCopyCheck(call: Call) -> Result<Value, Failure> {
+    copyArguments(call, 4)?;
+    let env = call.env();
+    let srcOwned = fsPath(env, call.argument(0))?;
+    let destOwned = fsPath(env, call.argument(1))?;
+    let src = upToZero(srcOwned.view());
+    let dest = upToZero(destOwned.view());
+    let dereference = isTrue(call.argument(2))?;
+    let recursive = isTrue(call.argument(3))?;
+    let from = pathLook(src, !dereference)?;
+    if (from.error != 0) {
+        return Err(env.throw_(uvException(env, -from.error, if (dereference) "stat" else "lstat", null, Some(src))?));
+    }
+    let to = pathLook(dest, dereference)?;
+    let directory = from.is(S_IFDIR) || (dereference && from.is(S_IFLNK));
+    if (to.error == 0) {
+        if (pathsEquivalent(env, src, dest)?) {
+            return Err(copyRefused(env, "ERR_FS_CP_EINVAL", ["src and dest cannot be the same ".bytes(), dest][..])?);
+        }
+        if (directory && !to.is(S_IFDIR)) {
+            return Err(copyRefused(env, "ERR_FS_CP_DIR_TO_NON_DIR", ["Cannot overwrite non-directory ".bytes(), dest, " with directory ".bytes(), src][..])?);
+        }
+        if (!directory && to.is(S_IFDIR)) {
+            return Err(copyRefused(env, "ERR_FS_CP_NON_DIR_TO_DIR", ["Cannot overwrite directory ".bytes(), dest, " with non-directory ".bytes(), src][..])?);
+        }
+    }
+    var shown = bytesFrom(src)?;
+    if (!pathOpenEnded(src)) { shown.push(SLASH)?; }
+    let parent = pathParent(dest);
+    var inside = directory && dest.length >= shown.length && dest[0..shown.length] == shown.view();
+    if (!inside && !pathSame(pathParent(src), parent)) {
+        // Node compares src with this one directory for as long as there is another above, which says the same each time.
+        let above = pathParent(parent);
+        if (above.length > 0 && !pathSame(above, parent)) { inside = pathLook(src, true)?.same(borrow pathLook(parent, true)?) && !from.other(); }
+    }
+    if (inside) {
+        return Err(copyRefused(env, "ERR_FS_CP_EINVAL", ["Cannot copy ".bytes(), shown.view(), " to a subdirectory of self ".bytes(), dest][..])?);
+    }
+    if (directory && !recursive) {
+        return Err(copyRefused(env, "ERR_FS_EISDIR", ["Recursive option not enabled, cannot copy a directory: ".bytes(), shown.view()][..])?);
+    }
+    if (from.is(S_IFSOCK)) { return Err(copyRefused(env, "ERR_FS_CP_SOCKET", ["Cannot copy a socket file: ".bytes(), dest][..])?); }
+    if (from.is(S_IFIFO)) { return Err(copyRefused(env, "ERR_FS_CP_FIFO_PIPE", ["Cannot copy a FIFO pipe: ".bytes(), dest][..])?); }
+    if (to.error != 0) { let _ = pathMake(parent)?; }
+    return env.undefined();
+}
+
+/// Whether two paths, one of which is there, lead to the same thing. Two that are neither files nor directories cannot
+/// be compared.
+fn pathsEquivalent(env: Env, a: Slice<u8>, b: Slice<u8>) -> Result<bool, Failure> {
+    let left = pathLook(a, true)?;
+    let right = pathLook(b, true)?;
+    if (left.other() && right.other()) { return Err(copyFailed(env, ENOTSUP, "cp", b)?); }
+    return Ok(left.same(borrow right));
+}
+
+/// What to do about a file that is there already.
+@derive(Equal)
+enum CopyOver { Refuse, Skip, Replace }
+
+/// std::filesystem's copy_file: 0, or an errno; EINVAL for what is no file on either side.
+fn copyFile(src: Slice<u8>, dest: Slice<u8>, over: CopyOver) -> Result<i32, Failure> {
+    let to = pathLook(dest, true)?;
+    if (to.error != 0 && !to.none()) { return Ok(to.error); }
+    if (to.error == 0 && !to.is(S_IFREG)) { return Ok(EINVAL); }
+    let from = pathLook(src, true)?;
+    if (from.error != 0) { return Ok(from.error); }
+    if (to.error == 0) {
+        if (from.same(borrow to)) { return Ok(EEXIST); }
+        if (over == CopyOver.Skip) { return Ok(0); }
+        if (over == CopyOver.Refuse) { return Ok(EEXIST); }
+    }
+    if (!from.is(S_IFREG)) { return Ok(EINVAL); }
+    var work = FsWork.of(FsOp.CopyFile, pathC(src)?);
+    work.dest = pathC(dest)?;
+    work.flags = if (over == CopyOver.Replace) 0 else truncate<i32>(UV_FS_COPYFILE_EXCL as i64);
+    let error = -fsResult(borrow work);
+    return Ok(if (over == CopyOver.Skip && error == EEXIST) 0 else error);
+}
+
+/// Gives dest the times of src.
+fn copyTimes(env: Env, src: Slice<u8>, dest: Slice<u8>) -> Result<void, Failure> {
+    let look = pathLook(src, true)?;
+    if (look.error != 0) { return Err(env.throw_(uvException(env, -look.error, "stat", null, Some(src))?)); }
+    var work = FsWork.of(FsOp.Utime, pathC(dest)?);
+    work.atime = look.atime;
+    work.mtime = look.mtime;
+    let error = fsResult(borrow work);
+    if (error < 0) { return Err(env.throw_(uvException(env, error, "utime", null, Some(dest))?)); }
+    return Ok();
+}
+
+/// cpSyncOverrideFile(src, dest, mode, preserveTimestamps): dest goes first, and it is an error if it was not there.
+fn fsCopyOver(call: Call) -> Result<Value, Failure> {
+    copyArguments(call, 4)?;
+    let env = call.env();
+    let srcOwned = fsPath(env, call.argument(0))?;
+    let destOwned = fsPath(env, call.argument(1))?;
+    let src = upToZero(srcOwned.view());
+    let dest = upToZero(destOwned.view());
+    let mode = fsMode(env, call.argument(2))?;
+    let error = pathRemove(dest)?;
+    if (error != 0) { return Err(copyFailed(env, if (error == ENOENT) 0 else error, "unlink", dest)?); }
+    if (mode == 0) {
+        copyChecked(env, copyFile(src, dest, CopyOver.Refuse)?, dest)?;
+    } else {
+        var work = FsWork.of(FsOp.CopyFile, pathC(src)?);
+        work.dest = pathC(dest)?;
+        work.flags = mode;
+        let copied = fsResult(borrow work);
+        if (copied < 0) { return Err(env.throw_(uvExceptionTo(env, copied, "cp", null, Some(src), Some(dest))?)); }
+    }
+    if (isTrue(call.argument(3))?) { copyTimes(env, src, dest)?; }
+    return env.undefined();
+}
+
+/// What cpSyncCopyDir was asked for.
+struct CopyWay { force: bool; dereference: bool; errorOnExist: bool; verbatim: bool; times: bool; }
+
+/// A directory being copied.
+struct CopyLevel { dir: OpenDir; src: Vector<u8>; dest: Vector<u8>; }
+
+/// cpSyncCopyDir(src, dest, force, dereference, errorOnExist, verbatimSymlinks, preserveTimestamps): what is in src goes
+/// to dest, which is made if need be. What is neither a file, a directory nor a link is left out.
+fn fsCopyDir(call: Call) -> Result<Value, Failure> {
+    copyArguments(call, 7)?;
+    let env = call.env();
+    let srcOwned = fsPath(env, call.argument(0))?;
+    let destOwned = fsPath(env, call.argument(1))?;
+    let way = CopyWay {
+        force: isTrue(call.argument(2))?,
+        dereference: isTrue(call.argument(3))?,
+        errorOnExist: isTrue(call.argument(4))?,
+        verbatim: isTrue(call.argument(5))?,
+        times: isTrue(call.argument(6))?,
+    };
+    let over = if (way.force) CopyOver.Replace else if (way.errorOnExist) CopyOver.Refuse else CopyOver.Skip;
+    let dest = upToZero(destOwned.view());
+    copyChecked(env, pathMake(dest)?, dest)?;
+    var levels = Vector<CopyLevel>.create();
+    levels.push(copyLevel(env, bytesFrom(upToZero(srcOwned.view()))?, bytesFrom(dest)?)?)?;
+    while (levels.length > 0) {
+        let view = levels.view();
+        let level = borrow view[view.length - 1];
+        let entry = level.dir.next()? ?? {
+            copyChecked(env, errno(), level.src.view())?;
+            let _ = levels.pop();
+            continue;
+        };
+        let name = upToZero(entry.name.view());
+        let from = pathJoin(level.src.view(), name)?;
+        let to = pathJoin(level.dest.view(), name)?;
+        let kind = if (entry.kind == DT_UNKNOWN) copyKind(borrow pathLook(from.view(), false)?) else entry.kind;
+        if (kind == DT_LNK) {
+            copyLink(env, borrow level.src, borrow level.dest, from.view(), to.view(), borrow way)?;
+        } else if (kind == DT_DIR) {
+            copyChecked(env, pathMakeOne(to.view())?, to.view())?;
+            let next = copyLevel(env, from, to)?;
+            levels.push(next)?;
+        } else if (kind == DT_REG) {
+            let error = copyFile(from.view(), to.view(), over)?;
+            if (error == EEXIST) {
+                return Err(copyRefused(env, "ERR_FS_CP_EEXIST", [
+                    "[ERR_FS_CP_EEXIST]: Target already exists: cp returned EEXIST (".bytes(), to.view(), " already exists)".bytes(),
+                ][..])?);
+            }
+            copyChecked(env, error, level.dest.view())?;
+            if (way.times) { copyTimes(env, from.view(), to.view())?; }
+        }
+    }
+    return env.undefined();
+}
+
+fn copyLevel(env: Env, src: Vector<u8>, dest: Vector<u8>) -> Result<CopyLevel, Failure> {
+    let dir = OpenDir.open(AT_WORKING_DIRECTORY, borrow pathC(src.view())?, 0) ?? { return Err(copyFailed(env, errno(), "cp", src.view())?); };
+    return Ok(CopyLevel { dir: dir, src: src, dest: dest });
+}
+
+fn copyKind(look: borrow PathLook) -> u8 =>
+    if (look.is(S_IFLNK)) DT_LNK else if (look.is(S_IFDIR)) DT_DIR else if (look.is(S_IFREG)) DT_REG else DT_UNKNOWN;
+
+/// Copies a link: as it is, or to where it leads from src's directory, in the place of another link.
+fn copyLink(env: Env, src: borrow Vector<u8>, dest: borrow Vector<u8>, from: Slice<u8>, to: Slice<u8>, way: borrow CopyWay) -> Result<void, Failure> {
+    var target = Vector<u8>.create();
+    copyChecked(env, pathRead(FsOp.Readlink, from, mut target)?, dest.view())?;
+    if (way.verbatim) { return copyChecked(env, pathLink(target.view(), to)?, dest.view()); }
+    let there = pathLook(to, true)?;
+    if (there.error == 0) {
+        if (pathLook(to, false)?.is(S_IFLNK)) {
+            var current = Vector<u8>.create();
+            copyChecked(env, pathRead(FsOp.Readlink, to, mut current)?, dest.view())?;
+            if (!way.dereference && pathLook(target.view(), true)?.is(S_IFDIR) && pathInside(target.view(), current.view())?) {
+                return Err(copyRefused(env, "ERR_FS_CP_EINVAL", ["Cannot copy ".bytes(), target.view(), " to a subdirectory of self ".bytes(), current.view()][..])?);
+            }
+            if (there.is(S_IFDIR) && pathInside(current.view(), target.view())?) {
+                return Err(copyRefused(env, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", ["cannot overwrite ".bytes(), current.view(), " with ".bytes(), target.view()][..])?);
+            }
+            let removed = pathRemove(to)?;
+            copyChecked(env, if (removed == ENOENT) 0 else removed, dest.view())?;
+        } else if (there.is(S_IFREG) && (!way.dereference || (!way.force && way.errorOnExist))) {
+            copyChecked(env, EEXIST, to)?;
+        }
+    }
+    var whole = Vector<u8>.create();
+    let absolute = pathAbsolute(pathJoin(src.view(), target.view())?.view())?;
+    copyChecked(env, pathCanonical(absolute.view(), mut whole)?, dest.view())?;
+    return copyChecked(env, pathLink(whole.view(), to)?, dest.view());
+}
+
+// The main file of a package, as CommonJS finds it.
+
+/// What the main path may lack, and then what "index" does, in the order of lib/'s legacyMainResolveExtensions.
+const MAIN_ENDS: [StringView<static>; 10] = ["", ".js", ".json", ".node", "/index.js", "/index.json", "/index.node", ".js", ".json", ".node"];
+const MAIN_ENDS_OF_MAIN: usize = 7;
+
+/// legacyMainResolve(packagePath, main, base): which of those makes a file.
+fn fsLegacyMain(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let package_ = textAt(call, 0, "The \"packagePath\" argument must be of type string")?;
+    var named = Vector<u8>.create();
+    if (textIfString(call, 1)? is Some(main)) {
+        named = mainResolved(package_.view(), main.view())?;
+        for (i in 0..MAIN_ENDS_OF_MAIN) {
+            if (mainThere(named.view(), i)?) { return env.uint32(truncate<u32>(i)); }
+        }
+    }
+    let index = mainResolved(package_.view(), "./index".bytes())?;
+    for (i in MAIN_ENDS_OF_MAIN..MAIN_ENDS.length) {
+        if (mainThere(index.view(), i)?) { return env.uint32(truncate<u32>(i)); }
+    }
+    if (named.length == 0) {
+        named = index;
+        named.extend(".js".bytes())?;
+    }
+    let base = textIfString(call, 2)? ?? {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"base\" argument must be of type string or an instance of URL."));
+    };
+    let from = mainBase(env, base.view())?;
+    return Err(copyRefused(env, "ERR_MODULE_NOT_FOUND", ["Cannot find package '".bytes(), named.view(), "' imported from ".bytes(), from.view()][..])?);
+}
+
+fn mainThere(path: Slice<u8>, end: usize) -> Result<bool, Failure> {
+    var whole = bytesFrom(path)?;
+    whole.extend(MAIN_ENDS[end].bytes())?;
+    whole.push(0)?;
+    return Ok(fsKind(whole.view()) == 0);
+}
+
+/// Node's PathResolve of the two.
+fn mainResolved(package_: Slice<u8>, main: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    let path = if (package_.length == 0) bytesFrom(main)? else pathJoin(package_, main)?;
+    return pathNormal(pathAbsolute(path.view())?.view());
+}
+
+/// Node's FileURLToPath, of a URL as text.
+fn mainBase(env: Env, base: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    let url = Url.parse(base, null);
+    if (!url.valid()) { return Err(env.throwTypeError("ERR_INVALID_URL", "Invalid URL")); }
+    if (url.scheme() != SCHEME_FILE) { return Err(env.throwTypeError("ERR_INVALID_URL_SCHEME", "The URL must be of scheme file:")); }
+    if (url.hostname()?.length > 0) {
+        return Err(env.throwTypeError("ERR_INVALID_FILE_URL_HOST", "File URL host must be \"localhost\" or empty on linux"));
+    }
+    let path = urlPart(borrow url, UrlPart.Pathname)?;
+    let text = path.view();
+    var out = Vector<u8>.withCapacity(text.length)?;
+    var i: usize = 0;
+    while (i < text.length) {
+        if (text[i] == '%' as u8 && i + 2 < text.length) {
+            if (text[i + 1] == '2' as u8 && (text[i + 2] | 0x20) == 'f' as u8) {
+                return Err(env.throwTypeError("ERR_INVALID_FILE_URL_PATH", "File URL path must not include encoded / characters"));
+            }
+            let high = unhex(text[i + 1]);
+            let low = unhex(text[i + 2]);
+            if (high < 16 && low < 16) {
+                out.push(truncate<u8>(high * 16 + low))?;
+                i += 3;
+                continue;
+            }
+        }
+        out.push(text[i])?;
+        i += 1;
+    }
+    return Ok(out);
+}
+
+/// ada's scheme type of "file:".
+const SCHEME_FILE: u8 = 6;

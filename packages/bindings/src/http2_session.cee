@@ -70,43 +70,8 @@ const H2_PAD_NONE: u32 = 0;
 const H2_PAD_ALIGNED: u32 = 1;
 const H2_PAD_MOST: u32 = 2;
 
-/// An async resource that is no stream's: a session's, a ping's, or that of settings that wait for their ACK. Its id is
-/// -1 once it is over.
-struct H2Async {
-    context: RefCell<StreamContext?>;
-    id: Cell<f64>;
-    provider: i32;
-}
-
-impl H2Async {
-    fn of(provider: i32) -> H2Async => H2Async { context: RefCell<StreamContext?>.create(null), id: Cell<f64>.create(-1.0), provider: provider };
-
-    fn held(borrow this) -> StreamContext? => match (this.context.read().data()) {
-        Some(context) => Some(context.again()),
-        null => null,
-    };
-}
-
-/// Begins the resource, which is `resource` to async_hooks, and ends the one that was.
-/// Safety: the context is live when its id is read.
-fn h2AsyncBegin(async_: borrow H2Async, resource: Value) -> Result<void, Failure> {
-    let name = if (async_.provider == PROVIDER_HTTP2SESSION) "HTTP2SESSION" else if (async_.provider == PROVIDER_HTTP2PING) "HTTP2PING" else "HTTP2SETTINGS";
-    let context = AsyncContext.of(resource, name)?;
-    async_.id.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
-    let _ = async_.context.replace(Some(StreamContext.of(context)?));
-    return Ok();
-}
-
-/// The async resource of a session's object, a ping's or that of settings; null for any other value.
-/// Safety: an object keeps what it owns, for the scope.
-fn h2AsyncOf<region s>(value: Value<s>) -> Result<(borrow(s) H2Async)?, Failure> {
-    if (Native.find<H2Owner>(value)? is Some(owner)) { return Ok(Some(borrow h2In(owner).async_)); }
-    if (Native.find<H2Waiting>(value)? is Some(waiting)) { return Ok(Some(borrow waiting.async_)); }
-    return Ok(null);
-}
-
 /// What the object of a ping, or of settings, owns.
-struct H2Waiting { async_: H2Async; }
+struct H2Waiting { async_: AsyncResource; }
 
 /// A ping, or settings, that the peer has not answered: its object, the function to call then, and when it was sent.
 struct H2Sent { object: Reference; callback: Reference; start: u64; }
@@ -146,7 +111,7 @@ struct H2Session {
     raw: Cell<*mut nghttp2_session>;
     /// The object, which this does not keep.
     object: Reference;
-    async_: H2Async;
+    async_: AsyncResource;
     /// The memory of `fields`.
     fields: RefCell<Reference?>;
     /// Who has the box: the object, and each stream.
@@ -923,8 +888,8 @@ struct H2SettingsKey {}
 
 fn h2WaitingMade(env: Env, class_: Value, provider: i32, callback: Value, start: u64) -> Result<H2Sent, Failure> {
     let object = class_.construct([])?;
-    Native.attach(object, H2Waiting { async_: H2Async.of(provider) })?;
-    h2AsyncBegin(borrow Native.of<H2Waiting>(object)?.async_, object)?;
+    Native.attach(object, H2Waiting { async_: AsyncResource.of(provider) })?;
+    asyncResourceBegin(borrow Native.of<H2Waiting>(object)?.async_, object)?;
     return Ok(H2Sent { object: Reference.of(object)?, callback: Reference.of(callback)?, start: start });
 }
 

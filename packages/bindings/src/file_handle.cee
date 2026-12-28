@@ -69,12 +69,18 @@ fn fileAfterClose(own: borrow LibuvStream) {
 }
 
 /// The handle's object is gone. Whoever listens hears of the end, but not when the env goes with all of them; the state
-/// goes now, or with the last request that has it, which only the env's teardown leaves behind.
+/// goes now, or with the last request that has it, which only the env's teardown leaves behind: libuv can be done with
+/// that one when the env is gone, and so the state lets go of what is the env's here.
 /// Safety: `raw` is the state of the object's owner, which is being dropped; nothing else frees it but `fileSettled`.
 fn fileDropped(raw: *mut LibuvStream) {
     let own = unsafe { Ptr.toBorrow(raw as *LibuvStream) };
     if (!unsafe { EdgeCeeEnvCleanupStarted(own.env) }) { unsafe { EdgeCeeStreamClosed(own.stream); } }
-    if (own.file.pending.get() > 0) { own.orphan.set(true); } else { fileFree(raw); }
+    if (own.file.pending.get() == 0) {
+        fileFree(raw);
+        return;
+    }
+    let _ = own.context.replace(null);
+    own.orphan.set(true);
 }
 
 /// libuv is done with a request of the file's, at the env's teardown.
@@ -85,7 +91,8 @@ fn fileSettled(raw: *mut LibuvStream) {
 }
 
 /// Frees the state, and closes its file if it is open, with a warning unless the env is being torn down.
-/// Safety: nothing uses the state after this; libuv closes the descriptor within the call.
+/// Safety: nothing uses the state after this; libuv closes the descriptor within the call. The env of an orphan, which
+/// can be gone, is not touched.
 fn fileFree(raw: *mut LibuvStream) {
     let own = unsafe { Ptr.toBorrow(raw as *LibuvStream) };
     let fd = own.file.fd.get();
@@ -94,7 +101,7 @@ fn fileFree(raw: *mut LibuvStream) {
         var fs: uv_fs_s;
         let error = unsafe { uv_fs_close(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, fd, 0 as extern "C" fn(*mut uv_fs_s)) };
         unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
-        if (!unsafe { EdgeCeeEnvCleanupStarted(own.env) }) {
+        if (!own.orphan.get() && !unsafe { EdgeCeeEnvCleanupStarted(own.env) }) {
             if (own.host.eventLoop() is Ok(loop_)) { notice(own.host, loop_ as *mut uv_loop_s, error, fd); }
         }
     }
@@ -846,10 +853,10 @@ impl Class for FileCloseReqClass {
         Native.attach(call.receiver(), ConnectState { current: Cell<f64>.create(-1.0), provider: PROVIDER_FILEHANDLECLOSEREQ });
 }
 
-/// The FileHandle class for the env, with its prototype as Node's template makes it, over AsyncWrap.prototype. `data` is
-/// the binding's FSReqCallback.
-/// Safety: the value is the caller's, live in its scope; the description is a constant C string.
-fn fileHandle(env: Env, data: *mut void) -> Result<Value, Failure> {
+/// The FileHandle class for the env, with its prototype as Node's template makes it, over AsyncWrap.prototype.
+/// `fsRequest` is the binding's FSReqCallback.
+/// Safety: the description is a constant C string.
+fn fileHandle<region s>(env: Env<s>, fsRequest: Value<s>) -> Result<Value<s>, Failure> {
     let class_ = defineClass<FileHandleClass>(env)?;
     let prototype = class_.get(c"prototype")?;
     let _ = prototype.remove(c"constructor")?;
@@ -864,7 +871,6 @@ fn fileHandle(env: Env, data: *mut void) -> Result<Value, Failure> {
     prototype.define(c"constructor", class_, true, false, true)?;
     requestInherit(env, class_)?;
 
-    let fsRequest = unsafe { env.adopt(data) };
     let read = defineClass<FileReadReqClass>(env)?;
     let reading = read.get(c"prototype")?;
     let _ = reading.remove(c"constructor")?;
@@ -882,12 +888,6 @@ fn fileHandle(env: Env, data: *mut void) -> Result<Value, Failure> {
 
 // For Edge.js's C++.
 
-/// The class, for the fs binding, once for an env; null, with the exception pending, when it cannot be made.
-/// Safety: the env is live and this its thread, in a handle scope; `fsRequest` is a value of it.
-@export("EdgeCeeFileHandleClass")
-unsafe fn fileHandleClass(env: *mut napi_env__, fsRequest: *mut napi_value__) -> *mut napi_value__ =>
-    enterWith(env as *mut void, fsRequest as *mut void, fileHandle) as *mut napi_value__;
-
 struct FileTaken { value: *mut void; fd: Cell<i32>; }
 
 impl Entry for FileTaken {
@@ -904,7 +904,7 @@ impl Entry for FileTaken {
 
 /// Takes the descriptor out of a FileHandle that is transferred to another thread, which is closed after; -1 for one that
 /// is closing, closed or being read, and for any other value.
-/// Safety: as fileHandleClass.
+/// Safety: the env is live and this its thread, in a handle scope; `value` is a value of it.
 @export("EdgeCeeFileHandleTake")
 unsafe fn fileHandleTake(env: *mut napi_env__, value: *mut napi_value__) -> i32 {
     if (env.isNull() || value.isNull()) { return -1; }

@@ -1,0 +1,802 @@
+import napi;
+
+// `internalBinding('fs')`: what node:fs asks of the system, as Node's node_file.cc has it. A function does its operation
+// at once, and throws its error, or for the request that is its last argument (fs_request.cee); a few tell of an error in
+// an object that they are given for it, `ctx`. Here are the functions, each of which reads its arguments and says what
+// libuv is to do; files that are read and written in whole; and the binding. cpSync's and rmSync's are in fs_copy.cee,
+// StatWatcher is in stat_watcher.cee, and FileHandle in file_handle.cee.
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a request used twice), this
+// throws.
+// Not here: the permission model's checks, trace events and --trace-sync-io, which Edge.js has no model for.
+
+/// How much of a file is read at a time when its size is not known.
+const FS_READ_ROOM: usize = 8192;
+
+/// constants' EXTENSIONLESS_FORMAT_JAVASCRIPT and EXTENSIONLESS_FORMAT_WASM.
+const FORMAT_JAVASCRIPT: i32 = 0;
+const FORMAT_WASM: i32 = 1;
+
+/// The numbers up to this are whole ones without doubt: Number.MAX_SAFE_INTEGER.
+const FS_SAFE: f64 = 9007199254740991.0;
+
+/// The access modes and copyfile's flags go from 0 to this.
+const FS_MODE_MOST: i32 = 7;
+
+// Arguments.
+
+fn fsNeeds(call: Call, count: usize) -> Result<void, Failure> {
+    if (call.count() >= count) { return Ok(); }
+    let message = String.format("{} arguments are needed, and there are {}", count, call.count())?;
+    return Err(call.env().throwTypeError("ERR_MISSING_ARGS", message.view()));
+}
+
+/// A path, as Node's BufferValue has it: a string's UTF-8, or the bytes of a view, and a zero byte after.
+/// Safety: the view's bytes are copied before any JavaScript runs.
+fn fsPath(env: Env, value: Value) -> Result<Vector<u8>, Failure> {
+    if (value.kind()? == Kind.String) {
+        var path = value.utf8()?;
+        path.push(0)?;
+        return Ok(path);
+    }
+    if (value.isArrayBufferView()?) {
+        if (unsafe { value.viewMemory()? } is Some(bytes)) {
+            var path = Vector<u8>.withCapacity(bytes.length + 1)?;
+            path.extend(bytes)?;
+            path.push(0)?;
+            return Ok(path);
+        }
+    }
+    return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"path\" argument must be a string or a Buffer"));
+}
+
+/// Node's DetermineSpecificErrorType: what a value is, for "Received …".
+fn fsReceived(env: Env, value: Value) -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.create();
+    match (value.kind()?) {
+        Kind.Function => { out.extend("function".bytes())?; }
+        Kind.String => {
+            let text = value.utf8()?;
+            var shown = bytesFrom(if (text.length > 28) text.view()[0..25] else text.view())?;
+            if (text.length > 28) { shown.extend("...".bytes())?; }
+            var quote = false;
+            for (byte in shown.view()) { if (byte == '\'' as u8) { quote = true; } }
+            out.extend("type string (".bytes())?;
+            if (quote) {
+                let json = env.global()?.get(c"JSON")?;
+                out.extend(json.get(c"stringify")?.call(json, [value][..])?.utf8()?.view())?;
+            } else {
+                out.extend("'".bytes())?;
+                out.extend(shown.view())?;
+                out.extend("'".bytes())?;
+            }
+            out.extend(")".bytes())?;
+        }
+        Kind.Object => {
+            out.extend("an instance of ".bytes())?;
+            let maker = value.get(c"constructor")?;
+            let name = if (maker.kind()? == Kind.Function) maker.get(c"name")? else maker;
+            if (name.kind()? == Kind.String) { out.extend(name.utf8()?.view())?; } else { out.extend("Object".bytes())?; }
+        }
+        Kind.Symbol => { out.extend(env.global()?.get(c"String")?.call(env.undefined()?, [value][..])?.utf8()?.view())?; }
+        Kind.Number => {
+            let number = value.asNumber()?;
+            out.extend("type number (".bytes())?;
+            if (number == 1.0 / 0.0 || number == -1.0 / 0.0) { out.extend("Infinity".bytes())?; } else { out.extend(value.toText()?.view().bytes())?; }
+            out.extend(")".bytes())?;
+        }
+        Kind.BigInt | Kind.Boolean => {
+            out.extend((if (value.kind()? == Kind.BigInt) "type bigint (" else "type boolean (").bytes())?;
+            out.extend(value.toText()?.view().bytes())?;
+            out.extend(")".bytes())?;
+        }
+        _ => { out.extend(value.toText()?.view().bytes())?; }
+    }
+    return Ok(out);
+}
+
+/// An exception whose message may have any bytes in it.
+fn fsThrow(env: Env, code: StringView, range: bool, start: StringView, end: Slice<u8>) -> Result<Failure, Failure> {
+    var message = Vector<u8>.create();
+    message.extend(start.bytes())?;
+    message.extend(end)?;
+    let text = env.decoded(message.view())?.asString()?;
+    return Ok(if (range) env.throwRangeError(code, text.view()) else env.throwTypeError(code, text.view()));
+}
+
+/// A descriptor, as Node's GetValidatedFd takes one.
+fn fsFd(env: Env, value: Value) -> Result<i32, Failure> {
+    if (value.kind()? != Kind.Number) {
+        return Err(fsThrow(env, "ERR_INVALID_ARG_TYPE", false, "The \"fd\" argument must be of type number. Received ", fsReceived(env, value)?.view())?);
+    }
+    let number = value.asNumber()?;
+    if (number >= 0.0 && number <= 2147483647.0 && number == round<f64>(truncate<i32>(number))) { return Ok(truncate<i32>(number)); }
+    let outside = (number < 0.0 || number > 2147483647.0) && number != 1.0 / 0.0 && number != -1.0 / 0.0;
+    let start = if (outside) "The value of \"fd\" is out of range. It must be >= 0 && <= 2147483647. Received "
+        else "The value of \"fd\" is out of range. It must be an integer. Received ";
+    return Err(fsThrow(env, "ERR_OUT_OF_RANGE", true, start, value.toText()?.view().bytes())?);
+}
+
+/// access's mode or copyfile's flags, as Node's GetValidFileMode takes them: null and undefined are 0.
+fn fsMode(env: Env, value: Value) -> Result<i32, Failure> {
+    let kind = value.kind()?;
+    if (kind == Kind.Undefined || kind == Kind.Null) { return Ok(0); }
+    if (kind != Kind.Number) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "mode must be int32 or null/undefined")); }
+    let number = value.asNumber()?;
+    if (number != number || number == 1.0 / 0.0 || number == -1.0 / 0.0) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "mode is out of range")); }
+    let mode = castInt32(number);
+    if (mode < 0 || mode > FS_MODE_MOST) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "mode is out of range: >= 0 && <= 7")); }
+    return Ok(mode);
+}
+
+/// Whether the value is what V8 calls an Int32.
+fn fsIsInt32(value: Value) -> Result<bool, Failure> {
+    if (value.kind()? != Kind.Number) { return Ok(false); }
+    let number = value.asNumber()?;
+    return Ok(number >= -2147483648.0 && number <= 2147483647.0 && number == round<f64>(truncate<i32>(number)));
+}
+
+fn fsInt32(env: Env, value: Value, wrong: StringView) -> Result<i32, Failure> {
+    if (!fsIsInt32(value)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", wrong)); }
+    return value.asInt32();
+}
+
+/// A whole number of no more than FS_SAFE either way, or null.
+fn fsSafe(value: Value) -> Result<i64?, Failure> {
+    if (value.kind()? != Kind.Number) { return Ok(null); }
+    let number = value.asNumber()?;
+    if (!(number >= -FS_SAFE && number <= FS_SAFE)) { return Ok(null); }
+    let whole = truncate<i64>(number);
+    return Ok(if (round<f64>(whole) == number) Some(whole) else null);
+}
+
+/// Where to read or write: -1, the file's own position, for what is no whole number.
+fn fsOffset(value: Value) -> Result<i64, Failure> => Ok(fsSafe(value)? ?? -1);
+
+fn fsId(env: Env, value: Value) -> Result<u32, Failure> {
+    let id = fsSafe(value)? ?? { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"uid\" and \"gid\" arguments must be integers")); };
+    return Ok(truncate<u32>(id));
+}
+
+fn fsTime(env: Env, value: Value) -> Result<f64, Failure> {
+    if (value.kind()? != Kind.Number) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"atime\" and \"mtime\" arguments must be of type number")); }
+    return value.asNumber();
+}
+
+const FS_WRONG_FLAGS: StringView<static> = "The \"flags\" argument must be an int32";
+const FS_WRONG_MODE: StringView<static> = "The \"mode\" argument must be an int32";
+
+// The functions that are one operation.
+
+/// The operation, for the request at `index` when there are arguments enough, and otherwise now.
+fn fsRun<region s>(call: Call<s>, index: usize, work: FsWork) -> Result<Value<s>, Failure> {
+    if (call.count() > index) { return fsLater(call.env(), fsAsked(call, index, work.bigint)?, work); }
+    return fsNow(call.env(), borrow work, FsQuiet.None);
+}
+
+/// One of a path only.
+fn fsOnPath<region s>(call: Call<s>, op: FsOp) -> Result<Value<s>, Failure> {
+    fsNeeds(call, 1)?;
+    return fsRun(call, 1, FsWork.of(op, fsPath(call.env(), call.argument(0))?));
+}
+
+/// One of a descriptor only.
+fn fsOnFd<region s>(call: Call<s>, op: FsOp) -> Result<Value<s>, Failure> {
+    fsNeeds(call, 1)?;
+    return fsRun(call, 1, FsWork.on(op, fsFd(call.env(), call.argument(0))?));
+}
+
+/// access(path, mode, req).
+fn fsAccess(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 2)?;
+    let mode = fsMode(call.env(), call.argument(1))?;
+    var work = FsWork.of(FsOp.Access, fsPath(call.env(), call.argument(0))?);
+    work.mode = mode;
+    return fsRun(call, 2, work);
+}
+
+/// close(fd, req).
+/// Safety: the env is live.
+fn fsClose(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 1)?;
+    let fd = fsFd(call.env(), call.argument(0))?;
+    unsafe { EdgeWorkerEnvRemoveUnmanagedFd(call.env().raw(), fd); }
+    return fsRun(call, 1, FsWork.on(FsOp.Close, fd));
+}
+
+fn fsUnlink(call: Call) -> Result<Value, Failure> => fsOnPath(call, FsOp.Unlink);
+
+fn fsRmdir(call: Call) -> Result<Value, Failure> => fsOnPath(call, FsOp.Rmdir);
+
+fn fsFsync(call: Call) -> Result<Value, Failure> => fsOnFd(call, FsOp.Fsync);
+
+fn fsFdatasync(call: Call) -> Result<Value, Failure> => fsOnFd(call, FsOp.Fdatasync);
+
+/// open(path, flags, mode, req).
+fn fsOpen(call: Call) -> Result<Value, Failure> => fsRun(call, 3, fsOpening(call, FsOp.Open)?);
+
+fn fsOpening(call: Call, op: FsOp) -> Result<FsWork, Failure> {
+    fsNeeds(call, 3)?;
+    let env = call.env();
+    var work = FsWork.of(op, fsPath(env, call.argument(0))?);
+    work.flags = fsInt32(env, call.argument(1), FS_WRONG_FLAGS)?;
+    work.mode = fsInt32(env, call.argument(2), FS_WRONG_MODE)?;
+    return Ok(work);
+}
+
+/// openFileHandle(path, flags, mode, req), or (path, flags, mode, undefined, ctx).
+fn fsOpenHandle(call: Call) -> Result<Value, Failure> => fsRunOr(call, 3, 4, fsOpening(call, FsOp.OpenHandle)?);
+
+/// The operation for the request at `index`, if there is one, and otherwise now, with its error, a code and the name of
+/// the call, in the object at `ctx`; the answer is then undefined for a handle, and the code itself for a write.
+/// Safety: as fsNow.
+fn fsRunOr<region s>(call: Call<s>, index: usize, ctx: usize, work: FsWork) -> Result<Value<s>, Failure> {
+    let env = call.env();
+    if (fsAskedIf(call, index, false)? is Some(ask)) { return fsLater(env, ask, work); }
+    let told = fsContext(call, ctx)?;
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let result = unsafe { fsStart(0 as *mut uv_loop_s, raw, borrow work, fsAtOnce()) };
+    unsafe { uv_fs_req_cleanup(raw); }
+    if (result < 0) {
+        told.set(c"errno", env.int32(result)?)?;
+        told.set(c"syscall", env.string(fsSyscall(work.op))?)?;
+        return if (work.op == FsOp.OpenHandle) env.undefined() else env.int32(result);
+    }
+    if (work.op != FsOp.OpenHandle) { return env.int32(result); }
+    let handle = fsAnswer(env, borrow work, raw, result as isize, false, false);
+    if (handle is Err(_)) { closeFile(result); }
+    return handle;
+}
+
+/// The object for an error, which must be the last argument.
+fn fsContext<region s>(call: Call<s>, index: usize) -> Result<Value<s>, Failure> {
+    let object = call.argument(index);
+    if (call.count() != index + 1 || !objectLike(object)?) {
+        return Err(call.env().throwTypeError("ERR_INVALID_ARG_TYPE", "An FSReqCallback, or an object for the error, must be given"));
+    }
+    return Ok(object);
+}
+
+/// rename(from, to, req) and link(from, to, req).
+fn fsFromTo<region s>(call: Call<s>, op: FsOp) -> Result<Value<s>, Failure> {
+    fsNeeds(call, 2)?;
+    var work = FsWork.of(op, fsPath(call.env(), call.argument(0))?);
+    work.dest = fsPath(call.env(), call.argument(1))?;
+    return fsRun(call, 2, work);
+}
+
+fn fsRename(call: Call) -> Result<Value, Failure> => fsFromTo(call, FsOp.Rename);
+
+fn fsLink(call: Call) -> Result<Value, Failure> => fsFromTo(call, FsOp.Link);
+
+/// symlink(target, path, flags, req).
+fn fsSymlink(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 3)?;
+    let env = call.env();
+    var work = FsWork.of(FsOp.Symlink, fsPath(env, call.argument(0))?);
+    work.dest = fsPath(env, call.argument(1))?;
+    work.flags = fsInt32(env, call.argument(2), FS_WRONG_FLAGS)?;
+    return fsRun(call, 3, work);
+}
+
+/// copyFile(src, dest, flags, req).
+fn fsCopyFile(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 3)?;
+    let env = call.env();
+    let flags = fsMode(env, call.argument(2))?;
+    var work = FsWork.of(FsOp.CopyFile, fsPath(env, call.argument(0))?);
+    work.dest = fsPath(env, call.argument(1))?;
+    work.flags = flags;
+    return fsRun(call, 3, work);
+}
+
+/// ftruncate(fd, length, req).
+fn fsFtruncate(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 2)?;
+    let env = call.env();
+    var work = FsWork.on(FsOp.Ftruncate, fsFd(env, call.argument(0))?);
+    work.at = fsSafe(call.argument(1))? ?? { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"len\" argument must be an integer")); };
+    return fsRun(call, 2, work);
+}
+
+/// mkdir(path, mode, recursive, req): with `recursive`, the first directory that was made.
+fn fsMkdir(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 3)?;
+    let env = call.env();
+    var work = FsWork.of(FsOp.Mkdir, fsPath(env, call.argument(0))?);
+    work.mode = fsInt32(env, call.argument(1), FS_WRONG_MODE)?;
+    if (call.argument(2).kind()? != Kind.Boolean) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"recursive\" argument must be of type boolean")); }
+    if (!call.argument(2).asBool()?) { return fsRun(call, 3, work); }
+    work.op = FsOp.Mkdirp;
+    if (call.count() > 3) { return fsRun(call, 3, work); }
+    let making = DirsMaking.of(work.path.view())?;
+    let error = dirsMakeNow(borrow making, work.mode);
+    if (error < 0) { return Err(env.throw_(fsError(env, borrow work, error, Some(upToZero(work.path.view())))?)); }
+    return dirsFirst(env, borrow making);
+}
+
+/// mkdtemp(prefix, encoding, req). An empty prefix gets an X less than others, as in Node.
+fn fsMkdtemp(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 2)?;
+    var template = fsPath(call.env(), call.argument(0))?;
+    let _ = template.pop();
+    template.extend((if (template.length == 0) "XXXXX" else "XXXXXX").bytes())?;
+    template.push(0)?;
+    var work = FsWork.of(FsOp.Mkdtemp, template);
+    work.encoding = encodingOf(call.argument(1))?;
+    return fsRun(call, 2, work);
+}
+
+/// readlink(path, encoding, req) and realpath(path, encoding, req).
+fn fsNamed<region s>(call: Call<s>, op: FsOp) -> Result<Value<s>, Failure> {
+    fsNeeds(call, 2)?;
+    var work = FsWork.of(op, fsPath(call.env(), call.argument(0))?);
+    work.encoding = encodingOf(call.argument(1))?;
+    return fsRun(call, 2, work);
+}
+
+fn fsReadlink(call: Call) -> Result<Value, Failure> => fsNamed(call, FsOp.Readlink);
+
+fn fsRealpath(call: Call) -> Result<Value, Failure> => fsNamed(call, FsOp.Realpath);
+
+/// readdir(path, encoding, withTypes, req).
+fn fsReaddir(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 3)?;
+    var work = FsWork.of(FsOp.Scandir, fsPath(call.env(), call.argument(0))?);
+    work.encoding = encodingOf(call.argument(1))?;
+    work.types = isTrue(call.argument(2))?;
+    return fsRun(call, 3, work);
+}
+
+/// stat(path, bigint, req), or (path, bigint, undefined, throwIfNoEntry); and lstat.
+fn fsStatOf<region s>(call: Call<s>, op: FsOp, quiet: FsQuiet) -> Result<Value<s>, Failure> {
+    fsNeeds(call, 3)?;
+    let env = call.env();
+    var work = FsWork.of(op, fsPath(env, call.argument(0))?);
+    work.bigint = isTrue(call.argument(1))?;
+    if (call.argument(2).kind()? != Kind.Undefined) { return fsLater(env, fsAsked(call, 2, work.bigint)?, work); }
+    let last = call.argument(3);
+    return fsNow(env, borrow work, if (last.kind()? == Kind.Boolean && !last.asBool()?) quiet else FsQuiet.None);
+}
+
+fn fsStat(call: Call) -> Result<Value, Failure> => fsStatOf(call, FsOp.Stat, FsQuiet.NoEntryOrDirectory);
+
+fn fsLstat(call: Call) -> Result<Value, Failure> => fsStatOf(call, FsOp.Lstat, FsQuiet.NoEntry);
+
+/// fstat(fd, bigint, req).
+fn fsFstat(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 2)?;
+    let env = call.env();
+    var work = FsWork.on(FsOp.Fstat, fsFd(env, call.argument(0))?);
+    work.bigint = isTrue(call.argument(1))?;
+    if (call.argument(2).kind()? != Kind.Undefined) { return fsLater(env, fsAsked(call, 2, work.bigint)?, work); }
+    return fsNow(env, borrow work, FsQuiet.None);
+}
+
+/// statfs(path, bigint, req).
+fn fsStatfs(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 2)?;
+    var work = FsWork.of(FsOp.Statfs, fsPath(call.env(), call.argument(0))?);
+    work.bigint = isTrue(call.argument(1))?;
+    return fsRun(call, 2, work);
+}
+
+/// chmod(path, mode, req) and fchmod(fd, mode, req).
+fn fsChmod(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 2)?;
+    var work = FsWork.of(FsOp.Chmod, fsPath(call.env(), call.argument(0))?);
+    work.mode = fsInt32(call.env(), call.argument(1), FS_WRONG_MODE)?;
+    return fsRun(call, 2, work);
+}
+
+fn fsFchmod(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 2)?;
+    var work = FsWork.on(FsOp.Fchmod, fsFd(call.env(), call.argument(0))?);
+    work.mode = fsInt32(call.env(), call.argument(1), FS_WRONG_MODE)?;
+    return fsRun(call, 2, work);
+}
+
+/// chown(path, uid, gid, req), lchown and fchown(fd, uid, gid, req).
+fn fsChownOf<region s>(call: Call<s>, op: FsOp) -> Result<Value<s>, Failure> {
+    fsNeeds(call, 3)?;
+    let env = call.env();
+    var work = if (op == FsOp.Fchown) FsWork.on(op, fsFd(env, call.argument(0))?) else FsWork.of(op, fsPath(env, call.argument(0))?);
+    work.uid = fsId(env, call.argument(1))?;
+    work.gid = fsId(env, call.argument(2))?;
+    return fsRun(call, 3, work);
+}
+
+fn fsChown(call: Call) -> Result<Value, Failure> => fsChownOf(call, FsOp.Chown);
+
+fn fsLchown(call: Call) -> Result<Value, Failure> => fsChownOf(call, FsOp.Lchown);
+
+fn fsFchown(call: Call) -> Result<Value, Failure> => fsChownOf(call, FsOp.Fchown);
+
+/// utimes(path, atime, mtime, req), lutimes and futimes(fd, atime, mtime, req).
+fn fsUtimesOf<region s>(call: Call<s>, op: FsOp) -> Result<Value<s>, Failure> {
+    fsNeeds(call, 3)?;
+    let env = call.env();
+    var work = if (op == FsOp.Futime) FsWork.on(op, fsFd(env, call.argument(0))?) else FsWork.of(op, fsPath(env, call.argument(0))?);
+    work.atime = fsTime(env, call.argument(1))?;
+    work.mtime = fsTime(env, call.argument(2))?;
+    return fsRun(call, 3, work);
+}
+
+fn fsUtimes(call: Call) -> Result<Value, Failure> => fsUtimesOf(call, FsOp.Utime);
+
+fn fsLutimes(call: Call) -> Result<Value, Failure> => fsUtimesOf(call, FsOp.Lutime);
+
+fn fsFutimes(call: Call) -> Result<Value, Failure> => fsUtimesOf(call, FsOp.Futime);
+
+// Reads and writes.
+
+fn fsNotBuffer(env: Env) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"buffer\" argument must be an ArrayBufferView");
+
+/// The part of the view in the argument at 1 that the offset at 2 and the length at 3 say. An offset at the end is
+/// good for a write only.
+/// Safety: the view's memory is live, and no JavaScript runs before the caller uses the piece, or holds the memory.
+fn fsPiece(call: Call, reads: bool) -> Result<UvBuf, Failure> {
+    let env = call.env();
+    let view = call.argument(1);
+    if (!view.isArrayBufferView()?) { return Err(fsNotBuffer(env)); }
+    let offset = fsSafe(call.argument(2))? ?? -1;
+    let length = fsInt32(env, call.argument(3), "The \"length\" argument must be an int32")?;
+    let bytes = unsafe { view.viewMemory()? } ?? { return Err(fsNotBuffer(env)); };
+    let whole = truncate<i64>(bytes.length);
+    if (offset < 0 || offset > whole || (reads && offset == whole)) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The value of \"offset\" is out of range"));
+    }
+    if (length < 0 || length as i64 > whole - offset) {
+        return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The value of \"length\" is out of range"));
+    }
+    return Ok(UvBuf { base: unsafe { bytes.ptr.add(truncate<usize>(offset)) } as *mut CChar, len: truncate<usize>(length as i64) });
+}
+
+/// A read or a write for a request, whose memory is held until libuv is done with it: that of `views`, a view or an array
+/// of them, or the bytes in `owned`. A read into memory that cannot be held goes to bytes of our own first.
+fn fsLaterHeld<region s>(env: Env<s>, ask: FsAsk<s>, work: FsWork, views: Value<s>?, owned: Vector<u8>, backAt: usize) -> Result<Value<s>, Failure> {
+    var moved = work;
+    let memory = piecesKept(env, views, owned, mut moved.bufs.viewMut())?;
+    var back: Reference? = null;
+    if (moved.op == FsOp.Read && memory.bytes.length > 0) {
+        if (views is Some(target)) { back = Some(Reference.of(target)?); }
+    }
+    return fsLaterWith(env, ask, moved, memory, back, backAt);
+}
+
+/// read(fd, buffer, offset, length, position, req).
+fn fsRead(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 5)?;
+    let env = call.env();
+    var work = FsWork.on(FsOp.Read, fsFd(env, call.argument(0))?);
+    let position = call.argument(4);
+    work.at = if (position.kind()? == Kind.BigInt) position.asBigInt64()?.value
+        else fsSafe(position)? ?? { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"position\" argument must be an integer or a bigint")); };
+    if (call.count() <= 5) {
+        work.bufs.push(fsPiece(call, true)?)?;
+        return fsNow(env, borrow work, FsQuiet.None);
+    }
+    // The memory is looked at after: the making of a promise runs async_hooks' init, which may change what it is.
+    let ask = fsAsked(call, 5, false)?;
+    work.bufs.push(fsPiece(call, true)?)?;
+    return fsLaterHeld(env, ask, work, Some(call.argument(1)), Vector<u8>.create(), truncate<usize>(fsSafe(call.argument(2))? ?? 0));
+}
+
+/// writeBuffer(fd, buffer, offset, length, position, req), or (…, undefined, ctx).
+fn fsWriteBuffer(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 4)?;
+    let env = call.env();
+    var work = FsWork.on(FsOp.Write, fsFd(env, call.argument(0))?);
+    work.at = fsOffset(call.argument(4))?;
+    if (fsAskedIf(call, 5, false)? is Some(ask)) {
+        work.bufs.push(fsPiece(call, false)?)?;
+        return fsLaterHeld(env, ask, work, Some(call.argument(1)), Vector<u8>.create(), 0);
+    }
+    work.bufs.push(fsPiece(call, false)?)?;
+    return fsRunOr(call, 5, 6, work);
+}
+
+/// The views in an array, in an array of our own, which no JavaScript changes.
+fn fsViews<region s>(env: Env<s>, given: Value<s>) -> Result<Value<s>, Failure> {
+    if (!given.isArray()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"buffers\" argument must be an array")); }
+    let count = given.length()?;
+    let views = env.array(0)?;
+    for (i in 0u32..count) {
+        let view = given.at(i)?;
+        if (!view.isArrayBufferView()?) { return Err(fsNotBuffer(env)); }
+        views.setAt(i, view)?;
+    }
+    return Ok(views);
+}
+
+/// readBuffers(fd, buffers, position, req) and writeBuffers(fd, buffers, position, req).
+/// Safety: the pieces are the views' live memory, and no JavaScript runs from here to where it is used, or held.
+fn fsBuffers<region s>(call: Call<s>, op: FsOp) -> Result<Value<s>, Failure> {
+    fsNeeds(call, 3)?;
+    let env = call.env();
+    var work = FsWork.on(op, fsFd(env, call.argument(0))?);
+    let views = fsViews(env, call.argument(1))?;
+    work.at = fsOffset(call.argument(2))?;
+    let ask: FsAsk<s>? = if (call.count() > 3) Some(fsAsked(call, 3, false)?) else null;
+    for (i in 0u32..views.length()?) {
+        let bytes = unsafe { views.at(i)?.viewMemory()? } ?? { return Err(fsNotBuffer(env)); };
+        work.bufs.push(UvBuf { base: bytes.ptr as *mut CChar, len: bytes.length })?;
+    }
+    if (ask is Some(asked)) { return fsLaterHeld(env, asked, work, Some(views), Vector<u8>.create(), 0); }
+    return fsNow(env, borrow work, FsQuiet.None);
+}
+
+fn fsReadBuffers(call: Call) -> Result<Value, Failure> => fsBuffers(call, FsOp.Read);
+
+fn fsWriteBuffers(call: Call) -> Result<Value, Failure> => fsBuffers(call, FsOp.Write);
+
+/// writeString(fd, string, position, encoding, req), or (…, undefined, ctx).
+fn fsWriteString(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 4)?;
+    let env = call.env();
+    var work = FsWork.on(FsOp.Write, fsFd(env, call.argument(0))?);
+    work.at = fsOffset(call.argument(2))?;
+    let encoding = parseEncoding(call.argument(3), BUF_UTF8)?;
+    let text = call.argument(1);
+    if (text.kind()? != Kind.String) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"string\" argument must be of type string")); }
+    let ask = fsAskedIf(call, 4, false)?;
+    let bytes = streamEncoded(text, encoding)?;
+    work.bufs.push(UvBuf { base: bytes.view().ptr as *mut CChar, len: bytes.length })?;
+    if (ask is Some(asked)) { return fsLaterHeld(env, asked, work, null, bytes, 0); }
+    return fsRunOr(call, 4, 5, work);
+}
+
+// Whole files, at once.
+
+/// Whether something is at the path.
+fn fsExists(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 1)?;
+    let work = FsWork.of(FsOp.Access, fsPath(call.env(), call.argument(0))?);
+    return call.env().boolean(fsResult(borrow work) == 0);
+}
+
+/// What the operation gives now, when that is its number alone.
+/// Safety: as fsNow.
+fn fsResult(work: borrow FsWork) -> i32 {
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let result = unsafe { fsStart(0 as *mut uv_loop_s, raw, work, fsAtOnce()) };
+    unsafe { uv_fs_req_cleanup(raw); }
+    return result;
+}
+
+/// 1 for a directory, 0 for anything else that is there, or libuv's error. The path is a C string.
+/// Safety: as fsNow.
+fn fsKind(path: Slice<u8>) -> i32 {
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let error = unsafe { uv_fs_stat(0 as *mut uv_loop_s, raw, path.ptr as *CChar, fsAtOnce()) };
+    let kind = if (error < 0) error else if (dirsIsDirectory(raw)) 1 else 0;
+    unsafe { uv_fs_req_cleanup(raw); }
+    return kind;
+}
+
+/// internalModuleStat(path): fsKind.
+fn fsModuleStat(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 1 || call.argument(0).kind()? != Kind.String) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string"));
+    }
+    return env.int32(fsKind(fsPath(env, call.argument(0))?.view()));
+}
+
+/// A file that a function opened, closed when it is done; or one that was open, which it leaves.
+struct FsOpened {
+    fd: i32;
+    ours: bool;
+
+    drop { if (this.ours) { closeFile(this.fd); } }
+}
+
+/// Reads into the room: how much, or libuv's error.
+/// Safety: the room is the caller's, for the call.
+fn fsReadInto(fd: i32, room: SliceMut<u8>, at: i64) -> isize {
+    let buf = UvBuf { base: room.ptr as *mut CChar, len: room.length };
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let _ = unsafe { uv_fs_read(0 as *mut uv_loop_s, raw, fd, borrow buf as *UvBuf as *uv_buf_t, 1, at, fsAtOnce()) };
+    let result = unsafe { uv_fs_get_result(raw as *uv_fs_s) };
+    unsafe { uv_fs_req_cleanup(raw); }
+    return result;
+}
+
+/// readFileUtf8(path or fd, flags): the file's text, from where the descriptor is.
+/// Safety: the room is the vector's own spare memory, and its length grows by what was read into it.
+fn fsReadFile(call: Call) -> Result<Value, Failure> {
+    fsNeeds(call, 2)?;
+    let env = call.env();
+    let flags = fsInt32(env, call.argument(1), FS_WRONG_FLAGS)?;
+    let file = fsFileOf(env, call.argument(0), flags, 438)?;
+    var bytes = Vector<u8>.create();
+    loop {
+        bytes.reserve(FS_READ_ROOM)?;
+        let room = unsafe { SliceMut.fromRaw(bytes.viewMut().ptr.add(bytes.length), FS_READ_ROOM) };
+        let count = fsReadInto(file.fd, room, -1);
+        if (count < 0) { return Err(env.throw_(uvException(env, truncate<i32>(count as i64), "read", null, null)?)); }
+        if (count == 0) { break; }
+        unsafe { bytes.setLength(bytes.length + truncate<usize>(count as i64)); }
+    }
+    if (bytes.length >= MAX_LENGTH) { return Err(env.throwError("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters")); }
+    return sliceText(env, UTF8, bytes.view());
+}
+
+/// The file of a function that takes a descriptor, or a path to open.
+fn fsFileOf(env: Env, value: Value, flags: i32, mode: i32) -> Result<FsOpened, Failure> {
+    if (fsIsInt32(value)?) { return Ok(FsOpened { fd: value.asInt32()?, ours: false }); }
+    var work = FsWork.of(FsOp.Open, fsPath(env, value)?);
+    work.flags = flags;
+    work.mode = mode;
+    let fd = fsResult(borrow work);
+    if (fd < 0) { return Err(env.throw_(fsError(env, borrow work, fd, Some(upToZero(work.path.view())))?)); }
+    return Ok(FsOpened { fd: fd, ours: true });
+}
+
+/// writeFileUtf8(path or fd, data, flags, mode): a string's UTF-8, or a view's bytes.
+/// Safety: the view's memory is written out before any JavaScript runs, but for an exception's making, after which it is
+/// not used.
+fn fsWriteFile(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 4) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "writeFileUtf8() takes the file, the data, the flags and the mode")); }
+    let data = call.argument(1);
+    let flags = fsInt32(env, call.argument(2), FS_WRONG_FLAGS)?;
+    let mode = fsInt32(env, call.argument(3), FS_WRONG_MODE)?;
+    let text = data.kind()? == Kind.String;
+    if (!text && !data.isArrayBufferView()?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"data\" argument must be a string or an ArrayBufferView")); }
+    let encoded = if (text) data.utf8()? else Vector<u8>.create();
+    var file = fsFileOf(env, call.argument(0), flags, mode)?;
+    let bytes = if (text) encoded.view() else unsafe { data.viewMemory()? } ?? [];
+    var written: usize = 0;
+    var error = 0;
+    var work = FsWork.on(FsOp.Write, file.fd);
+    while (written < bytes.length) {
+        work.bufs.truncate(0);
+        work.bufs.push(UvBuf { base: unsafe { bytes.ptr.add(written) } as *mut CChar, len: bytes.length - written })?;
+        let count = fsResult(borrow work);
+        if (count < 0) {
+            error = count;
+            break;
+        }
+        written += truncate<usize>(count as i64);
+    }
+    // A close that fails is what the caller hears of, also after a write that failed.
+    var failed = "write";
+    if (file.ours) {
+        file.ours = false;
+        let closed = fsResult(borrow FsWork.on(FsOp.Close, file.fd));
+        if (closed < 0) {
+            error = closed;
+            failed = "close";
+        }
+    }
+    if (error < 0) { return Err(env.throw_(uvException(env, error, failed, null, null)?)); }
+    return env.undefined();
+}
+
+/// getFormatOfExtensionlessFile(path): whether the file begins as WebAssembly does; JavaScript, if it cannot be read.
+fn fsFormat(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 1 || call.argument(0).kind()? != Kind.String) {
+        return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string"));
+    }
+    let fd = fsResult(borrow FsWork.of(FsOp.Open, fsPath(env, call.argument(0))?));
+    if (fd < 0) { return env.int32(FORMAT_JAVASCRIPT); }
+    let file = FsOpened { fd: fd, ours: true };
+    var magic: [u8; 4] = [0xff; 4];
+    let count = fsReadInto(file.fd, mut magic[..], 0);
+    let wasm = count >= 0 && magic[0] == 0 && magic[1] == 'a' as u8 && magic[2] == 's' as u8 && magic[3] == 'm' as u8;
+    return env.int32(if (wasm) FORMAT_WASM else FORMAT_JAVASCRIPT);
+}
+
+// The binding.
+
+/// The binding's functions, in Node's order; StatWatcher is set after the cpSync ones.
+struct FsFunctions {}
+
+const FS_FUNCTION_AFTER_STAT_WATCHER: usize = 44;
+
+impl Methods for FsFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getFormatOfExtensionlessFile", call: fsFormat },
+        1 => Method { name: c"access", call: fsAccess },
+        2 => Method { name: c"close", call: fsClose },
+        3 => Method { name: c"existsSync", call: fsExists },
+        4 => Method { name: c"open", call: fsOpen },
+        5 => Method { name: c"openFileHandle", call: fsOpenHandle },
+        6 => Method { name: c"read", call: fsRead },
+        7 => Method { name: c"readFileUtf8", call: fsReadFile },
+        8 => Method { name: c"readBuffers", call: fsReadBuffers },
+        9 => Method { name: c"fdatasync", call: fsFdatasync },
+        10 => Method { name: c"fsync", call: fsFsync },
+        11 => Method { name: c"rename", call: fsRename },
+        12 => Method { name: c"ftruncate", call: fsFtruncate },
+        13 => Method { name: c"rmdir", call: fsRmdir },
+        14 => Method { name: c"rmSync", call: fsRmSync },
+        15 => Method { name: c"mkdir", call: fsMkdir },
+        16 => Method { name: c"readdir", call: fsReaddir },
+        17 => Method { name: c"internalModuleStat", call: fsModuleStat },
+        18 => Method { name: c"stat", call: fsStat },
+        19 => Method { name: c"lstat", call: fsLstat },
+        20 => Method { name: c"fstat", call: fsFstat },
+        21 => Method { name: c"statfs", call: fsStatfs },
+        22 => Method { name: c"link", call: fsLink },
+        23 => Method { name: c"symlink", call: fsSymlink },
+        24 => Method { name: c"readlink", call: fsReadlink },
+        25 => Method { name: c"unlink", call: fsUnlink },
+        26 => Method { name: c"writeBuffer", call: fsWriteBuffer },
+        27 => Method { name: c"writeBuffers", call: fsWriteBuffers },
+        28 => Method { name: c"writeString", call: fsWriteString },
+        29 => Method { name: c"writeFileUtf8", call: fsWriteFile },
+        30 => Method { name: c"realpath", call: fsRealpath },
+        31 => Method { name: c"copyFile", call: fsCopyFile },
+        32 => Method { name: c"chmod", call: fsChmod },
+        33 => Method { name: c"fchmod", call: fsFchmod },
+        34 => Method { name: c"chown", call: fsChown },
+        35 => Method { name: c"fchown", call: fsFchown },
+        36 => Method { name: c"lchown", call: fsLchown },
+        37 => Method { name: c"utimes", call: fsUtimes },
+        38 => Method { name: c"futimes", call: fsFutimes },
+        39 => Method { name: c"lutimes", call: fsLutimes },
+        40 => Method { name: c"mkdtemp", call: fsMkdtemp },
+        41 => Method { name: c"cpSyncCheckPaths", call: fsCopyCheck },
+        42 => Method { name: c"cpSyncOverrideFile", call: fsCopyOver },
+        43 => Method { name: c"cpSyncCopyDir", call: fsCopyDir },
+        44 => Method { name: c"legacyMainResolve", call: fsLegacyMain },
+        _ => null,
+    };
+}
+
+/// Node's Initialize, once for an env and again for another context.
+fn fsBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let request = defineClass<FsReqCallbackClass>(env)?;
+    requestInherit(env, request)?;
+    let promise = defineClass<FsReqPromiseClass>(env)?;
+    requestInherit(env, promise)?;
+    let handle = fileHandle(env, request)?;
+    let floats = env.global()?.get(c"Float64Array")?;
+    let bigints = env.global()?.get(c"BigInt64Array")?;
+    let both = env.uint32(truncate<u32>(FS_STATS * 2))?;
+    let few = env.uint32(truncate<u32>(FS_STATFS))?;
+    let stats = floats.construct([both][..])?;
+    let bigStats = bigints.construct([both][..])?;
+    let statfs = floats.construct([few][..])?;
+    let bigStatfs = bigints.construct([few][..])?;
+    let holder = env.object()?;
+    Native.attach(holder, FsState {
+        stats: Reference.of(stats)?,
+        bigStats: Reference.of(bigStats)?,
+        statfs: Reference.of(statfs)?,
+        bigStatfs: Reference.of(bigStatfs)?,
+        fileHandle: Reference.of(handle)?,
+        promise: Reference.of(promise)?,
+        floats: Reference.of(floats)?,
+        bigints: Reference.of(bigints)?,
+    })?;
+    keep<FsStateKey>(holder)?;
+
+    var index: usize = 0;
+    while (FsFunctions.method(index) is Some(method)) {
+        if (index == FS_FUNCTION_AFTER_STAT_WATCHER) { binding.set(c"StatWatcher", statWatcher(env)?)?; }
+        let _ = binding.methodAs<FsFunctions>(index, method.name)?;
+        index += 1;
+    }
+    binding.set(c"kFsStatsFieldsNumber", env.uint32(truncate<u32>(FS_STATS))?)?;
+    binding.set(c"FSReqCallback", request)?;
+    binding.set(c"FileHandle", handle)?;
+    binding.set(c"kUsePromises", perIsolate(env)?.get(c"fs_use_promises_symbol")?)?;
+    binding.set(c"statValues", stats)?;
+    binding.set(c"bigintStatValues", bigStats)?;
+    binding.set(c"statFsValues", statfs)?;
+    binding.set(c"bigintStatFsValues", bigStatfs)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitFs")
+unsafe fn installFs(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, fsBinding) as *mut napi_value__;

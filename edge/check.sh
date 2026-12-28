@@ -25,6 +25,7 @@ same constants "$N" constants-dump.js
 same config "$N" config-dump.js
 same symbols "$N" symbols-dump.js
 same fs_dir "$N" fs-dir-dump.js
+same fs "$N" fs-dump.js
 same process_wrap "$N" process-wrap-dump.js
 same zlib "$N" zlib-dump.js
 same icu "$N" icu-dump.js
@@ -72,6 +73,8 @@ misuse constants-misuse.js
 misuse config-misuse.js
 misuse symbols-misuse.js
 misuse fs-dir-misuse.js
+misuse fs-misuse.js
+misuse pool-end-misuse.js
 misuse process-wrap-misuse.js
 misuse zlib-misuse.js
 misuse icu-misuse.js
@@ -103,8 +106,7 @@ misuse stream-under-misuse.js
 # time.
 # fs.watch's sequential and pummel tests run one at a time too, as they share the system's inotify limits.
 # Of the URL tests, test-whatwg-url-canparse needs
-# --allow-natives-syntax, as test-perf-hooks-histogram-fast-calls does. Of the uv binding's, test-fs-error-messages fails
-# on both builds, for an error path from Edge.js's C++ fs. The constants binding's are those that read it and those of fs, zlib,
+# --allow-natives-syntax, as test-perf-hooks-histogram-fast-calls does. The constants binding's are those that read it and those of fs, zlib,
 # crypto and tls that use its values; test-trace-events-api (Edge.js has no trace events) and test-zlib-unused-weak (whose
 # V8 flag --no-concurrent-array-buffer-sweeping Edge.js refuses; it passes on both builds without it) fail on both builds. The config binding's are those that
 # read its flags or the default locale; seven of those fail on both builds, for what is not in it: Edge.js's own --help
@@ -112,7 +114,7 @@ misuse stream-under-misuse.js
 # and trace events. The symbols binding's are those that name its symbols and those of MessagePort, structured clone,
 # sockets and async ids that use them; five of MessagePort's and structured clone's fail on both builds, in Edge.js's
 # C++ messaging. The fs_dir binding's are those of fs.opendir() and fs.Dir and of what reads directories through them
-# or beside them (fs.cp(), readdir, rm, glob); test-fs-readdir-ucs2 fails on both builds, in Edge.js's C++ fs. The
+# or beside them (fs.cp(), readdir, rm, glob). The
 # process_wrap binding's are child_process's (above), cluster's, which forks its workers, and those of kill() and of
 # the handles a child holds. The zlib binding's are zlib's (with the constants binding's, above), those of the web
 # streams that compress and of its async resource, and its web-platform test (below); on both builds
@@ -120,8 +122,8 @@ misuse stream-under-misuse.js
 # test-trace-events-threadpool trace events, and sequential/test-async-wrap-getasyncid AsyncWrap's methods.
 # The icu binding's are the encoding tests (above, with the web-platform test, below), those of buffer.transcode and
 # Intl (with the config binding's, above), and those of what measures text in columns: console.table, readline, the
-# REPL, util.format and util.inspect's; test-repl-underscore fails on both builds, for the message of an error from
-# Edge.js's C++ fs, and test-util-inspect on both too, for a type check of Edge.js's C++ types binding.
+# REPL, util.format and util.inspect's; test-repl-underscore fails on both builds, for an error thrown in setImmediate that
+# the REPL does not print, and test-util-inspect on both too, for a type check of Edge.js's C++ types binding.
 # The http_parser binding's are http's and https's (not http2's, which has a parser of its own), with the async hooks
 # of the parser; four fail on both builds, waiting to see an object collected: test-http-agent-domain-reused-gc and
 # the two test-http(s)-server-connections-checking-leak see it only on a later turn of the loop than Node's, after
@@ -168,6 +170,9 @@ misuse stream-under-misuse.js
 # handle's life (its closing, its async resource, its place among the active handles) are the same again, with the
 # async hooks' tests of handles, which are in the lists above, and AsyncWrap's own; of those
 # test-async-wrap-uncaughtexception fails on both builds.
+# The fs binding's are all of test-fs-* in the three folders, those of require() and of ES modules that find files, and
+# the async hooks of its requests and of StatWatcher; test-fs-write needs V8's --allow-natives-syntax, and
+# test-module-version and test-module-print-timing (Edge.js has no trace events) fail on both builds.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -210,12 +215,14 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-async-wrap[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(filehandle|fs-filehandle|fs-promises-file-handle|fs-read-stream-file-handle|http2-respond-file|worker-message-port-transfer-filehandle|fs-promises)[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(fs|require|module|find-package|tmpdir|stream-(readable|writable)-.*fs|file-read|file-write|file-validate).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/async-hooks | sed -nE 's/^(test-(fsreqcallback|statwatcher|graph\.fsreq|graph\.statwatcher).*)\.js$/async-hooks\/\1/p'
   } | grep -vE 'test-os-fast|test-perf-hooks-histogram(-fast-calls)?$|test-performance-gc$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
   | grep -vE 'test-whatwg-url-canparse$|test-trace-events-api$|test-zlib-unused-weak$' \
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
   | grep -vE 'test-messageport-hasref$|test-structuredClone-(domexception|global)$|test-worker-message-port-(jstransferable-nested-untransferable|transfer-native)$' \
-  | grep -vE 'test-fs-readdir-ucs2$|test-blob-file-backed$' \
+  | grep -vE 'test-fs-write$|test-module-(version|print-timing)$|test-blob-file-backed$' \
   | grep -vE 'test-buffer-write-fast$|test-buffer-constructor-node-modules-paths$' \
   | grep -vE 'test-process-(hrtime|hrtime-bigint|load-env-file|execve-permission-fail|versions)$|test-dotenv-(node-options|edge-cases)$' \
   | grep -vE 'pseudo-tty/test-(fatal-error|start-trace-sigint|trace-sigint)$|test-stdin-pause-resume$|test-stdio-pipe-redirect$' \
@@ -224,9 +231,9 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-async-wrap-uncaughtexception$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
-{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-watch|child-process|fs-opendir|zlib|https?-|dgram|buffer|tls|http2).*)\.js$/sequential\/\1/p' \
+{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-|child-process|zlib|https?-|dgram|buffer|tls|http2).*)\.js$/sequential\/\1/p' \
     | grep -vE 'test-zlib-crc32-fast-api$'
-  ls test/pummel | sed -nE 's/^(test-(fs-watch|blob|buffer|string-decoder).*)\.js$/pummel\/\1/p'
+  ls test/pummel | sed -nE 's/^(test-(fs-|blob|buffer|string-decoder).*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
 # The encoding, URL, compression, URLPattern, Blob and File web-platform tests run each file in a vm context in a
 # Worker. They run on their own: a failure counts, and only a death by a signal is tried again, up to six times in

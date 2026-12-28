@@ -360,7 +360,7 @@ fn h2SessionNew(call: Call) -> Result<void, Failure> {
     let s = h2At(raw);
     unsafe { env.host().addCleanup(h2EnvGone, raw as *mut void)?; }
     s.hooked.set(true);
-    h2AsyncBegin(borrow s.async_, object)?;
+    asyncResourceBegin(borrow s.async_, object)?;
     let fields = env.arrayBuffer(H2_FIELDS)?;
     if (unsafe { fields.contents()? } is Some(bytes)) {
         bytes[H2_FIELD_INVALID] = 0xe8; // 1000
@@ -392,7 +392,7 @@ fn h2SessionBox(env: Env, object: Value, shared: borrow H2Shared, server: bool, 
         server: server,
         raw: Cell.create(0 as *mut nghttp2_session),
         object: reference,
-        async_: H2Async.of(PROVIDER_HTTP2SESSION),
+        async_: AsyncResource.of(PROVIDER_HTTP2SESSION),
         fields: RefCell<Reference?>.create(null),
         holders: Cell<u32>.create(1),
         hooked: Cell.create(false),

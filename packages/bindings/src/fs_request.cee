@@ -1,0 +1,851 @@
+import napi;
+
+// The file system's operations and their requests, for internalBinding('fs') and fs_dir, as Node's node_file.cc has them.
+//
+// An operation (FsWork) is what libuv is asked for: which call, and its arguments. It runs at once, on this thread, and
+// its error is thrown; or in libuv's pool, for a request, which hears of it later. A request is an FSReqCallback that
+// lib/ made, whose oncomplete is called with (error) or (null, value), or an FSReqPromise that is made here for
+// kUsePromises, whose promise the function returns. Both are async resources, from when they are made to the end of
+// what their answer runs, and are listed as active from when the operation begins.
+//
+// What libuv has is a box of its own (FsCall), with the operation's paths, and a hold on the memory that it reads or
+// writes: JavaScript may transfer an ArrayBuffer, or shrink it, while the pool works on it.
+
+extern "C" {
+    /// The descriptors that a worker keeps count of, to close them as it ends (trackUnmanagedFds), with C names in the
+    /// patch. Each may warn, by process.emitWarning, of one opened or closed twice.
+    fn EdgeWorkerEnvAddUnmanagedFd(env: *mut void, fd: i32);
+    fn EdgeWorkerEnvRemoveUnmanagedFd(env: *mut void, fd: i32);
+}
+
+/// What libuv is asked for.
+@derive(Equal)
+enum FsOp {
+    Access, Chmod, Chown, Close, CopyFile, Fchmod, Fchown, Fdatasync, Fstat, Fsync, Ftruncate, Futime, Lchown, Link, Lstat,
+    Lutime, Mkdir, Mkdirp, Mkdtemp, Open, OpenHandle, Read, Readlink, Realpath, Rename, Rmdir, Scandir, Stat, Statfs,
+    Symlink, Unlink, Utime, Write,
+}
+
+/// An operation: the call, and those arguments that it takes. A path ends with a zero byte; one that is not there is empty.
+struct FsWork {
+    op: FsOp;
+    path: Vector<u8>;
+    dest: Vector<u8>;
+    fd: i32;
+    /// The mode of access, chmod, mkdir and open; and the flags of open, copyfile and symlink.
+    mode: i32;
+    flags: i32;
+    uid: u32;
+    gid: u32;
+    /// Where a read or a write begins, negative for the file's own position; and ftruncate's length.
+    at: i64;
+    atime: f64;
+    mtime: f64;
+    bufs: Vector<UvBuf>;
+    /// What the answer is to be: names in this encoding, with their types; stats as BigInts.
+    encoding: u8;
+    types: bool;
+    bigint: bool;
+}
+
+impl FsWork {
+    fn on(op: FsOp, fd: i32) -> FsWork => FsWork {
+        op: op,
+        path: Vector<u8>.create(),
+        dest: Vector<u8>.create(),
+        fd: fd,
+        mode: 0,
+        flags: 0,
+        uid: 0,
+        gid: 0,
+        at: -1,
+        atime: 0.0,
+        mtime: 0.0,
+        bufs: Vector<UvBuf>.create(),
+        encoding: UTF8,
+        types: false,
+        bigint: false,
+    };
+
+    fn of(op: FsOp, path: Vector<u8>) -> FsWork {
+        var work = FsWork.on(op, -1);
+        work.path = path;
+        return work;
+    }
+}
+
+/// The system's name of the call, for errors.
+fn fsSyscall(op: FsOp) -> StringView<static> => match (op) {
+    FsOp.Access => "access",
+    FsOp.Chmod => "chmod",
+    FsOp.Chown => "chown",
+    FsOp.Close => "close",
+    FsOp.CopyFile => "copyfile",
+    FsOp.Fchmod => "fchmod",
+    FsOp.Fchown => "fchown",
+    FsOp.Fdatasync => "fdatasync",
+    FsOp.Fstat => "fstat",
+    FsOp.Fsync => "fsync",
+    FsOp.Ftruncate => "ftruncate",
+    FsOp.Futime => "futime",
+    FsOp.Lchown => "lchown",
+    FsOp.Link => "link",
+    FsOp.Lstat => "lstat",
+    FsOp.Lutime => "lutime",
+    FsOp.Mkdir | FsOp.Mkdirp => "mkdir",
+    FsOp.Mkdtemp => "mkdtemp",
+    FsOp.Open | FsOp.OpenHandle => "open",
+    FsOp.Read => "read",
+    FsOp.Readlink => "readlink",
+    FsOp.Realpath => "realpath",
+    FsOp.Rename => "rename",
+    FsOp.Rmdir => "rmdir",
+    FsOp.Scandir => "scandir",
+    FsOp.Stat => "stat",
+    FsOp.Statfs => "statfs",
+    FsOp.Symlink => "symlink",
+    FsOp.Unlink => "unlink",
+    FsOp.Utime => "utime",
+    FsOp.Write => "write",
+};
+
+/// No callback: libuv does the operation within the call.
+/// Safety: libuv compares it with null, and calls none.
+fn fsAtOnce() -> extern "C" fn(*mut uv_fs_s) => unsafe { 0 as extern "C" fn(*mut uv_fs_s) };
+
+/// Asks libuv for the operation: its error, or a result that is not negative.
+/// Safety: `uv` is the caller's, in no use, and is cleaned up after. The paths end with a zero byte, and the pieces are
+/// live memory, for the call when `done` is none; otherwise libuv copies the paths and the list of the pieces, and the
+/// pieces' memory is held until `done`. mkdtemp writes the name into the path, which is the work's own.
+unsafe fn fsStart(loop_: *mut uv_loop_s, uv: *mut uv_fs_s, work: borrow FsWork, done: extern "C" fn(*mut uv_fs_s)) -> i32 {
+    let path = work.path.view().ptr as *CChar;
+    let dest = work.dest.view().ptr as *CChar;
+    let bufs = work.bufs.view().ptr as *uv_buf_t;
+    let count = truncate<u32>(work.bufs.length);
+    return match (work.op) {
+        FsOp.Access => uv_fs_access(loop_, uv, path, work.mode, done),
+        FsOp.Chmod => uv_fs_chmod(loop_, uv, path, work.mode, done),
+        FsOp.Chown => uv_fs_chown(loop_, uv, path, work.uid, work.gid, done),
+        FsOp.Close => uv_fs_close(loop_, uv, work.fd, done),
+        FsOp.CopyFile => uv_fs_copyfile(loop_, uv, path, dest, work.flags, done),
+        FsOp.Fchmod => uv_fs_fchmod(loop_, uv, work.fd, work.mode, done),
+        FsOp.Fchown => uv_fs_fchown(loop_, uv, work.fd, work.uid, work.gid, done),
+        FsOp.Fdatasync => uv_fs_fdatasync(loop_, uv, work.fd, done),
+        FsOp.Fstat => uv_fs_fstat(loop_, uv, work.fd, done),
+        FsOp.Fsync => uv_fs_fsync(loop_, uv, work.fd, done),
+        FsOp.Ftruncate => uv_fs_ftruncate(loop_, uv, work.fd, work.at, done),
+        FsOp.Futime => uv_fs_futime(loop_, uv, work.fd, work.atime, work.mtime, done),
+        FsOp.Lchown => uv_fs_lchown(loop_, uv, path, work.uid, work.gid, done),
+        FsOp.Link => uv_fs_link(loop_, uv, path, dest, done),
+        FsOp.Lstat => uv_fs_lstat(loop_, uv, path, done),
+        FsOp.Lutime => uv_fs_lutime(loop_, uv, path, work.atime, work.mtime, done),
+        FsOp.Mkdir | FsOp.Mkdirp => uv_fs_mkdir(loop_, uv, path, work.mode, done),
+        FsOp.Mkdtemp => uv_fs_mkdtemp(loop_, uv, path, done),
+        FsOp.Open | FsOp.OpenHandle => uv_fs_open(loop_, uv, path, work.flags, work.mode, done),
+        FsOp.Read => uv_fs_read(loop_, uv, work.fd, bufs, count, work.at, done),
+        FsOp.Readlink => uv_fs_readlink(loop_, uv, path, done),
+        FsOp.Realpath => uv_fs_realpath(loop_, uv, path, done),
+        FsOp.Rename => uv_fs_rename(loop_, uv, path, dest, done),
+        FsOp.Rmdir => uv_fs_rmdir(loop_, uv, path, done),
+        FsOp.Scandir => uv_fs_scandir(loop_, uv, path, 0, done),
+        FsOp.Stat => uv_fs_stat(loop_, uv, path, done),
+        FsOp.Statfs => uv_fs_statfs(loop_, uv, path, done),
+        FsOp.Symlink => uv_fs_symlink(loop_, uv, path, dest, work.flags, done),
+        FsOp.Unlink => uv_fs_unlink(loop_, uv, path, done),
+        FsOp.Utime => uv_fs_utime(loop_, uv, path, work.atime, work.mtime, done),
+        FsOp.Write => uv_fs_write(loop_, uv, work.fd, bufs, count, work.at, done),
+    };
+}
+
+// The binding's own values, for each env.
+
+/// The arrays that stats are given in, and the classes of a FileHandle, of an FSReqPromise's object and of new arrays.
+struct FsState {
+    stats: Reference;
+    bigStats: Reference;
+    statfs: Reference;
+    bigStatfs: Reference;
+    fileHandle: Reference;
+    promise: Reference;
+    /// Float64Array and BigInt64Array, as they were when the binding was made.
+    floats: Reference;
+    bigints: Reference;
+}
+
+struct FsStateKey {}
+
+/// Safety: the kept object has the state for as long as the env keeps it, which is longer than the scope.
+fn fsStateOf<region s>(env: Env<s>) -> Result<borrow(s) FsState, Failure> {
+    let object = kept<FsStateKey>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The fs binding is not set up")); };
+    return Native.of<FsState>(object);
+}
+
+/// How many numbers a file's stats are, in the order of Node's FsStatsOffset, and a file system's.
+const FS_STATS: usize = 18;
+const FS_STATFS: usize = 7;
+/// Those of a file's that are times come last, each as seconds and nanoseconds.
+const FS_STATS_TIMES: usize = 10;
+
+fn fsStatNumber(stat: borrow uv_stat_t, index: usize) -> u64 => match (index) {
+    0 => stat.st_dev,
+    1 => stat.st_mode,
+    2 => stat.st_nlink,
+    3 => stat.st_uid,
+    4 => stat.st_gid,
+    5 => stat.st_rdev,
+    6 => stat.st_blksize,
+    7 => stat.st_ino,
+    8 => stat.st_size,
+    _ => stat.st_blocks,
+};
+
+fn fsStatTime(stat: borrow uv_stat_t, index: usize) -> i64 => match (index) {
+    10 => stat.st_atim.tv_sec as i64,
+    11 => stat.st_atim.tv_nsec as i64,
+    12 => stat.st_mtim.tv_sec as i64,
+    13 => stat.st_mtim.tv_nsec as i64,
+    14 => stat.st_ctim.tv_sec as i64,
+    15 => stat.st_ctim.tv_nsec as i64,
+    16 => stat.st_birthtim.tv_sec as i64,
+    _ => stat.st_birthtim.tv_nsec as i64,
+};
+
+/// Puts the numbers into a Float64Array or a BigInt64Array from element `at`; nothing when it has not the room, as when
+/// its buffer was detached.
+/// Safety: the elements are the view's live memory, 8 bytes each and aligned to them, written before any JavaScript runs.
+fn fsNumbersPut(array: Value, at: usize, numbers: Slice<f64>, bigints: Slice<i64>) -> Result<void, Failure> {
+    let bytes = unsafe { array.viewMemory()? } ?? { return Ok(); };
+    let count = if (bigints.length > 0) bigints.length else numbers.length;
+    if (bytes.length < (at + count) * 8) { return Ok(); }
+    if (bigints.length > 0) {
+        let room = unsafe { SliceMut.fromRaw((bytes.ptr as *mut i64).add(at), count) };
+        for (i in 0..count) { room[i] = bigints[i]; }
+    } else {
+        let room = unsafe { SliceMut.fromRaw((bytes.ptr as *mut f64).add(at), count) };
+        for (i in 0..count) { room[i] = numbers[i]; }
+    }
+    return Ok();
+}
+
+fn fsStatsPut(array: Value, at: usize, bigint: bool, stat: borrow uv_stat_t) -> Result<void, Failure> {
+    if (bigint) {
+        var values: [i64; 18] = [0; 18];
+        for (i in 0..FS_STATS) { values[i] = if (i < FS_STATS_TIMES) truncate<i64>(fsStatNumber(stat, i)) else fsStatTime(stat, i); }
+        return fsNumbersPut(array, at, [], values[..]);
+    }
+    var values: [f64; 18] = [0.0; 18];
+    for (i in 0..FS_STATS) { values[i] = if (i < FS_STATS_TIMES) round<f64>(fsStatNumber(stat, i)) else round<f64>(fsStatTime(stat, i)); }
+    return fsNumbersPut(array, at, values[..], []);
+}
+
+fn fsStatfsPut(array: Value, bigint: bool, stat: borrow uv_statfs_s) -> Result<void, Failure> {
+    let given: [u64; 7] = [stat.f_type, stat.f_bsize, stat.f_blocks, stat.f_bfree, stat.f_bavail, stat.f_files, stat.f_ffree];
+    var numbers: [f64; 7] = [0.0; 7];
+    var bigints: [i64; 7] = [0; 7];
+    for (i in 0..FS_STATFS) {
+        numbers[i] = round<f64>(given[i]);
+        bigints[i] = truncate<i64>(given[i]);
+    }
+    return if (bigint) fsNumbersPut(array, 0, [], bigints[..]) else fsNumbersPut(array, 0, numbers[..], []);
+}
+
+/// A new array for numbers of the kind.
+fn fsNumbersMade<region s>(env: Env<s>, bigint: bool, count: usize) -> Result<Value<s>, Failure> {
+    let state = fsStateOf(env)?;
+    let class_ = if (bigint) state.bigints.value(env)? else state.floats.value(env)?;
+    return class_.construct([env.uint32(truncate<u32>(count))?][..]);
+}
+
+// Answers.
+
+/// What an operation gave, as JavaScript gets it: undefined, a number, an array of stats, a name or a list of them, or a
+/// FileHandle. Stats are in the binding's own array, or in one that is new for a promise.
+/// Safety: libuv is done with `uv`, which succeeded with `result`, and is not cleaned up: its path, its names and its
+/// stats are libuv's until then.
+fn fsAnswer<region s>(env: Env<s>, work: borrow FsWork, uv: *mut uv_fs_s, result: isize, bigint: bool, fresh: bool) -> Result<Value<s>, Failure> {
+    return match (work.op) {
+        FsOp.Stat | FsOp.Lstat | FsOp.Fstat => {
+            let array = if (fresh) fsNumbersMade(env, bigint, FS_STATS)? else (if (bigint) fsStateOf(env)?.bigStats.value(env)? else fsStateOf(env)?.stats.value(env)?);
+            fsStatsPut(array, 0, bigint, unsafe { Ptr.toBorrow(uv_fs_get_statbuf(uv) as *uv_stat_t) })?;
+            Ok(array)
+        }
+        FsOp.Statfs => {
+            let array = if (fresh) fsNumbersMade(env, bigint, FS_STATFS)? else (if (bigint) fsStateOf(env)?.bigStatfs.value(env)? else fsStateOf(env)?.statfs.value(env)?);
+            fsStatfsPut(array, bigint, unsafe { Ptr.toBorrow(uv_fs_get_ptr(uv as *uv_fs_s) as *uv_statfs_s) })?;
+            Ok(array)
+        }
+        FsOp.Open | FsOp.Read | FsOp.Write => env.int32(truncate<i32>(result as i64)),
+        FsOp.OpenHandle => fsStateOf(env)?.fileHandle.value(env)?.construct([env.int32(truncate<i32>(result as i64))?][..]),
+        FsOp.Mkdtemp => filenameOf(env, work.encoding, unsafe { cBytes(uv_fs_get_path(uv as *uv_fs_s)) }),
+        FsOp.Readlink | FsOp.Realpath => filenameOf(env, work.encoding, unsafe { cBytes(uv_fs_get_ptr(uv as *uv_fs_s) as *CChar) }),
+        FsOp.Scandir => fsNames(env, work, uv, truncate<usize>(result as i64)),
+        _ => env.undefined(),
+    };
+}
+
+/// The names in a directory, or [names, types].
+/// Safety: as fsAnswer; each entry's name is libuv's until it is asked for the next.
+fn fsNames<region s>(env: Env<s>, work: borrow FsWork, uv: *mut uv_fs_s, count: usize) -> Result<Value<s>, Failure> {
+    let names = env.array(count)?;
+    let types = env.array(if (work.types) count else 0)?;
+    var entry: uv_dirent_s;
+    var index: u32 = 0;
+    while (unsafe { uv_fs_scandir_next(uv, borrow mut entry as *mut uv_dirent_s) } == 0) {
+        names.setAt(index, filenameOf(env, work.encoding, unsafe { cBytes(entry.name) })?)?;
+        if (work.types) { types.setAt(index, env.int32(truncate<i32>(entry.type_ as u32))?)?; }
+        index += 1;
+    }
+    if (!work.types) { return Ok(names); }
+    let both = env.array(2)?;
+    both.setAt(0, names)?;
+    both.setAt(1, types)?;
+    return Ok(both);
+}
+
+/// Whether the operation's error names the path it goes to.
+fn fsHasDest(op: FsOp) -> bool => op == FsOp.CopyFile || op == FsOp.Link || op == FsOp.Rename || op == FsOp.Symlink;
+
+/// The operation's error, which names its path when it has one, as Node's UVException.
+fn fsError<region s>(env: Env<s>, work: borrow FsWork, error: i32, path: Slice<u8>?) -> Result<Value<s>, Failure> {
+    let dest: Slice<u8>? = if (fsHasDest(work.op)) Some(upToZero(work.dest.view())) else null;
+    return uvExceptionTo(env, error, fsSyscall(work.op), null, path, dest);
+}
+
+// At once.
+
+/// Errors of stat and lstat that are answered with undefined.
+@derive(Equal)
+enum FsQuiet { None, NoEntry, NoEntryOrDirectory }
+
+/// Does the operation now, and answers it or throws.
+/// Safety: `uv` is a C local that libuv fills for the call, and is cleaned up once, on every path.
+fn fsNow<region s>(env: Env<s>, work: borrow FsWork, quiet: FsQuiet) -> Result<Value<s>, Failure> {
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let error = unsafe { fsStart(0 as *mut uv_loop_s, raw, work, fsAtOnce()) };
+    if (error < 0) {
+        unsafe { uv_fs_req_cleanup(raw); }
+        if (quiet != FsQuiet.None && error == UV_ENOENT as i32) { return env.undefined(); }
+        if (quiet == FsQuiet.NoEntryOrDirectory && error == UV_ENOTDIR as i32) { return env.undefined(); }
+        let path: Slice<u8>? = if (work.path.length > 0) Some(upToZero(work.path.view())) else null;
+        return Err(env.throw_(fsError(env, work, error, path)?));
+    }
+    if (work.op == FsOp.Open) { unsafe { EdgeWorkerEnvAddUnmanagedFd(env.raw(), error); } }
+    let answer = fsAnswer(env, work, raw, error as isize, work.bigint, false);
+    unsafe { uv_fs_req_cleanup(raw); }
+    if (answer is Err(_) && work.op == FsOp.OpenHandle) { closeFile(error); }
+    return answer;
+}
+
+// Requests.
+
+/// Where a request is: lib/ gives each to one operation.
+const FS_REQUEST_IDLE: i32 = 0;
+const FS_REQUEST_BUSY: i32 = 1;
+const FS_REQUEST_DONE: i32 = 2;
+
+/// What the object of a request owns.
+struct FsRequest {
+    env: *mut void;
+    async_: AsyncResource;
+    bigint: bool;
+    phase: Cell<i32>;
+    token: Cell<*mut void>;
+    /// An FSReqPromise's.
+    deferred: RefCell<Deferred?>;
+    promises: bool;
+}
+
+/// Gives a new object its request, whose async resource it is.
+/// Safety: the env is live for as long as the object.
+fn fsRequestMade(object: Value, bigint: bool, deferred: Deferred?) -> Result<void, Failure> {
+    let promises = !(deferred is null);
+    let request = FsRequest {
+        env: unsafe { object.env().raw() },
+        async_: AsyncResource.of(if (promises) PROVIDER_FSREQPROMISE else PROVIDER_FSREQCALLBACK),
+        bigint: bigint,
+        phase: Cell<i32>.create(FS_REQUEST_IDLE),
+        token: Cell.create(0 as *mut void),
+        deferred: RefCell<Deferred?>.create(deferred),
+        promises: promises,
+    };
+    Native.attach(object, request)?;
+    return asyncResourceBegin(borrow Native.of<FsRequest>(object)?.async_, object);
+}
+
+/// new FSReqCallback(bigint).
+struct FsReqCallbackClass {}
+
+impl Methods for FsReqCallbackClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for FsReqCallbackClass {
+    fn name() -> CStr<static> => c"FSReqCallback";
+
+    fn construct(call: Call) -> Result<void, Failure> => fsRequestMade(call.receiver(), isTrue(call.argument(0))?, null);
+}
+
+/// The object of an FSReqPromise, which only this makes: the resource that async_hooks sees, with the promise on it.
+struct FsReqPromiseClass {}
+
+impl Methods for FsReqPromiseClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for FsReqPromiseClass {
+    fn name() -> CStr<static> => c"FSReqPromise";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// The request that an operation is for: its object, what that owns, and what the function returns meanwhile.
+struct FsAsk<region s> {
+    object: Value<s>;
+    request: borrow(s) FsRequest;
+    answer: Value<s>;
+}
+
+/// The request in the argument at `index`: an FSReqCallback that has had no operation, or a new promise for
+/// kUsePromises; null for a value that asks for none.
+fn fsAskedIf<region s>(call: Call<s>, index: usize, bigint: bool) -> Result<FsAsk<s>?, Failure> {
+    let env = call.env();
+    let value = call.argument(index);
+    let kind = value.kind()?;
+    if (kind == Kind.Object || kind == Kind.Function) {
+        return Ok(Some(FsAsk { object: value, request: fsRequestOf(env, value)?, answer: env.undefined()? }));
+    }
+    if (kind != Kind.Symbol || !value.same(perIsolate(env)?.get(c"fs_use_promises_symbol")?)?) { return Ok(null); }
+    let object = fsStateOf(env)?.promise.value(env)?.construct([])?;
+    let made = newPromise(env)?;
+    object.set(c"promise", made.promise)?;
+    fsRequestMade(object, bigint, Some(made.deferred))?;
+    return Ok(Some(FsAsk { object: object, request: Native.of<FsRequest>(object)?, answer: made.promise }));
+}
+
+/// The same, where there must be one.
+fn fsAsked<region s>(call: Call<s>, index: usize, bigint: bool) -> Result<FsAsk<s>, Failure> =>
+    Ok(fsAskedIf(call, index, bigint)? ?? { return Err(fsNoRequest(call.env())); });
+
+fn fsNoRequest(env: Env) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"req\" argument must be an FSReqCallback");
+
+/// The FSReqCallback that a value is, which no operation has had.
+fn fsRequestOf<region s>(env: Env<s>, value: Value<s>) -> Result<borrow(s) FsRequest, Failure> {
+    let request = Native.find<FsRequest>(value)? ?? { return Err(fsNoRequest(env)); };
+    if (request.promises) { return Err(fsNoRequest(env)); }
+    if (request.phase.get() != FS_REQUEST_IDLE) {
+        return Err(env.throwError("ERR_INVALID_STATE", "The FSReqCallback already has an operation"));
+    }
+    return Ok(request);
+}
+
+/// An operation is on its way for the request.
+/// Safety: the env is live; the list keeps the object until its token is given back.
+fn fsRequestBegin(object: Value, request: borrow FsRequest) {
+    request.phase.set(FS_REQUEST_BUSY);
+    let name = if (request.promises) c"FSReqPromise" else c"FSReqCallback";
+    request.token.set(unsafe { EdgeRegisterActiveRequest(request.env, object.handle(), name.ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
+}
+
+/// The request is over: it is no longer listed, and its async resource ends.
+/// Safety: the env is live, and the token is the request's own, given back once.
+fn fsRequestEnd(request: borrow FsRequest) {
+    request.phase.set(FS_REQUEST_DONE);
+    let token = request.token.get();
+    request.token.set(0 as *mut void);
+    if (!token.isNull()) { unsafe { EdgeUnregisterActiveRequestToken(request.env, token); } }
+    request.async_.end();
+}
+
+/// Ends a request that could not be told, as in a worker that is being terminated.
+fn fsRequestLeft(request: borrow FsRequest) {
+    if (request.phase.get() == FS_REQUEST_BUSY) { fsRequestEnd(request); }
+}
+
+/// Tells the request of its operation's end, in its async context, after which it is over: oncomplete's one argument is
+/// the error, or null with the value after it, if that is not undefined; a promise is settled with either.
+/// Safety: the value is of this scope, which is open around its use.
+fn fsRequestTell<region s>(env: Env<s>, object: Value<s>, request: borrow FsRequest, value: Value<s>, failed: bool) -> Result<void, Failure> {
+    let told = fsRequestTold(env, object, request, value, failed);
+    fsRequestEnd(request);
+    return told;
+}
+
+/// Safety: as fsRequestTell.
+fn fsRequestTold<region s>(env: Env<s>, object: Value<s>, request: borrow FsRequest, value: Value<s>, failed: bool) -> Result<void, Failure> {
+    let context = request.async_.held() ?? { return Ok(); };
+    if (request.deferred.replace(null) is Some(deferred)) {
+        let settling = FileSettling { deferred: borrow deferred, value: unsafe { value.handle() }, rejected: failed };
+        return context.context().within(object, null, borrow settling);
+    }
+    let oncomplete = object.get(c"oncomplete")?;
+    if (oncomplete.kind()? != Kind.Function) { return Ok(); }
+    let nothing = env.null_()?;
+    let _ = if (failed) oncomplete.makeCallback(context.context(), object, [value][..])?
+        else if (value.kind()? == Kind.Undefined) oncomplete.makeCallback(context.context(), object, [nothing][..])?
+        else oncomplete.makeCallback(context.context(), object, [nothing, value][..])?;
+    return Ok();
+}
+
+/// The exception that a failure left, to give to a request instead of throwing it, as Node's TryCatch does.
+fn fsCaught<region s>(env: Env<s>, failure: Failure) -> Result<Value<s>, Failure> => match (failure) {
+    Failure.Pending => env.takePending(),
+    Failure.OutOfMemory(_) => uvException(env, UV_ENOMEM as i32, "fs", null, null),
+    // Not an exception yet: N-API refused what JavaScript has made of a class.
+    _ => env.typeError("ERR_INVALID_STATE", "The answer cannot be made"),
+};
+
+// In libuv's pool.
+
+/// An operation that libuv has, from its dispatch to its callback, which frees this.
+struct FsCall {
+    uv: uv_fs_s;
+    host: Host;
+    env: *mut void;
+    work: FsWork;
+    /// The request's object, held meanwhile, which has the request.
+    object: RefCell<Reference?>;
+    request: *mut FsRequest;
+    /// What keeps the memory that is read or written.
+    memory: KeptPieces;
+    /// A read into bytes of our own, as the user's memory could not be held: the view that they go to after, from this
+    /// byte on, or the array of the views.
+    back: RefCell<Reference?>;
+    backAt: usize;
+    /// mkdir's, when it makes the parents too.
+    making: DirsMaking;
+    /// The env is being torn down: nobody is told.
+    teardown: Cell<bool>;
+    /// The descriptor that open gave is the FileHandle's, or JavaScript's.
+    taken: Cell<bool>;
+}
+
+/// Safety: its data is the box, set before libuv has the request, and live until fsCallFree.
+fn fsCallOf<region h>(raw: *mut FsCall) -> borrow(h) FsCall => unsafe { Ptr.toBorrow(raw as *FsCall) };
+
+/// The operation goes to libuv, for the request. An error that libuv gives at once is told now, as Node's AsyncCall does,
+/// and names no path.
+fn fsLater<region s>(env: Env<s>, ask: FsAsk<s>, work: FsWork) -> Result<Value<s>, Failure> =>
+    fsLaterWith(env, ask, work, KeptPieces { held: Vector<HeldMemory>.create(), bytes: Vector<u8>.create() }, null, 0);
+
+/// Safety: the box is libuv's from a dispatch that succeeds until fsDone, and freed here otherwise; the hook goes before
+/// it does. The request lives in its object, which the box holds.
+fn fsLaterWith<region s>(env: Env<s>, ask: FsAsk<s>, work: FsWork, memory: KeptPieces, back: Reference?, backAt: usize) -> Result<Value<s>, Failure> {
+    let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
+    let making = if (work.op == FsOp.Mkdirp) DirsMaking.of(work.path.view())? else DirsMaking.none();
+    let raw = Box.intoRaw(Box.create(FsCall {
+        host: env.host(),
+        env: unsafe { env.raw() },
+        work: work,
+        object: RefCell<Reference?>.create(Some(Reference.of(ask.object)?)),
+        request: ask.request as *FsRequest as *mut FsRequest,
+        memory: memory,
+        back: RefCell<Reference?>.create(back),
+        backAt: backAt,
+        making: making,
+        teardown: Cell.create(false),
+        taken: Cell.create(false),
+    })?);
+    let call = fsCallOf(raw);
+    if (unsafe { env.host().addCleanup(fsCallGone, raw as *mut void) } is Err(failure)) {
+        fsCallFree(raw);
+        return Err(failure);
+    }
+    let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_s };
+    unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
+    fsRequestBegin(ask.object, ask.request);
+    let error = unsafe { fsStart(loop_, uv, borrow call.work, fsDone) };
+    if (error < 0) {
+        unsafe { env.host().removeCleanup(fsCallGone, raw as *mut void); }
+        let told = match (fsError(env, borrow call.work, error, null)) {
+            Ok(value) => fsRequestTell(env, ask.object, ask.request, value, true),
+            Err(failure) => {
+                fsRequestEnd(ask.request);
+                Err(failure)
+            }
+        };
+        fsCallFree(raw);
+        told?;
+    }
+    return Ok(ask.answer);
+}
+
+/// Safety: nothing uses the box after this, and libuv is done with its request, which is cleaned up.
+fn fsCallFree(raw: *mut FsCall) { let freed: Box<FsCall> = unsafe { Box.fromRaw(raw) }; }
+
+/// The env is being torn down: the request is over, without JavaScript, and what libuv has not begun is cancelled. Its
+/// callback, which comes either way, frees the box.
+/// Safety: `data` is the box that added this hook, which fsDone removes before it frees it; the object is let go of
+/// after its request.
+@callback
+fn fsCallGone(data: *mut void) {
+    let raw = data as *mut FsCall;
+    let call = fsCallOf(raw);
+    call.teardown.set(true);
+    fsRequestEnd(unsafe { Ptr.toBorrow(call.request as *FsRequest) });
+    let _ = call.object.replace(null);
+    let _ = call.back.replace(null);
+    let _ = unsafe { uv_cancel(borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_s as *mut uv_req_s) };
+}
+
+/// libuv is done with the operation, or with one of those that make a directory and its parents.
+/// Safety: libuv calls this once for each dispatch, on the loop's thread; its data is the box, which is freed here, last.
+@callback
+fn fsDone(uv: *mut uv_fs_s) {
+    let raw = unsafe { uv_req_get_data(uv as *uv_req_s) } as *mut FsCall;
+    let call = fsCallOf(raw);
+    var result = unsafe { uv_fs_get_result(uv as *uv_fs_s) };
+    if (call.work.op == FsOp.Mkdirp && !call.teardown.get()) {
+        match (dirsMadeMore(raw, uv, truncate<i32>(result as i64))) {
+            Some(end) => { result = end as isize; }
+            null => { return; }
+        }
+    }
+    if (!call.teardown.get()) {
+        unsafe { call.host.removeCleanup(fsCallGone, raw as *mut void); }
+        unsafe { call.host.enter(borrow FsEnding { call: call, uv: uv, result: result }); }
+        fsRequestLeft(unsafe { Ptr.toBorrow(call.request as *FsRequest) });
+    }
+    unsafe { uv_fs_req_cleanup(uv); }
+    // A file that was opened for nobody.
+    if ((call.work.op == FsOp.Open || call.work.op == FsOp.OpenHandle) && result >= 0 && !call.taken.get()) {
+        closeFile(truncate<i32>(result as i64));
+    }
+    fsCallFree(raw);
+}
+
+/// The operation's end, with JavaScript.
+struct FsEnding<region h> { call: borrow(h) FsCall; uv: *mut uv_fs_s; result: isize; }
+
+impl<region h> Entry for FsEnding<h> {
+    /// Safety: the request is what the object owns, which the box holds.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let request = unsafe { Ptr.toBorrow(this.call.request as *FsRequest) };
+        let object = (match (this.call.object.read().data()) {
+            Some(held) => Some(held.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        var failed = this.result < 0;
+        let value = match (this.answer(env, request)) {
+            Ok(made) => made,
+            Err(failure) => {
+                failed = true;
+                match (fsCaught(env, failure)) {
+                    Ok(error) => error,
+                    Err(lost) => {
+                        fsRequestEnd(request);
+                        return Err(lost);
+                    }
+                }
+            }
+        };
+        return fsRequestTell(env, object, request, value, failed);
+    }
+}
+
+impl<region h> FsEnding<h> {
+    /// The value, or the error, which names the path that libuv had.
+    /// Safety: as fsAnswer. The env is live, and this runs beneath enter.
+    fn answer<region s>(borrow this, env: Env<s>, request: borrow FsRequest) -> Result<Value<s>, Failure> {
+        let call = this.call;
+        let work = borrow call.work;
+        if (this.result < 0) {
+            let path = unsafe { uv_fs_get_path(this.uv as *uv_fs_s) };
+            return fsError(env, work, truncate<i32>(this.result as i64), if (path.isNull()) null else Some(unsafe { cBytes(path) }));
+        }
+        if (work.op == FsOp.Open) {
+            call.taken.set(true);
+            unsafe { EdgeWorkerEnvAddUnmanagedFd(call.env, truncate<i32>(this.result as i64)); }
+        }
+        if (work.op == FsOp.Mkdirp) { return dirsFirst(env, borrow call.making); }
+        if (work.op == FsOp.Read) { fsReadBack(env, call, truncate<usize>(this.result as i64))?; }
+        let value = fsAnswer(env, work, this.uv, this.result, request.bigint, request.promises)?;
+        call.taken.set(true);
+        return Ok(value);
+    }
+}
+
+/// Puts what was read into bytes of our own where it was to go, as far as there is still room.
+/// Safety: the bytes were the read's until now, `count` of them written; each view's memory is asked for and written
+/// before any JavaScript runs.
+fn fsReadBack(env: Env, call: borrow FsCall, count: usize) -> Result<void, Failure> {
+    let target = (match (call.back.read().data()) {
+        Some(held) => Some(held.value(env)?),
+        null => null,
+    }) ?? { return Ok(); };
+    let bytes = call.memory.bytes.view();
+    let bufs = call.work.bufs.view();
+    let single = target.isArrayBufferView()?;
+    var from: usize = 0;
+    for (i in 0..bufs.length) {
+        let part = least(bufs[i].len, least(count, bytes.length) - from);
+        if (part == 0) { continue; }
+        let view = if (single) target else target.at(truncate<u32>(i))?;
+        let at = if (single) call.backAt else 0;
+        if (unsafe { view.viewMemory() } is Ok(Some(room))) {
+            let fits = if (room.length > at) least(part, room.length - at) else 0;
+            for (k in 0..fits) { room[at + k] = bytes[from + k]; }
+        }
+        from += part;
+    }
+    return Ok();
+}
+
+// A directory and those of its parents that are not there, as Node's MKDirpSync and MKDirpAsync.
+
+/// What is still to be made, the next last; the first that was made; the one that libuv has; and, while it is asked what
+/// is there already, the error that making it gave.
+struct DirsMaking {
+    paths: RefCell<Vector<Vector<u8>>>;
+    first: RefCell<Vector<u8>?>;
+    current: RefCell<Vector<u8>>;
+    refused: Cell<i32>;
+}
+
+impl DirsMaking {
+    fn none() -> DirsMaking => DirsMaking {
+        paths: RefCell<Vector<Vector<u8>>>.create(Vector<Vector<u8>>.create()),
+        first: RefCell<Vector<u8>?>.create(null),
+        current: RefCell<Vector<u8>>.create(Vector<u8>.create()),
+        refused: Cell<i32>.create(0),
+    };
+
+    /// Begins with the path itself, a C string.
+    fn of(path: Slice<u8>) -> Result<DirsMaking, Failure> {
+        let making = DirsMaking.none();
+        let _ = making.current.replace(bytesFrom(path)?);
+        return Ok(making);
+    }
+
+    fn left(borrow this) -> usize => this.paths.read().data().length;
+
+    /// Takes the next one up: false when there is none.
+    fn next(borrow this) -> bool {
+        let path = this.paths.write().data().pop() ?? { return false; };
+        let _ = this.current.replace(path);
+        return true;
+    }
+}
+
+@derive(Equal)
+enum DirsStep { Next, Look, End }
+
+/// What follows once making the current one gave `error`: the next, a look at what is there, or the end, with `error`.
+fn dirsAfterMake(making: borrow DirsMaking, error: i32) -> Result<DirsStep, Failure> {
+    if (error == 0) {
+        if (making.first.read().data() is null) {
+            let made = bytesFrom(making.current.read().data().view())?;
+            let _ = making.first.replace(Some(made));
+        }
+        return Ok(if (making.left() == 0) DirsStep.End else DirsStep.Next);
+    }
+    if (error == UV_EACCES as i32 || error == UV_ENOSPC as i32 || error == UV_ENOTDIR as i32 || error == UV_EPERM as i32) { return Ok(DirsStep.End); }
+    if (error == UV_ENOENT as i32) {
+        // The parent first, and then this one again.
+        let path = bytesFrom(making.current.read().data().view())?;
+        let name = upToZero(path.view());
+        var slash = name.length;
+        while (slash > 0 && name[slash - 1] != '/' as u8) { slash -= 1; }
+        if (slash > 0) {
+            var parent = bytesFrom(name[0..(slash - 1)])?;
+            parent.push(0)?;
+            var guard = making.paths.write();
+            guard.data().push(path)?;
+            guard.data().push(parent)?;
+            return Ok(DirsStep.Next);
+        }
+        if (making.left() > 0) { return Ok(DirsStep.Next); }
+        making.refused.set(UV_EEXIST as i32);
+        return Ok(DirsStep.Look);
+    }
+    making.refused.set(error);
+    return Ok(DirsStep.Look);
+}
+
+/// What follows a look at what is there: a directory is as good as made. `error` is stat's, 0 when it answered, and the
+/// result the end's. In the pool Node calls anything else in a parent's place ENOTDIR, even one that cannot be seen.
+fn dirsAfterLook(making: borrow DirsMaking, error: i32, directory: bool, later: bool) -> i32? {
+    let refused = making.refused.replace(0);
+    if (error == 0 && directory) { return if (making.left() == 0) Some(0) else null; }
+    let parent = refused == UV_EEXIST as i32 && making.left() > 0;
+    if (parent && (error == 0 || later)) { return Some(UV_ENOTDIR as i32); }
+    return Some(if (error == 0) UV_EEXIST as i32 else error);
+}
+
+/// Safety: libuv is done with a stat, which succeeded.
+fn dirsIsDirectory(uv: *mut uv_fs_s) -> bool =>
+    unsafe { Ptr.toBorrow(uv_fs_get_statbuf(uv) as *uv_stat_t) }.st_mode & truncate<u64>(S_IFMT) == truncate<u64>(S_IFDIR);
+
+/// The first directory that was made, or undefined.
+fn dirsFirst<region s>(env: Env<s>, making: borrow DirsMaking) -> Result<Value<s>, Failure> => match (making.first.read().data()) {
+    Some(path) => filenameOf(env, UTF8, upToZero(path.view())),
+    null => env.undefined(),
+};
+
+/// Makes the directory now: 0 or the error. A failure of memory's is ENOMEM.
+fn dirsMakeNow(making: borrow DirsMaking, mode: i32) -> i32 {
+    loop {
+        let error = dirsAsk(making, mode, false);
+        match (dirsAfterMake(making, error)) {
+            Err(_) => { return UV_ENOMEM as i32; }
+            Ok(DirsStep.End) => { return error; }
+            Ok(DirsStep.Next) => {}
+            Ok(DirsStep.Look) => {
+                let end = dirsAsk(making, mode, true);
+                if (end != DIRS_GO_ON) { return end; }
+            }
+        }
+        if (!making.next()) { return 0; }
+    }
+}
+
+/// dirsAsk's answer to a look when there is more to make.
+const DIRS_GO_ON: i32 = 1;
+
+/// Makes the current one now, or looks at it, and says what mkdir did, or how it ends.
+/// Safety: as fsNow; the path is a C string that stays for the call.
+fn dirsAsk(making: borrow DirsMaking, mode: i32, look: bool) -> i32 {
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let guard = making.current.read();
+    let path = guard.data().view().ptr as *CChar;
+    if (!look) {
+        let made = unsafe { uv_fs_mkdir(0 as *mut uv_loop_s, raw, path, mode, fsAtOnce()) };
+        unsafe { uv_fs_req_cleanup(raw); }
+        return made;
+    }
+    let error = unsafe { uv_fs_stat(0 as *mut uv_loop_s, raw, path, fsAtOnce()) };
+    let directory = error == 0 && dirsIsDirectory(raw);
+    unsafe { uv_fs_req_cleanup(raw); }
+    return dirsAfterLook(making, error, directory, false) ?? DIRS_GO_ON;
+}
+
+/// Goes on with a request's directories in the pool after `error`: null when libuv has the next, and otherwise the end,
+/// 0 or an error, with libuv's request as it was, so that its path is the one that failed.
+/// Safety: libuv is done with `uv`, the box's, which goes back to it cleaned up; it copies the path.
+fn dirsMadeMore(raw: *mut FsCall, uv: *mut uv_fs_s, error: i32) -> i32? {
+    let call = fsCallOf(raw);
+    let making = borrow call.making;
+    let loop_ = match (call.host.eventLoop()) { Ok(found) => found as *mut uv_loop_s, Err(_) => { return Some(UV_ECANCELED as i32); } };
+    if (making.refused.get() == 0) {
+        match (dirsAfterMake(making, error)) {
+            Err(_) => { return Some(UV_ENOMEM as i32); }
+            Ok(DirsStep.End) => { return Some(error); }
+            Ok(DirsStep.Look) => {
+                unsafe { uv_fs_req_cleanup(uv); }
+                let path = making.current.read().data().view().ptr as *CChar;
+                let asked = unsafe { uv_fs_stat(loop_, uv, path, fsDone) };
+                return if (asked < 0) Some(asked) else null;
+            }
+            Ok(DirsStep.Next) => {}
+        }
+    } else {
+        let directory = error == 0 && dirsIsDirectory(uv);
+        if (dirsAfterLook(making, error, directory, true) is Some(end)) { return Some(end); }
+    }
+    if (!making.next()) { return Some(0); }
+    unsafe { uv_fs_req_cleanup(uv); }
+    let path = making.current.read().data().view().ptr as *CChar;
+    let asked = unsafe { uv_fs_mkdir(loop_, uv, path, call.work.mode, fsDone) };
+    return if (asked < 0) Some(asked) else null;
+}

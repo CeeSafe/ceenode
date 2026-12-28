@@ -722,7 +722,7 @@ struct ConnectState {
     provider: i32;
 }
 
-/// getAsyncId(): the async id of the handle, of a stream pipe, of an HTTP/2 session, its ping or its settings, or of the
+/// getAsyncId(): the async id of the handle, of a stream pipe, of what async_resource.cee has, or of the
 /// request (a connection's, a write's, a shutdown's); -1 once the handle has closed or while there is no request.
 fn streamAsyncId(call: Call) -> Result<Value, Failure> {
     let env = call.env();
@@ -731,7 +731,7 @@ fn streamAsyncId(call: Call) -> Result<Value, Failure> {
     }
     if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.number(req.id.get()); }
     if (Native.find<PipeOwner>(call.receiver())? is Some(owner)) { return env.number(pipeIn(owner).asyncId.get()); }
-    if (h2AsyncOf(call.receiver())? is Some(async_)) { return env.number(async_.id.get()); }
+    if (asyncResourceOf(call.receiver())? is Some(async_)) { return env.number(async_.id.get()); }
     return env.number(Native.of<ConnectState>(call.receiver())?.current.get());
 }
 
@@ -744,7 +744,7 @@ fn streamProvider(call: Call) -> Result<Value, Failure> {
     }
     if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.int32(req.provider.get()); }
     if (Native.find<PipeOwner>(call.receiver())? is Some(_)) { return env.int32(PROVIDER_STREAMPIPE); }
-    if (h2AsyncOf(call.receiver())? is Some(async_)) { return env.int32(async_.provider); }
+    if (asyncResourceOf(call.receiver())? is Some(async_)) { return env.int32(if (async_.gone.get()) 0 else async_.provider); }
     let state = Native.of<ConnectState>(call.receiver())?;
     return env.int32(if (state.current.get() < 0.0) 0 else state.provider);
 }
@@ -757,8 +757,8 @@ fn streamAsyncReset(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let found = streamFound(call.receiver())?;
     let pipe = Native.find<PipeOwner>(call.receiver())?;
-    let http2 = h2AsyncOf(call.receiver())?;
-    if (found is null && pipe is null && http2 is null && Native.find<StreamReq>(call.receiver())? is null) { let _ = Native.of<ConnectState>(call.receiver())?; }
+    let resourceOwn = asyncResourceOf(call.receiver())?;
+    if (found is null && pipe is null && resourceOwn is null && Native.find<StreamReq>(call.receiver())? is null) { let _ = Native.of<ConnectState>(call.receiver())?; }
     let resource = call.argument(0);
     if (!objectLike(resource)?) { return Err(streamMisuse(env, "The \"resource\" argument must be an object")); }
     if (pipe is Some(owner)) {
@@ -766,9 +766,10 @@ fn streamAsyncReset(call: Call) -> Result<Value, Failure> {
         pipeResource(pipeIn(owner), resource)?;
         return env.undefined();
     }
-    if (http2 is Some(async_)) {
+    if (resourceOwn is Some(async_)) {
+        if (async_.gone.get()) { return env.undefined(); }
         streamResourceKept(env, call.receiver(), resource)?;
-        h2AsyncBegin(async_, resource)?;
+        asyncResourceBegin(async_, resource)?;
         return env.undefined();
     }
     let own = found ?? { return env.undefined(); };
