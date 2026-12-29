@@ -160,9 +160,15 @@ const begun = (Class, digest = 'sha256') => { const s = new b[Class](); s.init(d
     const many = () => { for (let i = 0; i < 2000; i++) { round(); if (i % 500 === 499) gc(); } };
     const settle = async () => { for (let i = 0; i < 3; i++) { gc(); await new Promise((r) => setImmediate(r)); } return process.memoryUsage.rss(); };
     many(); many();
-    const before = await settle();
-    many(); many();
-    const grown = (await settle() - before) / 4000;
+    // The allocator may take a large piece at once, in one measurement; what leaks grows in each.
+    let before = await settle(), grown;
+    for (let i = 0; i < 4; i++) {
+      many(); many();
+      const now = await settle();
+      grown = (now - before) / 4000;
+      before = now;
+      if (grown < 1500) break;
+    }
     assert(grown < 1500, `${name}: ${Math.round(grown)} bytes a round`);
   }
   console.log('crypto sig misuse: ok');
