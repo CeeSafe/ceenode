@@ -1,0 +1,222 @@
+import napi;
+
+// What crypto_x509.cee and crypto_spkac.cee call of OpenSSL: certificates, what is in them, and signed public keys. As
+// openssl.cee, openssl_crypto.cee and openssl_keys.cee, whose types these use.
+
+@header("openssl/x509.h", "openssl/x509v3.h", "openssl/asn1.h", "openssl/bio.h", "openssl/pem.h", "openssl/ec.h", "openssl/bn.h", "openssl/rsa.h", "openssl/objects.h", "openssl/evp.h")
+extern "C" {
+    struct X509_name_st;
+    struct X509_name_entry_st;
+    struct X509_extension_st;
+    struct GENERAL_NAME_st;
+    struct asn1_type_st;
+    struct stack_st_GENERAL_NAME;
+    struct stack_st_ACCESS_DESCRIPTION;
+    struct stack_st_ASN1_OBJECT;
+    struct Netscape_spki_st;
+
+    struct ACCESS_DESCRIPTION_st {
+        method: *mut asn1_object_st;
+        location: *mut GENERAL_NAME_st;
+    }
+
+    fn PEM_read_bio_X509_AUX(
+        bio: *mut bio_st,
+        into: *mut *mut x509_st,
+        ask: extern "C" fn(*mut CChar, i32, i32, *mut void) -> i32,
+        given: *mut void,
+    ) -> *mut x509_st;
+    fn PEM_write_bio_X509(bio: *mut bio_st, cert: *x509_st) -> i32;
+    fn d2i_X509_bio(bio: *mut bio_st, into: *mut *mut x509_st) -> *mut x509_st;
+    fn X509_get_subject_name(cert: *x509_st) -> *mut X509_name_st;
+    fn X509_get_issuer_name(cert: *x509_st) -> *mut X509_name_st;
+    fn X509_NAME_print_ex(bio: *mut bio_st, name: *X509_name_st, indent: i32, flags: u64) -> i32;
+    fn X509_NAME_entry_count(name: *X509_name_st) -> i32;
+    fn X509_NAME_get_entry(name: *X509_name_st, index: i32) -> *mut X509_name_entry_st;
+    fn X509_NAME_ENTRY_get_object(entry: *X509_name_entry_st) -> *mut asn1_object_st;
+    fn X509_NAME_ENTRY_get_data(entry: *X509_name_entry_st) -> *mut asn1_string_st;
+    fn X509_get_ext_by_NID(cert: *x509_st, nid: i32, after: i32) -> i32;
+    fn X509_get_ext(cert: *x509_st, index: i32) -> *mut X509_extension_st;
+    fn X509V3_EXT_d2i(extension: *mut X509_extension_st) -> *mut void;
+    fn X509_get_ext_d2i(cert: *x509_st, nid: i32, critical: *mut i32, index: *mut i32) -> *mut void;
+    fn X509_get0_notBefore(cert: *x509_st) -> *asn1_string_st;
+    fn X509_get0_notAfter(cert: *x509_st) -> *asn1_string_st;
+    fn X509_get_signature_nid(cert: *x509_st) -> i32;
+    fn X509_get0_signature(signature: *mut *asn1_string_st, algorithm: *mut *X509_algor_st, cert: *x509_st);
+    fn X509_get_serialNumber(cert: *mut x509_st) -> *mut asn1_string_st;
+    fn X509_get0_pubkey(cert: *x509_st) -> *mut evp_pkey_st;
+    fn X509_digest(cert: *x509_st, md: *evp_md_st, out: *mut u8, size: *mut u32) -> i32;
+    fn X509_check_ca(cert: *mut x509_st) -> i32;
+    fn X509_check_private_key(cert: *x509_st, key: *evp_pkey_st) -> i32;
+    fn X509_verify(cert: *mut x509_st, key: *mut evp_pkey_st) -> i32;
+    fn X509_check_host(cert: *mut x509_st, name: *CChar, length: usize, flags: u32, found: *mut *mut CChar) -> i32;
+    fn X509_check_email(cert: *mut x509_st, name: *CChar, length: usize, flags: u32) -> i32;
+    fn X509_check_ip_asc(cert: *mut x509_st, address: *CChar, flags: u32) -> i32;
+
+    fn GENERAL_NAMES_free(names: *mut stack_st_GENERAL_NAME);
+    fn AUTHORITY_INFO_ACCESS_free(places: *mut stack_st_ACCESS_DESCRIPTION);
+    fn EXTENDED_KEY_USAGE_free(usages: *mut stack_st_ASN1_OBJECT);
+    fn GENERAL_NAME_get0_value(name: *GENERAL_NAME_st, kind: *mut i32) -> *mut void;
+    fn GENERAL_NAME_get0_otherName(name: *GENERAL_NAME_st, id: *mut *mut asn1_object_st, value: *mut *mut asn1_type_st) -> i32;
+    fn ASN1_TYPE_get(value: *asn1_type_st) -> i32;
+    fn ASN1_STRING_get0_data(text: *asn1_string_st) -> *u8;
+    fn ASN1_STRING_length(text: *asn1_string_st) -> i32;
+    fn ASN1_STRING_to_UTF8(out: *mut *mut u8, text: *asn1_string_st) -> i32;
+    fn ASN1_TIME_print(bio: *mut bio_st, time: *asn1_string_st) -> i32;
+    fn ASN1_TIME_set(into: *mut asn1_string_st, time: i64) -> *mut asn1_string_st;
+    fn ASN1_TIME_diff(days: *mut i32, seconds: *mut i32, from: *asn1_string_st, to: *asn1_string_st) -> i32;
+    fn ASN1_TIME_free(time: *mut asn1_string_st);
+    fn ASN1_INTEGER_to_BN(number: *asn1_string_st, into: *mut bignum_st) -> *mut bignum_st;
+    fn OBJ_obj2txt(buffer: *mut CChar, size: i32, object: *asn1_object_st, numeric: i32) -> i32;
+
+    fn BN_bn2hex(number: *bignum_st) -> *mut CChar;
+    fn BN_print(bio: *mut bio_st, number: *bignum_st) -> i32;
+    fn BN_get_word(number: *bignum_st) -> u64;
+    fn i2d_RSA_PUBKEY(rsa: *rsa_st, out: *mut *mut u8) -> i32;
+    fn EC_KEY_get_conv_form(key: *ec_key_st) -> u32;
+    fn EC_curve_nid2nist(nid: i32) -> *CChar;
+    fn EVP_sha256() -> *evp_md_st;
+    fn EVP_sha512() -> *evp_md_st;
+
+    fn NETSCAPE_SPKI_b64_decode(text: *CChar, length: i32) -> *mut Netscape_spki_st;
+    fn NETSCAPE_SPKI_free(spki: *mut Netscape_spki_st);
+    fn NETSCAPE_SPKI_get_pubkey(spki: *mut Netscape_spki_st) -> *mut evp_pkey_st;
+    fn NETSCAPE_SPKI_verify(spki: *mut Netscape_spki_st, key: *mut evp_pkey_st) -> i32;
+
+    const X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT: i32 = 1;
+    const X509_CHECK_FLAG_NO_WILDCARDS: i32 = 2;
+    const X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: i32 = 4;
+    const X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS: i32 = 8;
+    const X509_CHECK_FLAG_SINGLE_LABEL_SUBDOMAINS: i32 = 16;
+    const X509_CHECK_FLAG_NEVER_CHECK_SUBJECT: i32 = 32;
+    const GEN_OTHERNAME: i32 = 0;
+    const GEN_EMAIL: i32 = 1;
+    const GEN_DNS: i32 = 2;
+    const GEN_X400: i32 = 3;
+    const GEN_DIRNAME: i32 = 4;
+    const GEN_EDIPARTY: i32 = 5;
+    const GEN_URI: i32 = 6;
+    const GEN_IPADD: i32 = 7;
+    const GEN_RID: i32 = 8;
+    const V_ASN1_UTF8STRING: i32 = 12;
+    const V_ASN1_IA5STRING: i32 = 22;
+    const NID_subject_alt_name: i32 = 85;
+    const NID_ext_key_usage: i32 = 126;
+    const NID_info_access: i32 = 177;
+    const NID_ms_upn: i32 = 649;
+    const NID_XmppAddr: i32 = 1209;
+    const NID_SRVName: i32 = 1210;
+    const NID_NAIRealm: i32 = 1211;
+    const NID_id_on_SmtpUTF8Mailbox: i32 = 1208;
+}
+
+/// How a certificate's names are printed: the short name of each part, a line for each, in UTF-8 with control characters
+/// and what RFC 2253 says escaped. ASN1_STRFLGS_ESC_2253, _ESC_CTRL, _UTF8_CONVERT and XN_FLAG_SEP_MULTILINE.
+const NAME_LINES: u64 = 0x40013;
+
+/// XN_FLAG_RFC2253, with neither control characters nor others past ASCII escaped, which altNamePrinted does.
+const NAME_WITHIN: u64 = 0x1110311;
+
+/// One certificate that this has a count of. OpenSSL counts them for every thread, and what it finds out about one it
+/// keeps in it under a lock of its own; nothing else changes one here.
+struct Certificate {
+    raw: usize;
+
+    /// Safety: the count is this one's own.
+    drop { unsafe { X509_free(this.raw as *mut x509_st); } }
+
+    /// The certificate that a call of OpenSSL's gave the caller, or null when it gave none.
+    fn of(raw: *mut x509_st) -> Certificate? => if (raw.isNull()) null else Some(Certificate { raw: raw as usize });
+
+    fn ptr(borrow this) -> *mut x509_st => this.raw as *mut x509_st;
+
+    /// Another holder of the same certificate.
+    /// Safety: this one keeps it alive while its count goes up.
+    fn shared(borrow this) -> Certificate => unsafe { certificateOf(this.ptr()) };
+}
+
+/// Another holder of a certificate that is someone's.
+/// Safety: `raw` is live now, and its count goes up with this one.
+unsafe fn certificateOf(raw: *mut x509_st) -> Certificate {
+    let _ = X509_up_ref(raw);
+    return Certificate { raw: raw as usize };
+}
+
+/// What OpenSSL makes of the extensions that Node tells of.
+struct AltNames {
+    raw: *mut stack_st_GENERAL_NAME;
+
+    /// Safety: the list is this one's own, or null, here and in the next two.
+    drop { unsafe { GENERAL_NAMES_free(this.raw); } }
+}
+
+struct AccessPlaces {
+    raw: *mut stack_st_ACCESS_DESCRIPTION;
+
+    /// Safety: as AltNames.
+    drop { unsafe { AUTHORITY_INFO_ACCESS_free(this.raw); } }
+}
+
+struct KeyUsages {
+    raw: *mut stack_st_ASN1_OBJECT;
+
+    /// Safety: as AltNames.
+    drop { unsafe { EXTENDED_KEY_USAGE_free(this.raw); } }
+}
+
+/// Memory that OpenSSL allocated for the caller.
+struct Allocated {
+    raw: *mut void;
+
+    /// Safety: the memory is this one's own, or null.
+    drop { unsafe { CRYPTO_free(this.raw, 0 as *CChar, 0); } }
+}
+
+struct SignedKey {
+    raw: *mut Netscape_spki_st;
+
+    /// Safety: the structure is this one's own, or null.
+    drop { unsafe { NETSCAPE_SPKI_free(this.raw); } }
+}
+
+// Text.
+
+fn pushNumber(text: borrow mut Vector<u8>, number: u64, base: u64, capitals: bool) -> Result<void, AllocError> {
+    var digits = [0u8; 20];
+    var count: usize = 0;
+    var left = number;
+    loop {
+        let digit = truncate<u8>(left % base);
+        digits[count] = if (digit < 10) 48 + digit else if (capitals) 55 + digit else 87 + digit;
+        count += 1;
+        left = left / base;
+        if (left == 0) { break; }
+    }
+    while (count > 0) {
+        count -= 1;
+        text.push(digits[count])?;
+    }
+    return Ok();
+}
+
+/// The bytes of a string of ASN.1's.
+/// Safety: the string is live for as long as the caller's region, or null.
+unsafe fn asn1Bytes<region s>(text: *asn1_string_st) -> Slice<s, u8> {
+    if (text.isNull()) { return "".bytes(); }
+    let length = ASN1_STRING_length(text);
+    let data = ASN1_STRING_get0_data(text);
+    return if (length <= 0 || data.isNull()) "".bytes() else Slice.fromRaw(data, truncate<usize>(length as i64));
+}
+
+/// An object's number as text, or its name when `numeric` is false and it has one; null when there is none, or `most`
+/// bytes, its end among them, do not hold it whole and it is to be whole.
+/// Safety: the object is live; OpenSSL writes at most `most` bytes, which the buffer has, with a zero at the end.
+unsafe fn objectText(object: *asn1_object_st, most: usize, numeric: bool, whole: bool) -> Result<Vector<u8>?, AllocError> {
+    var buffer = [0u8; 256];
+    let size = least(most, 256);
+    let length = OBJ_obj2txt(borrow mut buffer[0] as *mut u8 as *mut CChar, truncate<i32>(size), object, if (numeric) 1 else 0);
+    if (length < 0 || (whole && truncate<usize>(length as i64) >= size)) { return Ok(null); }
+    var text = Vector<u8>.create();
+    text.extend(cText(borrow buffer[0] as *u8 as *CChar))?;
+    return Ok(Some(text));
+}

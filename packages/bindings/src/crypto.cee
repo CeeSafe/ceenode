@@ -2,9 +2,10 @@ import napi;
 
 // `internalBinding('crypto')`, as far as it is CeeSafe's: digests and HMAC (crypto_hash.cee), random bytes and primes
 // (crypto_random.cee), keys (crypto_keys.cee), what makes and exports them (crypto_keygen.cee), ciphers
-// (crypto_cipher.cee), and signatures (crypto_sig.cee), whose jobs are in crypto_job.cee, and here what Node's crypto_util.cc and crypto_timing.cc have:
+// (crypto_cipher.cee), and signatures (crypto_sig.cee), whose jobs are in crypto_job.cee, certificates
+// (crypto_x509.cee), the contexts of TLS (crypto_context.cee) with what they trust (crypto_roots.cee), and here what Node's crypto_util.cc and crypto_timing.cc have:
 // the FIPS switch, engines, OpenSSL's secure heap, its security level, and timingSafeEqual(). Edge.js's C++ makes the
-// binding, with the rest (key exchange, derivation, certificates, secure contexts), and has these put on it.
+// binding, with the rest (key exchange and derivation), and has these put on it.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 
 /// timingSafeEqual(a, b): whether two buffers of one length are the same, told in the same time wherever they differ.
@@ -173,6 +174,16 @@ impl Methods for CryptoFunctions {
         16 => Method { name: c"privateEncrypt", call: privateEncrypt },
         17 => Method { name: c"publicDecrypt", call: publicDecrypt },
         18 => Method { name: c"getCipherInfo", call: getCipherInfo },
+        19 => Method { name: c"parseX509", call: parseX509 },
+        20 => Method { name: c"certVerifySpkac", call: spkacVerify },
+        21 => Method { name: c"certExportPublicKey", call: spkacKey },
+        22 => Method { name: c"certExportChallenge", call: spkacChallenge },
+        23 => Method { name: c"getBundledRootCertificates", call: getBundledRoots },
+        24 => Method { name: c"getSystemCACertificates", call: getSystemRoots },
+        25 => Method { name: c"getExtraCACertificates", call: getExtraRoots },
+        26 => Method { name: c"getUserRootCertificates", call: getGivenRoots },
+        27 => Method { name: c"resetRootCertStore", call: resetRoots },
+        28 => Method { name: c"startLoadingCertificatesOffThread", call: rootsEarly },
         _ => null,
     };
 }
@@ -222,6 +233,9 @@ fn cryptoPart<region s>(env: Env<s>, binding: Value<s>) -> Result<Value<s>, Fail
     binding.set(c"Verify", classOf<VerifyClass>(env)?)?;
     jobClass<SignJobClass>(binding)?;
     signConstants(binding)?;
+    keep<CertificateClass>(classOf<CertificateClass>(env)?)?;
+    certificateConstants(binding)?;
+    contextsOn(binding)?;
     caresConstant(binding, c"kCryptoJobAsync", truncate<i32>(CRYPTO_JOB_ASYNC))?;
     caresConstant(binding, c"kCryptoJobSync", truncate<i32>(CRYPTO_JOB_SYNC))?;
     return Ok(binding);

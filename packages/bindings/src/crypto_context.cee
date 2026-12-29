@@ -1,0 +1,846 @@
+import napi;
+
+// SecureContext, as Node's crypto_context.cc: what a TLS connection is made with (tls_wrap.cee), which has the protocol's
+// versions and ciphers, a certificate with its key, and what it trusts (crypto_roots.cee).
+//
+// A context's connections have a count of OpenSSL's structure for it, so that may outlive the object. What their session
+// tickets are sealed with goes with the structure, and the object has it too (TicketKeys).
+// Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a context that has been closed
+// or never begun), this throws.
+
+/// What V8 is told that a context takes outside its heap, as Node reckons it.
+const CONTEXT_MEMORY: i64 = 1024;
+
+/// The parts of the keys: 16 bytes for the name, for HMAC and for AES.
+const TICKET_PART: usize = 16;
+const TICKET_WHOLE: usize = 48;
+
+/// What the tickets of a context's sessions are sealed with, which the context's object and each structure of OpenSSL's
+/// that it has had hold, all in the env's thread.
+struct TicketKeys {
+    holders: Cell<u32>;
+    bytes: RefCell<SecretBytes>;
+    /// The object, once it is to be asked for each ticket's keys; it lets go of itself as it goes.
+    asked: RefCell<Reference?>;
+}
+
+struct TicketHold {
+    raw: *mut TicketKeys;
+
+    /// Safety: this holder is one of those counted; the last frees the box.
+    drop {
+        let keys = unsafe { Ptr.toBorrow(this.raw as *TicketKeys) };
+        keys.holders.set(keys.holders.get() - 1);
+        if (keys.holders.get() == 0) { let freed: Box<TicketKeys> = unsafe { Box.fromRaw(this.raw) }; }
+    }
+
+    fn create() -> Result<TicketHold, AllocError> {
+        let keys = TicketKeys { holders: Cell<u32>.create(1), bytes: RefCell.create(SecretBytes.zeros(TICKET_WHOLE)?), asked: RefCell<Reference?>.create(null) };
+        return Ok(TicketHold { raw: Box.intoRaw(Box.create(keys)?) });
+    }
+
+    /// Safety: the box lives while this holder does.
+    fn keys(borrow this) -> borrow TicketKeys => unsafe { Ptr.toBorrow(this.raw as *TicketKeys) };
+
+    /// Another holder, as a pointer for OpenSSL to keep.
+    fn given(borrow this) -> *mut void {
+        let keys = this.keys();
+        keys.holders.set(keys.holders.get() + 1);
+        return this.raw as *mut void;
+    }
+}
+
+/// Where a structure of OpenSSL's has its holder: a number that the process asks OpenSSL for once.
+static TICKET_INDEX: OnceLock<i32> = OnceLock<i32>.constant();
+
+/// Safety: the functions are the program's.
+fn ticketIndex() -> i32 => *TICKET_INDEX.getOrInit(() => unsafe { CRYPTO_get_ex_new_index(CRYPTO_EX_INDEX_SSL_CTX, 0, 0 as *mut void, ticketsMade, ticketsCopied, ticketsFreed) });
+
+@callback
+fn ticketsMade(_whose: *mut void, _data: *mut void, _all: *mut crypto_ex_data_st, _index: i32, _number: i64, _pointer: *mut void) {}
+
+/// OpenSSL copies no context.
+@callback
+fn ticketsCopied(_to: *mut crypto_ex_data_st, _from: *crypto_ex_data_st, _data: *mut *mut void, _index: i32, _number: i64, _pointer: *mut void) -> i32 => 0;
+
+/// Safety: `data` is null or a holder that a context was given, which is freed now, in its env's thread.
+@callback
+fn ticketsFreed(_whose: *mut void, data: *mut void, _all: *mut crypto_ex_data_st, _index: i32, _number: i64, _pointer: *mut void) {
+    if (!data.isNull()) { let last = TicketHold { raw: data as *mut TicketKeys }; }
+}
+
+/// The keys of the context that a connection has now; null for one that is none of ours.
+/// Safety: the connection is live in the caller's call, and has the context for as long.
+fn ticketsOf<region h>(ssl: *mut ssl_st) -> (borrow(h) TicketKeys)? {
+    let data = unsafe { SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl as *ssl_st) as *ssl_ctx_st, ticketIndex()) };
+    return if (data.isNull()) null else Some(unsafe { Ptr.toBorrow(data as *TicketKeys) });
+}
+
+struct ContextState {
+    /// OpenSSL's; null before init() and after close().
+    ctx: Cell<*mut ssl_ctx_st>;
+    /// Its certificate, and that one's issuer, when it is known.
+    cert: RefCell<Certificate?>;
+    issuer: RefCell<Certificate?>;
+    /// The store is the one that the env's contexts share, of what JavaScript had said by then.
+    shared: Cell<bool>;
+    given: RefCell<Arc<RootList>?>;
+    tickets: TicketHold;
+    /// The engine that has the private key, in use; and whether another gives the client's certificate.
+    engine: Cell<*mut engine_st>;
+    clientEngine: Cell<bool>;
+    host: Host;
+
+    /// Safety: the object is gone, and its env is live.
+    drop {
+        contextClosed(this);
+        contextEngineLeft(this);
+        let _ = this.tickets.keys().asked.replace(null);
+    }
+}
+
+/// Safety: the count of OpenSSL's structure is the state's own.
+fn contextClosed(own: borrow ContextState) {
+    let ctx = own.ctx.get();
+    own.ctx.set(0 as *mut ssl_ctx_st);
+    if (!ctx.isNull()) {
+        unsafe {
+            SSL_CTX_free(ctx);
+            own.host.adjustMemory(-CONTEXT_MEMORY);
+        }
+    }
+    let _ = own.cert.replace(null);
+    let _ = own.issuer.replace(null);
+    let _ = own.given.replace(null);
+    own.shared.set(false);
+}
+
+/// Safety: the engine is in use by the state, once.
+fn contextEngineLeft(own: borrow ContextState) {
+    let engine = own.engine.get();
+    own.engine.set(0 as *mut engine_st);
+    if (!engine.isNull()) { let _ = unsafe { ENGINE_finish(engine) }; }
+}
+
+/// Whether the value is a SecureContext, and OpenSSL's structure for it, which stays its own; for tls_wrap.cee. Null for
+/// any other value, and for one that is closed.
+fn contextIs(value: Value) -> Result<bool, Failure> => Ok(Native.find<ContextState>(value)? is Some(_));
+
+fn contextOf(value: Value) -> Result<*mut ssl_ctx_st, Failure> => Ok(match (Native.find<ContextState>(value)?) { Some(own) => own.ctx.get(), null => 0 as *mut ssl_ctx_st });
+
+fn contextHere<region s>(call: Call<s>) -> Result<borrow(s) ContextState, Failure> => Native.of<ContextState>(call.receiver());
+
+/// The state of a context that has begun and is not closed.
+fn contextLive<region s>(call: Call<s>) -> Result<borrow(s) ContextState, Failure> {
+    let own = contextHere(call)?;
+    if (own.ctx.get().isNull()) { return Err(call.env().throwError("ERR_INVALID_STATE", "Invalid state: The SecureContext is closed, or was not begun")); }
+    return Ok(own);
+}
+
+/// A macro of OpenSSL's for contexts.
+/// Safety: as SSL_CTX_ctrl, for a live context and what the command takes.
+unsafe fn contextControl(ctx: *mut ssl_ctx_st, command: i32, number: i64, pointer: *mut void) -> bool => SSL_CTX_ctrl(ctx, command, number, pointer) > 0;
+
+/// The argument's text, with a zero at its end, of a method that takes that alone.
+fn contextText(call: Call, misuse: StringView) -> Result<Vector<u8>, Failure> {
+    if (call.count() != 1) { return Err(cryptoMisuse(call.env(), misuse)); }
+    return cryptoName(call.argument(0), misuse);
+}
+
+/// The argument, which must be there, as PEM; null for what is none, which the methods pass over.
+fn contextPem(call: Call, misuse: StringView) -> Result<SecretBytes?, Failure> {
+    if (call.count() < 1) { return Err(cryptoMisuse(call.env(), misuse)); }
+    return pemGiven(call.argument(0));
+}
+
+// How it begins.
+
+/// Which side of a connection a context is for.
+enum Side { Any, Server, Client }
+
+/// What one of OpenSSL's old names for a protocol asks for; `least` and `most` are null for what init() is told.
+struct Protocol { side: Side; least: i32?; most: i32?; }
+
+/// The name's protocol: a version, "SSLv23" or "TLS", then the side, if there is one, and "_method". Null for no name.
+fn protocolNamed(name: Slice<u8>) -> Protocol? {
+    if (!nameEndsIn(name, "_method")) { return null; }
+    let side = if (nameEndsIn(name, "_server_method")) Side.Server else if (nameEndsIn(name, "_client_method")) Side.Client else Side.Any;
+    let version = name[0..name.length - (if (side == Side.Any) 7 else 14)];
+    if (bytesAre(version, "SSLv23")) { return Some(Protocol { side: side, least: null, most: Some(truncate<i32>(TLS1_2_VERSION)) }); }
+    if (bytesAre(version, "TLS")) { return Some(Protocol { side: side, least: Some(0), most: Some(truncate<i32>(TLS1_3_VERSION)) }); }
+    let only = if (bytesAre(version, "TLSv1")) truncate<i32>(TLS1_VERSION) else if (bytesAre(version, "TLSv1_1")) truncate<i32>(TLS1_1_VERSION) else if (bytesAre(version, "TLSv1_2")) truncate<i32>(TLS1_2_VERSION) else 0;
+    return if (only == 0) null else Some(Protocol { side: side, least: Some(only), most: Some(only) });
+}
+
+fn nameEndsIn(name: Slice<u8>, end: StringView) -> bool => name.length >= end.bytes().length && bytesAre(name[name.length - end.bytes().length..name.length], end);
+
+fn protocolRefused(env: Env, name: Slice<u8>) -> Failure {
+    let known = upToZero(name);
+    for (old in ["SSLv2", "SSLv3"]) {
+        for (end in ["_method", "_server_method", "_client_method"]) {
+            if (known.length == old.bytes().length + end.bytes().length && nameEndsIn(known, end) && bytesAre(known[0..old.bytes().length], old)) {
+                return env.throwTypeError("ERR_TLS_INVALID_PROTOCOL_METHOD", if (old == "SSLv2") "SSLv2 methods disabled" else "SSLv3 methods disabled");
+            }
+        }
+    }
+    var message = Vector<u8>.create();
+    return match (joined(borrow mut message, ["Unknown method: ".bytes(), name][..])) {
+        Ok(_) => cryptoThrown(env, "ERR_TLS_INVALID_PROTOCOL_METHOD", message.view()),
+        Err(failure) => failure,
+    };
+}
+
+/// init(method, least, most): begins it, or begins it anew.
+/// Safety: the new structure is the state's own; OpenSSL has a holder of the keys until it frees the structure.
+fn contextInit(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextHere(call)?;
+    if (call.count() != 3 || !int32Valued(call.argument(1))? || !int32Valued(call.argument(2))?) { return Err(cryptoMisuse(env, "The arguments must be a method and two versions")); }
+    var least = call.argument(1).asInt32()?;
+    var most = call.argument(2).asInt32()?;
+    if (most == 0) { most = truncate<i32>(TLS1_3_VERSION); }
+    var side = Side.Any;
+    if (call.argument(0).kind()? == Kind.String) {
+        let name = call.argument(0).utf8()?;
+        let protocol = protocolNamed(upToZero(name.view())) ?? { return Err(protocolRefused(env, name.view())); };
+        side = protocol.side;
+        least = protocol.least ?? least;
+        most = protocol.most ?? most;
+    }
+    let _quiet = Quiet.now();
+    let ctx = unsafe { SSL_CTX_new(match (side) { Side.Any => TLS_method(), Side.Server => TLS_server_method(), Side.Client => TLS_client_method() }) };
+    if (ctx.isNull()) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("SSL_CTX_new")) }); }
+    contextClosed(own);
+    unsafe {
+        own.host.adjustMemory(CONTEXT_MEMORY);
+        own.ctx.set(ctx);
+        let _ = SSL_CTX_set_options(ctx, truncate<u64>(SSL_OP_NO_SSLv3) | SSL_OP_ALLOW_CLIENT_RENEGOTIATION);
+        let _ = SSL_CTX_ctrl(ctx, SSL_CTRL_CLEAR_MODE, SSL_MODE_NO_AUTO_CHAIN, 0 as *mut void);
+        let _ = SSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_CLIENT + SSL_SESS_CACHE_SERVER + SSL_SESS_CACHE_NO_INTERNAL + SSL_SESS_CACHE_NO_AUTO_CLEAR, 0 as *mut void);
+    }
+    if (unsafe { !contextControl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, least as i64, 0 as *mut void) || !contextControl(ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, most as i64, 0 as *mut void) }) {
+        contextClosed(own);
+        return Err(versionRefused(env));
+    }
+    let made = SecretBytes.zeros(TICKET_WHOLE)?;
+    if (!unsafe { randomInto(made.bytes.view().ptr as *mut u8, TICKET_WHOLE) }) { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Error generating ticket keys")); }
+    let _ = own.tickets.keys().bytes.replace(made);
+    let held = own.tickets.given();
+    if (unsafe { SSL_CTX_set_ex_data(ctx, ticketIndex(), held) } != 1) {
+        ticketsFreed(0 as *mut void, held, 0 as *mut crypto_ex_data_st, 0, 0, 0 as *mut void);
+        contextClosed(own);
+        return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Error generating ticket keys"));
+    }
+    unsafe { ticketsBy(ctx, contextOnTicket); }
+    return env.undefined();
+}
+
+fn versionRefused(env: Env) -> Failure => env.throwTypeError("ERR_INVALID_ARG_VALUE", "The version is not one that TLS has here");
+
+/// Has the context's connections ask `ask` for the keys of each ticket.
+/// Safety: as tlsStatusOn, with six arguments.
+unsafe fn ticketsBy(ctx: *mut ssl_ctx_st, ask: extern "C" fn(*mut ssl_st, *mut u8, *mut u8, *mut evp_cipher_ctx_st, *mut hmac_ctx_st, i32) -> i32) {
+    let _ = SSL_CTX_callback_ctrl(ctx, SSL_CTRL_SET_TLSEXT_TICKET_KEY_CB, (borrow ask as *extern "C" fn(*mut ssl_st, *mut u8, *mut u8, *mut evp_cipher_ctx_st, *mut hmac_ctx_st, i32) -> i32 as *extern "C" fn()).read());
+}
+
+/// A ticket is made or read: with the context's keys, as OpenSSL 1.0 did it.
+/// Safety: OpenSSL gives room for the name and the IV, 16 bytes each, and two contexts, live in this call.
+@callback
+fn contextOnTicket(ssl: *mut ssl_st, name: *mut u8, iv: *mut u8, cipher: *mut evp_cipher_ctx_st, hmac: *mut hmac_ctx_st, sealing: i32) -> i32 {
+    let keys = ticketsOf(ssl) ?? { return -1; };
+    let guard = keys.bytes.read();
+    let bytes = guard.data().view();
+    unsafe {
+        let given = SliceMut.fromRaw(name, TICKET_PART);
+        if (sealing != 0) {
+            given.copyFrom(bytes[0..TICKET_PART]);
+            if (!randomInto(iv, TICKET_PART)) { return -1; }
+        } else if (compareBytes(given[0..TICKET_PART], bytes[0..TICKET_PART], TICKET_PART) != 0) {
+            // Not one of these: it is let go, and the session begins anew.
+            return 0;
+        }
+        return if (ticketKeyed(cipher, hmac, bytes[TICKET_PART..TICKET_PART * 2], bytes[TICKET_PART * 2..TICKET_WHOLE], iv, sealing)) 1 else -1;
+    }
+}
+
+/// Gives OpenSSL a ticket's keys.
+/// Safety: as contextOnTicket; AES's key has 16 bytes, and OpenSSL copies both.
+unsafe fn ticketKeyed(cipher: *mut evp_cipher_ctx_st, hmac: *mut hmac_ctx_st, hmacKey: Slice<u8>, aesKey: Slice<u8>, iv: *mut u8, sealing: i32) -> bool =>
+    EVP_CipherInit_ex(cipher, EVP_aes_128_cbc(), 0 as *mut engine_st, aesKey.ptr, iv as *u8, if (sealing != 0) 1 else 0) > 0 &&
+        HMAC_Init_ex(hmac, hmacKey.ptr as *void, truncate<i32>(hmacKey.length), EVP_sha256(), 0 as *mut engine_st) > 0;
+
+// Its key and certificate.
+
+/// setKey(pem, passphrase?)
+/// Safety: OpenSSL reads the text and the passphrase in this call, and the context takes its own count of the key.
+fn contextKey(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let text = contextPem(call, "The \"key\" argument must be given")? ?? { return env.undefined(); };
+    let pass = SecretBytes { bytes: if (call.argument(1).kind()? == Kind.String) call.argument(1).utf8()? else Vector<u8>.create() };
+    let _quiet = Quiet.now();
+    let bio = unsafe { MemoryBio.over(text.view()) };
+    let key = EvpKey.of(unsafe { PEM_read_bio_PrivateKey(bio.raw, 0 as *mut *mut evp_pkey_st, passphraseAsked, borrow pass as *SecretBytes as *mut SecretBytes as *mut void) }) ?? {
+        return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("PEM_read_bio_PrivateKey")) });
+    };
+    if (unsafe { SSL_CTX_use_PrivateKey(own.ctx.get(), key.ptr() as *mut evp_pkey_st) } != 1) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("SSL_CTX_use_PrivateKey")) }); }
+    return env.undefined();
+}
+
+/// setCert(pem): the certificate, and after it those of the ones that issued it, for the other side.
+/// Safety: as contextKey.
+fn contextCert(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let text = contextPem(call, "The \"cert\" argument must be given")? ?? { return env.undefined(); };
+    let _quiet = Quiet.now();
+    let _ = own.cert.replace(null);
+    let _ = own.issuer.replace(null);
+    let bio = unsafe { MemoryBio.over(text.view()) };
+    if (!contextChainRead(own, borrow bio)?) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("SSL_CTX_use_certificate_chain")) }); }
+    return env.undefined();
+}
+
+/// False with OpenSSL's reason in its queue.
+/// Safety: as contextCert.
+fn contextChainRead(own: borrow ContextState, bio: borrow MemoryBio) -> Result<bool, AllocError> {
+    let cert = Certificate.of(unsafe { PEM_read_bio_X509_AUX(bio.raw, 0 as *mut *mut x509_st, passphraseNone, 0 as *mut void) }) ?? { return Ok(false); };
+    var others = Vector<Certificate>.create();
+    while (Certificate.of(unsafe { PEM_read_bio_X509(bio.raw, 0 as *mut *mut x509_st, passphraseNone, 0 as *mut void) }) is Some(other)) { others.push(other)?; }
+    if (!errorIsEnd(unsafe { ERR_peek_last_error() })) { return Ok(false); }
+    unsafe { ERR_clear_error(); }
+    return Ok(contextChained(own, cert, others.view()));
+}
+
+/// The context has the certificate, with these to send after it. Its issuer is the first of them that issued it, or else
+/// the one that the context trusts.
+/// Safety: all are live, and the context takes its own count of each.
+fn contextChained(own: borrow ContextState, cert: Certificate, others: Slice<Certificate>) -> bool {
+    let ctx = own.ctx.get();
+    if (unsafe { SSL_CTX_use_certificate(ctx, cert.ptr()) } != 1) { return false; }
+    unsafe { let _ = SSL_CTX_ctrl(ctx, SSL_CTRL_CLEAR_EXTRA_CHAIN_CERTS, 0, 0 as *mut void); }
+    var issuer: Certificate? = null;
+    for (i in 0..others.length) {
+        if (!unsafe { contextControl(ctx, SSL_CTRL_CHAIN_CERT, 1, others[i].ptr() as *mut void) }) { return false; }
+        if (issuer is null && unsafe { X509_check_issued(others[i].ptr(), cert.ptr()) } == X509_V_OK) { issuer = Some(others[i].shared()); }
+    }
+    if (issuer is null) { issuer = unsafe { certificateIssuer(ctx, cert.ptr()) }; }
+    let _ = own.issuer.replace(issuer);
+    let _ = own.cert.replace(Some(cert));
+    return true;
+}
+
+/// loadPKCS12(bytes, passphrase?): a key, its certificate and others, in one file.
+/// Safety: OpenSSL reads the bytes in this call; what it makes is the caller's.
+fn contextPkcs12(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    if (call.count() < 1) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "PFX certificate argument is mandatory")); }
+    let bytes = pemGiven(call.argument(0))? ?? { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Unable to load PFX certificate")); };
+    var pass: SecretBytes? = null;
+    if (call.count() >= 2) {
+        if (!call.argument(1).isArrayBufferView()?) { return Err(cryptoMisuse(env, "Pass phrase must be a buffer")); }
+        var text = cryptoInput(call.argument(1), "Pass phrase is too big")?;
+        text.bytes.push(0)?;
+        pass = Some(text);
+    }
+    let _quiet = Quiet.now();
+    let _ = own.cert.replace(null);
+    let _ = own.issuer.replace(null);
+    let bio = unsafe { MemoryBio.over(bytes.view()) };
+    // A file that ends too soon is an error of OpenSSL's, and not one without a reason.
+    let _ = unsafe { BIO_ctrl(bio.raw, BIO_C_SET_BUF_MEM_EOF_RETURN, -1, 0 as *mut void) };
+    let p12 = Pkcs12 { raw: unsafe { d2i_PKCS12_bio(bio.raw, 0 as *mut *mut PKCS12_st) } };
+    if (p12.raw.isNull()) { return Err(pkcs12Refused(env)); }
+    var rawKey = 0 as *mut evp_pkey_st;
+    var rawCert = 0 as *mut x509_st;
+    var rawOthers = 0 as *mut stack_st_X509;
+    let word = match (borrow pass) { Some(text) => text.view().ptr as *CChar, null => 0 as *CChar };
+    if (unsafe { PKCS12_parse(p12.raw, word, borrow mut rawKey as *mut *mut evp_pkey_st, borrow mut rawCert as *mut *mut x509_st, borrow mut rawOthers as *mut *mut stack_st_X509) } != 1) { return Err(pkcs12Refused(env)); }
+    let key = EvpKey.of(rawKey);
+    let cert = Certificate.of(rawCert);
+    let others = unsafe { certificatesTaken(rawOthers) }?;
+    let mine = key ?? { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Unable to load private key from PFX data")); };
+    let named = cert ?? { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Unable to load certificate from PFX data")); };
+    if (!contextChained(own, named, others.view()) || unsafe { SSL_CTX_use_PrivateKey(own.ctx.get(), mine.ptr() as *mut evp_pkey_st) } != 1) { return Err(pkcs12Refused(env)); }
+    for (i in 0..others.length) { if (!contextTrusts(own, borrow others[i])) { return Err(pkcs12Refused(env)); } }
+    return env.undefined();
+}
+
+/// What a stack of OpenSSL's has, which is freed.
+/// Safety: the stack is the caller's, or null.
+unsafe fn certificatesTaken(stack: *mut stack_st_X509) -> Result<Vector<Certificate>, AllocError> {
+    var list = Vector<Certificate>.create();
+    var result: Result<void, AllocError> = Ok();
+    for (i in 0..certificateCount(stack)) {
+        if (list.push(certificateOf(certificateAt(stack, i))) is Err(failure)) { result = Err(failure); }
+    }
+    OSSL_STACK_OF_X509_free(stack);
+    result?;
+    return Ok(list);
+}
+
+/// Safety: OpenSSL's reasons are constants.
+fn pkcs12Refused(env: Env) -> Failure {
+    let error = unsafe { ERR_get_error() };
+    if (errorReason(error) == ERR_R_UNSUPPORTED) { return env.throwError("ERR_CRYPTO_UNSUPPORTED_OPERATION", "Unsupported PKCS12 PFX data"); }
+    let reason = unsafe { ERR_reason_error_string(error) };
+    let made = if (reason.isNull()) env.error("Unknown error") else match (env.latin1(unsafe { cText(reason) })) { Ok(text) => env.errorWith(text), Err(failure) => Err(failure) };
+    return match (made) { Ok(value) => env.throw_(value), Err(failure) => failure };
+}
+
+fn contextCertDer(call: Call) -> Result<Value, Failure> => certOrNull(call.env(), borrow contextHere(call)?.cert);
+fn contextIssuerDer(call: Call) -> Result<Value, Failure> => certOrNull(call.env(), borrow contextHere(call)?.issuer);
+
+/// null for none.
+fn certOrNull<region s>(env: Env<s>, held: borrow RefCell<Certificate?>) -> Result<Value<s>, Failure> {
+    let cert = (match (held.read().data()) { Some(cert) => Some(cert.shared()), null => null }) ?? { return env.null_(); };
+    return derOf(env, borrow cert);
+}
+
+// What it trusts.
+
+/// The context's store, which is its own from now: one that it shares is made again for it.
+/// Safety: the context is live, and has a count of its store.
+fn contextStore(own: borrow ContextState) -> *mut x509_store_st {
+    let ctx = own.ctx.get();
+    if (own.shared.get()) {
+        let guard = own.given.read();
+        var made = rootStoreOf(match (guard.data()) { Some(list) => Some(list), null => null }) ?? { return 0 as *mut x509_store_st; };
+        unsafe {
+            let _ = X509_STORE_up_ref(made.raw);
+            SSL_CTX_set_cert_store(ctx, made.raw);
+        }
+        own.shared.set(false);
+    }
+    return unsafe { SSL_CTX_get_cert_store(ctx as *ssl_ctx_st) };
+}
+
+/// The context trusts a certificate, and names it to its clients.
+/// Safety: both are live, and the context and its store take their own.
+fn contextTrusts(own: borrow ContextState, cert: borrow Certificate) -> bool {
+    let store = contextStore(own);
+    return !store.isNull() && unsafe { X509_STORE_add_cert(store, cert.ptr()) == 1 && SSL_CTX_add_client_CA(own.ctx.get(), cert.ptr()) == 1 };
+}
+
+/// addCACert(pem): each of the certificates there.
+/// Safety: as contextKey.
+fn contextAddCa(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let text = contextPem(call, "The \"ca\" argument must be given")? ?? { return env.undefined(); };
+    let _quiet = Quiet.now();
+    let bio = unsafe { MemoryBio.over(text.view()) };
+    while (Certificate.of(unsafe { PEM_read_bio_X509_AUX(bio.raw, 0 as *mut *mut x509_st, passphraseNone, 0 as *mut void) }) is Some(cert)) {
+        if (!contextTrusts(own, borrow cert)) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("X509_STORE_add_cert")) }); }
+    }
+    return env.undefined();
+}
+
+/// addCRL(pem): a list of certificates that are not to be trusted any more, which every certificate is then looked up in.
+/// Safety: as contextKey; the store takes its own count.
+fn contextAddCrl(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let text = contextPem(call, "The \"crl\" argument must be given")? ?? { return env.undefined(); };
+    let _quiet = Quiet.now();
+    let bio = unsafe { MemoryBio.over(text.view()) };
+    let list = RevocationList { raw: unsafe { PEM_read_bio_X509_CRL(bio.raw, 0 as *mut *mut X509_crl_st, passphraseNone, 0 as *mut void) } };
+    if (list.raw.isNull()) { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Failed to parse CRL")); }
+    let store = contextStore(own);
+    if (store.isNull() || unsafe { X509_STORE_add_crl(store, list.raw) != 1 || X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1 }) {
+        return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("X509_STORE_add_crl")) });
+    }
+    return env.undefined();
+}
+
+/// addRootCerts(): what the env's contexts trust unless they are told others.
+/// Safety: the context takes the count that is made for it, and lets go of the store it had.
+fn contextRoots(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let _quiet = Quiet.now();
+    let stores = rootStores(env)?;
+    let store = rootStoreShared(stores);
+    if (store.isNull()) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("X509_STORE_add_cert")) }); }
+    let _ = own.given.replace(rootsGiven(stores));
+    unsafe {
+        let _ = X509_STORE_up_ref(store);
+        SSL_CTX_set_cert_store(own.ctx.get(), store);
+    }
+    own.shared.set(true);
+    return env.undefined();
+}
+
+/// setAllowPartialTrustChain(): a certificate that it trusts need not be its own issuer's.
+/// Safety: the store is live.
+fn contextPartial(call: Call) -> Result<Value, Failure> {
+    let own = contextLive(call)?;
+    let store = contextStore(own);
+    if (store.isNull() || unsafe { X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN) } != 1) { return Err(unsafe { cryptoFailure(call.env(), ERR_get_error(), Some("X509_STORE_set_flags")) }); }
+    return call.env().undefined();
+}
+
+// What it speaks.
+
+/// setCipherSuites(list): those of TLS 1.3.
+/// Safety: OpenSSL reads the text in the call, here and in those that follow.
+fn contextSuites(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let list = contextText(call, "The \"ciphers\" argument must be of type string")?;
+    let _quiet = Quiet.now();
+    if (unsafe { SSL_CTX_set_ciphersuites(own.ctx.get(), list.view().ptr as *CChar) } != 1) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("Failed to set ciphers")) }); }
+    return env.undefined();
+}
+
+/// setCiphers(list): those of the versions before. An empty list is for none, which OpenSSL has an error for.
+/// Safety: as contextSuites.
+fn contextCiphers(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let list = contextText(call, "The \"ciphers\" argument must be of type string")?;
+    let _quiet = Quiet.now();
+    if (unsafe { SSL_CTX_set_cipher_list(own.ctx.get(), list.view().ptr as *CChar) } != 1) {
+        let error = unsafe { ERR_get_error() };
+        if (list[0] == 0 && errorReason(error) == SSL_R_NO_CIPHER_MATCH) { return env.undefined(); }
+        return Err(unsafe { cryptoFailure(env, error, Some("Failed to set ciphers")) });
+    }
+    return env.undefined();
+}
+
+/// setSigalgs(list)
+/// Safety: as contextSuites.
+fn contextSigalgs(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let list = contextText(call, "The \"sigalgs\" argument must be of type string")?;
+    let _quiet = Quiet.now();
+    if (!unsafe { contextControl(own.ctx.get(), SSL_CTRL_SET_SIGALGS_LIST, 0, list.view().ptr as *mut u8 as *mut void) }) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) }); }
+    return env.undefined();
+}
+
+/// setECDHCurve(list): the groups that keys are agreed on in; "auto" leaves them to OpenSSL.
+/// Safety: as contextSuites.
+fn contextCurve(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let list = cryptoName(call.argument(0), "The \"curve\" argument must be of type string")?;
+    let _quiet = Quiet.now();
+    if (!bytesAre(list.view()[0..list.length - 1], "auto") && !unsafe { contextControl(own.ctx.get(), SSL_CTRL_SET_GROUPS_LIST, 0, list.view().ptr as *mut u8 as *mut void) }) {
+        return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Failed to set ECDH curve"));
+    }
+    return env.undefined();
+}
+
+/// setDHParam(pem | true): true for what goes with the certificate's key. A string is what lib/ warns of.
+/// Safety: as contextKey; the context makes its own of the parameters.
+fn contextDh(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    if (call.count() < 1) { return Err(cryptoMisuse(env, "The \"dhparam\" argument must be given")); }
+    let _quiet = Quiet.now();
+    if (call.argument(0).kind()? == Kind.Boolean && call.argument(0).asBool()?) {
+        let _ = unsafe { SSL_CTX_ctrl(own.ctx.get(), SSL_CTRL_SET_DH_AUTO, 1, 0 as *mut void) };
+        return env.undefined();
+    }
+    let text = pemGiven(call.argument(0))? ?? { return env.undefined(); };
+    let bio = unsafe { MemoryBio.over(text.view()) };
+    let dh = DhParts { raw: unsafe { PEM_read_bio_DHparams(bio.raw, 0 as *mut *mut dh_st, passphraseNone, 0 as *mut void) } };
+    if (dh.raw.isNull()) { return env.undefined(); }
+    var prime = 0 as *bignum_st;
+    unsafe { DH_get0_pqg(dh.raw as *dh_st, borrow mut prime as *mut *bignum_st, 0 as *mut *bignum_st, 0 as *mut *bignum_st); }
+    let bits = if (prime.isNull()) 0 else unsafe { BN_num_bits(prime) };
+    if (bits < 1024) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "DH parameter is less than 1024 bits")); }
+    if (!unsafe { contextControl(own.ctx.get(), SSL_CTRL_SET_TMP_DH, 0, dh.raw as *mut void) }) { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Error setting temp DH parameter")); }
+    return if (bits < 2048) env.string("DH parameter is less than 2048 bits") else env.undefined();
+}
+
+fn contextSetLeast(call: Call) -> Result<Value, Failure> => contextVersion(call, SSL_CTRL_SET_MIN_PROTO_VERSION);
+fn contextSetMost(call: Call) -> Result<Value, Failure> => contextVersion(call, SSL_CTRL_SET_MAX_PROTO_VERSION);
+
+/// Safety: the context is live.
+fn contextVersion(call: Call, command: i32) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    if (call.count() != 1 || !int32Valued(call.argument(0))?) { return Err(cryptoMisuse(env, "The \"version\" argument must be an int32")); }
+    let version = call.argument(0).asInt32()?;
+    let _quiet = Quiet.now();
+    if (!unsafe { contextControl(own.ctx.get(), command, version as i64, 0 as *mut void) }) { return Err(versionRefused(env)); }
+    return env.undefined();
+}
+
+fn contextGetLeast(call: Call) -> Result<Value, Failure> => contextVersionNow(call, SSL_CTRL_GET_MIN_PROTO_VERSION);
+fn contextGetMost(call: Call) -> Result<Value, Failure> => contextVersionNow(call, SSL_CTRL_GET_MAX_PROTO_VERSION);
+
+/// 0 for none, and for a context that is closed.
+/// Safety: as contextVersion; OpenSSL answers 0 for null.
+fn contextVersionNow(call: Call, command: i32) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextHere(call)?;
+    if (call.count() != 0) { return Err(cryptoMisuse(env, "No argument is expected")); }
+    return env.uint32(truncate<u32>(unsafe { SSL_CTX_ctrl(own.ctx.get(), command, 0, 0 as *mut void) }));
+}
+
+/// setOptions(bits): OpenSSL's options, a number that is made an integer of 64 bits.
+/// Safety: as contextVersion.
+fn contextOptions(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    if (call.argument(0).kind()? != Kind.Number) { return Err(cryptoMisuse(env, "The \"options\" argument must be of type number")); }
+    let number = call.argument(0).asNumber()?;
+    let bits: i64 = if (number != number) 0 else if (number >= 9223372036854775808.0) 0x7fffffffffffffff else if (number <= -9223372036854775808.0) -0x7fffffffffffffff - 1 else truncate<i64>(number);
+    let _ = unsafe { SSL_CTX_set_options(own.ctx.get(), truncate<u64>(bits)) };
+    return env.undefined();
+}
+
+/// setSessionIdContext(text): whose sessions a server takes up again.
+/// Safety: OpenSSL copies the bytes.
+fn contextSessionId(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let text = cryptoName(call.argument(0), "The \"sessionIdContext\" argument must be of type string")?;
+    let _quiet = Quiet.now();
+    if (unsafe { SSL_CTX_set_session_id_context(own.ctx.get(), text.view().ptr, truncate<u32>(least(text.length - 1, 0xffffffff))) } == 1) { return env.undefined(); }
+    let line = unsafe { errorLine() };
+    let message = match (String.fromUtf8(line)) { Ok(made) => made, Err(_) => { return Err(env.throwPlainTypeError("SSL_CTX_set_session_id_context error")); } };
+    return Err(env.throwPlainTypeError(message.view()));
+}
+
+/// setSessionTimeout(seconds)
+/// Safety: as contextVersion.
+fn contextTimeout(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    if (!int32Valued(call.argument(0))? || call.argument(0).asInt32()? < 0) { return Err(cryptoMisuse(env, "The \"sessionTimeout\" argument must be an int32 of at least 0")); }
+    let _ = unsafe { SSL_CTX_set_timeout(own.ctx.get(), call.argument(0).asInt32()? as i64) };
+    return env.undefined();
+}
+
+/// close(): its connections go on, and none can be made with it.
+fn contextClose(call: Call) -> Result<Value, Failure> {
+    contextClosed(contextHere(call)?);
+    return call.env().undefined();
+}
+
+// Session tickets.
+
+/// getTicketKeys(): the 48 bytes, as a Buffer.
+fn contextTickets(call: Call) -> Result<Value, Failure> {
+    let bytes = SecretBytes.of(contextHere(call)?.tickets.keys().bytes.read().data().view())?;
+    return call.env().buffer(bytes.view());
+}
+
+/// setTicketKeys(view)
+/// Safety: the bytes are copied before any JavaScript runs.
+fn contextSetTickets(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextHere(call)?;
+    let misuse = "The \"keys\" argument must be a view of 48 bytes";
+    if (!call.argument(0).isArrayBufferView()?) { return Err(cryptoMisuse(env, misuse)); }
+    let bytes = unsafe { cryptoBytes(call.argument(0), misuse)? };
+    if (bytes.length != TICKET_WHOLE) { return Err(cryptoMisuse(env, misuse)); }
+    let _ = own.tickets.keys().bytes.replace(SecretBytes.of(bytes[0..TICKET_WHOLE])?);
+    return env.boolean(true);
+}
+
+/// enableTicketKeyCallback(): the object's onticketkeycallback is asked for each ticket's keys. One of Node's tests alone
+/// uses it.
+/// Safety: the context is live, and the function this package's.
+fn contextTicketsAsked(call: Call) -> Result<Value, Failure> {
+    let own = contextLive(call)?;
+    let _ = own.tickets.keys().asked.replace(Some(Reference.weak(call.receiver())?));
+    unsafe { ticketsBy(own.ctx.get(), tlsOnTicket); }
+    return call.env().undefined();
+}
+
+/// What onticketkeycallback answers: an array, whose places the class names. OpenSSL's number, or -1 for an answer that is
+/// none.
+struct TicketAnswer { result: i32; hmac: SecretBytes; aes: SecretBytes; name: SecretBytes; iv: SecretBytes; }
+
+const TICKET_RESULT: u32 = 0;
+const TICKET_HMAC: u32 = 1;
+const TICKET_AES: u32 = 2;
+const TICKET_NAME: u32 = 3;
+const TICKET_IV: u32 = 4;
+
+fn ticketAnswer(answer: Value, sealing: bool) -> Result<TicketAnswer, Failure> {
+    var own = TicketAnswer { result: -1, hmac: SecretBytes.none(), aes: SecretBytes.none(), name: SecretBytes.none(), iv: SecretBytes.none() };
+    if (!answer.isArray()?) { return Ok(own); }
+    let result = answer.at(TICKET_RESULT)?;
+    if (!int32Valued(result)?) { return Ok(own); }
+    let number = result.asInt32()?;
+    if (number < 0) {
+        own.result = number;
+        return Ok(own);
+    }
+    own.hmac = ticketPart(answer, TICKET_HMAC)? ?? { return Ok(own); };
+    own.aes = ticketPart(answer, TICKET_AES)? ?? { return Ok(own); };
+    if (own.aes.bytes.length != TICKET_PART) { return Ok(own); }
+    if (sealing) {
+        own.name = ticketPart(answer, TICKET_NAME)? ?? { return Ok(own); };
+        own.iv = ticketPart(answer, TICKET_IV)? ?? { return Ok(own); };
+        if (own.name.bytes.length != TICKET_PART || own.iv.bytes.length != TICKET_PART) { return Ok(own); }
+    }
+    own.result = number;
+    return Ok(own);
+}
+
+/// Safety: the bytes are copied before any JavaScript runs.
+fn ticketPart(answer: Value, index: u32) -> Result<SecretBytes?, Failure> {
+    let part = answer.at(index)?;
+    if (!part.isArrayBufferView()?) { return Ok(null); }
+    let bytes = unsafe { part.anyContents()? } ?? { return Ok(null); };
+    return Ok(Some(SecretBytes.of(bytes)?));
+}
+
+// Engines.
+
+/// The text of any value, as JavaScript makes it, with a zero at its end.
+fn contextNamed(value: Value) -> Result<Vector<u8>, Failure> {
+    var name = value.toStringValue()?.utf8()?;
+    name.push(0)?;
+    return Ok(name);
+}
+
+/// What OpenSSL had against the engine, or that there is none of this name.
+/// Safety: OpenSSL's queue is this thread's.
+fn engineMissing(env: Env, name: Slice<u8>) -> Failure {
+    match (engineMissingMade(env, name)) {
+        Ok(error) => { return env.throw_(error); }
+        Err(failure) => { return failure; }
+    }
+}
+
+/// Safety: as engineMissing.
+fn engineMissingMade<region s>(env: Env<s>, name: Slice<u8>) -> Result<Value<s>, Failure> {
+    var errors = Vector<u64>.create();
+    var next = unsafe { ERR_get_error() };
+    while (next != 0) {
+        errors.push(next)?;
+        next = unsafe { ERR_get_error() };
+    }
+    if (errors.length != 0) { return errorOfList(env, errors.view(), "Ok"); }
+    var message = Vector<u8>.create();
+    joined(borrow mut message, ["Engine \"".bytes(), upToZero(name), "\" was not found".bytes()][..])?;
+    return env.errorWith(env.decoded(message.view())?);
+}
+
+/// setEngineKey(name, engine): the private key is one that the engine has.
+/// Safety: the engine is in use until the object goes, and the context takes its own count of the key.
+fn contextEngineKey(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _ = contextLive(call)?;
+    if (call.count() != 2) { return Err(cryptoMisuse(env, "The arguments must be a key's name and an engine's")); }
+    let id = contextNamed(call.argument(1))?;
+    let name = contextNamed(call.argument(0))?;
+    let own = contextLive(call)?;
+    let _quiet = Quiet.now();
+    let engine = Engine.named(id.view());
+    if (engine.raw.isNull()) { return Err(engineMissing(env, id.view())); }
+    unsafe { ERR_clear_error(); }
+    if (unsafe { ENGINE_init(engine.raw) } != 1) { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Failure to initialize engine")); }
+    let before = own.engine.replace(engine.raw);
+    let key = EvpKey.of(unsafe { ENGINE_load_private_key(engine.raw, name.view().ptr as *CChar, 0 as *mut ui_method_st, 0 as *mut void) });
+    let used = match (borrow key) { Some(loaded) => unsafe { SSL_CTX_use_PrivateKey(own.ctx.get(), loaded.ptr() as *mut evp_pkey_st) } == 1, null => false };
+    if (!before.isNull()) { let _ = unsafe { ENGINE_finish(before) }; }
+    if (!used) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some(if (key is null) "ENGINE_load_private_key" else "SSL_CTX_use_PrivateKey")) }); }
+    return env.undefined();
+}
+
+/// setClientCertEngine(engine): it gives a client's certificate and key.
+/// Safety: the context takes its own count of the engine.
+fn contextClientEngine(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = contextLive(call)?;
+    let id = contextText(call, "The \"clientCertEngine\" argument must be of type string")?;
+    if (own.clientEngine.get()) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: The SecureContext has a client certificate engine")); }
+    let _quiet = Quiet.now();
+    let engine = Engine.named(id.view());
+    if (engine.raw.isNull()) { return Err(engineMissing(env, id.view())); }
+    unsafe { ERR_clear_error(); }
+    if (unsafe { SSL_CTX_set_client_cert_engine(own.ctx.get(), engine.raw) } != 1) { return Err(unsafe { cryptoFailure(env, ERR_get_error(), null) }); }
+    own.clientEngine.set(true);
+    return env.undefined();
+}
+
+/// _external: OpenSSL's structure, for native code.
+/// Safety: JavaScript can only pass it on.
+fn contextExternal(call: Call) -> Result<Value, Failure> => unsafe { call.env().external(contextHere(call)?.ctx.get() as *mut void) };
+
+struct ContextClass {}
+
+impl Methods for ContextClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"init", call: contextInit },
+        1 => Method { name: c"setKey", call: contextKey },
+        2 => Method { name: c"setCert", call: contextCert },
+        3 => Method { name: c"addCACert", call: contextAddCa },
+        4 => Method { name: c"setAllowPartialTrustChain", call: contextPartial },
+        5 => Method { name: c"addCRL", call: contextAddCrl },
+        6 => Method { name: c"addRootCerts", call: contextRoots },
+        7 => Method { name: c"setCipherSuites", call: contextSuites },
+        8 => Method { name: c"setCiphers", call: contextCiphers },
+        9 => Method { name: c"setSigalgs", call: contextSigalgs },
+        10 => Method { name: c"setECDHCurve", call: contextCurve },
+        11 => Method { name: c"setDHParam", call: contextDh },
+        12 => Method { name: c"setMaxProto", call: contextSetMost },
+        13 => Method { name: c"setMinProto", call: contextSetLeast },
+        14 => Method { name: c"getMaxProto", call: contextGetMost },
+        15 => Method { name: c"getMinProto", call: contextGetLeast },
+        16 => Method { name: c"setOptions", call: contextOptions },
+        17 => Method { name: c"setSessionIdContext", call: contextSessionId },
+        18 => Method { name: c"setSessionTimeout", call: contextTimeout },
+        19 => Method { name: c"close", call: contextClose },
+        20 => Method { name: c"loadPKCS12", call: contextPkcs12 },
+        21 => Method { name: c"setTicketKeys", call: contextSetTickets },
+        22 => Method { name: c"enableTicketKeyCallback", call: contextTicketsAsked },
+        23 => Method { name: c"getTicketKeys", call: contextTickets },
+        24 => Method { name: c"getCertificate", call: contextCertDer },
+        25 => Method { name: c"getIssuer", call: contextIssuerDer },
+        26 => Method { name: c"setEngineKey", call: contextEngineKey },
+        27 => Method { name: c"setClientCertEngine", call: contextClientEngine },
+        _ => null,
+    };
+}
+
+impl Class for ContextClass {
+    fn name() -> CStr<static> => c"SecureContext";
+
+    fn construct(call: Call) -> Result<void, Failure> => Native.attach(call.receiver(), ContextState {
+        ctx: Cell.create(0 as *mut ssl_ctx_st),
+        cert: RefCell<Certificate?>.create(null),
+        issuer: RefCell<Certificate?>.create(null),
+        shared: Cell.create(false),
+        given: RefCell<Arc<RootList>?>.create(null),
+        tickets: TicketHold.create()?,
+        engine: Cell.create(0 as *mut engine_st),
+        clientEngine: Cell.create(false),
+        host: call.env().host(),
+    });
+}
+
+struct ContextGetters {}
+
+impl Methods for ContextGetters {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"_external", call: contextExternal },
+        _ => null,
+    };
+}
+
+/// The class, on the binding, and what lib/ asks of the root certificates.
+fn contextsOn(binding: Value) -> Result<void, Failure> {
+    let env = binding.env();
+    let class_ = classOf<ContextClass>(env)?;
+    class_.set(c"kTicketKeyReturnIndex", env.uint32(TICKET_RESULT)?)?;
+    class_.set(c"kTicketKeyHMACIndex", env.uint32(TICKET_HMAC)?)?;
+    class_.set(c"kTicketKeyAESIndex", env.uint32(TICKET_AES)?)?;
+    class_.set(c"kTicketKeyNameIndex", env.uint32(TICKET_NAME)?)?;
+    class_.set(c"kTicketKeyIVIndex", env.uint32(TICKET_IV)?)?;
+    class_.get(c"prototype")?.getters<ContextGetters>(false)?;
+    binding.set(c"SecureContext", class_)?;
+    // Asked for now, as the thread that reads the roots would have the first context wait for it.
+    let _ = ticketIndex();
+    return rootStoresMade(env);
+}

@@ -40,10 +40,10 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `stream_pipe` (one native stream piped into another, as `http2`'s `respondWithFile()` and `respondWithFD()` do) | `binding_stream_pipe.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `fs`'s `FileHandle` (what `fs.promises.open()` gives: its reading as a stream under `readableWebStream()` and `http2`'s `respondWithFile()`, `close()`, and the warning of one that is collected while open) | the class in `binding_fs.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `fs` (`node:fs`: every operation, at once, with a callback or with a promise, on files, directories, links, modes, owners and times; `fs.readFileSync()` and `writeFileSync()` of text, `fs.cpSync()` and `fs.rmSync()`, `fs.watchFile()`, and how the module loader finds and reads files) | `binding_fs.cc`, `edge_fs.cc` | Node 24.13.1: the same output, where the C++ differs |
-| `tls_wrap` (`tls`, and so `https` and `http2` over it: handshakes, sessions and tickets, ALPN, SNI, OCSP, pre-shared keys, client certificates, what `getPeerCertificate()`, `getCipher()` and the like say, and TLS over any stream, TLS among them); its secure contexts are still C++ | `edge_tls_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `tls_wrap` (`tls`, and so `https` and `http2` over it: handshakes, sessions and tickets, ALPN, SNI, OCSP, pre-shared keys, client certificates, what `getPeerCertificate()`, `getCipher()` and the like say, and TLS over any stream, TLS among them) | `edge_tls_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `http2` (`http2`: sessions and streams of clients and servers over any stream, headers, trailers, server push, flow control, padding, priorities, pings, settings, ALTSVC, ORIGIN and GOAWAY, and its entries in `perf_hooks`) | `binding_http2.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `messaging` (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `structuredClone()`, and what is sent to a worker and from one: ports, files, blobs, block lists, socket addresses, histograms, keys and certificates among them) | `binding_messaging.cc` | Node 24.13.1: the same output, where the C++ differs |
-| `crypto`, its first two parts: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); and what `subtle` does with all of these; key exchange and derivation, certificates and secure contexts are still C++ | these parts of `binding_crypto.cc` and `edge_crypto_binding.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `crypto`, its first three parts: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`); key exchange and derivation are still C++ | these parts of `binding_crypto.cc` and `edge_crypto_binding.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -429,11 +429,11 @@ Known gaps:
   same state as a socket's, with no handle, and a listener of the stream under it, which is any of these: a socket, a
   pipe, a stream in JavaScript or another `TLSWrap`. The memory BIOs between OpenSSL and that stream, the parser of a
   ClientHello and the callbacks OpenSSL makes (sessions, certificates, SNI, ALPN, OCSP, pre-shared keys, key logs) are
-  CeeSafe's. The secure contexts are Edge.js's C++ still, and so is what a certificate is made into, by the crypto
-  binding, so `getPeerCertificate()`'s keys are in its order. A callback may do anything to the connection, destroying
-  it included: OpenSSL's part is freed only when no call to it is under way. What a callback throws goes to the
-  JavaScript that called, once the work is done, or to the process when the event loop did. Where Node
-  stops the process on misuse (arguments of the wrong kinds, counts or values, a connection that is destroyed) this throws.
+  CeeSafe's, and so are the secure contexts and certificates, which are the crypto binding's. A callback may do
+  anything to the connection, destroying it included: OpenSSL's part is freed only when no call to it is under way.
+  What a callback throws goes to the JavaScript that called, once the work is done, or to the process when the event
+  loop did. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a connection that
+  is destroyed) this throws.
 - `http2` follows Node's node_http2.cc, over the nghttp2 that Edge.js builds: a session is a listener of the stream under
   it, which is any of these, and each of its streams is one more stream on the same state as a socket's. What the peer
   sends goes to nghttp2, whose callbacks become lib/'s; a stream's data are parts of the one ArrayBuffer that the
@@ -485,28 +485,31 @@ Known gaps:
   `MessagePort`, errors and events, from Node's per-context scripts, which the patch runs there. To tell the runtime's
   native objects, which cannot be cloned, from an addon's, which Node clones as plain ones, the patch has Edge.js's
   C++ mark those that it wraps. It makes `process.env` as Node does, too: an object with interceptors where Edge.js
-  had a `Proxy`, which cannot be sent. A key gives a message its part in CeeSafe; certificates are Edge.js's C++
-  still, and do so through C functions. The QuickJS provider has no serializer here, so nothing can be sent with it.
-  Where Node stops the process on misuse (arguments of the wrong kinds, a port used at the wrong time) it throws or
-  does nothing. Objects of the `serdes` binding, which the V8 provider makes, are cloned as empty ones, where Node
-  refuses them.
+  had a `Proxy`, which cannot be sent. A key and a certificate give a message their part in CeeSafe. The QuickJS
+  provider has no serializer here, so nothing can be sent with it. Where Node stops the process on misuse (arguments
+  of the wrong kinds, a port used at the wrong time) it throws or does nothing. Objects of the `serdes` binding, which
+  the V8 provider makes, are cloned as empty ones, where Node refuses them.
 - `crypto`, so far, follows Node's crypto_hash.cc, crypto_hmac.cc, crypto_random.cc, crypto_timing.cc, crypto_util.cc,
   crypto_keys.cc, crypto_keygen.cc and those of each kind of key, crypto_cipher.cc, crypto_aes.cc,
-  crypto_chacha20_poly1305.cc and crypto_sig.cc, over the OpenSSL that Edge.js builds. Edge.js's C++ still makes the
-  binding, and CeeSafe puts its part on it first. A job (`HashJob`, `RandomPrimeJob`, `RsaKeyPairGenJob`,
-  `AESCipherJob`, `SignJob` and the others) is one CeeSafe type with the work in it, which runs at once or in libuv's
-  pool, and an async resource either way; Edge.js's C++ ran most of those that should be in the pool on JavaScript's
-  own thread. What a job is given it copies, and wipes when it is done; random bytes go straight into the caller's
-  memory, which is held, or by way of a copy where JavaScript could shrink it meanwhile. A prime, or a key that takes
-  a search, is given up when its thread ends. An env keeps each digest that it has fetched from OpenSSL, under the
-  numbers that lib/ asks for it by, as Node's does. A key is held once, by all its handles, jobs and messages, in any
-  thread, and a secret one's bytes are wiped with the last of them. What is still C++ looks into a handle through one
-  function, and has a handle made through another. A passphrase that is not given is an error, never a question on the
-  terminal. A cipher or a digest is its object's until `final()` or `sign()`, and gone from there on. OpenSSL's errors
-  are cleared before each call, so that each tells its own. Where Node stops the process on misuse (arguments of the
-  wrong kinds, counts or values, a job run twice, a handle without a key) it throws. Not here: V8's fast calls. The
-  patch has `--enable-fips` and `--force-fips` turn FIPS on or keep the process from starting, where Edge.js only said
-  that it was on, and reads `--secure-heap` and `--secure-heap-min` by Node's rules.
+  crypto_chacha20_poly1305.cc, crypto_sig.cc, crypto_x509.cc, crypto_spkac.cc and crypto_context.cc, over the OpenSSL
+  that Edge.js builds. Edge.js's C++ still makes the binding, and CeeSafe puts its part on it first. A job (`HashJob`,
+  `RandomPrimeJob`, `RsaKeyPairGenJob`, `AESCipherJob`, `SignJob` and the others) is one CeeSafe type with the work in
+  it, which runs at once or in libuv's pool, and an async resource either way; Edge.js's C++ ran most of those that
+  should be in the pool on JavaScript's own thread. What a job is given it copies, and wipes when it is done; random
+  bytes go straight into the caller's memory, which is held, or by way of a copy where JavaScript could shrink it
+  meanwhile. A prime, or a key that takes a search, is given up when its thread ends. An env keeps each digest that it
+  has fetched from OpenSSL, under the numbers that lib/ asks for it by, as Node's does. A key is held once, by all its
+  handles, jobs and messages, in any thread, and a secret one's bytes are wiped with the last of them. What is still
+  C++ looks into a handle through one function, and has a handle made through another. A passphrase that is not given
+  is an error, never a question on the terminal. A cipher or a digest is its object's until `final()` or `sign()`, and
+  gone from there on. OpenSSL's errors are cleared before each call, so that each tells its own. The root certificates
+  are read once in a process, in a thread of their own that starts as TLS is loaded, and an env's contexts share one
+  store of them until one adds to it. What a context's session tickets are sealed with lives as long as OpenSSL's part
+  of it does, which its connections hold, though the object is closed or gone. Where Node stops the process on misuse
+  (arguments of the wrong kinds, counts or values, a job run twice, a handle without a key, a context that is closed)
+  it throws. Not here: V8's fast calls. The patch has `--enable-fips` and `--force-fips` turn FIPS on or keep the
+  process from starting, where Edge.js only said that it was on, reads `--secure-heap` and `--secure-heap-min` by
+  Node's rules, and has `NODE_USE_SYSTEM_CA` seen as the option it stands for.
 - Beneath all bindings, the patch mends some things of Edge.js's runtime. `'exit'` was emitted twice after an uncaught
   exception, and what its listener threw was lost, with an exit code of 0; so the web-platform tests' runner and those
   of Node's tests that check at `'exit'`, which report by throwing there, could not fail. Seven of Node's tests that

@@ -18,15 +18,11 @@ import napi;
 // What a callback throws is the program's caller's when JavaScript is what called, and the process's when the event loop
 // did, as for a file handle. In the first case the work goes on, and it is thrown at the end (TlsTurn).
 //
-// The secure contexts are Edge.js's C++ still, and so are the objects of certificates (tls_cert.cee).
+// The contexts are crypto_context.cee's, and what JavaScript sees of a certificate is tls_cert.cee's.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a connection that has been
 // destroyed), this throws.
 
 extern "C" {
-    /// The SSL_CTX of a SecureContext, which stays that object's; null for any other value, and for one that is closed.
-    fn EdgeCeeSecureContext(env: *mut void, value: *mut void) -> *mut ssl_ctx_st;
-    /// Whether the value is a SecureContext.
-    fn EdgeCeeIsSecureContext(env: *mut void, value: *mut void) -> bool;
     /// The event loop's time in milliseconds, from the env's beginning, as Node's Environment::GetNow.
     fn EdgeCeeEnvNow(env: *mut void) -> f64;
 }
@@ -876,6 +872,7 @@ const ASK_STATUS: i32 = 6;
 const ASK_ALPN: i32 = 7;
 const ASK_PSK_SERVER: i32 = 8;
 const ASK_PSK_CLIENT: i32 = 9;
+const ASK_TICKET: i32 = 10;
 
 /// One of them, with what it brings, and the answer.
 struct TlsAsked<region h> {
@@ -915,7 +912,8 @@ impl<region h> Entry for TlsAsked<h> {
         ASK_STATUS => tlsAskStatus(env, this),
         ASK_ALPN => tlsAskAlpn(env, this),
         ASK_PSK_SERVER => tlsAskPskServer(env, this),
-        _ => tlsAskPskClient(env, this),
+        ASK_PSK_CLIENT => tlsAskPskClient(env, this),
+        _ => tlsAskTicket(env, this),
     };
 }
 
@@ -1076,7 +1074,7 @@ fn tlsAskSni(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
     tlsOwner(env, object)?.set(c"servername", env.latin1(unsafe { cText(name) })?)?;
     let context = object.get(c"sni_context")?;
     if (!objectLike(context)?) { return Ok(); }
-    let ctx = unsafe { EdgeCeeSecureContext(env.raw(), context.handle()) };
+    let ctx = contextOf(context)?;
     if (ctx.isNull()) { return tlsSniWrong(env, own); }
     object.setProperty(tlsSniSymbol(env)?, context)?;
     unsafe {
@@ -1263,6 +1261,49 @@ fn tlsAskPskClient(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
     return Ok();
 }
 
+/// A ticket's keys, of a context whose object is asked for them (enableTicketKeyCallback()).
+/// Safety: as contextOnTicket. The two contexts are OpenSSL's, live in this call; the question has their addresses.
+@callback
+fn tlsOnTicket(ssl: *mut ssl_st, name: *mut u8, iv: *mut u8, cipher: *mut evp_cipher_ctx_st, hmac: *mut hmac_ctx_st, sealing: i32) -> i32 {
+    let ticket = TlsTicket { iv: iv, cipher: cipher, hmac: hmac, sealing: sealing != 0 };
+    var asked = tlsQuestion(tlsOfSsl(ssl as *ssl_st), ssl, ASK_TICKET, "".bytes(), -1);
+    asked.name = name;
+    asked.nameRoom = TICKET_PART;
+    asked.key = borrow ticket as *TlsTicket as *mut TlsTicket as *mut u8;
+    return tlsAsk(borrow asked);
+}
+
+/// What OpenSSL has for a ticket, beside its name.
+struct TlsTicket { iv: *mut u8; cipher: *mut evp_cipher_ctx_st; hmac: *mut hmac_ctx_st; sealing: bool; }
+
+/// Safety: as tlsOnTicket; the name and the IV have 16 bytes each.
+fn tlsAskTicket(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
+    let ticket: borrow TlsTicket = unsafe { Ptr.toBorrow(asked.key as *TlsTicket) };
+    let keys = ticketsOf(asked.ssl) ?? { return Ok(); };
+    let object = (match (keys.asked.read().data()) {
+        Some(held) => held.alive(env)?,
+        null => null,
+    }) ?? { return Ok(); };
+    let function = object.get(c"onticketkeycallback")?;
+    if (function.kind()? != Kind.Function) { return Ok(); }
+    let name = env.buffer(unsafe { Slice.fromRaw(asked.name, TICKET_PART) })?;
+    let iv = env.buffer(unsafe { Slice.fromRaw(ticket.iv, TICKET_PART) })?;
+    let called = streamCall(env, asked.own, object, function, [name, iv, env.boolean(ticket.sealing)?][..]);
+    if (called is Err(Failure.Pending) || unsafe { env.host().unwinding() }) { return tlsSettled(env, asked.own); }
+    let answer = ticketAnswer(called?, ticket.sealing)?;
+    if (answer.result >= 0) {
+        unsafe {
+            if (ticket.sealing) {
+                let _ = memmove(asked.name as *mut void, answer.name.view().ptr as *void, TICKET_PART);
+                let _ = memmove(ticket.iv as *mut void, answer.iv.view().ptr as *void, TICKET_PART);
+            }
+            if (!ticketKeyed(ticket.cipher, ticket.hmac, answer.hmac.view(), answer.aes.view(), ticket.iv, if (ticket.sealing) 1 else 0)) { return Ok(); }
+        }
+    }
+    asked.answer.set(answer.result);
+    return Ok();
+}
+
 // wrap(), and the TLSWrap it makes.
 
 /// The env's TLSWrap class, and the private symbols under which an object holds its SecureContext and the one that a
@@ -1287,7 +1328,7 @@ fn tlsWrapOver(call: Call) -> Result<Value, Failure> {
     let handle = call.argument(0);
     let context = call.argument(1);
     if (!objectLike(handle)? || streamFound(handle)? is null) { return Err(streamMisuse(env, "The \"handle\" argument must be a stream's handle")); }
-    if (!unsafe { EdgeCeeIsSecureContext(env.raw(), context.handle()) }) { return Err(streamMisuse(env, "The \"context\" argument must be a SecureContext")); }
+    if (!contextIs(context)?) { return Err(streamMisuse(env, "The \"context\" argument must be a SecureContext")); }
     if (call.argument(2).kind()? != Kind.Boolean) { return Err(streamMisuse(env, "The \"isServer\" argument must be of type boolean")); }
     if (call.argument(3).kind()? != Kind.Boolean) { return Err(streamMisuse(env, "The \"hasActiveWrite\" argument must be of type boolean")); }
     let server = call.argument(2).asBool()?;
@@ -1297,7 +1338,7 @@ fn tlsWrapOver(call: Call) -> Result<Value, Failure> {
     streamResource(env, own, object)?;
     let under = streamFound(handle)? ?? { return Err(env.throwPlainTypeError("Illegal invocation")); };
     if (!streamAlive(under)) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: The stream under a TLS connection is closed")); }
-    let ctx = unsafe { EdgeCeeSecureContext(env.raw(), context.handle()) };
+    let ctx = contextOf(context)?;
     if (ctx.isNull()) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: The SecureContext is closed")); }
     object.setProperty(tlsContextSymbol(env)?, context)?;
     let ssl = unsafe { tlsMade(own, ctx) };
@@ -1491,8 +1532,8 @@ fn tlsCertDone(call: Call) -> Result<Value, Failure> {
     let object = call.receiver();
     let context = object.get(c"sni_context")?;
     let turn = tlsBegin(own, false);
-    if (unsafe { EdgeCeeIsSecureContext(env.raw(), context.handle()) }) {
-        let ctx = unsafe { EdgeCeeSecureContext(env.raw(), context.handle()) };
+    if (contextIs(context)?) {
+        let ctx = contextOf(context)?;
         let ssl = state.ssl.get();
         if (!ssl.isNull() && !ctx.isNull()) {
             object.setProperty(tlsSniSymbol(env)?, context)?;
@@ -1695,8 +1736,8 @@ fn tlsSetKeyCert(call: Call) -> Result<Value, Failure> {
     let own = tlsHere(call)? ?? { return env.undefined(); };
     if (!tlsOf(own).server) { return env.undefined(); }
     let context = call.argument(0);
-    let ctx = unsafe { EdgeCeeSecureContext(env.raw(), context.handle()) };
-    if (!unsafe { EdgeCeeIsSecureContext(env.raw(), context.handle()) }) { return Err(env.throwPlainTypeError("Must give a SecureContext as first argument")); }
+    let ctx = contextOf(context)?;
+    if (!contextIs(context)?) { return Err(env.throwPlainTypeError("Must give a SecureContext as first argument")); }
     let ssl = tlsConnected(call)?;
     if (ctx.isNull() || unsafe { !tlsIdentity(ssl, ctx) || !tlsTrust(ssl, ctx) }) {
         return Err(unsafe { cryptoFailure(env, ERR_get_error(), Some("SetKeyCert")) });
@@ -1825,7 +1866,7 @@ fn tlsGetCertificate(call: Call) -> Result<Value, Failure> {
     let cert = if (any.ssl.isNull()) 0 as *mut x509_st else unsafe { SSL_get_certificate(any.ssl as *ssl_st) };
     if (cert.isNull()) { return env.undefined(); }
     let held = unsafe { certificateOf(cert) };
-    return unsafe { certificateObject(env, held.raw) };
+    return legacyOf(env, borrow held);
 }
 
 /// getX509Certificate(): this side's, as a handle.
@@ -1836,7 +1877,7 @@ fn tlsGetX509(call: Call) -> Result<Value, Failure> {
     let cert = if (any.ssl.isNull()) 0 as *mut x509_st else unsafe { SSL_get_certificate(any.ssl as *ssl_st) };
     if (cert.isNull()) { return env.undefined(); }
     let held = unsafe { certificateOf(cert) };
-    return unsafe { certificateHandle(env, held.raw, 0 as *mut x509_st) };
+    return certificateMade(env, held, null);
 }
 
 /// Safety: as peerCertificate, here and in the next.

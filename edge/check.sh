@@ -52,6 +52,8 @@ same "crypto's digests and random bytes" "$N" crypto-hash-dump.js fips
 same "crypto's keys" "$N" crypto-keys-dump.js
 same "crypto's ciphers" "$N" crypto-cipher-dump.js
 same "crypto's signatures" "$N" crypto-sig-dump.js
+same "crypto's certificates" "$N" crypto-x509-dump.js
+same "crypto's secure contexts and root certificates" "$N" crypto-context-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -105,6 +107,8 @@ misuse crypto-hash-misuse.js
 misuse crypto-keys-misuse.js
 misuse crypto-cipher-misuse.js
 misuse crypto-sig-misuse.js
+misuse crypto-x509-misuse.js
+misuse crypto-context-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
@@ -170,8 +174,8 @@ misuse stream-under-misuse.js
 # threw was left pending over a step of Edge.js's loop, and the next read ended with it, which the patch mends.
 # test-http2-pipe-named-pipe is HTTP/2 over a pipe.
 # The tcp_wrap binding's are net's again, and what runs over its sockets: http and https, which are above, tls and
-# http2, with the async hooks of the handles, their connections and their requests. Of them two fail on both builds:
-# test-tls-cnnic-whitelist and, at times, test-tls-connect-abort-controller.
+# http2, with the async hooks of the handles, their connections and their requests. Of them one fails on both builds at
+# times, test-tls-connect-abort-controller; test-tls-cnnic-whitelist fails on the C++ build.
 # Those of tls_wrap are tls's, https's and http2's again. The http2 binding's are http2's, in both folders, with a
 # file's as a response and its entries in perf_hooks; four of them fail on the C++ build at times or always, and pass here:
 # test-http2-client-destroy, test-http2-createwritereq, test-http2-perf_hooks and test-http2-pipe.
@@ -185,8 +189,9 @@ misuse stream-under-misuse.js
 # the async hooks of its requests and of StatWatcher;
 # test-module-version and test-module-print-timing (Edge.js has no trace events) fail on both builds.
 # The crypto binding's are all of crypto's and Web Crypto's, with the async hooks of its jobs and the web-platform tests
-# (below), though key exchange and derivation, certificates and secure contexts are C++ still. Of them two fail on both
-# builds: test-crypto-x509 and async-hooks/test-crypto-pbkdf2, as the C++'s jobs are no async resources.
+# (below), and test-util-types, which has a secure context's _external; key exchange and derivation are C++ still. Of
+# them one fails on both builds: async-hooks/test-crypto-pbkdf2, as the C++'s jobs are no async resources.
+# test-crypto-x509 and test-util-types fail on the C++ build.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -232,7 +237,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-fs-(opendir|cp|promises-cp|readdir|internal-assertencoding|promises-file-handle-dispose|read|dir|rm|promises-readdir|promises-rm|glob|promises-glob|mkdtemp|symlink-dir).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(fs|require|module|find-package|tmpdir|stream-(readable|writable)-.*fs|file-read|file-write|file-validate).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(fsreqcallback|statwatcher|graph\.fsreq|graph\.statwatcher).*)\.js$/async-hooks\/\1/p'
-  ls test/parallel | sed -nE 's/^(test-(crypto|webcrypto)[-.].*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(crypto|webcrypto|openssl-ca-options|util-types)[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-crypto.*)\.js$/async-hooks\/\1/p'
   } | grep -vE 'test-performance-gc$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
@@ -242,9 +247,9 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-module-(version|print-timing)$' \
   | grep -vE 'test-process-(finalization|load-env-file|execve-permission-fail|versions)$|test-dotenv-(node-options|edge-cases)$' \
   | grep -vE 'pseudo-tty/test-(fatal-error|start-trace-sigint|trace-sigint)$|test-stdin-pause-resume$|test-stdio-pipe-redirect$' \
-  | grep -vE 'test-tls-(cnnic-whitelist|connect-abort-controller)$' \
+  | grep -vE 'test-tls-connect-abort-controller$' \
   | grep -vE 'test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
-  | grep -vE 'test-crypto-x509$|async-hooks/test-crypto-pbkdf2$' \
+  | grep -vE 'async-hooks/test-crypto-pbkdf2$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
 { ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-|child-process|zlib|https?-|dgram|buffer|tls|http2|crypto).*)\.js$/sequential\/\1/p'

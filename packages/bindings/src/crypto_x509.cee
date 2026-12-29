@@ -1,0 +1,804 @@
+import napi;
+
+// Certificates, as Node's crypto_x509.cc: parseX509() and the handle that it makes, which lib/'s X509Certificate has and
+// tls_wrap.cee gives, with the plain object that getPeerCertificate() is made of; and signed public keys, as
+// crypto_spkac.cc. Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
+
+/// What a certificate's handle owns: the certificate, which its maker gives it, and the handle of the one that issued
+/// it, when that came along in a connection.
+struct CertificateState { cert: RefCell<Certificate?>; issuer: RefCell<Reference?>; }
+
+/// The certificate of a handle.
+fn certificateIn(handle: Value) -> Result<Certificate, Failure> {
+    let own = Native.of<CertificateState>(handle)?;
+    let cert = match (own.cert.read().data()) { Some(cert) => Some(cert.shared()), null => null };
+    return Ok(cert ?? { return Err(handle.env().throwError("ERR_INVALID_STATE", "The handle has no certificate")); });
+}
+
+/// A new handle with this certificate, and its issuer's handle, if there is one.
+fn certificateMade<region s>(env: Env<s>, cert: Certificate, issuer: Value<s>?) -> Result<Value<s>, Failure> {
+    let class_ = kept<CertificateClass>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The crypto binding is not set up")); };
+    let handle = class_.construct([][..])?;
+    let own = Native.of<CertificateState>(handle)?;
+    let _ = own.cert.replace(Some(cert));
+    if (issuer is Some(value)) { let _ = own.issuer.replace(Some(Reference.of(value)?)); }
+    return Ok(handle);
+}
+
+// Reading one.
+
+/// OpenSSL asks for the passphrase of a certificate in PEM that is encrypted: there is none, which is no bytes.
+@callback
+fn passphraseNone(_buffer: *mut CChar, _size: i32, _writing: i32, _given: *mut void) -> i32 => 0;
+
+/// parseX509(bytes): the handle of a certificate in PEM or DER.
+/// Safety: the BIO reads the bytes before any JavaScript runs.
+fn parseX509(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!call.argument(0).isArrayBufferView()?) { return Err(cryptoMisuse(env, "The \"buffer\" argument must be an instance of Buffer, TypedArray, or DataView.")); }
+    let bytes = unsafe { cryptoBytes(call.argument(0), "The \"buffer\" argument must be an instance of Buffer, TypedArray, or DataView.")? };
+    if (bytes.length > CRYPTO_MOST) { return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "buffer is too big")); }
+    let read = certificateRead(bytes[0..bytes.length]);
+    let error = read.error;
+    if (read.cert is Some(cert)) { return certificateMade(env, cert, null); }
+    return Err(errorAlone(env, error));
+}
+
+struct CertificateRead { cert: Certificate?; error: u64; }
+
+/// Safety: the BIO reads the bytes while they are borrowed.
+fn certificateRead(bytes: Slice<u8>) -> CertificateRead {
+    let _quiet = Quiet.now();
+    let bio = unsafe { MemoryBio.over(bytes) };
+    if (bio.raw.isNull()) { return CertificateRead { cert: null, error: unsafe { ERR_get_error() } }; }
+    let none = 0 as *mut *mut x509_st;
+    if (Certificate.of(unsafe { PEM_read_bio_X509_AUX(bio.raw, none, passphraseNone, 0 as *mut void) }) is Some(cert)) {
+        return CertificateRead { cert: Some(cert), error: 0 };
+    }
+    let _ = bio.again();
+    if (Certificate.of(unsafe { d2i_X509_bio(bio.raw, none) }) is Some(cert)) { return CertificateRead { cert: Some(cert), error: 0 }; }
+    return CertificateRead { cert: null, error: unsafe { ERR_get_error() } };
+}
+
+/// Throws one error of OpenSSL's, whatever else was in its queue.
+/// Safety: OpenSSL's names are constants.
+fn errorAlone(env: Env, error: u64) -> Failure => match (unsafe { cryptoErrorWith(env, error, null, [][..]) }) {
+    Ok(value) => env.throw_(value),
+    Err(failure) => failure,
+};
+
+// What it says, each undefined when the certificate does not.
+
+/// What `print` writes of the certificate, as a string.
+fn printed(call: Call, print: fn(borrow Certificate, borrow MemoryBio) -> bool) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return printedOf(call.env(), borrow cert, print);
+}
+
+fn printedOf<region s>(env: Env<s>, cert: borrow Certificate, print: fn(borrow Certificate, borrow MemoryBio) -> bool) -> Result<Value<s>, Failure> {
+    let _quiet = Quiet.now();
+    let bio = MemoryBio.create();
+    if (bio.raw.isNull() || !print(cert, borrow bio)) { return env.undefined(); }
+    return env.decoded(bio.bytes());
+}
+
+/// Safety: the certificate and the BIO are live, here and in the functions that follow, for printed().
+fn pemPrinted(cert: borrow Certificate, bio: borrow MemoryBio) -> bool => unsafe { PEM_write_bio_X509(bio.raw, cert.ptr() as *x509_st) } > 0;
+
+/// Safety: as pemPrinted; the name is the certificate's.
+fn subjectPrinted(cert: borrow Certificate, bio: borrow MemoryBio) -> bool =>
+    unsafe { X509_NAME_print_ex(bio.raw, X509_get_subject_name(cert.ptr() as *x509_st) as *X509_name_st, 0, NAME_LINES) } > 0;
+
+/// Safety: as subjectPrinted.
+fn issuerPrinted(cert: borrow Certificate, bio: borrow MemoryBio) -> bool =>
+    unsafe { X509_NAME_print_ex(bio.raw, X509_get_issuer_name(cert.ptr() as *x509_st) as *X509_name_st, 0, NAME_LINES) } > 0;
+
+/// Safety: as pemPrinted. For a time that is none, OpenSSL writes so.
+fn fromPrinted(cert: borrow Certificate, bio: borrow MemoryBio) -> bool {
+    let _ = unsafe { ASN1_TIME_print(bio.raw, X509_get0_notBefore(cert.ptr() as *x509_st)) };
+    return true;
+}
+
+/// Safety: as fromPrinted.
+fn toPrinted(cert: borrow Certificate, bio: borrow MemoryBio) -> bool {
+    let _ = unsafe { ASN1_TIME_print(bio.raw, X509_get0_notAfter(cert.ptr() as *x509_st)) };
+    return true;
+}
+
+fn certificatePem(call: Call) -> Result<Value, Failure> => printed(call, pemPrinted);
+fn certificateSubject(call: Call) -> Result<Value, Failure> => printed(call, subjectPrinted);
+fn certificateIssuerName(call: Call) -> Result<Value, Failure> => printed(call, issuerPrinted);
+fn certificateFrom(call: Call) -> Result<Value, Failure> => printed(call, fromPrinted);
+fn certificateTo(call: Call) -> Result<Value, Failure> => printed(call, toPrinted);
+
+/// subjectAltName(): `DNS:example.org, IP Address:127.0.0.1`.
+fn certificateAltName(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return extensionText(call.env(), altNames(borrow cert)?);
+}
+
+/// infoAccess(): a line for each place.
+fn certificateInfoAccess(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return extensionText(call.env(), accessPlaces(borrow cert)?);
+}
+
+fn extensionText<region s>(env: Env<s>, text: Vector<u8>?) -> Result<Value<s>, Failure> => match (text) {
+    Some(own) => env.decoded(own.view()),
+    null => env.undefined(),
+};
+
+/// The first extension of this kind, as OpenSSL's structure for it, which is the caller's; null when there is none.
+/// Safety: the certificate is live, and the extension its own.
+fn extensionOf(cert: borrow Certificate, nid: i32) -> *mut void {
+    let raw = cert.ptr() as *x509_st;
+    let index = unsafe { X509_get_ext_by_NID(raw, nid, -1) };
+    return if (index < 0) 0 as *mut void else unsafe { X509V3_EXT_d2i(X509_get_ext(raw, index)) };
+}
+
+/// ncrypto's SafeX509SubjectAltNamePrint.
+/// Safety: the list is held here while its names are read.
+fn altNames(cert: borrow Certificate) -> Result<Vector<u8>?, AllocError> {
+    let _quiet = Quiet.now();
+    let names = AltNames { raw: extensionOf(cert, NID_subject_alt_name) as *mut stack_st_GENERAL_NAME };
+    if (names.raw.isNull()) { return Ok(null); }
+    var text = Vector<u8>.create();
+    let list = names.raw as *stack_st;
+    for (i in 0..unsafe { OPENSSL_sk_num(list) }) {
+        if (i != 0) { text.extend(", ".bytes())?; }
+        if (!unsafe { generalName(borrow mut text, OPENSSL_sk_value(list, i) as *GENERAL_NAME_st)? }) { return Ok(null); }
+    }
+    return Ok(Some(text));
+}
+
+/// ncrypto's SafeX509InfoAccessPrint.
+/// Safety: as altNames.
+fn accessPlaces(cert: borrow Certificate) -> Result<Vector<u8>?, AllocError> {
+    let _quiet = Quiet.now();
+    let places = AccessPlaces { raw: extensionOf(cert, NID_info_access) as *mut stack_st_ACCESS_DESCRIPTION };
+    if (places.raw.isNull()) { return Ok(null); }
+    var text = Vector<u8>.create();
+    let list = places.raw as *stack_st;
+    for (i in 0..unsafe { OPENSSL_sk_num(list) }) {
+        if (i != 0) { text.push(10)?; }
+        let place = unsafe { Ptr.toBorrow(OPENSSL_sk_value(list, i) as *ACCESS_DESCRIPTION_st) };
+        let method = unsafe { objectText(place.method as *asn1_object_st, 80, false, false)? };
+        if (method is Some(name)) { text.extend(name.view())?; }
+        text.extend(" - ".bytes())?;
+        if (!unsafe { generalName(borrow mut text, place.location as *GENERAL_NAME_st)? }) { return Ok(null); }
+    }
+    return Ok(Some(text));
+}
+
+/// ncrypto's PrintGeneralName: what a name is, and it, so that none can pass for two or for another; false when OpenSSL
+/// cannot print it.
+/// Safety: the name is live, with the value that its kind has.
+unsafe fn generalName(text: borrow mut Vector<u8>, name: *GENERAL_NAME_st) -> Result<bool, AllocError> {
+    var kind: i32 = -1;
+    let value = GENERAL_NAME_get0_value(name, borrow mut kind as *mut i32);
+    match (kind) {
+        GEN_DNS => { text.extend("DNS:".bytes())?; altNamePrinted(text, asn1Bytes(value as *asn1_string_st), false, "")?; }
+        GEN_EMAIL => { text.extend("email:".bytes())?; altNamePrinted(text, asn1Bytes(value as *asn1_string_st), false, "")?; }
+        GEN_URI => { text.extend("URI:".bytes())?; altNamePrinted(text, asn1Bytes(value as *asn1_string_st), false, "")?; }
+        GEN_DIRNAME => {
+            text.extend("DirName:".bytes())?;
+            let bio = MemoryBio.create();
+            if (bio.raw.isNull() || X509_NAME_print_ex(bio.raw, value as *X509_name_st, 0, NAME_WITHIN) < 0) { return Ok(false); }
+            altNamePrinted(text, bio.bytes(), true, "")?;
+        }
+        GEN_IPADD => { text.extend("IP Address:".bytes())?; addressPrinted(text, asn1Bytes(value as *asn1_string_st))?; }
+        GEN_RID => {
+            text.extend("Registered ID:".bytes())?;
+            if (objectText(value as *asn1_object_st, 256, true, false)? is Some(id)) { text.extend(id.view())?; }
+        }
+        GEN_OTHERNAME => { otherName(text, name)?; }
+        GEN_X400 => { text.extend("X400Name:<unsupported>".bytes())?; }
+        GEN_EDIPARTY => { text.extend("EdiPartyName:<unsupported>".bytes())?; }
+        _ => {}
+    }
+    return Ok(true);
+}
+
+/// A name of a kind that has its own number: those that OpenSSL knows are printed.
+/// Safety: as generalName. A string in an ASN1_TYPE is its second member, a pointer after the number of its kind.
+unsafe fn otherName(text: borrow mut Vector<u8>, name: *GENERAL_NAME_st) -> Result<void, AllocError> {
+    var id = 0 as *mut asn1_object_st;
+    var value = 0 as *mut asn1_type_st;
+    let given = GENERAL_NAME_get0_otherName(name, borrow mut id as *mut *mut asn1_object_st, borrow mut value as *mut *mut asn1_type_st) == 1;
+    let prefix = match (if (given) OBJ_obj2nid(id as *asn1_object_st) else NID_undef) {
+        NID_id_on_SmtpUTF8Mailbox => "SmtpUTF8Mailbox",
+        NID_XmppAddr => "XmppAddr",
+        NID_SRVName => "SRVName",
+        NID_ms_upn => "UPN",
+        NID_NAIRealm => "NAIRealm",
+        _ => "",
+    };
+    let unicode = prefix != "SRVName";
+    if (prefix.bytes().length == 0 || value.isNull() || ASN1_TYPE_get(value as *asn1_type_st) != (if (unicode) V_ASN1_UTF8STRING else V_ASN1_IA5STRING)) {
+        return text.extend("othername:<unsupported>".bytes());
+    }
+    text.extend("othername:".bytes())?;
+    let string = ((value as *u8).add(8) as *usize).read() as *asn1_string_st;
+    return altNamePrinted(text, asn1Bytes(string), unicode, prefix);
+}
+
+/// ncrypto's PrintAltName: a name that could be taken for more than itself, or that has characters that do not belong in
+/// one, goes in quotes as JSON has it.
+fn altNamePrinted(text: borrow mut Vector<u8>, name: Slice<u8>, unicode: bool, prefix: StringView) -> Result<void, AllocError> {
+    let safe = altNameSafe(name, unicode);
+    if (!safe) { text.push(34)?; }
+    if (prefix.bytes().length != 0) {
+        text.extend(prefix.bytes())?;
+        text.push(58)?;
+    }
+    if (safe) { return text.extend(name); }
+    for (byte in name) {
+        if (byte == 92 || byte == 34) {
+            text.push(92)?;
+            text.push(byte)?;
+        } else if ((byte >= 32 && byte <= 126 && byte != 44) || (unicode && byte >= 128)) {
+            text.push(byte)?;
+        } else {
+            text.extend("\\u00".bytes())?;
+            if (byte < 16) { text.push(48)?; }
+            pushNumber(text, byte as u64, 16, false)?;
+        }
+    }
+    return text.push(34);
+}
+
+/// No quote, backslash or comma, no control character, and past ASCII only what is UTF-8.
+fn altNameSafe(name: Slice<u8>, unicode: bool) -> bool {
+    for (byte in name) {
+        if (byte == 34 || byte == 92 || byte == 44 || byte == 39 || byte < 32 || byte == 127) { return false; }
+        if (byte > 127 && !unicode) { return false; }
+    }
+    return true;
+}
+
+fn addressPrinted(text: borrow mut Vector<u8>, address: Slice<u8>) -> Result<void, AllocError> {
+    if (address.length == 4) {
+        for (i in 0usize..4) {
+            if (i != 0) { text.push(46)?; }
+            pushNumber(text, address[i] as u64, 10, false)?;
+        }
+        return Ok();
+    }
+    if (address.length == 16) {
+        for (i in 0usize..8) {
+            if (i != 0) { text.push(58)?; }
+            pushNumber(text, address.readBE<u16>(2 * i) as u64, 16, true)?;
+        }
+        return Ok();
+    }
+    text.extend("<invalid length=".bytes())?;
+    pushNumber(text, address.length as u64, 10, false)?;
+    return text.push(62);
+}
+
+/// A time as a Date, invalid for one that is none.
+/// Safety: the time is the certificate's, which the caller holds; the epoch is freed here.
+unsafe fn timeDate<region s>(env: Env<s>, time: *asn1_string_st) -> Result<Value<s>, Failure> {
+    var days: i32 = 0;
+    var seconds: i32 = 0;
+    let epoch = ASN1_TIME_set(0 as *mut asn1_string_st, 0);
+    let known = !epoch.isNull() && ASN1_TIME_diff(borrow mut days as *mut i32, borrow mut seconds as *mut i32, epoch as *asn1_string_st, time) == 1;
+    ASN1_TIME_free(epoch);
+    ERR_clear_error();
+    return env.date(if (known) ((days as f64) * 86400.0 + (seconds as f64)) * 1000.0 else 0.0 / 0.0);
+}
+
+/// Safety: as timeDate, here and in the next.
+fn certificateFromDate(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return unsafe { timeDate(call.env(), X509_get0_notBefore(cert.ptr() as *x509_st)) };
+}
+
+/// Safety: as certificateFromDate.
+fn certificateToDate(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return unsafe { timeDate(call.env(), X509_get0_notAfter(cert.ptr() as *x509_st)) };
+}
+
+/// signatureAlgorithm(): OpenSSL's long name.
+/// Safety: the certificate is held, and the name a constant.
+fn certificateAlgorithm(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cert = certificateIn(call.receiver())?;
+    let nid = unsafe { X509_get_signature_nid(cert.ptr() as *x509_st) };
+    let name = if (nid == NID_undef) 0 as *CChar else unsafe { OBJ_nid2ln(nid) };
+    return if (name.isNull()) env.undefined() else env.decoded(unsafe { cText(name) });
+}
+
+/// signatureAlgorithmOid().
+/// Safety: the algorithm is the certificate's, which is held.
+fn certificateAlgorithmOid(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cert = certificateIn(call.receiver())?;
+    var algorithm = 0 as *X509_algor_st;
+    var object = 0 as *asn1_object_st;
+    unsafe {
+        X509_get0_signature(0 as *mut *asn1_string_st, borrow mut algorithm as *mut *X509_algor_st, cert.ptr() as *x509_st);
+        if (!algorithm.isNull()) { X509_ALGOR_get0(borrow mut object as *mut *asn1_object_st, 0 as *mut i32, 0 as *mut *void, algorithm); }
+    }
+    if (object.isNull()) { return env.undefined(); }
+    return extensionText(env, unsafe { objectText(object, 128, true, true)? });
+}
+
+/// `AB:CD:…`, of the certificate in DER.
+/// Safety: OpenSSL writes at most its longest digest, which the buffer has room for.
+fn fingerprintOf<region s>(env: Env<s>, cert: borrow Certificate, md: *evp_md_st) -> Result<Value<s>, Failure> {
+    let _quiet = Quiet.now();
+    var digest = [0u8; 64];
+    var size: u32 = 0;
+    if (unsafe { X509_digest(cert.ptr() as *x509_st, md, borrow mut digest[0] as *mut u8, borrow mut size as *mut u32) } == 0 || size == 0) { return env.undefined(); }
+    var text = Vector<u8>.withCapacity((size as usize) * 3)?;
+    for (i in 0..size as usize) {
+        if (i != 0) { text.push(58)?; }
+        if (digest[i] < 16) { text.push(48)?; }
+        pushNumber(borrow mut text, digest[i] as u64, 16, true)?;
+    }
+    return env.latin1(text.view());
+}
+
+/// Safety: the digest is a constant, here and in the next two.
+fn certificateFingerprint(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return fingerprintOf(call.env(), borrow cert, unsafe { EVP_sha1() });
+}
+
+/// Safety: as certificateFingerprint.
+fn certificateFingerprint256(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return fingerprintOf(call.env(), borrow cert, unsafe { EVP_sha256() });
+}
+
+/// Safety: as certificateFingerprint.
+fn certificateFingerprint512(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return fingerprintOf(call.env(), borrow cert, unsafe { EVP_sha512() });
+}
+
+fn certificateKeyUsage(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return usagesOf(call.env(), borrow cert);
+}
+
+/// The numbers of what the key may be used for.
+/// Safety: the list is held here while its objects are read.
+fn usagesOf<region s>(env: Env<s>, cert: borrow Certificate) -> Result<Value<s>, Failure> {
+    let _quiet = Quiet.now();
+    let usages = KeyUsages { raw: unsafe { X509_get_ext_d2i(cert.ptr() as *x509_st, NID_ext_key_usage, 0 as *mut i32, 0 as *mut i32) } as *mut stack_st_ASN1_OBJECT };
+    if (usages.raw.isNull()) { return env.undefined(); }
+    let made = env.array(0)?;
+    let list = usages.raw as *stack_st;
+    var count: u32 = 0;
+    for (i in 0..unsafe { OPENSSL_sk_num(list) }) {
+        if (unsafe { objectText(OPENSSL_sk_value(list, i) as *asn1_object_st, 256, true, false)? } is Some(id)) {
+            made.setAt(count, env.latin1(id.view())?)?;
+            count += 1;
+        }
+    }
+    return Ok(made);
+}
+
+fn certificateSerial(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return serialOf(call.env(), borrow cert);
+}
+
+/// The serial number in hexadecimal.
+/// Safety: the number is the certificate's, and OpenSSL's text freed here.
+fn serialOf<region s>(env: Env<s>, cert: borrow Certificate) -> Result<Value<s>, Failure> {
+    let _quiet = Quiet.now();
+    let serial = unsafe { X509_get_serialNumber(cert.ptr()) };
+    if (serial.isNull()) { return env.undefined(); }
+    let number = BigNumber { raw: unsafe { ASN1_INTEGER_to_BN(serial as *asn1_string_st, 0 as *mut bignum_st) } };
+    if (number.raw.isNull()) { return env.undefined(); }
+    let text = Allocated { raw: unsafe { BN_bn2hex(number.raw as *bignum_st) } as *mut void };
+    return if (text.raw.isNull()) env.undefined() else env.latin1(unsafe { cText(text.raw as *CChar) });
+}
+
+fn certificateRaw(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return derOf(call.env(), borrow cert);
+}
+
+/// The certificate in DER, as a Buffer.
+/// Safety: OpenSSL writes as many bytes as it said into the vector's room, which has them.
+fn derOf<region s>(env: Env<s>, cert: borrow Certificate) -> Result<Value<s>, Failure> {
+    let _quiet = Quiet.now();
+    let raw = cert.ptr() as *x509_st;
+    let size = unsafe { i2d_X509(raw, 0 as *mut *mut u8) };
+    if (size <= 0) { return env.undefined(); }
+    let length = truncate<usize>(size as i64);
+    var bytes = Vector<u8>.withCapacity(length)?;
+    var at = bytes.viewMut().ptr;
+    if (unsafe { i2d_X509(raw, borrow mut at as *mut *mut u8) } != size) { return env.undefined(); }
+    unsafe { bytes.setLength(length); }
+    return env.buffer(bytes.view());
+}
+
+// Its key, and what it is checked against.
+
+/// publicKey(): the handle of its key.
+/// Safety: the key that OpenSSL gives is the caller's.
+fn certificatePublicKey(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cert = certificateIn(call.receiver())?;
+    var error: u64 = 0;
+    var key: EvpKey? = null;
+    {
+        let _quiet = Quiet.now();
+        key = EvpKey.of(unsafe { X509_get_pubkey(cert.ptr()) });
+        if (borrow key is null) { error = unsafe { ERR_get_error() }; }
+    }
+    let own = key ?? { return Err(errorAlone(env, error)); };
+    return handleMade(env, KeyData.pair(KEY_PUBLIC, own));
+}
+
+/// Safety: the certificate is held.
+fn certificateCa(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    let _quiet = Quiet.now();
+    return call.env().boolean(unsafe { X509_check_ca(cert.ptr()) } == 1);
+}
+
+/// checkIssued(other): whether it can be the other's own.
+/// Safety: both are held.
+fn certificateCheckIssued(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    let other = call.argument(0);
+    if (!objectLike(other)? || Native.find<CertificateState>(other)? is null) { return Err(cryptoMisuse(call.env(), "The \"otherCert\" argument must be a certificate's handle")); }
+    let issuer = certificateIn(other)?;
+    return call.env().boolean(unsafe { certificateIssued(cert.ptr(), issuer.ptr()) });
+}
+
+/// checkPrivateKey(key).
+/// Safety: the certificate and the key are held.
+fn certificateCheckPrivate(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cert = certificateIn(call.receiver())?;
+    let data = keyGiven(call.argument(0))?;
+    if (data.kind != KEY_PRIVATE) { return Err(keyKindWrong(env)); }
+    let key = pairOf(env, borrow data)?;
+    let _quiet = Quiet.now();
+    return env.boolean(unsafe { X509_check_private_key(cert.ptr() as *x509_st, key.ptr()) } == 1);
+}
+
+/// verify(key): whether the key, a public one or a private one that it can be had from, signed the certificate.
+/// Safety: as certificateCheckPrivate; OpenSSL only counts the key's holders.
+fn certificateVerify(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cert = certificateIn(call.receiver())?;
+    let data = keyGiven(call.argument(0))?;
+    let key = pairOf(env, borrow data)?;
+    let _quiet = Quiet.now();
+    return env.boolean(unsafe { X509_verify(cert.ptr(), key.ptr() as *mut evp_pkey_st) } == 1);
+}
+
+/// A name that a certificate is checked for, with a zero byte after it, and the flags for that.
+struct Wanted { name: Vector<u8>; flags: u32; }
+
+fn wantedGiven(call: Call) -> Result<Wanted, Failure> {
+    let name = cryptoName(call.argument(0), "The \"name\" argument must be of type string")?;
+    if (!uint32Valued(call.argument(1))?) { return Err(cryptoMisuse(call.env(), "The \"flags\" argument must be an unsigned integer")); }
+    return Ok(Wanted { name: name, flags: call.argument(1).asUint32()? });
+}
+
+/// What a check gives: `found` when the certificate has the name, and undefined when it has not.
+fn checkTold<region s>(env: Env<s>, answer: i32, found: Value<s>, invalid: StringView) -> Result<Value<s>, Failure> => match (answer) {
+    0 => env.undefined(),
+    1 => Ok(found),
+    -2 => Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", invalid)),
+    _ => Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Operation failed")),
+};
+
+/// checkHost(name, flags): the certificate's name that `name` goes with.
+/// Safety: the certificate is held, the name ends with a zero, and what OpenSSL found is freed here.
+fn certificateCheckHost(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cert = certificateIn(call.receiver())?;
+    let wanted = wantedGiven(call)?;
+    var found = 0 as *mut CChar;
+    let answer = unsafe { X509_check_host(cert.ptr(), wanted.name.view().ptr as *CChar, wanted.name.length - 1, wanted.flags, borrow mut found as *mut *mut CChar) };
+    unsafe { ERR_clear_error(); }
+    let held = Allocated { raw: found as *mut void };
+    let told = if (answer == 1 && !held.raw.isNull()) env.latin1(unsafe { cText(held.raw as *CChar) })? else call.argument(0);
+    return checkTold(env, answer, told, "Invalid name");
+}
+
+/// checkEmail(address, flags).
+/// Safety: as certificateCheckHost, here and in the next.
+fn certificateCheckEmail(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    let wanted = wantedGiven(call)?;
+    let answer = unsafe { X509_check_email(cert.ptr(), wanted.name.view().ptr as *CChar, wanted.name.length - 1, wanted.flags) };
+    unsafe { ERR_clear_error(); }
+    return checkTold(call.env(), answer, call.argument(0), "Invalid name");
+}
+
+/// checkIP(address, flags).
+/// Safety: as certificateCheckEmail.
+fn certificateCheckIp(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    let wanted = wantedGiven(call)?;
+    let answer = unsafe { X509_check_ip_asc(cert.ptr(), wanted.name.view().ptr as *CChar, wanted.flags) };
+    unsafe { ERR_clear_error(); }
+    return checkTold(call.env(), answer, call.argument(0), "Invalid IP");
+}
+
+/// getIssuerCert(): the handle of the issuer that came with it, the same each time.
+fn certificateIssuerHandle(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = Native.of<CertificateState>(call.receiver())?;
+    let issuer = match (own.issuer.read().data()) { Some(held) => Some(held.value(env)?), null => null };
+    return match (issuer) { Some(handle) => Ok(handle), null => env.undefined() };
+}
+
+// The plain object.
+
+fn certificateLegacy(call: Call) -> Result<Value, Failure> {
+    let cert = certificateIn(call.receiver())?;
+    return legacyOf(call.env(), borrow cert);
+}
+
+fn put(object: Value, name: CStr, value: Value) -> Result<void, Failure> => object.define(name, value, true, true, true);
+
+/// What the object says of the certificate's key: that of RSA by its numbers, and one on a curve by the curve.
+struct KeyTold<region s> { modulus: Value<s>; exponent: Value<s>; key: Value<s>; bits: Value<s>; asn1: Value<s>; nist: Value<s>; }
+
+/// Node's X509ToObject.
+/// Safety: the names and the key are the certificate's, which the caller holds.
+fn legacyOf<region s>(env: Env<s>, cert: borrow Certificate) -> Result<Value<s>, Failure> {
+    let _quiet = Quiet.now();
+    let raw = cert.ptr() as *x509_st;
+    let made = env.object()?;
+    put(made, c"subject", unsafe { nameObject(env, X509_get_subject_name(raw) as *X509_name_st)? })?;
+    put(made, c"issuer", unsafe { nameObject(env, X509_get_issuer_name(raw) as *X509_name_st)? })?;
+    put(made, c"subjectaltname", extensionText(env, altNames(cert)?)?)?;
+    put(made, c"infoAccess", extensionText(env, accessPlaces(cert)?)?)?;
+    put(made, c"ca", env.boolean(unsafe { X509_check_ca(cert.ptr()) } == 1)?)?;
+    let key = unsafe { keyTold(env, X509_get0_pubkey(raw) as *evp_pkey_st)? };
+    put(made, c"modulus", key.modulus)?;
+    put(made, c"exponent", key.exponent)?;
+    put(made, c"pubkey", key.key)?;
+    put(made, c"bits", key.bits)?;
+    put(made, c"valid_from", printedOf(env, cert, fromPrinted)?)?;
+    put(made, c"valid_to", printedOf(env, cert, toPrinted)?)?;
+    put(made, c"fingerprint", fingerprintOf(env, cert, unsafe { EVP_sha1() })?)?;
+    put(made, c"fingerprint256", fingerprintOf(env, cert, unsafe { EVP_sha256() })?)?;
+    put(made, c"fingerprint512", fingerprintOf(env, cert, unsafe { EVP_sha512() })?)?;
+    put(made, c"ext_key_usage", usagesOf(env, cert)?)?;
+    put(made, c"serialNumber", serialOf(env, cert)?)?;
+    put(made, c"raw", derOf(env, cert)?)?;
+    put(made, c"asn1Curve", key.asn1)?;
+    put(made, c"nistCurve", key.nist)?;
+    return Ok(made);
+}
+
+/// One kind of part of a name, with each that the name has of it.
+struct NamePart { name: Vector<u8>; values: Vector<Vector<u8>>; }
+
+/// A name's parts by their short names, an array for a part that there is more than one of.
+/// Safety: the name is live, or null for none.
+unsafe fn nameObject<region s>(env: Env<s>, name: *X509_name_st) -> Result<Value<s>, Failure> {
+    if (name.isNull()) { return env.undefined(); }
+    var parts = Vector<NamePart>.create();
+    for (i in 0..X509_NAME_entry_count(name)) {
+        let entry = X509_NAME_get_entry(name, i);
+        let object = if (entry.isNull()) 0 as *mut asn1_object_st else X509_NAME_ENTRY_get_object(entry as *X509_name_entry_st);
+        let data = if (entry.isNull()) 0 as *mut asn1_string_st else X509_NAME_ENTRY_get_data(entry as *X509_name_entry_st);
+        var title = Vector<u8>.create();
+        var value = Vector<u8>.create();
+        if (!object.isNull() && !data.isNull()) {
+            let nid = OBJ_obj2nid(object as *asn1_object_st);
+            if (nid != NID_undef) {
+                title.extend(cText(OBJ_nid2sn(nid)))?;
+            } else if (objectText(object as *asn1_object_st, 80, false, false)? is Some(text)) {
+                title = text;
+            }
+            value = asn1Utf8(data as *asn1_string_st)? ?? Vector<u8>.create();
+        }
+        var at: usize = 0;
+        while (at < parts.length && !(parts[at].name.length == title.length && compareBytes(parts[at].name.view(), title.view(), title.length) == 0)) { at += 1; }
+        if (at == parts.length) { parts.push(NamePart { name: title, values: Vector<Vector<u8>>.create() })?; }
+        parts[at].values.push(value)?;
+    }
+    let made = env.nullObject()?;
+    for (part in parts) {
+        let title = env.decoded(part.name.view())?;
+        if (part.values.length == 1) {
+            made.setProperty(title, env.decoded(part.values[0].view())?)?;
+            continue;
+        }
+        let list = env.array(0)?;
+        for (i in 0..part.values.length) { list.setAt(truncate<u32>(i), env.decoded(part.values[i].view())?)?; }
+        made.setProperty(title, list)?;
+    }
+    return Ok(made);
+}
+
+/// A string of ASN.1's in UTF-8, or null when it is none.
+/// Safety: the string is live, and what OpenSSL allocates is freed here.
+unsafe fn asn1Utf8(text: *asn1_string_st) -> Result<Vector<u8>?, AllocError> {
+    var data = 0 as *mut u8;
+    let length = ASN1_STRING_to_UTF8(borrow mut data as *mut *mut u8, text);
+    if (length < 0) { return Ok(null); }
+    let held = Allocated { raw: data as *mut void };
+    var own = Vector<u8>.create();
+    if (length > 0) { own.extend(Slice.fromRaw(held.raw as *u8, truncate<usize>(length as i64)))?; }
+    return Ok(Some(own));
+}
+
+/// Safety: the key is live, or null for none.
+unsafe fn keyTold<region s>(env: Env<s>, key: *evp_pkey_st) -> Result<KeyTold<s>, Failure> {
+    let none = env.undefined()?;
+    var told = KeyTold { modulus: none, exponent: none, key: none, bits: none, asn1: none, nist: none };
+    let kind = if (key.isNull()) 0 else EVP_PKEY_get_id(key);
+    if (kind == EVP_PKEY_RSA || kind == EVP_PKEY_RSA2 || kind == EVP_PKEY_RSA_PSS) {
+        let rsa = EVP_PKEY_get0_RSA(key);
+        if (rsa.isNull()) { return Ok(told); }
+        var n = 0 as *bignum_st;
+        var e = 0 as *bignum_st;
+        RSA_get0_key(rsa, borrow mut n as *mut *bignum_st, borrow mut e as *mut *bignum_st, 0 as *mut *bignum_st);
+        let bio = MemoryBio.create();
+        if (!bio.raw.isNull() && !n.isNull() && BN_print(bio.raw, n) > 0) { told.modulus = env.latin1(bio.bytes())?; }
+        var exponent = Vector<u8>.create();
+        exponent.extend("0x".bytes())?;
+        pushNumber(borrow mut exponent, if (e.isNull()) 0 else BN_get_word(e), 16, false)?;
+        told.exponent = env.latin1(exponent.view())?;
+        let size = i2d_RSA_PUBKEY(rsa, 0 as *mut *mut u8);
+        if (size > 0) {
+            let length = truncate<usize>(size as i64);
+            var bytes = Vector<u8>.withCapacity(length)?;
+            var at = bytes.viewMut().ptr;
+            if (i2d_RSA_PUBKEY(rsa, borrow mut at as *mut *mut u8) == size) {
+                bytes.setLength(length);
+                told.key = env.buffer(bytes.view())?;
+            }
+        }
+        told.bits = env.int32(if (n.isNull()) 0 else BN_num_bits(n))?;
+    } else if (kind == EVP_PKEY_EC) {
+        let ec = EVP_PKEY_get0_EC_KEY(key);
+        if (ec.isNull()) { return Ok(told); }
+        let group = EC_KEY_get0_group(ec);
+        if (group.isNull()) { return Ok(told); }
+        let point = EC_KEY_get0_public_key(ec);
+        if (!point.isNull()) {
+            let form = EC_KEY_get_conv_form(ec);
+            let size = EC_POINT_point2oct(group, point, form, 0 as *mut u8, 0, 0 as *mut bignum_ctx);
+            var bytes = Vector<u8>.withCapacity(size)?;
+            if (size != 0 && EC_POINT_point2oct(group, point, form, bytes.viewMut().ptr, size, 0 as *mut bignum_ctx) == size) {
+                bytes.setLength(size);
+                told.key = env.buffer(bytes.view())?;
+            }
+        }
+        let bits = EC_GROUP_order_bits(group);
+        if (bits > 0) { told.bits = env.int32(bits)?; }
+        let curve = EC_GROUP_get_curve_name(group);
+        if (curve != NID_undef) {
+            told.asn1 = nameValue(env, OBJ_nid2sn(curve))?;
+            told.nist = nameValue(env, EC_curve_nid2nist(curve))?;
+        }
+    }
+    return Ok(told);
+}
+
+struct CertificateClass {}
+
+impl Methods for CertificateClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"subject", call: certificateSubject },
+        1 => Method { name: c"subjectAltName", call: certificateAltName },
+        2 => Method { name: c"infoAccess", call: certificateInfoAccess },
+        3 => Method { name: c"issuer", call: certificateIssuerName },
+        4 => Method { name: c"validTo", call: certificateTo },
+        5 => Method { name: c"validFrom", call: certificateFrom },
+        6 => Method { name: c"validToDate", call: certificateToDate },
+        7 => Method { name: c"validFromDate", call: certificateFromDate },
+        8 => Method { name: c"signatureAlgorithm", call: certificateAlgorithm },
+        9 => Method { name: c"signatureAlgorithmOid", call: certificateAlgorithmOid },
+        10 => Method { name: c"fingerprint", call: certificateFingerprint },
+        11 => Method { name: c"fingerprint256", call: certificateFingerprint256 },
+        12 => Method { name: c"fingerprint512", call: certificateFingerprint512 },
+        13 => Method { name: c"keyUsage", call: certificateKeyUsage },
+        14 => Method { name: c"serialNumber", call: certificateSerial },
+        15 => Method { name: c"pem", call: certificatePem },
+        16 => Method { name: c"raw", call: certificateRaw },
+        17 => Method { name: c"publicKey", call: certificatePublicKey },
+        18 => Method { name: c"checkCA", call: certificateCa },
+        19 => Method { name: c"checkHost", call: certificateCheckHost },
+        20 => Method { name: c"checkEmail", call: certificateCheckEmail },
+        21 => Method { name: c"checkIP", call: certificateCheckIp },
+        22 => Method { name: c"checkIssued", call: certificateCheckIssued },
+        23 => Method { name: c"checkPrivateKey", call: certificateCheckPrivate },
+        24 => Method { name: c"verify", call: certificateVerify },
+        25 => Method { name: c"toLegacy", call: certificateLegacy },
+        26 => Method { name: c"getIssuerCert", call: certificateIssuerHandle },
+        _ => null,
+    };
+}
+
+impl Class for CertificateClass {
+    fn name() -> CStr<static> => c"X509Certificate";
+
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), CertificateState { cert: RefCell<Certificate?>.create(null), issuer: RefCell<Reference?>.create(null) });
+}
+
+fn certificateConstants(binding: Value) -> Result<void, Failure> {
+    caresConstant(binding, c"X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT", X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT)?;
+    caresConstant(binding, c"X509_CHECK_FLAG_NEVER_CHECK_SUBJECT", X509_CHECK_FLAG_NEVER_CHECK_SUBJECT)?;
+    caresConstant(binding, c"X509_CHECK_FLAG_NO_WILDCARDS", X509_CHECK_FLAG_NO_WILDCARDS)?;
+    caresConstant(binding, c"X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS", X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS)?;
+    caresConstant(binding, c"X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS", X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS)?;
+    return caresConstant(binding, c"X509_CHECK_FLAG_SINGLE_LABEL_SUBDOMAINS", X509_CHECK_FLAG_SINGLE_LABEL_SUBDOMAINS);
+}
+
+// In messages.
+
+/// What a message has of a certificate, or null for any other value, or a handle without one.
+fn certificateSent(value: Value) -> Result<Certificate?, Failure> {
+    let own = Native.find<CertificateState>(value)? ?? { return Ok(null); };
+    return Ok(match (own.cert.read().data()) { Some(cert) => Some(cert.shared()), null => null });
+}
+
+/// The handle of a certificate that has arrived, whose class the crypto binding has once lib/ has asked for it.
+/// Safety: the env's main context is entered.
+fn certificateArrived<region s>(env: Env<s>, cert: Certificate) -> Result<Value<s>, Failure> {
+    if (kept<CertificateClass>(env)? is null && !unsafe { EdgeCeeKeysLoaded(env.raw()) }) { return Err(Failure.Pending); }
+    return certificateMade(env, cert, null);
+}
+
+// Signed public keys, which browsers once sent.
+
+/// What the argument has, read; null for no bytes, or for what is none.
+/// Safety: OpenSSL reads the text before any JavaScript runs.
+fn spkacGiven(call: Call) -> Result<SignedKey, Failure> {
+    let text = unsafe { cryptoBytes(call.argument(0), "The \"spkac\" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.")? };
+    if (text.length > CRYPTO_MOST) { return Err(call.env().throwRangeError("ERR_OUT_OF_RANGE", "spkac is too large")); }
+    if (text.length == 0) { return Ok(SignedKey { raw: 0 as *mut Netscape_spki_st }); }
+    return Ok(SignedKey { raw: unsafe { NETSCAPE_SPKI_b64_decode(text.ptr as *CChar, truncate<i32>(text.length)) } });
+}
+
+/// Whether the argument has no bytes, for which each of these gives an empty string.
+/// Safety: only the length is looked at.
+fn spkacEmpty(call: Call) -> Result<bool, Failure> => Ok(match (unsafe { call.argument(0).anyContents()? }) { Some(bytes) => bytes.length == 0, null => false });
+
+/// certVerifySpkac(spkac): whether its own key signed it.
+/// Safety: the structure is held, and the key that OpenSSL gives is the caller's.
+fn spkacVerify(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (spkacEmpty(call)?) { return env.string(""); }
+    let _quiet = Quiet.now();
+    let given = spkacGiven(call)?;
+    if (given.raw.isNull()) { return env.boolean(false); }
+    let key = EvpKey.of(unsafe { NETSCAPE_SPKI_get_pubkey(given.raw) }) ?? { return env.boolean(false); };
+    return env.boolean(unsafe { NETSCAPE_SPKI_verify(given.raw, key.ptr() as *mut evp_pkey_st) } > 0);
+}
+
+/// certExportPublicKey(spkac): its key in PEM, as a Buffer; an empty string when it has none.
+/// Safety: as spkacVerify.
+fn spkacKey(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _quiet = Quiet.now();
+    let given = spkacGiven(call)?;
+    if (given.raw.isNull()) { return env.string(""); }
+    let key = EvpKey.of(unsafe { NETSCAPE_SPKI_get_pubkey(given.raw) }) ?? { return env.string(""); };
+    let bio = MemoryBio.create();
+    if (bio.raw.isNull() || unsafe { PEM_write_bio_PUBKEY(bio.raw, key.ptr()) } <= 0) { return env.string(""); }
+    return env.buffer(bio.bytes());
+}
+
+/// certExportChallenge(spkac): the challenge that was signed with it, as a Buffer.
+/// Safety: the structure's first member is its signed part, whose second is the challenge, both its own.
+fn spkacChallenge(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _quiet = Quiet.now();
+    let given = spkacGiven(call)?;
+    if (given.raw.isNull()) { return env.string(""); }
+    let signed = unsafe { (given.raw as *usize).read() } as *usize;
+    let challenge = unsafe { asn1Utf8(signed.add(1).read() as *asn1_string_st)? };
+    return match (challenge) { Some(text) => env.buffer(text.view()), null => env.string("") };
+}

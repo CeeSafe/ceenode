@@ -46,13 +46,6 @@ extern "C" {
     fn EdgeCeeMessageReaderFree(reader: *mut void);
     fn EdgeCeeMessageReaderBegin(env: *mut void, reader: *mut void) -> i32;
     fn EdgeCeeMessageReaderValue(env: *mut void, reader: *mut void, result: *mut *mut void) -> i32;
-
-    /// Edge.js's crypto: whether a value is a certificate's handle; what a message has of one, or null;
-    /// the object made of that, or null with an exception pending or none; and its end, on any thread.
-    fn EdgeCeeCryptoSends(env: *mut void, value: *mut void) -> bool;
-    fn EdgeCeeCryptoSend(env: *mut void, value: *mut void) -> *mut void;
-    fn EdgeCeeCryptoReceive(env: *mut void, sent: *mut void) -> *mut void;
-    fn EdgeCeeCryptoSentFree(sent: *mut void);
 }
 
 const MESSAGE_DONE: i32 = 0;
@@ -85,14 +78,6 @@ struct SentFile {
     drop { closeFile(this.fd); }
 }
 
-/// What Edge.js's crypto has of a certificate.
-struct SentCrypto {
-    raw: usize;
-
-    /// Safety: as Payload's.
-    drop { unsafe { EdgeCeeCryptoSentFree(this.raw as *mut void); } }
-}
-
 /// An object that is not in V8's part, in the order of their indexes there.
 enum Cargo {
     Port(PortHold),
@@ -101,7 +86,7 @@ enum Cargo {
     Socket(Address),
     Rules(Arc<Mutex<Vector<Rule>>>),
     Histogram(Arc<Mutex<Recording>>),
-    Crypto(SentCrypto),
+    Certificate(Certificate),
     Key(KeyData),
     /// One of lib/'s: 'module:Class'. Its data is in V8's part, after the message's value.
     Scripted(Vector<u8>),
@@ -174,7 +159,6 @@ fn lookAt(value: Value) -> Look {
 }
 
 /// The transfer mode of one of the runtime's native objects, as Node's GetTransferMode; 0 for one that cannot be sent.
-/// Safety: the value is live in this call.
 fn nativeMode(value: Value) -> Result<u32, Failure> {
     if (Native.find<PortOwner>(value)? is Some(owner)) { return Ok(if (portDetached(portIn(owner))) 0 else TRANSFERABLE); }
     if (fileTransferable(value)? is Some(can)) { return Ok(if (can) TRANSFERABLE else 0); }
@@ -183,14 +167,13 @@ fn nativeMode(value: Value) -> Result<u32, Failure> {
     if (Native.find<List>(value)? is Some(_)) { return Ok(CLONEABLE); }
     if (recordingFound(value)? is Some(_)) { return Ok(CLONEABLE); }
     if (keySent(value)? is Some(_)) { return Ok(CLONEABLE); }
-    return Ok(if (unsafe { EdgeCeeCryptoSends(value.env().raw(), value.handle()) }) CLONEABLE else 0);
+    return Ok(if (certificateSent(value)? is Some(_)) CLONEABLE else 0);
 }
 
 fn sendMode(value: Value, look: Look) -> Result<u32, Failure> => if (look.native) nativeMode(value) else Ok(look.mode);
 
 /// What a message has of a native object, which this thread then has no more if it is transferred; null when it cannot be
 /// sent so: one that has been closed since, or that is to be transferred and can only be cloned.
-/// Safety: as nativeMode; what crypto gives is the caller's to free.
 fn nativeCargo(value: Value, transfer: bool) -> Result<Cargo?, Failure> {
     if (Native.find<PortOwner>(value)? is Some(owner)) {
         return Ok(match (portTaken(portIn(owner))) { Some(hold) => Some(Cargo.Port(hold)), null => null });
@@ -204,8 +187,7 @@ fn nativeCargo(value: Value, transfer: bool) -> Result<Cargo?, Failure> {
     if (Native.find<List>(value)? is Some(list)) { return Ok(Some(Cargo.Rules(list.rules.read().data().clone()))); }
     if (recordingFound(value)? is Some(recording)) { return Ok(Some(Cargo.Histogram(recording))); }
     if (keySent(value)? is Some(key)) { return Ok(Some(Cargo.Key(key))); }
-    let crypto = unsafe { EdgeCeeCryptoSend(value.env().raw(), value.handle()) };
-    return Ok(if (crypto.isNull()) null else Some(Cargo.Crypto(SentCrypto { raw: crypto as usize })));
+    return Ok(match (certificateSent(value)?) { Some(cert) => Some(Cargo.Certificate(cert)), null => null });
 }
 
 // Writing.
@@ -506,10 +488,9 @@ fn messageNext<region s>(env: Env<s>, reader: borrow ReaderHold) -> Result<Value
 }
 
 /// The object made of what a message had of one. A blob, a key, a certificate and lib/'s objects can only be made in the main context.
-/// Safety: crypto's part is live until its end, and the object that it makes is this call's.
 fn cargoMade<region s>(env: Env<s>, realm: Realm<s>, cargo: Cargo) -> Result<Value<s>?, Failure> {
     let mainOnly = match (borrow cargo) {
-        Cargo.Blob(_) | Cargo.Crypto(_) | Cargo.Key(_) | Cargo.Scripted(_) => true,
+        Cargo.Blob(_) | Cargo.Certificate(_) | Cargo.Key(_) | Cargo.Scripted(_) => true,
         _ => false,
     };
     if (mainOnly && realm.foreign) {
@@ -527,11 +508,7 @@ fn cargoMade<region s>(env: Env<s>, realm: Realm<s>, cargo: Cargo) -> Result<Val
         Cargo.Socket(address) => { return Ok(Some(makeAddress(env, address)?)); }
         Cargo.Rules(rules) => { return Ok(Some(makeList(env, rules)?)); }
         Cargo.Histogram(recording) => { return Ok(Some(makeHistogram(env, recording)?)); }
-        Cargo.Crypto(sent) => {
-            let object = unsafe { EdgeCeeCryptoReceive(env.raw(), sent.raw as *mut void) };
-            if (!object.isNull()) { return Ok(Some(unsafe { env.adopt(object) })); }
-            return Err(Failure.Pending);
-        }
+        Cargo.Certificate(cert) => { return Ok(Some(certificateArrived(env, cert)?)); }
         Cargo.Key(key) => { return Ok(Some(keyArrived(env, key)?)); }
         Cargo.Scripted(name) => {
             let make = kept<ScriptedKey>(env)? ?? {

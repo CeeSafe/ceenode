@@ -1,65 +1,16 @@
 import napi;
 
 // What tls_wrap.cee tells JavaScript of certificates, ciphers, keys and OpenSSL's errors, as Node's crypto_common.cc and
-// crypto_util.cc. A certificate becomes an object through the crypto binding, which is Edge.js's C++ still: its
-// parseX509() makes the handle that lib/'s X509Certificate has, and the handle's toLegacy() the plain object that
-// getPeerCertificate() gives.
+// crypto_util.cc. A certificate becomes an object by crypto_x509.cee: the plain one that getPeerCertificate() gives, or
+// the handle that lib/'s X509Certificate has.
 
-/// A certificate that this holds.
-struct Certificate {
-    raw: *mut x509_st;
-
-    /// Safety: one count of the certificate is this one's.
-    drop { unsafe { X509_free(this.raw); } }
-}
-
-/// Another holder of a certificate that is someone's.
-/// Safety: `raw` is live now, and its count goes up with this one.
-unsafe fn certificateOf(raw: *mut x509_st) -> Certificate {
-    let _ = X509_up_ref(raw);
-    return Certificate { raw: raw };
-}
-
-/// The crypto binding.
+/// One of the bindings.
 /// Safety: Edge.js gives its internalBinding function, live in the env, or null.
-fn cryptoBinding<region s>(env: Env<s>) -> Result<Value<s>, Failure> => bindingOf(env, "crypto");
-
-/// Safety: as cryptoBinding.
 fn bindingOf<region s>(env: Env<s>, name: StringView) -> Result<Value<s>, Failure> {
     let raw = unsafe { EdgeGetInternalBinding(env.raw()) };
     if (raw.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No internalBinding")); }
     let internalBinding = unsafe { env.adopt(raw) };
     return internalBinding.call(env.undefined()?, [env.string(name)?][..]);
-}
-
-/// The certificate in DER, as a Buffer.
-/// Safety: OpenSSL writes as many bytes as it said into the vector's room, which has them.
-unsafe fn certificateDer<region s>(env: Env<s>, cert: *mut x509_st) -> Result<Value<s>, Failure> {
-    let size = i2d_X509(cert as *x509_st, 0 as *mut *mut u8);
-    if (size <= 0) { return Err(cryptoFailure(env, ERR_get_error(), Some("i2d_X509"))); }
-    let length = truncate<u32>(size) as usize;
-    var bytes = Vector<u8>.withCapacity(length)?;
-    var at = bytes.viewMut().ptr;
-    if (i2d_X509(cert as *x509_st, borrow mut at as *mut *mut u8) != size) { return Err(cryptoFailure(env, ERR_get_error(), Some("i2d_X509"))); }
-    bytes.setLength(length);
-    return env.buffer(bytes.view());
-}
-
-/// The handle of an X509Certificate, with its issuer's when that came along.
-/// Safety: the certificates are live, or null for no issuer.
-unsafe fn certificateHandle<region s>(env: Env<s>, cert: *mut x509_st, issuer: *mut x509_st) -> Result<Value<s>, Failure> {
-    let crypto = cryptoBinding(env)?;
-    let parse = crypto.get(c"parseX509")?;
-    let der = certificateDer(env, cert)?;
-    if (issuer.isNull()) { return parse.call(crypto, [der][..]); }
-    return parse.call(crypto, [der, certificateDer(env, issuer)?][..]);
-}
-
-/// The plain object of a certificate.
-/// Safety: as certificateHandle.
-unsafe fn certificateObject<region s>(env: Env<s>, cert: *mut x509_st) -> Result<Value<s>, Failure> {
-    let handle = certificateHandle(env, cert, 0 as *mut x509_st)?;
-    return handle.get(c"toLegacy")?.call(handle, []);
 }
 
 /// Safety: both are live. What OpenSSL has against it is no error of anybody's.
@@ -78,8 +29,7 @@ unsafe fn certificateIssuer(ctx: *mut ssl_ctx_st, cert: *mut x509_st) -> Certifi
     let found = X509_STORE_CTX_init(looking, SSL_CTX_get_cert_store(ctx as *ssl_ctx_st), 0 as *mut x509_st, 0 as *mut stack_st_X509) == 1 &&
         X509_STORE_CTX_get1_issuer(borrow mut issuer as *mut *mut x509_st, looking, cert) == 1;
     X509_STORE_CTX_free(looking);
-    if (!found || issuer.isNull()) { return null; }
-    return Some(Certificate { raw: issuer });
+    return if (found) Certificate.of(issuer) else null;
 }
 
 /// How many certificates a stack has; none for null.
@@ -91,8 +41,8 @@ unsafe fn certificateAt(stack: *mut stack_st_X509, index: i32) -> *mut x509_st =
 
 /// getPeerCertificate(detailed): the other side's certificate, undefined when it gave none; `whole` with its issuers
 /// as each other's issuerCertificate, those it sent and then those that the context trusts, up to one that is its own.
-/// Safety: the connection is live, and stays so while the crypto binding makes objects, which runs none of the
-/// program's JavaScript; each certificate used after a call is held.
+/// Safety: the connection is live, and stays so while the objects are made, which runs none of the program's JavaScript;
+/// each certificate that is used is held.
 unsafe fn peerCertificate<region s>(env: Env<s>, ssl: *mut ssl_st, whole: bool, server: bool) -> Result<Value<s>, Failure> {
     let made = peerCertificateIn(env, ssl, whole, server);
     ERR_clear_error();
@@ -104,31 +54,30 @@ unsafe fn peerCertificateIn<region s>(env: Env<s>, ssl: *mut ssl_st, whole: bool
     // A server's chain is without the certificate itself.
     var held = Vector<Certificate>.create();
     if (server) {
-        let own = SSL_get1_peer_certificate(ssl as *ssl_st);
-        if (!own.isNull()) { held.push(Certificate { raw: own })?; }
+        if (Certificate.of(SSL_get1_peer_certificate(ssl as *ssl_st)) is Some(own)) { held.push(own)?; }
     }
     let chain = SSL_get_peer_cert_chain(ssl as *ssl_st);
     for (i in 0..certificateCount(chain)) { held.push(certificateOf(certificateAt(chain, i)))?; }
     if (held.length == 0) { return env.undefined(); }
     var cert = held.remove(0);
-    let result = certificateObject(env, cert.raw)?;
+    let result = legacyOf(env, borrow cert)?;
     if (!whole) { return Ok(result); }
     var last = result;
     var at: usize = 0;
     while (at < held.length) {
-        if (!certificateIssued(cert.raw, held[at].raw)) {
+        if (!certificateIssued(cert.ptr(), held[at].ptr())) {
             at += 1;
             continue;
         }
         cert = held.remove(at);
-        let next = certificateObject(env, cert.raw)?;
+        let next = legacyOf(env, borrow cert)?;
         last.set(c"issuerCertificate", next)?;
         last = next;
         at = 0;
     }
-    while (!certificateIssued(cert.raw, cert.raw)) {
-        let issuer = certificateIssuer(SSL_get_SSL_CTX(ssl as *ssl_st), cert.raw) ?? { break; };
-        let next = certificateObject(env, issuer.raw)?;
+    while (!certificateIssued(cert.ptr(), cert.ptr())) {
+        let issuer = certificateIssuer(SSL_get_SSL_CTX(ssl as *ssl_st), cert.ptr()) ?? { break; };
+        let next = legacyOf(env, borrow issuer)?;
         last.set(c"issuerCertificate", next)?;
         last = next;
         // One that may not sign certificates is its own issuer to the store, and not to the check above.
@@ -136,24 +85,24 @@ unsafe fn peerCertificateIn<region s>(env: Env<s>, ssl: *mut ssl_st, whole: bool
         cert = issuer;
         if (same) { break; }
     }
-    if (certificateIssued(cert.raw, cert.raw)) { last.set(c"issuerCertificate", last)?; }
+    if (certificateIssued(cert.ptr(), cert.ptr())) { last.set(c"issuerCertificate", last)?; }
     return Ok(result);
 }
 
 /// getPeerX509Certificate(): the handle of the other side's certificate, with the one that comes after it in what it
-/// sent as its issuer.
+/// sent as its issuer, and so on.
 /// Safety: as peerCertificate.
 unsafe fn peerCertificateHandle<region s>(env: Env<s>, ssl: *mut ssl_st, server: bool) -> Result<Value<s>, Failure> {
-    let own = if (server) SSL_get1_peer_certificate(ssl as *ssl_st) else 0 as *mut x509_st;
+    let own = if (server) Certificate.of(SSL_get1_peer_certificate(ssl as *ssl_st)) else null;
     let chain = SSL_get_peer_cert_chain(ssl as *ssl_st);
-    let count = certificateCount(chain);
-    if (!own.isNull()) {
-        let cert = Certificate { raw: own };
-        let issuer = if (count > 0) certificateAt(chain, 0) else 0 as *mut x509_st;
-        return certificateHandle(env, cert.raw, issuer);
+    var issuer: Value<s>? = null;
+    var at = certificateCount(chain);
+    while (at > 0) {
+        at -= 1;
+        issuer = Some(certificateMade(env, certificateOf(certificateAt(chain, at)), issuer)?);
     }
-    if (count == 0) { return env.undefined(); }
-    return certificateHandle(env, certificateAt(chain, 0), if (count > 1) certificateAt(chain, 1) else 0 as *mut x509_st);
+    if (own is Some(cert)) { return certificateMade(env, cert, issuer); }
+    return match (issuer) { Some(handle) => Ok(handle), null => env.undefined() };
 }
 
 // How a certificate did.

@@ -1,0 +1,388 @@
+import napi;
+
+// The certificates that TLS trusts unless it is told others, as Node's crypto_context.cc: those that come with Node, the
+// system's, the ones of NODE_EXTRA_CA_CERTS, and those of tls.setDefaultCACertificates(). The process reads each kind
+// once, in a thread of its own that starts as soon as TLS is loaded; an env makes one store of them, which its contexts
+// share until one of them adds to it.
+//
+// Edge.js's C++ has the certificates that come with Node, as Node's own header, and says how the process was started.
+
+extern "C" {
+    /// The certificates of Node's node_root_certs.h, in PEM, and how many they are.
+    fn EdgeCeeRootCertificates(count: *mut usize) -> **CChar;
+}
+
+@header("stdlib.h")
+extern "C" {
+    fn atexit(last: extern "C" fn()) -> i32;
+}
+
+/// Certificates that nobody changes any more.
+struct RootList { certs: Vector<Certificate>; }
+
+static ROOTS_BUNDLED: OnceLock<RootList> = OnceLock<RootList>.constant();
+static ROOTS_SYSTEM: OnceLock<RootList> = OnceLock<RootList>.constant();
+static ROOTS_EXTRA: OnceLock<RootList> = OnceLock<RootList>.constant();
+
+/// The file of NODE_EXTRA_CA_CERTS, which a zero ends; empty until the process has started, or for none.
+static ROOTS_EXTRA_FILE: OnceLock<Vector<u8>> = OnceLock<Vector<u8>>.constant();
+/// --use-openssl-ca and --use-system-ca.
+static ROOTS_OPENSSL: AtomicBool = AtomicBool.constant(false);
+static ROOTS_WITH_SYSTEM: AtomicBool = AtomicBool.constant(false);
+/// The thread that reads them has been tried, which happens once, and its id; 0 for none.
+static ROOTS_TRIED: AtomicBool = AtomicBool.constant(false);
+static ROOTS_THREAD: AtomicU64 = AtomicU64.constant(0);
+
+/// A variable of the process's environment; null when there is none, or it is not to be believed.
+fn processSaid(name: Slice<u8>) -> Vector<u8>? {
+    if (secure()) { return null; }
+    return match (processGet(name)) { Ok(given) => given, Err(_) => null };
+}
+
+/// The process begins: how it was started, which nothing changes after. `system` is 1 for --use-system-ca, 0 for
+/// --no-use-system-ca, and -1 when NODE_USE_SYSTEM_CA has the say.
+/// Safety: Edge.js's C++ calls this once, before any thread but this one.
+@export("EdgeCeeRootsStart")
+unsafe fn rootsStart(openssl: bool, system: i32) {
+    ROOTS_OPENSSL.store(openssl);
+    let asked = processSaid("NODE_USE_SYSTEM_CA\0".bytes());
+    ROOTS_WITH_SYSTEM.store(system == 1 || (system < 0 && (match (borrow asked) { Some(text) => bytesAre(text.view(), "1"), null => false })));
+    let _ = ROOTS_EXTRA_FILE.getOrInit(() => {
+        var file = processSaid("NODE_EXTRA_CA_CERTS\0".bytes()) ?? Vector<u8>.create();
+        if (file.length != 0 && file.push(0) is Err(_)) { file.clear(); }
+        return file;
+    });
+}
+
+fn rootsExtraFile() -> Slice<static, u8> => match (ROOTS_EXTRA_FILE.get()) { Some(file) => file.view(), null => "".bytes() };
+
+/// Adds the certificates that the BIO has in PEM, up to its end, or to the first that is none, whose error this gives;
+/// 0 for the end. OpenSSL's queue is left as it was.
+/// Safety: the BIO is live, and each certificate the caller's.
+fn certificatesOf(bio: borrow MemoryBio, into: borrow mut Vector<Certificate>) -> Result<u64, AllocError> {
+    let _ = unsafe { ERR_set_mark() };
+    while (Certificate.of(unsafe { PEM_read_bio_X509(bio.raw, 0 as *mut *mut x509_st, passphraseNone, 0 as *mut void) }) is Some(cert)) { into.push(cert)?; }
+    let error = unsafe { ERR_peek_last_error() };
+    let _ = unsafe { ERR_pop_to_mark() };
+    return Ok(if (errorIsEnd(error)) 0 else error);
+}
+
+/// Those of a file, whose name a zero ends.
+/// Safety: as certificatesOf; OpenSSL copies the name.
+fn certificatesIn(file: Slice<u8>, into: borrow mut Vector<Certificate>) -> Result<u64, AllocError> {
+    let _ = unsafe { ERR_set_mark() };
+    let bio = MemoryBio { raw: unsafe { BIO_new_file(file.ptr as *CChar, c"r".ptr()) } };
+    let error = if (bio.raw.isNull()) unsafe { ERR_get_error() } else certificatesOf(borrow bio, into)?;
+    let _ = unsafe { ERR_pop_to_mark() };
+    return Ok(error);
+}
+
+/// What is read when there is no memory for the rest is what there was memory for.
+/// Safety: each BIO reads a constant.
+fn rootsBundledRead() -> RootList {
+    var list = RootList { certs: Vector<Certificate>.create() };
+    let texts = rootTexts();
+    for (i in 0..texts.count) {
+        let bio = unsafe { MemoryBio.over(texts.at(i)) };
+        if (certificatesOf(borrow bio, borrow mut list.certs) is Err(_)) { break; }
+    }
+    return list;
+}
+
+/// The constants of Node's header.
+struct RootTexts {
+    count: usize;
+    first: **CChar;
+
+    /// Safety: the strings are constants of the program, and there are `count`.
+    fn at(borrow this, i: usize) -> Slice<static, u8> => unsafe { cText(this.first.add(i).read()) };
+}
+
+/// Safety: as RootTexts; Edge.js's C++ writes the count.
+fn rootTexts() -> RootTexts {
+    var count: usize = 0;
+    let first = unsafe { EdgeCeeRootCertificates(borrow mut count as *mut usize) };
+    return RootTexts { count: count, first: first };
+}
+
+fn rootsExtraRead() -> RootList {
+    var list = RootList { certs: Vector<Certificate>.create() };
+    let file = rootsExtraFile();
+    if (file.length == 0) { return list; }
+    let error = match (certificatesIn(file, borrow mut list.certs)) { Ok(error) => error, Err(_) => 0 };
+    if (error != 0) { rootsExtraRefused(upToZero(file), error); }
+    return list;
+}
+
+/// Safety: OpenSSL ends what it writes with a zero, in the room that it is given.
+fn rootsExtraRefused(file: Slice<u8>, error: u64) {
+    var why = [0u8; 256];
+    unsafe { ERR_error_string_n(error, borrow mut why[0] as *mut u8 as *mut CChar, 256); }
+    var line = Vector<u8>.create();
+    if (joined(borrow mut line, ["Warning: Ignoring extra certs from `".bytes(), file, "`, load failed: ".bytes(), upToZero(why[..]), "\n".bytes()][..]) is Ok(_)) { toStderr(line.view()); }
+}
+
+/// The system's: the file and the directory that OpenSSL looks in, or that SSL_CERT_FILE and SSL_CERT_DIR name.
+/// Safety: OpenSSL's names are constants.
+fn rootsSystemRead() -> RootList {
+    var list = RootList { certs: Vector<Certificate>.create() };
+    if (rootPlace(unsafe { X509_get_default_cert_file_env() }, unsafe { X509_get_default_cert_file() }) is Some(file)) { let _ = certificatesIn(file.view(), borrow mut list.certs); }
+    if (rootPlace(unsafe { X509_get_default_cert_dir_env() }, unsafe { X509_get_default_cert_dir() }) is Some(directory)) { let _ = rootsInDirectory(directory.view(), borrow mut list.certs); }
+    return list;
+}
+
+/// What the variable says, or else OpenSSL's own, with a zero at its end; null for a variable that is empty.
+/// Safety: both are constants of OpenSSL's.
+fn rootPlace(variable: *CChar, otherwise: *CChar) -> Vector<u8>? {
+    let name = unsafe { cText(variable) };
+    let named = unsafe { Slice.fromRaw(name.ptr, name.length + 1) };
+    var place = processSaid(named) ?? {
+        var own = Vector<u8>.create();
+        if (own.extend(unsafe { cText(otherwise) }) is Err(_)) { return null; }
+        own
+    };
+    if (place.length == 0 || place.push(0) is Err(_)) { return null; }
+    return Some(place);
+}
+
+/// Each file of a directory, in the order of their names; what is none, or has none, is passed over.
+/// Safety: libuv does it at once; an entry's name is its own until it is asked for the next.
+fn rootsInDirectory(directory: Slice<u8>, into: borrow mut Vector<Certificate>) -> Result<void, Failure> {
+    var fs: uv_fs_s;
+    let raw = borrow mut fs as *mut uv_fs_s;
+    let found = unsafe { uv_fs_scandir(0 as *mut uv_loop_s, raw, directory.ptr as *CChar, 0, fsAtOnce()) };
+    if (found < 0) {
+        var line = Vector<u8>.create();
+        joined(borrow mut line, ["Cannot open directory ".bytes(), upToZero(directory), " to load OpenSSL certificates.\n".bytes()][..])?;
+        toStderr(line.view());
+    } else {
+        var entry: uv_dirent_s;
+        while (unsafe { uv_fs_scandir_next(raw, borrow mut entry as *mut uv_dirent_s) } == 0) {
+            var path = Vector<u8>.create();
+            if (joined(borrow mut path, [upToZero(directory), "/".bytes(), unsafe { cBytes(entry.name) }, "\0".bytes()][..]) is Err(_)) { break; }
+            if (rootsFile(path.view())) { let _ = certificatesIn(path.view(), into); }
+        }
+    }
+    unsafe { uv_fs_req_cleanup(raw); }
+    return Ok();
+}
+
+/// Safety: as rootsInDirectory; the path ends with a zero.
+fn rootsFile(path: Slice<u8>) -> bool {
+    var fs: uv_fs_s;
+    let raw = borrow mut fs as *mut uv_fs_s;
+    let error = unsafe { uv_fs_stat(0 as *mut uv_loop_s, raw, path.ptr as *CChar, fsAtOnce()) };
+    let file = error == 0 && unsafe { Ptr.toBorrow(uv_fs_get_statbuf(raw) as *uv_stat_t).st_mode } & truncate<u64>(S_IFREG) != 0;
+    unsafe { uv_fs_req_cleanup(raw); }
+    return file;
+}
+
+fn rootsBundled() -> Slice<static, Certificate> => ROOTS_BUNDLED.getOrInit(rootsBundledRead).certs.view();
+fn rootsSystem() -> Slice<static, Certificate> => ROOTS_SYSTEM.getOrInit(rootsSystemRead).certs.view();
+fn rootsExtra() -> Slice<static, Certificate> => ROOTS_EXTRA.getOrInit(rootsExtraRead).certs.view();
+
+// The thread.
+
+/// startLoadingCertificatesOffThread(): has a thread read what the first context will want, which waits for it if it is
+/// not done. Not for --use-openssl-ca, which has OpenSSL look for what it needs.
+/// Safety: the thread is joined as the process exits, before OpenSSL is done with.
+fn rootsEarly(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (ROOTS_OPENSSL.load() || ROOTS_TRIED.swap(true)) { return env.undefined(); }
+    var id: CULong = 0;
+    let logs: usize = if (rootsLogged(env)?) 1 else 0;
+    let error = unsafe { uv_thread_create(borrow mut id as *mut CULong, rootsRead, logs as *mut void) };
+    if (error != 0) {
+        var line = Vector<u8>.create();
+        joined(borrow mut line, ["Warning: Failed to load CA certificates off thread: ".bytes(), unsafe { cBytes(uv_strerror(error)) }, "\n".bytes()][..])?;
+        toStderr(line.view());
+        return env.undefined();
+    }
+    ROOTS_THREAD.store(id as u64);
+    let _ = unsafe { atexit(rootsJoined) };
+    return env.undefined();
+}
+
+/// NODE_DEBUG_NATIVE names what tells of crypto.
+fn rootsLogged(env: Env) -> Result<bool, Failure> {
+    let given = safeGet(env, "NODE_DEBUG_NATIVE")? ?? { return Ok(false); };
+    var at: usize = 0;
+    while (at < given.length) {
+        var end = at;
+        while (end < given.length && given[end] != 0x2c) { end += 1; }
+        if (h2NameHas("crypto".bytes(), given.view()[at..end])) { return Ok(true); }
+        at = end + 1;
+    }
+    return Ok(false);
+}
+
+/// The thread's work. No JavaScript, and nothing of any env.
+@callback
+fn rootsRead(logs: *mut void) {
+    let told = !logs.isNull();
+    if (told) { toStderr("Started loading bundled root certificates off-thread\n".bytes()); }
+    let _ = rootsBundled();
+    if (rootsExtraFile().length != 0) {
+        if (told) { toStderr("Started loading extra root certificates off-thread\n".bytes()); }
+        let _ = rootsExtra();
+    }
+    if (!ROOTS_WITH_SYSTEM.load()) { return; }
+    if (told) { toStderr("Started loading system root certificates off-thread\n".bytes()); }
+    let _ = rootsSystem();
+}
+
+/// Safety: the id is the thread's, joined once.
+@callback
+fn rootsJoined() {
+    var id = ROOTS_THREAD.swap(0) as CULong;
+    if (id != 0) { let _ = unsafe { uv_thread_join(borrow mut id as *mut CULong) }; }
+}
+
+// An env's.
+
+/// What an env's contexts trust: the store that they share, made when the first wants it, and what JavaScript has said
+/// that it is of, if it has.
+struct RootStores {
+    store: RefCell<CertificateStore?>;
+    given: RefCell<Arc<RootList>?>;
+}
+
+struct RootStoresKey {}
+
+fn rootStores<region s>(env: Env<s>) -> Result<borrow(s) RootStores, Failure> =>
+    Native.of<RootStores>(kept<RootStoresKey>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The crypto binding is not set up")); });
+
+fn rootStoresMade(env: Env) -> Result<void, Failure> {
+    let holder = env.object()?;
+    Native.attach(holder, RootStores { store: RefCell<CertificateStore?>.create(null), given: RefCell<Arc<RootList>?>.create(null) })?;
+    return keep<RootStoresKey>(holder);
+}
+
+/// What JavaScript gave, for one that keeps to it whatever comes after.
+fn rootsGiven(stores: borrow RootStores) -> Arc<RootList>? => match (stores.given.read().data()) { Some(list) => Some(list.clone()), null => null };
+
+/// A new store, of what JavaScript gave or else of what the process trusts; null when OpenSSL has no memory for it.
+/// Safety: the store takes its own count of each certificate.
+fn rootStoreOf(given: (borrow Arc<RootList>)?) -> CertificateStore? {
+    let made = unsafe { X509_STORE_new() };
+    if (made.isNull()) { return null; }
+    let store = CertificateStore { raw: made };
+    if (given is Some(list)) { return if (rootsAdded(borrow store, list.get().certs.view())) Some(store) else null; }
+    if (ROOTS_OPENSSL.load()) {
+        if (unsafe { X509_STORE_set_default_paths(store.raw) } != 1) { return null; }
+    } else {
+        if (!rootsAdded(borrow store, rootsBundled())) { return null; }
+        if (ROOTS_WITH_SYSTEM.load() && !rootsAdded(borrow store, rootsSystem())) { return null; }
+    }
+    return if (rootsAdded(borrow store, rootsExtra())) Some(store) else null;
+}
+
+/// Safety: as rootStoreOf.
+fn rootsAdded(store: borrow CertificateStore, certs: Slice<Certificate>) -> bool {
+    for (i in 0..certs.length) {
+        if (unsafe { X509_STORE_add_cert(store.raw, certs[i].ptr()) } != 1) { return false; }
+    }
+    return true;
+}
+
+/// The env's store, which stays its own.
+fn rootStoreShared(stores: borrow RootStores) -> *mut x509_store_st {
+    if (stores.store.read().data() is Some(store)) { return store.raw; }
+    let given = rootsGiven(stores);
+    let made = rootStoreOf(match (borrow given) { Some(list) => Some(list), null => null }) ?? { return 0 as *mut x509_store_st; };
+    let raw = made.raw;
+    let _ = stores.store.replace(Some(made));
+    return raw;
+}
+
+// For lib/tls.js.
+
+fn getBundledRoots(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let texts = rootTexts();
+    let list = env.array(texts.count)?;
+    for (i in 0..texts.count) { list.setAt(truncate<u32>(i), env.latin1(texts.at(i))?)?; }
+    return Ok(list);
+}
+
+fn rootsAsText<region s>(env: Env<s>, certs: Slice<Certificate>) -> Result<Value<s>, Failure> {
+    let list = env.array(certs.length)?;
+    for (i in 0..certs.length) { list.setAt(truncate<u32>(i), printedOf(env, borrow certs[i], pemPrinted)?)?; }
+    return Ok(list);
+}
+
+fn getSystemRoots(call: Call) -> Result<Value, Failure> => rootsAsText(call.env(), rootsSystem());
+fn getExtraRoots(call: Call) -> Result<Value, Failure> => rootsAsText(call.env(), rootsExtra());
+
+/// getUserRootCertificates(): what resetRootCertStore() was given last, in OpenSSL's order.
+fn getGivenRoots(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = rootsGiven(rootStores(env)?) ?? { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: No root certificates were set")); };
+    return rootsAsText(env, given.get().certs.view());
+}
+
+/// resetRootCertStore(list): from now on contexts trust these, strings of PEM or bytes of it.
+fn resetRoots(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = call.argument(0);
+    if (!given.isArray()?) { return Err(cryptoMisuse(env, "The \"certs\" argument must be an instance of Array")); }
+    let count = given.length()?;
+    var list = RootList { certs: Vector<Certificate>.create() };
+    if (count != 0) {
+        var texts = Vector<SecretBytes?>.create();
+        for (i in 0..count) { texts.push(pemGiven(given.at(i)?)?)?; }
+        var found = Vector<Certificate>.create();
+        for (i in 0..texts.length) {
+            let text = match (borrow texts[i]) { Some(own) => own.view(), null => { return Err(env.throw_(env.error("Failed to load certificate data")?)); } };
+            let error = rootsParsed(text, borrow mut found)?;
+            if (error != 0) { return Err(errorAlone(env, error)); }
+        }
+        if (found.length == 0) { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "No valid certificates found in the provided array")); }
+        list.certs = rootsSorted(found)?;
+    }
+    let stores = rootStores(env)?;
+    let _ = stores.given.replace(Some(Arc<RootList>.create(list)?));
+    let _ = stores.store.replace(null);
+    return env.undefined();
+}
+
+/// Safety: the BIO reads the text while it is borrowed.
+fn rootsParsed(text: Slice<u8>, into: borrow mut Vector<Certificate>) -> Result<u64, AllocError> {
+    let bio = unsafe { MemoryBio.over(text) };
+    return certificatesOf(borrow bio, into);
+}
+
+/// Each once, in the order that OpenSSL has for certificates.
+/// Safety: all are live.
+fn rootsSorted(found: Vector<Certificate>) -> Result<Vector<Certificate>, AllocError> {
+    var sorted = Vector<Certificate>.withCapacity(found.length)?;
+    for (cert in found) {
+        var low: usize = 0;
+        var high = sorted.length;
+        var there = false;
+        while (low < high) {
+            let middle = (low + high) / 2;
+            let order = unsafe { X509_cmp(sorted[middle].ptr() as *x509_st, cert.ptr() as *x509_st) };
+            if (order == 0) {
+                there = true;
+                break;
+            }
+            if (order < 0) { low = middle + 1; } else { high = middle; }
+        }
+        if (!there) { sorted.insert(low, cert.shared())?; }
+    }
+    return Ok(sorted);
+}
+
+/// The bytes of a string, in UTF-8, or of a view; null for any other value, or for more than OpenSSL counts.
+/// Safety: the bytes are copied before any JavaScript runs.
+fn pemGiven(value: Value) -> Result<SecretBytes?, Failure> {
+    if (value.kind()? == Kind.String) {
+        let text = SecretBytes { bytes: value.utf8()? };
+        return Ok(if (text.bytes.length > CRYPTO_MOST) null else Some(text));
+    }
+    if (!value.isArrayBufferView()?) { return Ok(null); }
+    let bytes = unsafe { value.anyContents()? } ?? { return Ok(null); };
+    if (bytes.length > CRYPTO_MOST) { return Ok(null); }
+    return Ok(Some(SecretBytes.of(bytes)?));
+}

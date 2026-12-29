@@ -869,7 +869,7 @@ index d6364884..7051d127 100644
 +  )
 +endif()
 diff --git a/src/crypto/edge_crypto_binding.cc b/src/crypto/edge_crypto_binding.cc
-index 3dcf7a0c..fe0b67df 100644
+index 3dcf7a0c..224698fa 100644
 --- a/src/crypto/edge_crypto_binding.cc
 +++ b/src/crypto/edge_crypto_binding.cc
 @@ -37,6 +37,28 @@
@@ -910,6 +910,18 @@ index 3dcf7a0c..fe0b67df 100644
      napi_value export_fn = nullptr;
      napi_valuetype type = napi_undefined;
      if (value == nullptr ||
+@@ -3968,6 +3990,11 @@ EVP_PKEY* ParsePrivateKeyWithPassphrase(const uint8_t* data,
+   return ParsePrivateKeyWithPassphraseImpl(data, len, passphrase, passphrase_len, has_passphrase);
+ }
+ 
++extern "C" const char* const* EdgeCeeRootCertificates(size_t* count) {
++  *count = sizeof(kBundledRootCerts) / sizeof(kBundledRootCerts[0]);
++  return kBundledRootCerts;
++}
++
+ napi_value CryptoGetBundledRootCertificates(napi_env env, napi_callback_info /*info*/) {
+   std::vector<std::string> certs;
+   certs.reserve(sizeof(kBundledRootCerts) / sizeof(kBundledRootCerts[0]));
 diff --git a/src/crypto/edge_crypto_binding.h b/src/crypto/edge_crypto_binding.h
 index 1734255a..a69a6fce 100644
 --- a/src/crypto/edge_crypto_binding.h
@@ -1401,7 +1413,7 @@ index 578819de..9d0ca2ee 100644
    EdgeInitializeCliProcess();
    std::string error;
 diff --git a/src/edge_module_loader.cc b/src/edge_module_loader.cc
-index 7a08c8a6..6e2f2de0 100644
+index 7a08c8a6..65afe0f7 100644
 --- a/src/edge_module_loader.cc
 +++ b/src/edge_module_loader.cc
 @@ -184,10 +184,11 @@ static void ContextifyScriptFinalize(napi_env env, void* data, void* /*hint*/) {
@@ -1461,7 +1473,15 @@ index 7a08c8a6..6e2f2de0 100644
        {"--stack-trace-limit", 10},
        {"--test-concurrency", 0},
        {"--test-coverage-branches", 0},
-@@ -3202,7 +3207,10 @@ static void SetContextifyHostDefinedOption(napi_env env, napi_value target, napi
+@@ -2383,6 +2388,7 @@ static napi_value OptionsGetCLIOptionsValuesCallback(napi_env env, napi_callback
+   bool saw_preserve_symlinks_main_cli = false;
+   bool saw_redirect_warnings_cli = false;
+   bool saw_use_env_proxy_cli = false;
++  if (EnvironmentOptionEnabled(env, "NODE_USE_SYSTEM_CA")) SetBoolProperty(env, out, "--use-system-ca", true);
+ 
+   const std::vector<std::string> tokens = GetEffectiveCliTokens(env);
+   for (size_t i = 0; i < tokens.size(); i++) {
+@@ -3202,7 +3208,10 @@ static void SetContextifyHostDefinedOption(napi_env env, napi_value target, napi
    napi_value value = id_value;
    if (value == nullptr) napi_get_undefined(env, &value);
    SetHostDefinedOptionSymbol(env, target, value);
@@ -1473,7 +1493,7 @@ index 7a08c8a6..6e2f2de0 100644
  }
  
  static void ClearContextifyHostDefinedOptionProperties(napi_env env, napi_value target) {
-@@ -3212,6 +3220,8 @@ static void ClearContextifyHostDefinedOptionProperties(napi_env env, napi_value
+@@ -3212,6 +3221,8 @@ static void ClearContextifyHostDefinedOptionProperties(napi_env env, napi_value
    SetContextifyHostDefinedOption(env, target, undefined);
  }
  
@@ -1482,7 +1502,7 @@ index 7a08c8a6..6e2f2de0 100644
  static ContextifyScriptInstance* TrackContextifyScript(napi_env env,
                                                         napi_value wrapper,
                                                         napi_value host_defined_option_id) {
-@@ -3232,6 +3242,7 @@ static ContextifyScriptInstance* TrackContextifyScript(napi_env env,
+@@ -3232,6 +3243,7 @@ static ContextifyScriptInstance* TrackContextifyScript(napi_env env,
      return nullptr;
    }
  
@@ -1490,7 +1510,7 @@ index 7a08c8a6..6e2f2de0 100644
    state->contextify_scripts.push_back(instance);
    return instance;
  }
-@@ -4688,6 +4699,7 @@ static napi_value GetOrCreateTraceEventsBinding(napi_env env) {
+@@ -4688,6 +4700,7 @@ static napi_value GetOrCreateTraceEventsBinding(napi_env env) {
    return binding;
  }
  
@@ -1498,7 +1518,7 @@ index 7a08c8a6..6e2f2de0 100644
  static napi_value CreateUvBinding(napi_env env) {
    napi_value undefined = nullptr;
    napi_get_undefined(env, &undefined);
-@@ -4736,6 +4748,7 @@ static napi_value CreateUvBinding(napi_env env) {
+@@ -4736,6 +4749,7 @@ static napi_value CreateUvBinding(napi_env env) {
  
    return out;
  }
@@ -1506,7 +1526,7 @@ index 7a08c8a6..6e2f2de0 100644
  
  static napi_value CreateContextifyBinding(napi_env env) {
    napi_value undefined = nullptr;
-@@ -5682,6 +5695,26 @@ napi_value EdgeInstallModulesBinding(napi_env env) {
+@@ -5682,6 +5696,26 @@ napi_value EdgeInstallModulesBinding(napi_env env) {
    return CreateModulesBinding(env);
  }
  
@@ -1533,7 +1553,7 @@ index 7a08c8a6..6e2f2de0 100644
  napi_value EdgeInstallOptionsBinding(napi_env env) {
    return CreateOptionsBinding(env);
  }
-@@ -5690,9 +5723,11 @@ napi_value EdgeInstallTraceEventsBinding(napi_env env) {
+@@ -5690,9 +5724,11 @@ napi_value EdgeInstallTraceEventsBinding(napi_env env) {
    return GetOrCreateTraceEventsBinding(env);
  }
  
@@ -1816,7 +1836,7 @@ index d3d7e0e3..fe3791fd 100644
  
  #endif  // EDGE_PROCESS_WRAP_H_
 diff --git a/src/edge_runtime.cc b/src/edge_runtime.cc
-index a1793128..7a0645af 100644
+index a1793128..259e8b60 100644
 --- a/src/edge_runtime.cc
 +++ b/src/edge_runtime.cc
 @@ -29,6 +29,15 @@
@@ -1992,16 +2012,18 @@ index a1793128..7a0645af 100644
  
    std::string error;
    if (!IsPowerOfTwo(secure_heap)) {
-@@ -2500,6 +2564,8 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
+@@ -2500,6 +2564,10 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
    return true;
  }
  
 +extern "C" bool EdgeCeeFipsStart();
++// `system` is 1 for --use-system-ca, 0 for --no-use-system-ca, and -1 for neither.
++extern "C" void EdgeCeeRootsStart(bool openssl, int system);
 +
  bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
                                    std::string* error_out) {
  #if OPENSSL_VERSION_MAJOR < 3
-@@ -2561,6 +2627,14 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+@@ -2561,6 +2629,28 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
      return false;
    }
  
@@ -2013,10 +2035,24 @@ index a1793128..7a0645af 100644
 +    return false;
 +  }
 +
++#ifdef NODE_OPENSSL_CERT_STORE
++  bool openssl_ca = true;
++#else
++  bool openssl_ca = false;
++#endif
++  int system_ca = -1;
++  for (const std::string& option : exec_argv) {
++    if (option == "--use-openssl-ca") openssl_ca = true;
++    if (option == "--use-bundled-ca") openssl_ca = false;
++    if (option == "--use-system-ca") system_ca = 1;
++    if (option == "--no-use-system-ca") system_ca = 0;
++  }
++  EdgeCeeRootsStart(openssl_ca, system_ca);
++
    openssl_config_loaded = true;
    return true;
  #endif
-@@ -3328,6 +3402,11 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3328,6 +3418,11 @@ int RunScriptWithGlobals(napi_env env,
    // Keep it open while the entry source runs so a nested napi_make_callback()
    // cannot drain nextTick or microtasks in the middle of that source.
    edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
@@ -2028,7 +2064,7 @@ index a1793128..7a0645af 100644
    if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\0') {
      if (EdgeExecuteBuiltin(env, selected_main_builtin_id, &result)) {
        status = napi_ok;
-@@ -3353,6 +3432,7 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3353,6 +3448,7 @@ int RunScriptWithGlobals(napi_env env,
      }
      status = napi_run_script(env, script, &result);
    }
@@ -2036,7 +2072,7 @@ index a1793128..7a0645af 100644
    entry_callback_scope.Close();
    if (status == napi_ok) {
      napi_value wait_target = result;
-@@ -3667,6 +3747,7 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
+@@ -3667,6 +3763,7 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
    }
  
    EdgeCallbackTrace(env, "scope.checkpoint.begin");
@@ -2804,7 +2840,7 @@ index ab3b88e4..d8b2e927 100644
  
  #endif  // EDGE_URL_PATTERN_H_
 diff --git a/src/edge_util.cc b/src/edge_util.cc
-index 3a7f5edb..85e52f5e 100644
+index 3a7f5edb..1b80c9c7 100644
 --- a/src/edge_util.cc
 +++ b/src/edge_util.cc
 @@ -31,6 +31,9 @@
@@ -2872,6 +2908,15 @@ index 3a7f5edb..85e52f5e 100644
      }
    }
  
+@@ -1256,7 +1280,7 @@ bool InstallShouldAbortToggle(napi_env env, napi_value binding) {
+ }
+ 
+ enum class TypeCheckKind : uintptr_t {
+-  kExternal,
++  kExternal = 1,
+   kDate,
+   kArgumentsObject,
+   kBooleanObject,
 diff --git a/src/edge_util.h b/src/edge_util.h
 index bf6ed0a6..e787815e 100644
 --- a/src/edge_util.h
@@ -2957,7 +3002,7 @@ index aef5e762..866c3081 100644
                            double async_id,
                            double trigger_async_id,
 diff --git a/src/internal_binding/binding_crypto.cc b/src/internal_binding/binding_crypto.cc
-index 005b5431..64322561 100644
+index 005b5431..e6af43ff 100644
 --- a/src/internal_binding/binding_crypto.cc
 +++ b/src/internal_binding/binding_crypto.cc
 @@ -265,6 +265,7 @@ std::vector<uint8_t> ValueToBytes(napi_env env, napi_value value) {
@@ -2997,24 +3042,7 @@ index 005b5431..64322561 100644
  KeyObjectWrap* UnwrapKeyObject(napi_env env, napi_value this_arg) {
    if (this_arg == nullptr) return nullptr;
    void* data = nullptr;
-@@ -4510,6 +4533,8 @@ napi_value CallSecureContextBindingMethodReturningValue(napi_env env,
-   return out;
- }
- 
-+constexpr napi_type_tag kSecureContextTag = {0x5c8d1f0a3b7e4296, 0x9a41e6d27c03b58f};
-+
- napi_value SecureContextCtor(napi_env env, napi_callback_info info) {
-   napi_value this_arg = nullptr;
-   size_t argc = 0;
-@@ -4517,6 +4542,7 @@ napi_value SecureContextCtor(napi_env env, napi_callback_info info) {
-   if (this_arg == nullptr) return nullptr;
-   auto* wrap = new SecureContextWrap();
-   napi_wrap(env, this_arg, wrap, SecureContextFinalize, nullptr, &wrap->wrapper_ref);
-+  napi_type_tag_object(env, this_arg, &kSecureContextTag);
-   return this_arg;
- }
- 
-@@ -5383,27 +5409,8 @@ napi_value CreateKeyObjectHandleValue(napi_env env, int32_t key_type, const std:
+@@ -5383,27 +5406,8 @@ napi_value CreateKeyObjectHandleValue(napi_env env, int32_t key_type, const std:
  }
  
  napi_value CreateNativeKeyObjectHandleValue(napi_env env, int32_t key_type, EVP_PKEY* pkey) {
@@ -3044,7 +3072,7 @@ index 005b5431..64322561 100644
  }
  
  bool ExportRsaPublic(EVP_PKEY* pkey,
-@@ -6291,7 +6298,8 @@ bool GetSecretKeyFromHandle(napi_env env,
+@@ -6291,7 +6295,8 @@ bool GetSecretKeyFromHandle(napi_env env,
                              std::string* error_code,
                              std::string* error_message) {
    if (out_key == nullptr || error_code == nullptr || error_message == nullptr) return false;
@@ -3054,7 +3082,7 @@ index 005b5431..64322561 100644
    if (wrap == nullptr) {
      *error_code = "ERR_INVALID_ARG_TYPE";
      *error_message = "Invalid key handle";
-@@ -6313,7 +6321,8 @@ EVP_PKEY* GetAsymmetricKeyFromValue(napi_env env,
+@@ -6313,7 +6318,8 @@ EVP_PKEY* GetAsymmetricKeyFromValue(napi_env env,
                                      std::string* error_code,
                                      std::string* error_message) {
    if (error_code == nullptr || error_message == nullptr) return nullptr;
@@ -3064,7 +3092,7 @@ index 005b5431..64322561 100644
      if (require_private && wrap->key_type != kKeyTypePrivate) {
        *error_code = "ERR_CRYPTO_INVALID_KEYTYPE";
        *error_message = "Invalid key type";
-@@ -6887,8 +6896,10 @@ napi_value DeriveBitsJobRun(napi_env env,
+@@ -6887,8 +6893,10 @@ napi_value DeriveBitsJobRun(napi_env env,
      return FinalizeJobRunResult(env, this_arg, wrap, result);
    }
  
@@ -3077,7 +3105,7 @@ index 005b5431..64322561 100644
    if (public_wrap == nullptr || private_wrap == nullptr) {
      napi_value result = BuildJobErrorResult(env, "ERR_CRYPTO_OPERATION_FAILED", invalid_message);
      return FinalizeJobRunResult(env, this_arg, wrap, result);
-@@ -8081,7 +8092,8 @@ napi_value RSACipherJobRun(napi_env env, napi_callback_info info) {
+@@ -8081,7 +8089,8 @@ napi_value RSACipherJobRun(napi_env env, napi_callback_info info) {
    }
  
    const int32_t mode = GetInt32Value(env, GetRefValue(env, wrap->args[0]), 0);
@@ -3087,24 +3115,7 @@ index 005b5431..64322561 100644
    if (key_wrap == nullptr) {
      napi_value result = BuildJobErrorResult(env, "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", "Invalid key object");
      return FinalizeJobRunResult(env, this_arg, wrap, result);
-@@ -8619,6 +8631,8 @@ napi_value CreateX509HandleValue(napi_env env,
-   return handle;
- }
- 
-+constexpr napi_type_tag kX509Tag = {0x81d3c6f45a0e472b, 0x9e2750bd36fa148c};
-+
- napi_value X509HandleConstructor(napi_env env, napi_callback_info info) {
-   napi_value this_arg = nullptr;
-   napi_get_cb_info(env, info, nullptr, nullptr, &this_arg, nullptr);
-@@ -8629,6 +8643,7 @@ napi_value X509HandleConstructor(napi_env env, napi_callback_info info) {
-     delete wrap;
-     return Undefined(env);
-   }
-+  napi_type_tag_object(env, this_arg, &kX509Tag);
-   return this_arg;
- }
- 
-@@ -8828,7 +8843,7 @@ napi_value X509HandleCheckPrivateKey(napi_env env, napi_callback_info info) {
+@@ -8828,7 +8837,7 @@ napi_value X509HandleCheckPrivateKey(napi_env env, napi_callback_info info) {
    if (wrap == nullptr || argc < 1) return Undefined(env);
    std::string error_code;
    std::string error_message;
@@ -3113,7 +3124,7 @@ index 005b5431..64322561 100644
    if (pkey == nullptr) return Undefined(env);
    ncrypto::EVPKeyPointer key(pkey);
    napi_value out = nullptr;
-@@ -8843,7 +8858,7 @@ napi_value X509HandleVerify(napi_env env, napi_callback_info info) {
+@@ -8843,7 +8852,7 @@ napi_value X509HandleVerify(napi_env env, napi_callback_info info) {
    if (wrap == nullptr || argc < 1) return Undefined(env);
    std::string error_code;
    std::string error_message;
@@ -3122,7 +3133,7 @@ index 005b5431..64322561 100644
    if (pkey == nullptr) return Undefined(env);
    ncrypto::EVPKeyPointer key(pkey);
    napi_value out = nullptr;
-@@ -9027,9 +9042,12 @@ void EnsureClass(napi_env env,
+@@ -9027,9 +9036,12 @@ void EnsureClass(napi_env env,
  
  }  // namespace
  
@@ -3135,49 +3146,10 @@ index 005b5431..64322561 100644
  
    auto& st = EnsureState(env);
    if (st.binding_ref == nullptr) napi_create_reference(env, out, 1, &st.binding_ref);
-@@ -9602,6 +9620,72 @@ bool EdgeCryptoGetSecureContextHolderFromObject(napi_env env,
+@@ -9602,6 +9614,17 @@ bool EdgeCryptoGetSecureContextHolderFromObject(napi_env env,
    return *out != nullptr;
  }
  
-+// For CeeSafe's messaging: a certificate.
-+struct SentCrypto {
-+  ncrypto::X509Pointer cert;
-+};
-+
-+extern "C" bool EdgeCeeCryptoSends(napi_env env, napi_value value) {
-+  bool tagged = false;
-+  return napi_check_object_type_tag(env, value, &kX509Tag, &tagged) == napi_ok && tagged;
-+}
-+
-+extern "C" void EdgeCeeCryptoSentFree(void* data) {
-+  delete static_cast<SentCrypto*>(data);
-+}
-+
-+extern "C" void* EdgeCeeCryptoSend(napi_env env, napi_value value) {
-+  X509HandleWrap* wrap = EdgeCeeCryptoSends(env, value) ? UnwrapX509Handle(env, value) : nullptr;
-+  if (wrap == nullptr || !wrap->cert) return nullptr;
-+  auto sent = std::make_unique<SentCrypto>();
-+  sent->cert = wrap->cert.view().clone();
-+  return sent->cert ? sent.release() : nullptr;
-+}
-+
-+// The object, or null with an exception pending.
-+extern "C" napi_value EdgeCeeCryptoReceive(napi_env env, void* data) {
-+  auto* sent = static_cast<SentCrypto*>(data);
-+  napi_value out = nullptr;
-+  napi_value ignored = nullptr;
-+  // The class is the crypto binding's, which this thread may not have asked for yet.
-+  if (GetBinding(env) != nullptr || EdgeRequireBuiltin(env, "internal/crypto/x509", &ignored)) {
-+    out = CreateX509HandleValue(env, std::move(sent->cert));
-+  }
-+  if (out != nullptr && !IsUndefined(env, out)) return out;
-+  bool pending = false;
-+  if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
-+    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone a certificate");
-+  }
-+  return nullptr;
-+}
-+
 +// For CeeSafe's keys: lib/'s classes of them are made when it is loaded. False with an exception pending when it fails.
 +extern "C" bool EdgeCeeKeysLoaded(napi_env env) {
 +  napi_value ignored = nullptr;
@@ -3187,22 +3159,6 @@ index 005b5431..64322561 100644
 +    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone key object");
 +  }
 +  return false;
-+}
-+
-+// For CeeSafe's TLS: whether a value is a SecureContext, and its SSL_CTX, which stays its own; null for any other value.
-+extern "C" bool EdgeCeeIsSecureContext(napi_env env, napi_value value) {
-+  napi_valuetype type = napi_undefined;
-+  bool tagged = false;
-+  return value != nullptr && napi_typeof(env, value, &type) == napi_ok && type == napi_object &&
-+      napi_check_object_type_tag(env, value, &kSecureContextTag, &tagged) == napi_ok && tagged;
-+}
-+
-+extern "C" SSL_CTX* EdgeCeeSecureContext(napi_env env, napi_value value) {
-+  edge::crypto::SecureContextHolder* holder = nullptr;
-+  if (!EdgeCeeIsSecureContext(env, value) || !EdgeCryptoGetSecureContextHolderFromObject(env, value, &holder)) {
-+    return nullptr;
-+  }
-+  return holder->ctx;
 +}
 +
  napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {

@@ -1145,20 +1145,9 @@ void EdgeStreamReqActivate(napi_env env,
 void EdgeStreamReqMarkDone(napi_env env, napi_value req_obj);
 }
 """)
-# TLS is CeeSafe's; the secure contexts it is given are Edge.js's still. An object that is one is tagged, to know it by.
+# TLS is CeeSafe's.
 sub("src/edge_tls_wrap.h", "napi_value EdgeInstallTlsWrapBinding(napi_env env);\n",
     "extern \"C\" napi_value EdgeInstallTlsWrapBinding(napi_env env);  // C, for CeeSafe\n")
-sub("src/internal_binding/binding_crypto.cc", """napi_value SecureContextCtor(napi_env env, napi_callback_info info) {
-""", """constexpr napi_type_tag kSecureContextTag = {0x5c8d1f0a3b7e4296, 0x9a41e6d27c03b58f};
-
-napi_value SecureContextCtor(napi_env env, napi_callback_info info) {
-""")
-sub("src/internal_binding/binding_crypto.cc", """  napi_wrap(env, this_arg, wrap, SecureContextFinalize, nullptr, &wrap->wrapper_ref);
-  return this_arg;
-""", """  napi_wrap(env, this_arg, wrap, SecureContextFinalize, nullptr, &wrap->wrapper_ref);
-  napi_type_tag_object(env, this_arg, &kSecureContextTag);
-  return this_arg;
-""")
 # process.env: Node's object, made by an extension of the V8 provider's, which messages can have a copy of; a Proxy cannot be
 # sent. The other providers keep the Proxy.
 sub("src/edge_environment.h", "  std::map<std::string, std::string> snapshot_env_vars() const;\n",
@@ -1328,63 +1317,9 @@ sub("src/edge_errors_binding.cc", """        t == napi_function) {
     if (fatal_exception != nullptr && t == napi_function) {
       napi_value from_promise_value = nullptr;
 """)
-# messaging: what a message has of a certificate. Its object is tagged, so that no other passes for one.
-sub("src/internal_binding/binding_crypto.cc", """napi_value X509HandleConstructor(napi_env env, napi_callback_info info) {
-""", """constexpr napi_type_tag kX509Tag = {0x81d3c6f45a0e472b, 0x9e2750bd36fa148c};
-
-napi_value X509HandleConstructor(napi_env env, napi_callback_info info) {
-""")
-sub("src/internal_binding/binding_crypto.cc", """  if (napi_wrap(env, this_arg, wrap, X509HandleFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
-    delete wrap;
-    return Undefined(env);
-  }
-""", """  if (napi_wrap(env, this_arg, wrap, X509HandleFinalize, nullptr, &wrap->wrapper_ref) != napi_ok) {
-    delete wrap;
-    return Undefined(env);
-  }
-  napi_type_tag_object(env, this_arg, &kX509Tag);
-""")
+# messaging: a key that arrives has one of lib/'s classes, and a certificate the crypto binding's.
 sub("src/internal_binding/binding_crypto.cc", """napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
-""", """// For CeeSafe's messaging: a certificate.
-struct SentCrypto {
-  ncrypto::X509Pointer cert;
-};
-
-extern "C" bool EdgeCeeCryptoSends(napi_env env, napi_value value) {
-  bool tagged = false;
-  return napi_check_object_type_tag(env, value, &kX509Tag, &tagged) == napi_ok && tagged;
-}
-
-extern "C" void EdgeCeeCryptoSentFree(void* data) {
-  delete static_cast<SentCrypto*>(data);
-}
-
-extern "C" void* EdgeCeeCryptoSend(napi_env env, napi_value value) {
-  X509HandleWrap* wrap = EdgeCeeCryptoSends(env, value) ? UnwrapX509Handle(env, value) : nullptr;
-  if (wrap == nullptr || !wrap->cert) return nullptr;
-  auto sent = std::make_unique<SentCrypto>();
-  sent->cert = wrap->cert.view().clone();
-  return sent->cert ? sent.release() : nullptr;
-}
-
-// The object, or null with an exception pending.
-extern "C" napi_value EdgeCeeCryptoReceive(napi_env env, void* data) {
-  auto* sent = static_cast<SentCrypto*>(data);
-  napi_value out = nullptr;
-  napi_value ignored = nullptr;
-  // The class is the crypto binding's, which this thread may not have asked for yet.
-  if (GetBinding(env) != nullptr || EdgeRequireBuiltin(env, "internal/crypto/x509", &ignored)) {
-    out = CreateX509HandleValue(env, std::move(sent->cert));
-  }
-  if (out != nullptr && !IsUndefined(env, out)) return out;
-  bool pending = false;
-  if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
-    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone a certificate");
-  }
-  return nullptr;
-}
-
-// For CeeSafe's keys: lib/'s classes of them are made when it is loaded. False with an exception pending when it fails.
+""", """// For CeeSafe's keys: lib/'s classes of them are made when it is loaded. False with an exception pending when it fails.
 extern "C" bool EdgeCeeKeysLoaded(napi_env env) {
   napi_value ignored = nullptr;
   if (EdgeRequireBuiltin(env, "internal/crypto/keys", &ignored)) return true;
@@ -1397,27 +1332,8 @@ extern "C" bool EdgeCeeKeysLoaded(napi_env env) {
 
 napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
 """)
-sub("src/internal_binding/binding_crypto.cc", """napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
-""", """// For CeeSafe's TLS: whether a value is a SecureContext, and its SSL_CTX, which stays its own; null for any other value.
-extern "C" bool EdgeCeeIsSecureContext(napi_env env, napi_value value) {
-  napi_valuetype type = napi_undefined;
-  bool tagged = false;
-  return value != nullptr && napi_typeof(env, value, &type) == napi_ok && type == napi_object &&
-      napi_check_object_type_tag(env, value, &kSecureContextTag, &tagged) == napi_ok && tagged;
-}
-
-extern "C" SSL_CTX* EdgeCeeSecureContext(napi_env env, napi_value value) {
-  edge::crypto::SecureContextHolder* holder = nullptr;
-  if (!EdgeCeeIsSecureContext(env, value) || !EdgeCryptoGetSecureContextHolderFromObject(env, value, &holder)) {
-    return nullptr;
-  }
-  return holder->ctx;
-}
-
-napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
-""")
 # crypto: CeeSafe puts its part on the binding first, so that Edge.js's adds only what is missing. Keys are CeeSafe's,
-# and what is still Edge.js's (key exchange and derivation, certificates) looks into their handles by HeldKey.
+# and what is still Edge.js's (key exchange and derivation) looks into their handles by HeldKey.
 sub("src/internal_binding/binding_crypto.cc", """KeyObjectWrap* UnwrapKeyObject(napi_env env, napi_value this_arg) {
 """, """// A handle's key, as the code here has always had it, for as long as this lives; null for any other value.
 class HeldKey {
@@ -1812,9 +1728,31 @@ sub("src/edge_environment.cc", """        auto found = std::find_if(
         if (found != cleanup_hooks_.end()) {
           EraseCleanupHook(found);
 """)
+# The certificates that come with Node are in a header of its, which CeeSafe reads here. It is told once how the process
+# was started: what it trusts, as the last option has it, which is over NODE_USE_SYSTEM_CA.
+sub("src/crypto/edge_crypto_binding.cc", """napi_value CryptoGetBundledRootCertificates(napi_env env, napi_callback_info /*info*/) {
+""", """extern "C" const char* const* EdgeCeeRootCertificates(size_t* count) {
+  *count = sizeof(kBundledRootCerts) / sizeof(kBundledRootCerts[0]);
+  return kBundledRootCerts;
+}
+
+napi_value CryptoGetBundledRootCertificates(napi_env env, napi_callback_info /*info*/) {
+""")
+sub("src/edge_module_loader.cc", """  bool saw_use_env_proxy_cli = false;
+""", """  bool saw_use_env_proxy_cli = false;
+  if (EnvironmentOptionEnabled(env, "NODE_USE_SYSTEM_CA")) SetBoolProperty(env, out, "--use-system-ca", true);
+""")
+# types.isExternal(): a check whose number is 0 was taken for none.
+sub("src/edge_util.cc", """enum class TypeCheckKind : uintptr_t {
+  kExternal,
+""", """enum class TypeCheckKind : uintptr_t {
+  kExternal = 1,
+""")
 # --enable-fips and --force-fips turn FIPS on, or keep the process from starting, as in Node.
 sub("src/edge_runtime.cc", """bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
 """, """extern "C" bool EdgeCeeFipsStart();
+// `system` is 1 for --use-system-ca, 0 for --no-use-system-ca, and -1 for neither.
+extern "C" void EdgeCeeRootsStart(bool openssl, int system);
 
 bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
 """)
@@ -1834,6 +1772,20 @@ sub("src/edge_runtime.cc", """      *error_out = "OpenSSL configuration error:\\
     }
     return false;
   }
+
+#ifdef NODE_OPENSSL_CERT_STORE
+  bool openssl_ca = true;
+#else
+  bool openssl_ca = false;
+#endif
+  int system_ca = -1;
+  for (const std::string& option : exec_argv) {
+    if (option == "--use-openssl-ca") openssl_ca = true;
+    if (option == "--use-bundled-ca") openssl_ca = false;
+    if (option == "--use-system-ca") system_ca = 1;
+    if (option == "--no-use-system-ca") system_ca = 0;
+  }
+  EdgeCeeRootsStart(openssl_ca, system_ca);
 """)
 # The secure heap's options as Node reads them: less than 2 bytes are none, and 2 is the least block unless told more.
 sub("src/edge_module_loader.cc", """      {"--secure-heap-min", 0},

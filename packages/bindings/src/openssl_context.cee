@@ -1,0 +1,156 @@
+import napi;
+
+// What crypto_context.cee and crypto_roots.cee call of OpenSSL: the contexts that TLS connections are made with, the
+// stores of certificates that they trust, PKCS #12, and engines. As openssl.cee and those after it, whose types these use.
+
+@header("openssl/ssl.h", "openssl/x509.h", "openssl/x509_vfy.h", "openssl/pem.h", "openssl/pkcs12.h", "openssl/dh.h", "openssl/engine.h", "openssl/crypto.h", "openssl/evp.h", "openssl/hmac.h", "openssl/bio.h", "openssl/err.h")
+extern "C" {
+    struct PKCS12_st;
+    struct X509_crl_st;
+    struct crypto_ex_data_st;
+    struct ui_method_st;
+
+    fn TLS_server_method() -> *ssl_method_st;
+    fn TLS_client_method() -> *ssl_method_st;
+    fn SSL_CTX_set_options(ctx: *mut ssl_ctx_st, options: u64) -> u64;
+    fn SSL_CTX_set_cipher_list(ctx: *mut ssl_ctx_st, list: *CChar) -> i32;
+    fn SSL_CTX_set_ciphersuites(ctx: *mut ssl_ctx_st, list: *CChar) -> i32;
+    fn SSL_CTX_use_certificate(ctx: *mut ssl_ctx_st, cert: *mut x509_st) -> i32;
+    fn SSL_CTX_use_PrivateKey(ctx: *mut ssl_ctx_st, key: *mut evp_pkey_st) -> i32;
+    fn SSL_CTX_set_cert_store(ctx: *mut ssl_ctx_st, store: *mut x509_store_st);
+    fn SSL_CTX_add_client_CA(ctx: *mut ssl_ctx_st, cert: *mut x509_st) -> i32;
+    fn SSL_CTX_set_session_id_context(ctx: *mut ssl_ctx_st, id: *u8, length: u32) -> i32;
+    fn SSL_CTX_set_timeout(ctx: *mut ssl_ctx_st, seconds: i64) -> i64;
+    fn SSL_CTX_set_client_cert_engine(ctx: *mut ssl_ctx_st, engine: *mut engine_st) -> i32;
+    fn SSL_CTX_set_ex_data(ctx: *mut ssl_ctx_st, index: i32, data: *mut void) -> i32;
+    fn SSL_CTX_get_ex_data(ctx: *ssl_ctx_st, index: i32) -> *mut void;
+    fn CRYPTO_get_ex_new_index(
+        class: i32,
+        number: i64,
+        pointer: *mut void,
+        made: extern "C" fn(*mut void, *mut void, *mut crypto_ex_data_st, i32, i64, *mut void),
+        copied: extern "C" fn(*mut crypto_ex_data_st, *crypto_ex_data_st, *mut *mut void, i32, i64, *mut void) -> i32,
+        freed: extern "C" fn(*mut void, *mut void, *mut crypto_ex_data_st, i32, i64, *mut void),
+    ) -> i32;
+
+    fn X509_STORE_new() -> *mut x509_store_st;
+    fn X509_STORE_free(store: *mut x509_store_st);
+    fn X509_STORE_up_ref(store: *mut x509_store_st) -> i32;
+    fn X509_STORE_add_cert(store: *mut x509_store_st, cert: *mut x509_st) -> i32;
+    fn X509_STORE_add_crl(store: *mut x509_store_st, crl: *mut X509_crl_st) -> i32;
+    fn X509_STORE_set_flags(store: *mut x509_store_st, flags: u64) -> i32;
+    fn X509_STORE_set_default_paths(store: *mut x509_store_st) -> i32;
+    fn X509_get_default_cert_file() -> *CChar;
+    fn X509_get_default_cert_file_env() -> *CChar;
+    fn X509_get_default_cert_dir() -> *CChar;
+    fn X509_get_default_cert_dir_env() -> *CChar;
+    fn X509_cmp(a: *x509_st, b: *x509_st) -> i32;
+    fn X509_CRL_free(crl: *mut X509_crl_st);
+    fn OSSL_STACK_OF_X509_free(certs: *mut stack_st_X509);
+    fn BIO_new_file(name: *CChar, mode: *CChar) -> *mut bio_st;
+
+    fn PEM_read_bio_X509(
+        bio: *mut bio_st,
+        into: *mut *mut x509_st,
+        ask: extern "C" fn(*mut CChar, i32, i32, *mut void) -> i32,
+        given: *mut void,
+    ) -> *mut x509_st;
+    fn PEM_read_bio_X509_CRL(
+        bio: *mut bio_st,
+        into: *mut *mut X509_crl_st,
+        ask: extern "C" fn(*mut CChar, i32, i32, *mut void) -> i32,
+        given: *mut void,
+    ) -> *mut X509_crl_st;
+    fn PEM_read_bio_DHparams(
+        bio: *mut bio_st,
+        into: *mut *mut dh_st,
+        ask: extern "C" fn(*mut CChar, i32, i32, *mut void) -> i32,
+        given: *mut void,
+    ) -> *mut dh_st;
+    fn DH_get0_pqg(dh: *dh_st, p: *mut *bignum_st, q: *mut *bignum_st, g: *mut *bignum_st);
+    fn d2i_PKCS12_bio(bio: *mut bio_st, into: *mut *mut PKCS12_st) -> *mut PKCS12_st;
+    fn PKCS12_parse(p12: *mut PKCS12_st, pass: *CChar, key: *mut *mut evp_pkey_st, cert: *mut *mut x509_st, others: *mut *mut stack_st_X509) -> i32;
+    fn PKCS12_free(p12: *mut PKCS12_st);
+
+    fn ENGINE_init(engine: *mut engine_st) -> i32;
+    fn ENGINE_finish(engine: *mut engine_st) -> i32;
+    fn ENGINE_load_private_key(engine: *mut engine_st, name: *CChar, ask: *mut ui_method_st, given: *mut void) -> *mut evp_pkey_st;
+    fn EVP_aes_128_cbc() -> *evp_cipher_st;
+
+    const BIO_C_SET_BUF_MEM_EOF_RETURN: i32 = 130;
+    const SSL_CTRL_SET_TMP_DH: i32 = 3;
+    const SSL_CTRL_SET_SESS_CACHE_MODE: i32 = 44;
+    const SSL_CTRL_SET_TLSEXT_TICKET_KEY_CB: i32 = 72;
+    const SSL_CTRL_CLEAR_MODE: i32 = 78;
+    const SSL_CTRL_CLEAR_EXTRA_CHAIN_CERTS: i32 = 83;
+    const SSL_CTRL_CHAIN_CERT: i32 = 89;
+    const SSL_CTRL_SET_GROUPS_LIST: i32 = 92;
+    const SSL_CTRL_SET_SIGALGS_LIST: i32 = 98;
+    const SSL_CTRL_SET_DH_AUTO: i32 = 118;
+    const SSL_CTRL_SET_MIN_PROTO_VERSION: i32 = 123;
+    const SSL_CTRL_SET_MAX_PROTO_VERSION: i32 = 124;
+    const SSL_CTRL_GET_MIN_PROTO_VERSION: i32 = 130;
+    const SSL_CTRL_GET_MAX_PROTO_VERSION: i32 = 131;
+    const SSL_OP_ALLOW_CLIENT_RENEGOTIATION: u64 = 0x100;
+    const SSL_MODE_NO_AUTO_CHAIN: i64 = 8;
+    const SSL_SESS_CACHE_CLIENT: i64 = 1;
+    const SSL_SESS_CACHE_SERVER: i64 = 2;
+    const SSL_SESS_CACHE_NO_AUTO_CLEAR: i64 = 0x80;
+    const SSL_SESS_CACHE_NO_INTERNAL: i64 = 0x300;
+    const SSL_R_NO_CIPHER_MATCH: i32 = 185;
+    const CRYPTO_EX_INDEX_SSL_CTX: i32 = 1;
+    const X509_V_FLAG_CRL_CHECK: u64 = 0x4;
+    const X509_V_FLAG_CRL_CHECK_ALL: u64 = 0x8;
+    const X509_V_FLAG_PARTIAL_CHAIN: u64 = 0x80000;
+    const PEM_R_NO_START_LINE: i32 = 108;
+    const ERR_R_UNSUPPORTED: i32 = 0x8010c;
+}
+
+/// The reason that an error's number names, as ERR_GET_REASON.
+fn errorReason(error: u64) -> i32 => if ((error & 0x80000000) != 0) truncate<i32>(error & 0x7fffffff) else truncate<i32>(error & 0x7fffff);
+
+/// Whether an error is that there was no more PEM to read.
+fn errorIsEnd(error: u64) -> bool => errorLibrary(error) == ERR_LIB_PEM && errorReason(error) == PEM_R_NO_START_LINE;
+
+/// One count of a store of certificates.
+struct CertificateStore {
+    raw: *mut x509_store_st;
+
+    /// Safety: the count is this one's own.
+    drop { unsafe { X509_STORE_free(this.raw); } }
+}
+
+struct Pkcs12 {
+    raw: *mut PKCS12_st;
+
+    /// Safety: the structure is this one's own, or null.
+    drop { unsafe { PKCS12_free(this.raw); } }
+}
+
+struct RevocationList {
+    raw: *mut X509_crl_st;
+
+    /// Safety: as Pkcs12.
+    drop { unsafe { X509_CRL_free(this.raw); } }
+}
+
+/// An engine that OpenSSL found by its name, or by the name of its file; null for none.
+struct Engine {
+    raw: *mut engine_st;
+
+    /// Safety: the count is this one's own, or there is none.
+    drop { let _ = unsafe { ENGINE_free(this.raw) }; }
+
+    /// `name` ends with a zero. What OpenSSL has against it stays in its queue.
+    /// Safety: OpenSSL copies the strings.
+    fn named(name: Slice<u8>) -> Engine {
+        let text = name.ptr as *CChar;
+        let own = unsafe { ENGINE_by_id(text) };
+        if (!own.isNull()) { return Engine { raw: own }; }
+        let loaded = Engine { raw: unsafe { ENGINE_by_id(c"dynamic".ptr()) } };
+        if (loaded.raw.isNull() || unsafe { ENGINE_ctrl_cmd_string(loaded.raw, c"SO_PATH".ptr(), text, 0) == 0 || ENGINE_ctrl_cmd_string(loaded.raw, c"LOAD".ptr(), 0 as *CChar, 0) == 0 }) {
+            return Engine { raw: 0 as *mut engine_st };
+        }
+        return loaded;
+    }
+}
