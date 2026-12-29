@@ -94,10 +94,10 @@ fn uvFailure(env: Env, code: i32, syscall: StringView) -> Failure => match (uvEx
 // Stopping.
 
 /// abort(). Node's cannot be called with `new`, as none of its binding's functions can; a test asks that of this one.
-/// Safety: abort() takes nothing and does not return.
+/// It shows where, as Node's does.
 fn processAbort(call: Call) -> Result<Value, Failure> {
     if (call.constructing()) { return Err(call.env().throwPlainTypeError("process.abort is not a constructor")); }
-    unsafe { abort(); }
+    abortShown();
     return call.env().undefined();
 }
 

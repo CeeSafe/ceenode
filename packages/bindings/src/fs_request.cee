@@ -113,11 +113,61 @@ fn fsSyscall(op: FsOp) -> StringView<static> => match (op) {
 /// Safety: libuv compares it with null, and calls none.
 fn fsAtOnce() -> extern "C" fn(*mut uv_fs_s) => unsafe { 0 as extern "C" fn(*mut uv_fs_s) };
 
+/// What a trace calls the operation, done at once or later.
+fn fsTraceName(op: FsOp, later: bool) -> StringView<static> => match (op) {
+    FsOp.Scandir => if (later) "scandir" else "readdir",
+    FsOp.Utime => if (later) "utime" else "utimes",
+    FsOp.Futime => if (later) "futime" else "futimes",
+    FsOp.Lutime => if (later) "lutime" else "lutimes",
+    _ => fsSyscall(op),
+};
+
+/// fsAsk, with a trace of an operation that is done at once.
+/// Safety: as fsAsk.
+unsafe fn fsStart(loop_: *mut uv_loop_s, uv: *mut uv_fs_s, work: borrow FsWork, done: extern "C" fn(*mut uv_fs_s)) -> i32 {
+    if (!loop_.isNull() || !traceOn(TRACE_FS_SYNC)) { return fsAsk(loop_, uv, work, done); }
+    let name = TraceName.of("fs.sync.", fsTraceName(work.op, false));
+    traceAdd(TRACE_FS_SYNC, "B", name.view(), 0, []);
+    let result = fsAsk(loop_, uv, work, done);
+    let moved = if (result < 0) -1 else result as i64;
+    match (work.op) {
+        FsOp.Read => { traceAdd(TRACE_FS_SYNC, "E", name.view(), 0, [traceWhole(c"bytesRead", moved)][..]); }
+        FsOp.Write => { traceAdd(TRACE_FS_SYNC, "E", name.view(), 0, [traceWhole(c"bytesWritten", moved)][..]); }
+        _ => { traceAdd(TRACE_FS_SYNC, "E", name.view(), 0, []); }
+    }
+    return result;
+}
+
+/// A request begins, to a trace: its paths, by the names that Node has for them, which has its own for mkdir.
+fn fsTraceBegin(work: borrow FsWork, id: u64) {
+    if (!traceOn(TRACE_FS_ASYNC)) { return; }
+    let made = work.op == FsOp.Mkdir || work.op == FsOp.Mkdirp;
+    let name = if (made) "unlink" else fsTraceName(work.op, true);
+    let path = upToZero(work.path.view());
+    let dest = upToZero(work.dest.view());
+    match (work.op) {
+        FsOp.Symlink => { traceAdd(TRACE_FS_ASYNC, "b", name.bytes(), id, [traceText(c"target", path), traceText(c"path", dest)][..]); }
+        FsOp.Rename => { traceAdd(TRACE_FS_ASYNC, "b", name.bytes(), id, [traceText(c"old_path", path), traceText(c"new_path", dest)][..]); }
+        FsOp.Link | FsOp.CopyFile => { traceAdd(TRACE_FS_ASYNC, "b", name.bytes(), id, [traceText(c"src", path), traceText(c"dest", dest)][..]); }
+        _ => {
+            if (work.path.length == 0) { traceAdd(TRACE_FS_ASYNC, "b", name.bytes(), id, []); }
+            else { traceAdd(TRACE_FS_ASYNC, "b", name.bytes(), id, [traceText(c"path", path)][..]); }
+        }
+    }
+}
+
+/// The same of a request that is for a descriptor.
+fn fsTraceOpen(name: StringView, id: u64) { if (traceOn(TRACE_FS_ASYNC)) { traceAdd(TRACE_FS_ASYNC, "b", name.bytes(), id, []); } }
+
+fn fsTraceEnd(name: StringView, id: u64, result: i64) {
+    if (traceOn(TRACE_FS_ASYNC)) { traceAdd(TRACE_FS_ASYNC, "e", name.bytes(), id, [traceWhole(c"result", result)][..]); }
+}
+
 /// Asks libuv for the operation: its error, or a result that is not negative.
 /// Safety: `uv` is the caller's, in no use, and is cleaned up after. The paths end with a zero byte, and the pieces are
 /// live memory, for the call when `done` is none; otherwise libuv copies the paths and the list of the pieces, and the
 /// pieces' memory is held until `done`. mkdtemp writes the name into the path, which is the work's own.
-unsafe fn fsStart(loop_: *mut uv_loop_s, uv: *mut uv_fs_s, work: borrow FsWork, done: extern "C" fn(*mut uv_fs_s)) -> i32 {
+unsafe fn fsAsk(loop_: *mut uv_loop_s, uv: *mut uv_fs_s, work: borrow FsWork, done: extern "C" fn(*mut uv_fs_s)) -> i32 {
     let path = work.path.view().ptr as *CChar;
     let dest = work.dest.view().ptr as *CChar;
     let bufs = work.bufs.view().ptr as *uv_buf_t;
@@ -615,9 +665,11 @@ fn fsLaterWith<region s>(env: Env<s>, ask: FsAsk<s>, work: FsWork, memory: KeptP
     let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_s };
     unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
     fsRequestBegin(ask.object, ask.request);
+    fsTraceBegin(borrow call.work, raw as usize as u64);
     let error = unsafe { fsStart(loop_, uv, borrow call.work, fsDone) };
     if (error < 0) {
         unsafe { env.host().removeCleanup(fsCallGone, raw as *mut void); }
+        fsTraceEnd(fsTraceName(call.work.op, true), raw as usize as u64, error as i64);
         let told = match (fsError(env, borrow call.work, error, null)) {
             Ok(value) => fsRequestTell(env, ask.object, ask.request, value, true),
             Err(failure) => {
@@ -664,6 +716,7 @@ fn fsDone(uv: *mut uv_fs_s) {
     }
     if (!call.teardown.get()) {
         unsafe { call.host.removeCleanup(fsCallGone, raw as *mut void); }
+        fsTraceEnd(fsTraceName(call.work.op, true), raw as usize as u64, result as i64);
         unsafe { call.host.enter(borrow FsEnding { call: call, uv: uv, result: result }); }
         fsRequestLeft(unsafe { Ptr.toBorrow(call.request as *FsRequest) });
     }

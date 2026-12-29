@@ -881,7 +881,9 @@ fn writeResultOf(env: Env, stream: borrow Stream, left: Left) -> Result<void, Fa
 fn workRun(req: *mut uv_work_s) {
     let raw = unsafe { uv_req_get_data(req as *uv_req_s) } as *mut Stream;
     let stream = unsafe { Ptr.toBorrow(raw as *Stream) };
+    poolTraceNow("B", "zlib");
     doWork(stream, raw);
+    poolTraceNow("E", "zlib");
     stream.onPool.store(0);
 }
 
@@ -893,6 +895,7 @@ fn workRun(req: *mut uv_work_s) {
 fn afterWork(req: *mut uv_work_s, status: i32) {
     let raw = unsafe { uv_req_get_data(req as *uv_req_s) } as *mut Stream;
     let stream = unsafe { Ptr.toBorrow(raw as *Stream) };
+    poolTraceEnd("zlib", raw as usize as u64, status);
     stream.writing.set(false);
     if (stream.orphan.get()) {
         let _ = stream.target.replace(null);
@@ -1070,6 +1073,7 @@ fn writeWith<region s>(call: Call<s>, async_: bool) -> Result<Value<s>, Failure>
     unsafe { uv_req_set_data(work as *mut uv_req_s, raw as *mut void); }
     stream.writing.set(true);
     stream.onPool.store(1);
+    poolTraceBegin("zlib", raw as usize as u64);
     let queued = unsafe { uv_queue_work(loop_, work, workRun, afterWork) };
     if (queued < 0) {
         stream.writing.set(false);

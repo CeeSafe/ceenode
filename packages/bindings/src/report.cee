@@ -1,0 +1,1254 @@
+import napi;
+
+// Node's diagnostic report, as node_report.cc, node_report_module.cc and node_report_utils.cc make it: one writer for
+// process.report, for a signal, for what nobody caught, and for a fatal error or a heap that is full, when no JavaScript
+// can run. What is the process's to say (where it goes, its name, its form, whether a fatal error makes one) is in the
+// options of the command line; the rest is each env's, in REPORTS, which can be read without the engine.
+
+@header("sys/resource.h")
+extern "C" {
+    const RLIMIT_CORE: i32;
+    const RLIMIT_DATA: i32;
+    const RLIMIT_FSIZE: i32;
+    const RLIMIT_MEMLOCK: i32;
+    const RLIMIT_RSS: i32;
+    const RLIMIT_NOFILE: i32;
+    const RLIMIT_STACK: i32;
+    const RLIMIT_CPU: i32;
+    const RLIMIT_NPROC: i32;
+    const RLIMIT_AS: i32;
+}
+
+@header("sys/syscall.h")
+extern "C" {
+    const SYS_prlimit64: i32;
+}
+
+@header("execinfo.h")
+extern "C" {
+    fn backtrace(frames: *mut *mut void, count: i32) -> i32;
+}
+
+@header("time.h")
+extern "C" {
+    struct tm { tm_sec: i32; tm_min: i32; tm_hour: i32; tm_mday: i32; tm_mon: i32; tm_year: i32; }
+    fn localtime_r(time: *i64, into: *mut tm) -> *mut tm;
+}
+
+@header("uv.h")
+extern "C" {
+    @cvalue("offsetof(uv_timer_t, timeout)")
+    const TIMER_DUE_AT: usize = 128;
+    @cvalue("offsetof(uv_signal_t, signum)")
+    const SIGNAL_NUMBER_AT: usize = 104;
+}
+
+@header("netdb.h")
+extern "C" {
+    const NI_NUMERICSERV: i32;
+}
+
+extern "C" {
+    fn syscall(number: CLong, ...) -> CLong;
+    fn snprintf(into: *mut CChar, size: usize, format: *CChar, ...) -> i32;
+    /// The patch's: the names of what is at an address, and the libraries that are loaded.
+    fn EdgeCeeSymbol(address: *void, to: *mut void, said: extern "C" fn(*mut void, *CChar, usize) -> bool);
+    fn EdgeCeeLibraries(to: *mut void, each: extern "C" fn(*mut void, *CChar, *CChar));
+    /// The versions of what the process is made of, its release, or itself and its system.
+    fn EdgeCeeVersions(which: i32, to: *mut void, each: extern "C" fn(*mut void, *CChar, *CChar));
+    /// The variables of the process, one at a time.
+    fn EdgeCeeVariablesEach(to: *mut void, each: extern "C" fn(*mut void, *CChar, *CChar));
+    /// The engine's: whether the env's has a context entered, the frames of its JavaScript, its heap, and the text of a
+    /// symbol. None of them makes anything in the heap but the frames and the text.
+    fn EdgeCeeInContext(env: *mut void) -> bool;
+    fn EdgeCeeFrames(env: *mut void, to: *mut void, each: extern "C" fn(*mut void, *CChar, usize)) -> i32;
+    fn EdgeCeeHeap(env: *mut void, numbers: *mut u64);
+    fn EdgeCeeHeapSpace(env: *mut void, index: usize, numbers: *mut u64) -> *CChar;
+    fn EdgeCeeSymbolText(env: *mut void, symbol: *mut void, to: *mut void, said: extern "C" fn(*mut void, *CChar, usize) -> bool);
+    fn EdgeCeeSayFrames();
+}
+
+// JSON as it is written.
+
+/// Writes JSON to a file as it comes, or into memory for a descriptor of -1, as Node's JSONWriter lays it out.
+struct JsonWriter {
+    out: Vector<u8>;
+    fd: i32;
+    compact: bool;
+    indent: usize;
+    /// A comma goes before what is next.
+    follows: bool;
+
+    /// The start of whatever is next.
+    fn next(borrow mut this) -> Result<void, Failure> {
+        if (this.fd >= 0 && this.out.length >= 8192) { this.flush(); }
+        if (this.follows) { this.out.push(44)?; }
+        return this.line();
+    }
+
+    fn line(borrow mut this) -> Result<void, Failure> {
+        if (this.compact) { return Ok(); }
+        this.out.push(10)?;
+        for (_ in 0..this.indent) { this.out.push(32)?; }
+        return Ok();
+    }
+
+    fn string(borrow mut this, text: Slice<u8>) -> Result<void, Failure> {
+        return jsonTextTo(borrow mut this.out, text);
+    }
+
+    fn key(borrow mut this, name: Slice<u8>) -> Result<void, Failure> {
+        this.next()?;
+        this.string(name)?;
+        this.out.push(58)?;
+        if (!this.compact) { this.out.push(32)?; }
+        return Ok();
+    }
+
+    /// Begins an object or an array, with the bracket that it begins with.
+    fn begin(borrow mut this, bracket: u8) -> Result<void, Failure> {
+        this.next()?;
+        return this.opened(bracket);
+    }
+
+    fn beginAt(borrow mut this, name: Slice<u8>, bracket: u8) -> Result<void, Failure> {
+        this.key(name)?;
+        return this.opened(bracket);
+    }
+
+    fn opened(borrow mut this, bracket: u8) -> Result<void, Failure> {
+        this.out.push(bracket)?;
+        this.indent += 2;
+        this.follows = false;
+        return Ok();
+    }
+
+    /// Ends it, with the bracket that it ends with.
+    fn end(borrow mut this, bracket: u8) -> Result<void, Failure> {
+        this.indent -= 2;
+        this.line()?;
+        this.out.push(bracket)?;
+        this.follows = true;
+        return Ok();
+    }
+
+    fn text(borrow mut this, name: StringView, value: Slice<u8>) -> Result<void, Failure> => this.textAt(name.bytes(), value);
+
+    fn textAt(borrow mut this, name: Slice<u8>, value: Slice<u8>) -> Result<void, Failure> {
+        this.key(name)?;
+        this.string(value)?;
+        this.follows = true;
+        return Ok();
+    }
+
+    /// A value that is not a string, as it is written.
+    fn plain(borrow mut this, name: StringView, value: StringView) -> Result<void, Failure> {
+        this.key(name.bytes())?;
+        this.out.extend(value.bytes())?;
+        this.follows = true;
+        return Ok();
+    }
+
+    fn flag(borrow mut this, name: StringView, value: bool) -> Result<void, Failure> => this.plain(name, if (value) "true" else "false");
+
+    fn whole(borrow mut this, name: StringView, value: u64) -> Result<void, Failure> => this.plain(name, value.toString()?.view());
+
+    fn signed(borrow mut this, name: StringView, value: i64) -> Result<void, Failure> => this.plain(name, value.toString()?.view());
+
+    /// A number as C++'s streams write one, to six digits.
+    /// Safety: snprintf writes at most `room.length` bytes, with a zero byte last.
+    fn real(borrow mut this, name: StringView, value: f64) -> Result<void, Failure> {
+        var room = [0u8; 40];
+        let _ = unsafe { snprintf(borrow mut room[0] as *mut u8 as *mut CChar, room.length, c"%g".ptr(), value) };
+        this.key(name.bytes())?;
+        this.out.extend(upToZero(room[..]))?;
+        this.follows = true;
+        return Ok();
+    }
+
+    fn element(borrow mut this, value: Slice<u8>) -> Result<void, Failure> {
+        this.next()?;
+        this.string(value)?;
+        this.follows = true;
+        return Ok();
+    }
+
+    /// Another writer's JSON, with each of its lines moved in.
+    fn foreign(borrow mut this, json: Slice<u8>) -> Result<void, Failure> {
+        this.next()?;
+        var start = true;
+        for (byte in json) {
+            if (start) { for (_ in 0..this.indent) { this.out.push(32)?; } }
+            this.out.push(byte)?;
+            start = byte == 10;
+        }
+        if (start) { for (_ in 0..this.indent) { this.out.push(32)?; } }
+        this.follows = true;
+        return Ok();
+    }
+
+    /// Gives the file what there is. What the file refuses is lost, as it is with Node's stream.
+    fn flush(borrow mut this) {
+        let _ = fileSay(this.fd, this.out.view());
+        this.out.clear();
+    }
+}
+
+/// Writes all of it, or what can be: a pipe that is full is waited for a while.
+/// Safety: write() reads at most `count` bytes of a live slice.
+fn fileSay(fd: i32, bytes: Slice<u8>) -> bool {
+    var done: usize = 0;
+    var tries = 0;
+    while (done < bytes.length && tries < 2000) {
+        let rest = bytes[done..bytes.length];
+        let wrote = unsafe { write(fd, rest.ptr as *void, rest.length) };
+        if (wrote > 0) {
+            done += truncate<usize>(wrote);
+            tries = 0;
+        } else {
+            tries += 1;
+            unsafe { uv_sleep(1); }
+        }
+    }
+    return done == bytes.length;
+}
+
+// What an env says of its reports.
+
+struct ReportState {
+    env: u64;
+    withoutNetwork: bool;
+    withoutVariables: bool;
+    onSignal: bool;
+    onUncaught: bool;
+    signal: Vector<u8>;
+}
+
+static REPORTS: Mutex<Vector<ReportState>> = Mutex<Vector<ReportState>>.constant(Vector<ReportState>.empty());
+
+/// The reports that were given a name by the process.
+static REPORT_COUNT: AtomicU32 = AtomicU32.constant(0);
+
+/// The heap was full, after which the engine is asked for no frames.
+static HEAP_FULL: AtomicBool = AtomicBool.constant(false);
+
+/// Begins what the env says, as its options have it.
+/// Safety: the hook is given the env's address, which it only compares.
+fn reportBegun(env: Env) -> Result<void, Failure> {
+    let id = env.id();
+    let now = borrow envOptions(env)?.now;
+    let state = ReportState {
+        env: id,
+        withoutNetwork: now.on("--report-exclude-network"),
+        withoutVariables: now.on("--report-exclude-env"),
+        onSignal: now.on("--report-on-signal"),
+        onUncaught: now.on("--report-uncaught-exception"),
+        signal: bytesFrom(now.text("--report-signal"))?,
+    };
+    {
+        var guard = REPORTS.lock();
+        let all = guard.data();
+        for (i in 0..all.length) { if (all[i].env == id) { return Ok(); } }
+        all.push(state)?;
+    }
+    return unsafe { env.host().addCleanup(reportEnded, env.raw()) };
+}
+
+/// Safety: N-API calls this once, as the env ends, with what reportBegun gave it.
+@callback
+fn reportEnded(data: *mut void) {
+    var guard = REPORTS.lock();
+    let all = guard.data();
+    for (i in 0..all.length) {
+        if (all[i].env == data as usize as u64) {
+            let _ = all.remove(i);
+            return;
+        }
+    }
+}
+
+const REPORT_NO_NETWORK: u8 = 0;
+const REPORT_NO_VARIABLES: u8 = 1;
+const REPORT_ON_SIGNAL: u8 = 2;
+const REPORT_ON_UNCAUGHT: u8 = 3;
+
+/// One of the env's flags; the process's for an env that has not begun.
+fn reportFlag(env: u64, which: u8) -> bool {
+    {
+        var guard = REPORTS.lock();
+        let all = guard.data();
+        for (i in 0..all.length) {
+            if (all[i].env != env) { continue; }
+            return match (which) {
+                REPORT_NO_NETWORK => all[i].withoutNetwork,
+                REPORT_NO_VARIABLES => all[i].withoutVariables,
+                REPORT_ON_SIGNAL => all[i].onSignal,
+                _ => all[i].onUncaught,
+            };
+        }
+    }
+    return commandFlag(match (which) {
+        REPORT_NO_NETWORK => "--report-exclude-network",
+        REPORT_NO_VARIABLES => "--report-exclude-env",
+        REPORT_ON_SIGNAL => "--report-on-signal",
+        _ => "--report-uncaught-exception",
+    });
+}
+
+fn commandFlag(name: StringView) -> bool {
+    var guard = COMMAND.lock();
+    let set = borrow guard.data().set;
+    return set.values.length != 0 && set.on(name);
+}
+
+fn commandText(name: StringView) -> Result<Vector<u8>, Failure> {
+    var guard = COMMAND.lock();
+    let set = borrow guard.data().set;
+    return if (set.values.length == 0) Ok(Vector<u8>.create()) else bytesFrom(set.text(name));
+}
+
+// The report.
+
+/// What a report is asked for with. `env` is null when the engine is in no context, as when a full heap is found while
+/// it collects; `engine` is the env whose engine it is even so.
+struct ReportAsked<region a> {
+    env: *mut void;
+    engine: *mut void;
+    loop_: *mut uv_loop_s;
+    event: Slice<a, u8>;
+    trigger: Slice<a, u8>;
+    file: Slice<a, u8>;
+}
+
+/// Writes all of it, WriteNodeReport. With an error, its stack; without one, the stack of the JavaScript that runs.
+fn reportWrite(to: borrow mut JsonWriter, asked: ReportAsked, error: Value?) -> Result<void, Failure> {
+    let id = asked.env as usize as u64;
+    to.begin(123)?;
+    reportHeader(to, asked, reportFlag(id, REPORT_NO_NETWORK))?;
+    to.beginAt("javascriptStack".bytes(), 123)?;
+    match (error) {
+        Some(value) => { reportError(to, value)?; }
+        null => { reportFrames(to, asked)?; }
+    }
+    to.end(125)?;
+    reportHeap(to, asked.engine)?;
+    reportNative(to)?;
+    reportUsage(to)?;
+    to.beginAt("libuv".bytes(), 91)?;
+    if (!asked.env.isNull() && !asked.loop_.isNull()) { reportLoop(to, asked.loop_, reportFlag(id, REPORT_NO_NETWORK))?; }
+    to.end(93)?;
+    to.beginAt("workers".bytes(), 91)?;
+    if (!asked.env.isNull()) {
+        let others = workersReports(id, asked.trigger)?;
+        for (i in 0..others.length) { to.foreign(others[i].view())?; }
+    }
+    to.end(93)?;
+    if (!reportFlag(id, REPORT_NO_VARIABLES)) { reportVariables(to)?; }
+    reportLimits(to)?;
+    reportLibraries(to)?;
+    to.end(125)?;
+    to.out.push(10)?;
+    return Ok();
+}
+
+/// The time here, and what the clock says in milliseconds.
+struct ReportTime { parts: [i32; 6]; stamp: i64; }
+
+/// Safety: `now` and `parts` are live locals that libuv and the C library fill.
+fn reportTime() -> ReportTime {
+    var now: uv_timeval64_t;
+    now.tv_sec = 0;
+    now.tv_usec = 0;
+    let _ = unsafe { uv_gettimeofday(borrow mut now as *mut uv_timeval64_t) };
+    let seconds: i64 = now.tv_sec;
+    var parts: tm;
+    let _ = unsafe { localtime_r(borrow seconds as *i64, borrow mut parts as *mut tm) };
+    return ReportTime {
+        parts: [parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec],
+        stamp: seconds * 1000 + (now.tv_usec as i64) / 1000,
+    };
+}
+
+/// Adds a number, of so many digits at least.
+fn digitsTo(out: borrow mut Vector<u8>, number: u64, least_: usize) -> Result<void, Failure> {
+    let text = number.toString()?;
+    for (_ in text.length..(if (text.length < least_) least_ else text.length)) { out.push(48)?; }
+    out.extend(text.bytes())?;
+    return Ok();
+}
+
+fn hexText(number: u64) -> [u8; 18] {
+    var text = [48u8; 18];
+    text[1] = 120;
+    var left = number;
+    for (i in 0..16) {
+        text[17 - i] = "0123456789abcdef".bytes()[(left & 15) as usize];
+        left = left >> 4;
+    }
+    return text;
+}
+
+/// Safety: `into` is filled by libuv, with a zero byte after each text and within the size it is told.
+fn reportHeader(to: borrow mut JsonWriter, asked: ReportAsked, withoutNetwork: bool) -> Result<void, Failure> {
+    to.beginAt("header".bytes(), 123)?;
+    to.whole("reportVersion", 5)?;
+    to.text("event", asked.event)?;
+    to.text("trigger", asked.trigger)?;
+    if (asked.file.length != 0) { to.text("filename", asked.file)?; } else { to.plain("filename", "null")?; }
+    let time = reportTime();
+    var text = Vector<u8>.create();
+    for (i in 0..6) {
+        digitsTo(mut text, truncate<u64>(time.parts[i]), if (i == 0) 1 else 2)?;
+        text.push("--T::Z".bytes()[i])?;
+    }
+    to.text("dumpEventTime", text.view())?;
+    to.text("dumpEventTimeStamp", time.stamp.toString()?.bytes())?;
+    to.signed("processId", unsafe { uv_os_getpid() } as i64)?;
+    if (asked.env.isNull()) { to.plain("threadId", "null")?; }
+    else { to.signed("threadId", threadOf(asked.env as usize as u64) as i64)?; }
+    var path = [0u8; 4096];
+    var size = path.length;
+    if (unsafe { uv_cwd(borrow mut path[0] as *mut u8 as *mut CChar, borrow mut size as *mut usize) } == 0) {
+        to.text("cwd", upToZero(path[..]))?;
+    }
+    let given = commandGiven()?;
+    if (given.length != 0) {
+        to.beginAt("commandLine".bytes(), 91)?;
+        for (i in 0..given.length) { to.element(given[i].view())?; }
+        to.end(93)?;
+    }
+    reportVersions(to, 0)?;
+    to.whole("wordSize", 64)?;
+    reportVersions(to, 1)?;
+    to.beginAt("componentVersions".bytes(), 123)?;
+    reportVersions(to, 2)?;
+    to.end(125)?;
+    to.beginAt("release".bytes(), 123)?;
+    reportVersions(to, 3)?;
+    to.end(125)?;
+    var system: uv_utsname_s;
+    if (unsafe { uv_os_uname(borrow mut system as *mut uv_utsname_s) } == 0) {
+        to.text("osName", upToZero(system.sysname[..]))?;
+        to.text("osRelease", upToZero(system.release[..]))?;
+        to.text("osVersion", upToZero(system.version[..]))?;
+        to.text("osMachine", upToZero(system.machine[..]))?;
+    }
+    reportCpus(to)?;
+    if (!withoutNetwork) { reportNetwork(to)?; }
+    var host = [0u8; 256];
+    size = host.length;
+    if (unsafe { uv_os_gethostname(borrow mut host[0] as *mut u8 as *mut CChar, borrow mut size as *mut usize) } == 0) {
+        to.text("host", upToZero(host[..]))?;
+    }
+    return to.end(125);
+}
+
+/// Where pairs of texts go, and whether there was memory for all of them.
+struct PairsTaker { to: *mut JsonWriter; whole: bool; }
+
+/// Safety: `taker` is pairsOf's, whose writer lives for the call; the texts are C strings.
+@callback
+fn pairTaken(taker: *mut void, name: *CChar, value: *CChar) {
+    let own = unsafe { Ptr.toBorrowMut(taker as *mut PairsTaker) };
+    let to = unsafe { Ptr.toBorrowMut(own.to) };
+    if (to.textAt(unsafe { threadText(name) }, unsafe { threadText(value) }) is Err(_)) { own.whole = false; }
+}
+
+/// Safety: as pairTaken; the C++ gives each pair before it returns.
+fn reportVersions(to: borrow mut JsonWriter, which: i32) -> Result<void, Failure> {
+    var taker = PairsTaker { to: to as *mut JsonWriter, whole: true };
+    unsafe { EdgeCeeVersions(which, borrow mut taker as *mut PairsTaker as *mut void, pairTaken); }
+    return if (taker.whole) Ok() else Err(Failure.OutOfMemory(AllocError.OutOfMemory));
+}
+
+/// Safety: as reportVersions.
+fn reportVariables(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    to.beginAt("environmentVariables".bytes(), 123)?;
+    var taker = PairsTaker { to: to as *mut JsonWriter, whole: true };
+    unsafe { EdgeCeeVariablesEach(borrow mut taker as *mut PairsTaker as *mut void, pairTaken); }
+    if (!taker.whole) { return Err(Failure.OutOfMemory(AllocError.OutOfMemory)); }
+    return to.end(125);
+}
+
+/// Safety: libuv gives `count` records, which `cpus` keeps for as long as they are read, with C strings for the models.
+fn reportCpus(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    var cpus = Cpus { first: 0 as *mut uv_cpu_info_s, count: 0 };
+    if (unsafe { uv_cpu_info(borrow mut cpus.first as *mut *mut uv_cpu_info_s, borrow mut cpus.count as *mut i32) } != 0) { return Ok(); }
+    to.beginAt("cpus".bytes(), 91)?;
+    for (i in 0..truncate<usize>(cpus.count)) {
+        let cpu = unsafe { Ptr.toBorrow(cpus.first.add(i)) };
+        to.begin(123)?;
+        to.text("model", unsafe { threadText(cpu.model) })?;
+        to.signed("speed", cpu.speed as i64)?;
+        to.whole("user", cpu.cpu_times.user)?;
+        to.whole("nice", cpu.cpu_times.nice)?;
+        to.whole("sys", cpu.cpu_times.sys)?;
+        to.whole("idle", cpu.cpu_times.idle)?;
+        to.whole("irq", cpu.cpu_times.irq)?;
+        to.end(125)?;
+    }
+    return to.end(93);
+}
+
+/// Safety: as os.cee's getInterfaceAddresses.
+fn reportNetwork(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    var interfaces = Interfaces { first: 0 as *mut uv_interface_address_s, count: 0 };
+    if (unsafe { uv_interface_addresses(
+        borrow mut interfaces.first as *mut *mut uv_interface_address_s, borrow mut interfaces.count as *mut i32,
+    ) } != 0) { return Ok(); }
+    to.beginAt("networkInterfaces".bytes(), 91)?;
+    for (i in 0..truncate<usize>(interfaces.count)) {
+        let record = unsafe { interfaces.first.add(i) };
+        let one = unsafe { Ptr.toBorrow(record) };
+        to.begin(123)?;
+        to.text("name", unsafe { threadText(one.name) })?;
+        to.flag("internal", one.is_internal != 0)?;
+        var mac = [58u8; 17];
+        for (k in 0..6) {
+            mac[k * 3] = "0123456789abcdef".bytes()[(one.phys_addr[k] >> 4) as usize];
+            mac[k * 3 + 1] = "0123456789abcdef".bytes()[(one.phys_addr[k] & 15) as usize];
+        }
+        to.text("mac", mac[..])?;
+        let address = unsafe { (record as *u8).add(ADDRESS_AT) } as *sockaddr;
+        let netmask = unsafe { (record as *u8).add(NETMASK_AT) } as *sockaddr;
+        let family = familyAt(address);
+        if (family != AF_INET && family != AF_INET6) { to.text("family", "unknown".bytes())?; }
+        else {
+            to.text("address", upToZero(addressBytes(address)[..]))?;
+            to.text("netmask", upToZero(addressBytes(netmask)[..]))?;
+            to.text("family", (if (family == AF_INET) "IPv4" else "IPv6").bytes())?;
+            if (family == AF_INET6) { to.whole("scopeid", unsafe { Ptr.toBorrow(address as *sockaddr_in6) }.sin6_scope_id as u64)?; }
+        }
+        to.end(125)?;
+    }
+    return to.end(93);
+}
+
+/// Safety: `address` is a live socket address of some family.
+fn familyAt(address: *sockaddr) -> i32 => unsafe { ((address as *u8).add(FAMILY_AT) as *u16).read() } as i32;
+
+/// Safety: `address` is a live IPv4 or IPv6 one, and libuv writes at most 46 bytes with a zero byte.
+fn addressBytes(address: *sockaddr) -> [u8; 46] {
+    var text = [0u8; 46];
+    let _ = unsafe { uv_ip_name(address, borrow mut text[0] as *mut u8 as *mut CChar, text.length) };
+    return text;
+}
+
+// The stacks.
+
+fn reportNoStack(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    to.text("message", "No stack.".bytes())?;
+    to.beginAt("stack".bytes(), 91)?;
+    to.element("Unavailable.".bytes())?;
+    to.end(93)?;
+    return reportNoProperties(to);
+}
+
+fn reportNoProperties(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    to.beginAt("errorProperties".bytes(), 123)?;
+    return to.end(125);
+}
+
+/// Safety: `list` is reportFrames's, and the text is `length` bytes.
+@callback
+fn frameTaken(list: *mut void, text: *CChar, length: usize) {
+    let frames = unsafe { Ptr.toBorrowMut(list as *mut Vector<Vector<u8>>) };
+    if (bytesFrom(unsafe { Slice.fromRaw(text as *u8, length) }) is Ok(frame)) { if (frames.push(frame) is Err(_)) {} }
+}
+
+/// The JavaScript that runs, as well as can be told without running any.
+/// Safety: the env is the engine's on this thread, in a context.
+fn reportFrames(to: borrow mut JsonWriter, asked: ReportAsked) -> Result<void, Failure> {
+    var frames = Vector<Vector<u8>>.create();
+    if (!asked.env.isNull() && !HEAP_FULL.load()) {
+        let _ = unsafe { EdgeCeeFrames(asked.env, borrow mut frames as *mut Vector<Vector<u8>> as *mut void, frameTaken) };
+    }
+    if (frames.length == 0) { return reportNoStack(to); }
+    to.text("message", asked.trigger)?;
+    to.beginAt("stack".bytes(), 91)?;
+    for (i in 0..frames.length) { to.element(frames[i].view())?; }
+    to.end(93)?;
+    return reportNoProperties(to);
+}
+
+/// What came of asking an error something: null when it threw, which is let go of.
+fn unthrown<T>(env: Env, result: Result<T, Failure>) -> Result<T?, Failure> => match (result) {
+    Ok(value) => Ok(Some(value)),
+    Err(Failure.OutOfMemory(e)) => Err(Failure.OutOfMemory(e)),
+    Err(_) => {
+        let _ = env.clearPending();
+        return Ok(null);
+    }
+};
+
+/// The text of what was thrown: its stack if it is an object, which has none when that is no string.
+/// Safety: bytesTaken's; the symbol is a live value of the env's.
+fn thrownText(error: Value) -> Result<Vector<u8>?, Failure> {
+    let env = error.env();
+    let kind = error.kind()?;
+    if (kind == Kind.Symbol) {
+        var text = Vector<u8>.create();
+        unsafe { EdgeCeeSymbolText(env.raw(), error.handle(), borrow mut text as *mut Vector<u8> as *mut void, bytesTaken); }
+        return Ok(Some(text));
+    }
+    if (kind != Kind.Object && kind != Kind.Function) { return Ok(Some(error.toStringValue()?.utf8()?)); }
+    let stack = error.get(c"stack")?;
+    return Ok(if (stack.kind()? == Kind.String) Some(stack.utf8()?) else null);
+}
+
+/// The stack of what was thrown: the first line is the message, and the lines after it but the last are the stack.
+fn reportError(to: borrow mut JsonWriter, error: Value) -> Result<void, Failure> {
+    let text = (unthrown(error.env(), thrownText(error))? ?? null) ?? { return reportNoStack(to); };
+    let all = text.view();
+    match (firstOf(all, 10, 0)) {
+        null => { to.text("message", all)?; }
+        Some(first) => {
+            to.text("message", all[0..first])?;
+            to.beginAt("stack".bytes(), 91)?;
+            var from = first + 1;
+            while (firstOf(all, 10, from) is Some(ends)) {
+                var start = from;
+                while (start < ends && (all[start] == 32 || (all[start] >= 9 && all[start] <= 13))) { start += 1; }
+                to.element(all[start..ends])?;
+                from = ends + 1;
+            }
+            to.end(93)?;
+        }
+    }
+    return reportProperties(to, error);
+}
+
+/// The other properties of what was thrown, each as text; one that throws is left out.
+fn reportProperties(to: borrow mut JsonWriter, error: Value) -> Result<void, Failure> {
+    let env = error.env();
+    to.beginAt("errorProperties".bytes(), 123)?;
+    let kind = error.kind()?;
+    if (kind == Kind.Object || kind == Kind.Function) {
+        if (unthrown(env, error.ownNames())? is Some(names)) {
+            let count = names.length()?;
+            for (i in 0..count) {
+                let name = names.at(i)?;
+                if (name.kind()? != Kind.String) { continue; }
+                let value = unthrown(env, propertyText(error, name))? ?? { continue; };
+                let key = name.utf8()?;
+                if (key.view() == "stack".bytes() || key.view() == "message".bytes()) { continue; }
+                to.textAt(key.view(), value.view())?;
+            }
+        }
+    }
+    return to.end(125);
+}
+
+fn propertyText(object: Value, name: Value) -> Result<Vector<u8>, Failure> => object.property(name)?.toStringValue()?.utf8();
+
+/// The native frames, without this one, and what is at each. An address that nothing is known of has an empty name.
+/// Safety: backtrace() writes at most `frames.length` addresses; bytesTaken's.
+fn reportNative(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    var frames = [0 as *mut void; 256];
+    let count = truncate<usize>(unsafe { backtrace(borrow mut frames[0] as *mut *mut void, 256) });
+    to.beginAt("nativeStack".bytes(), 91)?;
+    for (i in 1..(if (count == 0) 1 else count)) {
+        to.begin(123)?;
+        to.text("pc", hexText(frames[i] as usize as u64)[..])?;
+        var name = Vector<u8>.create();
+        unsafe { EdgeCeeSymbol(frames[i] as *void, borrow mut name as *mut Vector<u8> as *mut void, bytesTaken); }
+        to.text("symbol", name.view())?;
+        to.end(125)?;
+    }
+    return to.end(93);
+}
+
+// The memory and the process.
+
+const HEAP_NAMES: [StringView<static>; 14] = [
+    "totalMemory", "executableMemory", "totalCommittedMemory", "availableMemory", "totalGlobalHandlesMemory",
+    "usedGlobalHandlesMemory", "usedMemory", "memoryLimit", "mallocedMemory", "externalMemory", "peakMallocedMemory",
+    "nativeContextCount", "detachedContextCount", "doesZapGarbage",
+];
+
+/// Safety: the engine is this thread's; it fills fourteen numbers, and five for a space.
+fn reportHeap(to: borrow mut JsonWriter, engine: *mut void) -> Result<void, Failure> {
+    if (engine.isNull()) { return Ok(); }
+    var numbers = [0u64; 14];
+    unsafe { EdgeCeeHeap(engine, borrow mut numbers[0] as *mut u64); }
+    to.beginAt("javascriptHeap".bytes(), 123)?;
+    for (i in 0..14) { to.whole(HEAP_NAMES[i], numbers[i])?; }
+    to.beginAt("heapSpaces".bytes(), 123)?;
+    var index: usize = 0;
+    while (true) {
+        var space = [0u64; 4];
+        let name = unsafe { EdgeCeeHeapSpace(engine, index, borrow mut space[0] as *mut u64) };
+        if (name.isNull()) { break; }
+        to.beginAt(unsafe { threadText(name) }, 123)?;
+        to.whole("memorySize", space[0])?;
+        to.whole("committedMemory", space[1])?;
+        to.whole("capacity", space[2] + space[3])?;
+        to.whole("used", space[2])?;
+        to.whole("available", space[3])?;
+        to.end(125)?;
+        index += 1;
+    }
+    to.end(125)?;
+    return to.end(125);
+}
+
+fn seconds(time: borrow uv_timeval_t) -> f64 => round<f64>(time.tv_sec as i64) + 0.000001 * round<f64>(time.tv_usec as i64);
+
+fn reportCpu(to: borrow mut JsonWriter, usage: borrow uv_rusage_t, uptime: f64) -> Result<void, Failure> {
+    let user = seconds(usage.ru_utime);
+    let kernel = seconds(usage.ru_stime);
+    to.real("userCpuSeconds", user)?;
+    to.real("kernelCpuSeconds", kernel)?;
+    to.real("cpuConsumptionPercent", (user + kernel) / uptime * 100.0)?;
+    to.real("userCpuConsumptionPercent", user / uptime * 100.0)?;
+    return to.real("kernelCpuConsumptionPercent", kernel / uptime * 100.0);
+}
+
+fn reportActivity(to: borrow mut JsonWriter, usage: borrow uv_rusage_t) -> Result<void, Failure> {
+    to.beginAt("fsActivity".bytes(), 123)?;
+    to.whole("reads", usage.ru_inblock)?;
+    to.whole("writes", usage.ru_oublock)?;
+    return to.end(125);
+}
+
+/// Safety: libuv fills the live locals it is given.
+fn reportUsage(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    let whole = (unsafe { uv_hrtime() } - unsafe { EdgeProcessStartTime() }) / 1000000000;
+    let uptime = round<f64>(if (whole == 0) 1 else whole);
+    to.beginAt("resourceUsage".bytes(), 123)?;
+    to.whole("free_memory", unsafe { uv_get_free_memory() })?;
+    to.whole("total_memory", unsafe { uv_get_total_memory() })?;
+    var resident: usize = 0;
+    if (unsafe { uv_resident_set_memory(borrow mut resident as *mut usize) } == 0) { to.whole("rss", resident as u64)?; }
+    let constrained = unsafe { uv_get_constrained_memory() };
+    if (constrained != 0) { to.whole("constrained_memory", constrained)?; }
+    to.whole("available_memory", unsafe { uv_get_available_memory() })?;
+    var usage: uv_rusage_t;
+    if (unsafe { uv_getrusage(borrow mut usage as *mut uv_rusage_t) } == 0) {
+        reportCpu(to, usage, uptime)?;
+        to.whole("maxRss", usage.ru_maxrss * 1024)?;
+        to.beginAt("pageFaults".bytes(), 123)?;
+        to.whole("IORequired", usage.ru_majflt)?;
+        to.whole("IONotRequired", usage.ru_minflt)?;
+        to.end(125)?;
+        reportActivity(to, usage)?;
+    }
+    to.end(125)?;
+    var thread: uv_rusage_t;
+    if (unsafe { uv_getrusage_thread(borrow mut thread as *mut uv_rusage_t) } != 0) { return Ok(); }
+    to.beginAt("uvthreadResourceUsage".bytes(), 123)?;
+    reportCpu(to, thread, uptime)?;
+    reportActivity(to, thread)?;
+    return to.end(125);
+}
+
+fn reportLimits(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    to.beginAt("userLimits".bytes(), 123)?;
+    reportLimit(to, "core_file_size_blocks", RLIMIT_CORE)?;
+    reportLimit(to, "data_seg_size_bytes", RLIMIT_DATA)?;
+    reportLimit(to, "file_size_blocks", RLIMIT_FSIZE)?;
+    reportLimit(to, "max_locked_memory_bytes", RLIMIT_MEMLOCK)?;
+    reportLimit(to, "max_memory_size_bytes", RLIMIT_RSS)?;
+    reportLimit(to, "open_files", RLIMIT_NOFILE)?;
+    reportLimit(to, "stack_size_bytes", RLIMIT_STACK)?;
+    reportLimit(to, "cpu_time_seconds", RLIMIT_CPU)?;
+    reportLimit(to, "max_user_processes", RLIMIT_NPROC)?;
+    reportLimit(to, "virtual_memory_bytes", RLIMIT_AS)?;
+    return to.end(125);
+}
+
+/// Safety: the kernel fills the live local, of two numbers, and is asked to set nothing.
+fn reportLimit(to: borrow mut JsonWriter, name: StringView, id: i32) -> Result<void, Failure> {
+    var limit = [0u64; 2];
+    if (unsafe { syscall(SYS_prlimit64 as CLong, 0i32, id, 0 as *void, borrow mut limit[0] as *mut u64) } != 0) { return Ok(); }
+    to.beginAt(name.bytes(), 123)?;
+    let endless = 0xffffffffffffffffu64;
+    if (limit[0] == endless) { to.text("soft", "unlimited".bytes())?; } else { to.whole("soft", limit[0])?; }
+    if (limit[1] == endless) { to.text("hard", "unlimited".bytes())?; } else { to.whole("hard", limit[1])?; }
+    return to.end(125);
+}
+
+/// Safety: `taker` is reportLibraries's, whose writer lives for the call.
+@callback
+fn libraryTaken(taker: *mut void, name: *CChar, _none: *CChar) {
+    let own = unsafe { Ptr.toBorrowMut(taker as *mut PairsTaker) };
+    if (unsafe { Ptr.toBorrowMut(own.to) }.element(unsafe { threadText(name) }) is Err(_)) { own.whole = false; }
+}
+
+/// Safety: as libraryTaken.
+fn reportLibraries(to: borrow mut JsonWriter) -> Result<void, Failure> {
+    to.beginAt("sharedObjects".bytes(), 91)?;
+    var taker = PairsTaker { to: to as *mut JsonWriter, whole: true };
+    unsafe { EdgeCeeLibraries(borrow mut taker as *mut PairsTaker as *mut void, libraryTaken); }
+    if (!taker.whole) { return Err(Failure.OutOfMemory(AllocError.OutOfMemory)); }
+    return to.end(93);
+}
+
+// The loop.
+
+struct HandlesTaker { to: *mut JsonWriter; withoutNetwork: bool; whole: bool; }
+
+/// Every handle of the loop, and the loop.
+/// Safety: the loop is the env's, on this thread; uv_walk calls handleTaken before it returns.
+fn reportLoop(to: borrow mut JsonWriter, loop_: *mut uv_loop_s, withoutNetwork: bool) -> Result<void, Failure> {
+    var taker = HandlesTaker { to: to as *mut JsonWriter, withoutNetwork: withoutNetwork, whole: true };
+    unsafe { uv_walk(loop_, handleTaken, borrow mut taker as *mut HandlesTaker as *mut void); }
+    if (!taker.whole) { return Err(Failure.OutOfMemory(AllocError.OutOfMemory)); }
+    to.begin(123)?;
+    to.text("type", "loop".bytes())?;
+    to.flag("is_active", unsafe { uv_loop_alive(loop_) } != 0)?;
+    to.text("address", hexText(loop_ as usize as u64)[..])?;
+    to.real("loopIdleTimeSeconds", round<f64>(unsafe { uv_metrics_idle_time(loop_) }) / 1000000000.0)?;
+    return to.end(125);
+}
+
+/// Safety: as reportLoop.
+@callback
+fn handleTaken(handle: *mut uv_handle_s, data: *mut void) {
+    let taker = unsafe { Ptr.toBorrowMut(data as *mut HandlesTaker) };
+    if (reportHandle(unsafe { Ptr.toBorrowMut(taker.to) }, handle, taker.withoutNetwork) is Err(_)) { taker.whole = false; }
+}
+
+/// WalkHandle.
+/// Safety: the handle is live and of the type that it says, which is what each cast is by; libuv fills the live locals.
+fn reportHandle(to: borrow mut JsonWriter, handle: *mut uv_handle_s, withoutNetwork: bool) -> Result<void, Failure> {
+    let kind = unsafe { uv_handle_get_type(handle) };
+    let isTcp = kind == UV_TCP;
+    let isUdp = kind == UV_UDP;
+    let isPipe = kind == UV_NAMED_PIPE;
+    let isTty = kind == UV_TTY;
+    to.begin(123)?;
+    to.text("type", unsafe { threadText(uv_handle_type_name(kind)) })?;
+    to.flag("is_active", unsafe { uv_is_active(handle) } != 0)?;
+    to.flag("is_referenced", unsafe { uv_has_ref(handle) } != 0)?;
+    to.text("address", hexText(handle as usize as u64)[..])?;
+    if (kind == UV_FS_EVENT || kind == UV_FS_POLL) {
+        var text = [0u8; 4096];
+        var size = text.length;
+        let into = borrow mut text[0] as *mut u8 as *mut CChar;
+        let error = unsafe { if (kind == UV_FS_EVENT) uv_fs_event_getpath(handle as *mut uv_fs_event_s, into, borrow mut size as *mut usize)
+            else uv_fs_poll_getpath(handle as *mut uv_fs_poll_s, into, borrow mut size as *mut usize) };
+        reportNamed(to, "filename", error, text[0..(if (error == 0) size else 0)])?;
+    } else if (kind == UV_PROCESS) {
+        to.signed("pid", unsafe { uv_process_get_pid(handle as *uv_process_s) } as i64)?;
+    } else if (isTcp || isUdp) {
+        reportEndpoint(to, handle, "localEndpoint", isTcp, false, withoutNetwork)?;
+        reportEndpoint(to, handle, "remoteEndpoint", isTcp, true, withoutNetwork)?;
+    } else if (isPipe) {
+        for (far in [false, true][..]) {
+            var text = [0u8; 4096];
+            var size = text.length;
+            let into = borrow mut text[0] as *mut u8 as *mut CChar;
+            let error = unsafe { if (far) uv_pipe_getpeername(handle as *uv_pipe_s, into, borrow mut size as *mut usize)
+                else uv_pipe_getsockname(handle as *uv_pipe_s, into, borrow mut size as *mut usize) };
+            reportNamed(to, if (far) "remoteEndpoint" else "localEndpoint", error, text[0..(if (error == 0) size else 0)])?;
+        }
+    } else if (kind == UV_TIMER) {
+        let due = unsafe { ((handle as *u8).add(TIMER_DUE_AT) as *u64).read() };
+        let now = unsafe { uv_now(uv_handle_get_loop(handle)) };
+        to.whole("repeat", unsafe { uv_timer_get_repeat(handle as *uv_timer_s) })?;
+        to.signed("firesInMsFromNow", truncate<i64>(due) - truncate<i64>(now))?;
+        to.flag("expired", now >= due)?;
+    } else if (isTty) {
+        var width: i32 = 0;
+        var height: i32 = 0;
+        if (unsafe { uv_tty_get_winsize(handle as *mut uv_tty_s, borrow mut width as *mut i32, borrow mut height as *mut i32) } == 0) {
+            to.signed("width", width as i64)?;
+            to.signed("height", height as i64)?;
+        }
+    } else if (kind == UV_SIGNAL) {
+        let number = unsafe { ((handle as *u8).add(SIGNAL_NUMBER_AT) as *i32).read() };
+        to.signed("signum", number as i64)?;
+        to.text("signal", signalName(number).bytes())?;
+    }
+    if (isTcp || isUdp || isPipe) {
+        // Zero asks; anything else would be set.
+        var send: i32 = 0;
+        var receive: i32 = 0;
+        let _ = unsafe { uv_send_buffer_size(handle, borrow mut send as *mut i32) };
+        let _ = unsafe { uv_recv_buffer_size(handle, borrow mut receive as *mut i32) };
+        to.signed("sendBufferSize", send as i64)?;
+        to.signed("recvBufferSize", receive as i64)?;
+    }
+    if (isTcp || isPipe || isTty || isUdp || kind == UV_POLL) {
+        var fd: i32 = -1;
+        if (unsafe { uv_fileno(handle, borrow mut fd as *mut i32) } == 0) {
+            to.signed("fd", fd as i64)?;
+            if (fd >= 0 && fd <= 2) { to.text("stdio", (if (fd == 0) "stdin" else if (fd == 1) "stdout" else "stderr").bytes())?; }
+        }
+    }
+    if (isTcp || isPipe || isTty) {
+        let stream = handle as *uv_stream_s;
+        to.whole("writeQueueSize", unsafe { uv_stream_get_write_queue_size(stream) } as u64)?;
+        to.flag("readable", unsafe { uv_is_readable(stream) } != 0)?;
+        to.flag("writable", unsafe { uv_is_writable(stream) } != 0)?;
+    }
+    if (isUdp) {
+        to.whole("writeQueueSize", unsafe { uv_udp_get_send_queue_size(handle as *uv_udp_s) } as u64)?;
+        to.whole("writeQueueCount", unsafe { uv_udp_get_send_queue_count(handle as *uv_udp_s) } as u64)?;
+    }
+    return to.end(125);
+}
+
+fn reportNamed(to: borrow mut JsonWriter, name: StringView, error: i32, text: Slice<u8>) -> Result<void, Failure> =>
+    if (error == 0 && text.length != 0) to.text(name, text) else to.plain(name, "null");
+
+/// One end of a socket: its address, and its name when names may be asked for, which waits for the answer as Node does.
+/// Safety: the handle is a live one of the type that `isTcp` tells; the storage is large and aligned enough for any
+/// address, and `request` lives while libuv answers at once, having no callback.
+fn reportEndpoint(to: borrow mut JsonWriter, handle: *mut uv_handle_s, name: StringView, isTcp: bool, far: bool, withoutNetwork: bool) -> Result<void, Failure> {
+    var storage = [0u64; 16];
+    var size: i32 = 128;
+    let address = borrow mut storage[0] as *mut u64 as *mut sockaddr;
+    let error = unsafe {
+        if (isTcp && far) uv_tcp_getpeername(handle as *uv_tcp_s, address, borrow mut size as *mut i32)
+        else if (isTcp) uv_tcp_getsockname(handle as *uv_tcp_s, address, borrow mut size as *mut i32)
+        else if (far) uv_udp_getpeername(handle as *uv_udp_s, address, borrow mut size as *mut i32)
+        else uv_udp_getsockname(handle as *uv_udp_s, address, borrow mut size as *mut i32)
+    };
+    if (error != 0) { return to.plain(name, "null"); }
+    let isFour = familyAt(address) == AF_INET;
+    let bytes = address as *u8;
+    // The port is the two bytes after the family, of either kind, the greater one first.
+    let port = unsafe { bytes.add(2).read() } as u64 * 256 + unsafe { bytes.add(3).read() } as u64;
+    to.beginAt(name.bytes(), 123)?;
+    var named = false;
+    if (!withoutNetwork) {
+        var request: uv_getnameinfo_s;
+        let none = 0 as extern "C" fn(*mut uv_getnameinfo_s, i32, *CChar, *CChar);
+        if (unsafe { uv_getnameinfo(uv_handle_get_loop(handle), borrow mut request as *mut uv_getnameinfo_s, none, address, NI_NUMERICSERV) } == 0) {
+            to.text("host", upToZero(request.host[..]))?;
+            named = true;
+        }
+    }
+    let text = addressBytes(address);
+    to.text(if (isFour) "ip4" else "ip6", upToZero(text[..]))?;
+    if (!named) { to.text("host", upToZero(text[..]))?; }
+    to.whole("port", port)?;
+    return to.end(125);
+}
+
+// Where a report goes.
+
+/// The name that a report has when it was given none.
+/// Safety: uv_os_getpid() takes nothing.
+fn reportName(env: *mut void) -> Result<Vector<u8>, Failure> {
+    var name = bytesFrom("report.".bytes())?;
+    let time = reportTime();
+    for (i in 0..6) {
+        digitsTo(mut name, truncate<u64>(time.parts[i]), if (i == 0) 4 else 2)?;
+        if (i == 2) { name.push(46)?; }
+    }
+    name.push(46)?;
+    digitsTo(mut name, truncate<u64>(unsafe { uv_os_getpid() }), 1)?;
+    name.push(46)?;
+    digitsTo(mut name, if (env.isNull()) 0 else truncate<u64>(threadOf(env as usize as u64)), 1)?;
+    name.push(46)?;
+    digitsTo(mut name, REPORT_COUNT.fetchAdd(1) as u64 + 1, 3)?;
+    name.extend(".json".bytes())?;
+    return Ok(name);
+}
+
+/// Writes a report where it is to go, TriggerNodeReport, and answers the name of its file; empty when the file cannot
+/// be made.
+/// Safety: `fs` is a C local that libuv fills; the path ends with a zero byte.
+fn reportMade(env: *mut void, engine: *mut void, loop_: *mut uv_loop_s, event: Slice<u8>, trigger: Slice<u8>, name: Vector<u8>, error: Value?) -> Result<Vector<u8>, Failure> {
+    let toOut = name.view() == "stdout".bytes();
+    let toErrors = name.view() == "stderr".bytes();
+    var fd: i32 = if (toOut) 1 else 2;
+    if (!toOut && !toErrors) {
+        let directory = commandText("--report-dir")?;
+        var path = bytesFrom(directory.view())?;
+        if (directory.length != 0) { path.push(47)?; }
+        path.extend(name.view())?;
+        let ended = zeroEnded(path.view())?;
+        var fs: uv_fs_s;
+        // O_WRONLY | O_CREAT | O_TRUNC, and all may read and write but for the umask.
+        fd = unsafe { uv_fs_open(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, ended.view().ptr as *CChar, 577, 438, 0 as extern "C" fn(*mut uv_fs_s)) };
+        unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+        if (fd < 0) {
+            commandSays(["\nFailed to open Node.js report file: ".bytes(), name.view()][..]);
+            if (directory.length != 0) { commandSays([" directory: ".bytes(), directory.view()][..]); }
+            commandSays([" (errno: ".bytes(), (0 - fd).toString()?.bytes(), ")\n".bytes()][..]);
+            return Ok(Vector<u8>.create());
+        }
+        commandSays(["\nWriting Node.js report to file: ".bytes(), name.view()][..]);
+    }
+    var writer = JsonWriter { out: Vector<u8>.create(), fd: fd, compact: commandFlag("--report-compact"), indent: 0, follows: false };
+    let asked = ReportAsked { env: env, engine: engine, loop_: loop_, event: event, trigger: trigger, file: name.view() };
+    let made = reportWrite(mut writer, asked, error);
+    writer.flush();
+    if (!toOut && !toErrors) { closeFile(fd); }
+    made?;
+    if (!toErrors) { commandSays(["\nNode.js report completed\n".bytes()][..]); }
+    return Ok(name);
+}
+
+/// The name for a report of the env's, when the env may write it.
+/// Safety: the env's address is only told by.
+fn reportNamedFor(env: Env, given: Vector<u8>) -> Result<Vector<u8>, Failure> {
+    if (given.length != 0) {
+        permit(env, SCOPE_WRITE, given.view())?;
+        return Ok(given);
+    }
+    var name = commandText("--report-filename")?;
+    if (name.length == 0) { name = reportName(unsafe { env.raw() })?; }
+    if (isLimited(env)?) {
+        var here = Vector<u8>.create();
+        let _ = workingDirectory(mut here)?;
+        permit(env, SCOPE_WRITE, here.view())?;
+    }
+    return Ok(name);
+}
+
+/// Safety: the env is live and entered, on this thread.
+fn reportOf(env: Env, event: Slice<u8>, trigger: Slice<u8>, given: Vector<u8>, error: Value?) -> Result<Vector<u8>, Failure> {
+    let name = reportNamedFor(env, given)?;
+    let raw = unsafe { env.raw() };
+    return reportMade(raw, raw, env.host().eventLoop()? as *mut uv_loop_s, event, trigger, name, error);
+}
+
+/// A report of the env's as text.
+/// Safety: as reportOf.
+fn reportText(env: Env, event: Slice<u8>, trigger: Slice<u8>, error: Value?) -> Result<Vector<u8>, Failure> {
+    let raw = unsafe { env.raw() };
+    var writer = JsonWriter { out: Vector<u8>.create(), fd: -1, compact: false, indent: 0, follows: false };
+    let asked = ReportAsked {
+        env: raw, engine: raw, loop_: env.host().eventLoop()? as *mut uv_loop_s, event: event, trigger: trigger, file: "".bytes(),
+    };
+    reportWrite(mut writer, asked, error)?;
+    return Ok(writer.out);
+}
+
+// The binding.
+
+/// writeReport(event, trigger, file, error): the name of the file.
+fn writeReport(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 4) { return Err(badCall(env, "must be called with an event, a trigger, a file and an error")); }
+    let event = call.argument(0).toStringValue()?.utf8()?;
+    let trigger = call.argument(1).toStringValue()?.utf8()?;
+    let file = if (call.argument(2).kind()? == Kind.String) call.argument(2).utf8()? else Vector<u8>.create();
+    let name = reportOf(env, event.view(), trigger.view(), file, Some(call.argument(3)))?;
+    return env.decoded(name.view());
+}
+
+/// getReport(error): the report as text.
+fn getReport(call: Call) -> Result<Value, Failure> {
+    let given = call.argument(0);
+    let kind = given.kind()?;
+    let isObject = kind == Kind.Object || kind == Kind.Function;
+    let text = reportText(call.env(), "JavaScript API".bytes(), "GetReport".bytes(), if (isObject) Some(given) else null)?;
+    return call.env().decoded(text.view());
+}
+
+fn givenFlag(call: Call) -> Result<bool, Failure> {
+    if (call.argument(0).kind()? != Kind.Boolean) { return Err(badCall(call.env(), "must be called with a boolean")); }
+    return call.argument(0).asBool();
+}
+
+fn givenText(call: Call) -> Result<Vector<u8>, Failure> {
+    if (call.argument(0).kind()? != Kind.String) { return Err(badCall(call.env(), "must be called with a string")); }
+    return call.argument(0).utf8();
+}
+
+fn commandPutFlag<region s>(call: Call<s>, name: StringView, value: bool) -> Result<Value<s>, Failure> {
+    {
+        var guard = COMMAND.lock();
+        if (guard.data().set.values.length == 0) { guard.data().set = OptionSet.unset()?; }
+        guard.data().set.setOn(name, value);
+    }
+    return call.env().undefined();
+}
+
+/// As a C string holds it: to its first zero byte.
+fn commandPutText<region s>(call: Call<s>, name: StringView) -> Result<Value<s>, Failure> {
+    let text = givenText(call)?;
+    {
+        var guard = COMMAND.lock();
+        if (guard.data().set.values.length == 0) { guard.data().set = OptionSet.unset()?; }
+        guard.data().set.setText(name, upToZero(text.view()))?;
+    }
+    return call.env().undefined();
+}
+
+fn reportPutFlag(call: Call, which: u8) -> Result<Value, Failure> {
+    let value = givenFlag(call)?;
+    {
+        var guard = REPORTS.lock();
+        let all = guard.data();
+        for (i in 0..all.length) {
+            if (all[i].env != call.env().id()) { continue; }
+            match (which) {
+                REPORT_NO_NETWORK => { all[i].withoutNetwork = value; }
+                REPORT_NO_VARIABLES => { all[i].withoutVariables = value; }
+                REPORT_ON_SIGNAL => { all[i].onSignal = value; }
+                _ => { all[i].onUncaught = value; }
+            }
+        }
+    }
+    return call.env().undefined();
+}
+
+fn getCompact(call: Call) -> Result<Value, Failure> => call.env().boolean(commandFlag("--report-compact"));
+
+fn setCompact(call: Call) -> Result<Value, Failure> => commandPutFlag(call, "--report-compact", call.argument(0).truthy()?);
+
+fn getExcludeNetwork(call: Call) -> Result<Value, Failure> => call.env().boolean(reportFlag(call.env().id(), REPORT_NO_NETWORK));
+
+fn setExcludeNetwork(call: Call) -> Result<Value, Failure> => reportPutFlag(call, REPORT_NO_NETWORK);
+
+fn getExcludeEnv(call: Call) -> Result<Value, Failure> => call.env().boolean(reportFlag(call.env().id(), REPORT_NO_VARIABLES));
+
+fn setExcludeEnv(call: Call) -> Result<Value, Failure> => reportPutFlag(call, REPORT_NO_VARIABLES);
+
+fn getDirectory(call: Call) -> Result<Value, Failure> => call.env().decoded(commandText("--report-dir")?.view());
+
+fn setDirectory(call: Call) -> Result<Value, Failure> => commandPutText(call, "--report-dir");
+
+fn getFilename(call: Call) -> Result<Value, Failure> => call.env().decoded(commandText("--report-filename")?.view());
+
+fn setFilename(call: Call) -> Result<Value, Failure> => commandPutText(call, "--report-filename");
+
+fn getSignal(call: Call) -> Result<Value, Failure> {
+    var signal = Vector<u8>.create();
+    {
+        var guard = REPORTS.lock();
+        let all = guard.data();
+        for (i in 0..all.length) { if (all[i].env == call.env().id()) { signal = bytesFrom(all[i].signal.view())?; } }
+    }
+    return call.env().decoded(signal.view());
+}
+
+fn setSignal(call: Call) -> Result<Value, Failure> {
+    let text = givenText(call)?;
+    {
+        var guard = REPORTS.lock();
+        let all = guard.data();
+        for (i in 0..all.length) { if (all[i].env == call.env().id()) { all[i].signal = bytesFrom(upToZero(text.view()))?; } }
+    }
+    return call.env().undefined();
+}
+
+fn shouldReportOnFatalError(call: Call) -> Result<Value, Failure> => call.env().boolean(commandFlag("--report-on-fatalerror"));
+
+fn setReportOnFatalError(call: Call) -> Result<Value, Failure> => commandPutFlag(call, "--report-on-fatalerror", givenFlag(call)?);
+
+fn shouldReportOnSignal(call: Call) -> Result<Value, Failure> => call.env().boolean(reportFlag(call.env().id(), REPORT_ON_SIGNAL));
+
+fn setReportOnSignal(call: Call) -> Result<Value, Failure> => reportPutFlag(call, REPORT_ON_SIGNAL);
+
+fn shouldReportOnUncaughtException(call: Call) -> Result<Value, Failure> =>
+    call.env().boolean(reportFlag(call.env().id(), REPORT_ON_UNCAUGHT));
+
+fn setReportOnUncaughtException(call: Call) -> Result<Value, Failure> => reportPutFlag(call, REPORT_ON_UNCAUGHT);
+
+struct ReportMethods {}
+
+impl Methods for ReportMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"writeReport", call: writeReport },
+        1 => Method { name: c"getReport", call: getReport },
+        2 => Method { name: c"getCompact", call: getCompact },
+        3 => Method { name: c"setCompact", call: setCompact },
+        4 => Method { name: c"getExcludeNetwork", call: getExcludeNetwork },
+        5 => Method { name: c"setExcludeNetwork", call: setExcludeNetwork },
+        6 => Method { name: c"getExcludeEnv", call: getExcludeEnv },
+        7 => Method { name: c"setExcludeEnv", call: setExcludeEnv },
+        8 => Method { name: c"getDirectory", call: getDirectory },
+        9 => Method { name: c"setDirectory", call: setDirectory },
+        10 => Method { name: c"getFilename", call: getFilename },
+        11 => Method { name: c"setFilename", call: setFilename },
+        12 => Method { name: c"getSignal", call: getSignal },
+        13 => Method { name: c"setSignal", call: setSignal },
+        14 => Method { name: c"shouldReportOnFatalError", call: shouldReportOnFatalError },
+        15 => Method { name: c"setReportOnFatalError", call: setReportOnFatalError },
+        16 => Method { name: c"shouldReportOnSignal", call: shouldReportOnSignal },
+        17 => Method { name: c"setReportOnSignal", call: setReportOnSignal },
+        18 => Method { name: c"shouldReportOnUncaughtException", call: shouldReportOnUncaughtException },
+        19 => Method { name: c"setReportOnUncaughtException", call: setReportOnUncaughtException },
+        _ => null,
+    };
+}
+
+fn reportBinding(env: Env) -> Result<Value, Failure> {
+    reportBegun(env)?;
+    let binding = env.object()?;
+    binding.methods<ReportMethods>()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeGetReportBinding")
+unsafe fn installReport(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, reportBinding) as *mut napi_value__;
+
+// What Edge.js asks for.
+
+/// Whether what nobody catches in the env makes a report.
+/// Safety: the env's address is only compared.
+@export("EdgeCeeReportsUncaught")
+unsafe fn reportsUncaught(env: *mut napi_env__) -> bool => reportFlag(env as usize as u64, REPORT_ON_UNCAUGHT);
+
+/// Makes one of what nobody caught.
+/// Safety: `inspect`'s: the exception is a live value of the env's, on its thread, with nothing pending.
+@export("EdgeCeeReportUncaught")
+unsafe fn reportUncaught(env: *mut napi_env__, exception: *mut napi_value__) {
+    let _ = inspect(env as *mut void, exception as *mut void, uncaughtReported);
+}
+
+fn uncaughtReported(error: Value) -> Result<*mut void, Failure> {
+    let env = error.env();
+    let _ = unthrown(env, reportOf(env, "Exception".bytes(), "Exception".bytes(), Vector<u8>.create(), Some(error)))?;
+    return Ok(1 as usize as *mut void);
+}
+
+/// Node's OnFatalError: says what is wrong, makes a report if one is wanted, and ends the process.
+/// Safety: Edge.js calls this on the engine's thread, with C strings or null, and an env that lives, or null.
+@export("EdgeCeeFatalError")
+unsafe fn fatalSaid(env: *mut napi_env__, place: *CChar, message: *CChar) {
+    fatalEnded(env as *mut void, place, if (message.isNull()) "Fatal error".bytes() else threadText(message), "".bytes(), "FatalError");
+}
+
+/// Node's OOMErrorHandler.
+/// Safety: as fatalSaid.
+@export("EdgeCeeOutOfMemory")
+unsafe fn memorySaid(env: *mut napi_env__, place: *CChar, ofHeap: bool, detail: *CChar) {
+    HEAP_FULL.store(true);
+    let message = if (ofHeap) "Allocation failed - JavaScript heap out of memory" else "Allocation failed - process out of memory";
+    fatalEnded(env as *mut void, place, message.bytes(), if (detail.isNull()) "".bytes() else threadText(detail), "OOMError");
+}
+
+/// Safety: as fatalSaid.
+fn fatalEnded(engine: *mut void, place: *CChar, message: Slice<u8>, detail: Slice<u8>, trigger: StringView) {
+    commandSays(["FATAL ERROR: ".bytes()][..]);
+    if (!place.isNull()) { commandSays([unsafe { threadText(place) }, " ".bytes()][..]); }
+    commandSays([message, "\n".bytes()][..]);
+    if (detail.length != 0) { commandSays(["Reason: ".bytes(), detail, "\n".bytes()][..]); }
+    if (commandFlag("--report-on-fatalerror")) {
+        let env = if (!engine.isNull() && unsafe { EdgeCeeInContext(engine) }) engine else 0 as *mut void;
+        var name = Vector<u8>.create();
+        if (commandText("--report-filename") is Ok(given)) { name = given; }
+        if (name.length == 0) { if (reportName(env) is Ok(made)) { name = made; } }
+        var loop_ = 0 as *mut void;
+        if (!env.isNull()) { if (unsafe { Host.of(env) }.eventLoop() is Ok(its)) { loop_ = its; } }
+        if (name.length != 0) { let _ = reportMade(env, engine, loop_ as *mut uv_loop_s, message, trigger.bytes(), name, null); }
+    }
+    abortShown();
+}
+
+/// Ends the process as Node's ABORT does: with the native stack and the JavaScript's.
+/// Safety: backtrace() writes at most `frames.length` addresses; bytesTaken's; abort() takes nothing and does not return.
+fn abortShown() {
+    var frames = [0 as *mut void; 256];
+    let count = truncate<usize>(unsafe { backtrace(borrow mut frames[0] as *mut *mut void, 256) });
+    commandSays(["----- Native stack trace -----\n\n".bytes()][..]);
+    for (i in 1..(if (count == 0) 1 else count)) {
+        var line = [0u8; 48];
+        let _ = unsafe { snprintf(borrow mut line[0] as *mut u8 as *mut CChar, line.length, c"%2d: %p ".ptr(), truncate<i32>(i), frames[i] as *void) };
+        var name = Vector<u8>.create();
+        unsafe { EdgeCeeSymbol(frames[i] as *void, borrow mut name as *mut Vector<u8> as *mut void, bytesTaken); }
+        commandSays([upToZero(line[..]), name.view(), "\n".bytes()][..]);
+    }
+    if (!HEAP_FULL.load()) { unsafe { EdgeCeeSayFrames(); } }
+    unsafe { abort(); }
+}

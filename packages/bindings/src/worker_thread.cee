@@ -20,7 +20,6 @@ extern "C" {
     fn EdgeCeeProfileStart(env: *mut void, kind: i32, profile: *mut *mut void) -> i32;
     fn EdgeCeeProfileStop(env: *mut void, profile: *mut void) -> *mut void;
     fn EdgeCeeHeapSnapshot(env: *mut void, internals: bool, numbers: bool) -> *mut void;
-    fn EdgeCeeReportText(env: *mut void, to: *mut void, said: extern "C" fn(*mut void, *CChar, usize) -> bool);
     fn EdgeCeeVariablesFree(variables: *mut void);
 }
 
@@ -59,6 +58,7 @@ const MEGABYTE: f64 = 1048576.0;
 const STACK_ROOM: usize = 196608;
 /// What a heap that is full may still grow by, for the worker to end in.
 const HEAP_LEEWAY: usize = 16777216;
+const HEAP_LEEWAY_ROUNDS: usize = 4;
 
 /// What a worker can be asked for.
 const ASK_CPU_USAGE: u8 = 0;
@@ -79,6 +79,8 @@ struct WorkerTask { id: u64; kind: u8; detail: u32; report: ReportAnswer?; }
 /// Where a report goes. One that is never made says so as it is dropped.
 struct ReportAnswer {
     to: Channel<Vector<u8>>;
+    /// Why the report is made that it goes into.
+    trigger: Vector<u8>;
 
     drop { this.to.close(); }
 }
@@ -181,12 +183,14 @@ fn workerWrong(matter: borrow mut WorkerMatter, wrong: StringView, reason: Slice
     let _ = matter.reason.extend(reason);
 }
 
-/// The heap is all but full, in the middle of a collection: the worker ends, and is given some more to do it in.
+/// The heap is all but full, in the middle of a collection: the worker ends, and is given some more to do it in. The
+/// engine's optimised code can have a loop that never looks whether it is to stop. One that is still filling the heap
+/// after some rounds gets no more, which the engine takes for a fatal error; else it would take all the memory there is.
 /// Safety: the engine calls this on the worker's thread, with the worker, until the env is closed.
 @callback
-fn workerHeapFull(_env: *mut void, data: *mut void, limit: usize, _initial: usize) -> usize {
+fn workerHeapFull(_env: *mut void, data: *mut void, limit: usize, initial: usize) -> usize {
     workerExit(workerBox(data as *mut Worker), 1, "ERR_WORKER_OUT_OF_MEMORY", "JS heap out of memory".bytes());
-    return limit + HEAP_LEEWAY;
+    return if (limit >= initial + HEAP_LEEWAY_ROUNDS * HEAP_LEEWAY) limit else limit + HEAP_LEEWAY;
 }
 
 /// The thread.
@@ -197,9 +201,19 @@ fn workerThread(data: *mut void) {
     var here: u8 = 0;
     let top = borrow mut here as *mut u8 as usize;
     if (nameOf(worker) is Ok(name)) { unsafe { let _ = uv_thread_setname(name.view().ptr as *CChar); } }
+    traceWorker(worker);
     workerRun(data as *mut Worker, top - (worker.stackSize.get() - STACK_ROOM));
     worker.ended.store(true);
     yardWoken(worker.yard);
+}
+
+/// The thread's name in a trace: its number, and the worker's name.
+fn traceWorker(worker: borrow Worker) {
+    if (!traceOn(TRACE_METADATA)) { return; }
+    var name = Vector<u8>.create();
+    let whole = name.extend("[worker ".bytes()) is Ok(_) && digitsTo(mut name, truncate<u64>(worker.threadId as i64), 1) is Ok(_) && name.push(93) is Ok(_) &&
+        (worker.name.length == 0 || (name.push(32) is Ok(_) && name.extend(upToZero(worker.name.view())) is Ok(_)));
+    if (whole) { traceTold("thread_name", "name", name.view()); }
 }
 
 fn nameOf(worker: borrow Worker) -> Result<Vector<u8>, Failure> => zeroEnded(worker.name.view());
@@ -242,6 +256,10 @@ fn workerRun(raw: *mut Worker, stackLimit: usize) {
         }
     }
     var wrong = 0 as *CChar;
+    if (traceOn(TRACE_ENVIRONMENT)) {
+        var guard = COMMAND.lock();
+        let _ = traceEnvironment(env as usize as u64, borrow guard.data().given, borrow Vector<Vector<u8>>.empty(), borrow worker.arguments);
+    }
     let code = if (runs) workerSpin(worker, opened, borrow mut wrong as *mut *CChar) else 0;
     var told = !runs;
     var clean = false;
@@ -323,15 +341,32 @@ fn workerDue(env: *mut void, data: *mut void) {
     let worker = workerBox(data as *mut Worker);
     let task = workerNext(worker) ?? { return; };
     if (task.report is Some(answer)) {
-        var text = Vector<u8>.create();
-        unsafe { EdgeCeeReportText(env, borrow mut text as *mut Vector<u8> as *mut void, bytesTaken); }
-        let _ = answer.to.trySend(text);
+        let asked = WorkerReport { worker: data as *mut Worker, trigger: answer.trigger.view().ptr, length: answer.trigger.length, text: Vector<u8>.create() };
+        var own = asked;
+        let _ = unsafe { enterWith(env, borrow mut own as *mut WorkerReport as *mut void, workerReported) };
+        let _ = answer.to.trySend(own.text);
         return;
     }
     var done = WorkerDone { id: task.id, kind: task.kind, failed: 0, numbers: [0.0; 14], text: Vector<u8>.create() };
     workerDo(worker, env, task.detail, mut done);
     yardTold(worker.yard, WorkerNews { worker: data as usize, done: done });
 }
+
+/// What workerReported is given, and the report.
+struct WorkerReport { worker: *mut Worker; trigger: *u8; length: usize; text: Vector<u8>; }
+
+/// Safety: `data` is workerDue's, on the worker's thread.
+fn workerReported(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let own = unsafe { Ptr.toBorrowMut(data as *mut WorkerReport) };
+    var event = bytesFrom("Worker thread subreport [".bytes())?;
+    event.extend(workerBox(own.worker).name.view())?;
+    event.push(93)?;
+    own.text = reportText(env, event.view(), unsafe { Slice.fromRaw(own.trigger, own.length) }, null)?;
+    return env.undefined();
+}
+
+/// The number of the env's thread: 0 for the main one.
+fn threadOf(env: u64) -> i32 => match (workerOfEnv(env)) { Some(worker) => worker.threadId, null => 0 };
 
 fn workerNext(worker: borrow Worker) -> WorkerTask? {
     var guard = worker.matter.lock();

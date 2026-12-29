@@ -59,6 +59,8 @@ same "crypto's names and key agreement" "$N" crypto-agree-dump.js
 same "crypto's derivation" "$N" crypto-derive-dump.js
 same options "$N" options-dump.js
 same permission "$N" permission-dump.js
+same "diagnostic reports" "$N" report-dump.js
+same "trace events" "$N" trace-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -119,28 +121,30 @@ misuse crypto-derive-misuse.js
 misuse options-misuse.js
 misuse builtins-misuse.js
 misuse permission-misuse.js
+misuse report-misuse.js
+misuse trace-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
 # async-hooks/test-signalwrap fails on the C++ build, which makes no async resource of a Signal.
-# Of the credentials tests, test-trace-env fails on both builds (Edge.js has no trace events), and
+# Of the credentials tests, test-trace-env fails on the C++ build, and
 # test-module-loading-globalpaths fails on Node too, in this container.
 # Of perf_hooks' tests, test-performance-gc fails on both builds: it needs GC callbacks (N-API has none). The sequential ones time the loop, so they run one at a time.
 # fs.watch's sequential and pummel tests run one at a time too, as they share the system's inotify limits.
 # The constants binding's are those that read it and those of fs, zlib,
-# crypto and tls that use its values; test-trace-events-api (Edge.js has no trace events) and test-zlib-unused-weak (whose
-# V8 flag --no-concurrent-array-buffer-sweeping Edge.js refuses; it passes on both builds without it) fail on both builds. The config binding's are those that
-# read its flags or the default locale; seven of those fail on both builds, for what is not in it: Edge.js's own --help
-# text, its want of --icu-data-dir, Intl.v8BreakIterator, process.versions' and time zone names from its small ICU,
-# and trace events. The symbols binding's are those that name its symbols and those of MessagePort, structured clone,
-# sockets and async ids that use them.
+# crypto and tls that use its values; test-trace-events-api fails on the C++ build, which has no trace events, and test-zlib-unused-weak (whose
+# V8 flag --no-concurrent-array-buffer-sweeping Edge.js refuses; it passes on both builds without it) on both. The config binding's are those that
+# read its flags or the default locale; six of those fail on both builds, for what is not in it: Edge.js's own --help
+# text, its want of --icu-data-dir, Intl.v8BreakIterator, process.versions' and time zone names from its small ICU.
+# The symbols binding's are those that name its symbols and those of MessagePort, structured clone, sockets and async
+# ids that use them.
 # The fs_dir binding's are those of fs.opendir() and fs.Dir and of what reads directories through them
 # or beside them (fs.cp(), readdir, rm, glob). The
 # process_wrap binding's are child_process's (above), cluster's, which forks its workers, and those of kill() and of
 # the handles a child holds. The zlib binding's are zlib's (with the constants binding's, above), those of the web
 # streams that compress and of its async resource, and its web-platform test (below); on both builds
 # pummel/test-heapdump-zlib needs a heap snapshot,
-# test-trace-events-threadpool trace events, and sequential/test-async-wrap-getasyncid AsyncWrap's methods.
+# and sequential/test-async-wrap-getasyncid AsyncWrap's methods.
 # The icu binding's are the encoding tests (above, with the web-platform test, below), those of buffer.transcode and
 # Intl (with the config binding's, above), and those of what measures text in columns: console.table, readline, the
 # REPL, util.format and util.inspect's; test-repl-underscore fails on both builds, for an error thrown in setImmediate that
@@ -197,7 +201,9 @@ misuse stream-under-misuse.js
 # async hooks' tests of handles, which are in the lists above, and AsyncWrap's own.
 # The fs binding's are all of test-fs-* in the three folders, those of require() and of ES modules that find files, and
 # the async hooks of its requests and of StatWatcher;
-# test-module-version and test-module-print-timing (Edge.js has no trace events) fail on both builds.
+# test-module-version fails on both builds, and test-module-print-timing on the C++ build, which has no trace events.
+# The report and trace_events bindings' are test/report, but for those that fill the heap, and test-trace-events-*, most of
+# which fail on the C++ build.
 # The crypto binding's are all of crypto's and Web Crypto's, with the async hooks of its jobs and the web-platform tests
 # (below), and test-util-types, which has a secure context's _external. async-hooks/test-crypto-pbkdf2, test-crypto-x509
 # and test-util-types fail on the C++ build.
@@ -215,8 +221,8 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(perf|performance|histogram|eventloop|.*perf_hooks|.*timerify).*)\.js$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(uv-|err-name-deprecation|errors-systemerror|util-getsystemerror|process-binding-util).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(child-process|.*spawnsync|.*execsync|.*execfilesync|.*spawn-sync).*)\.(js|mjs)$/parallel\/\1/Ip'
-  ls test/parallel | sed -nE 's/^(test-(binding-constants|constants|fs-utils-get-dirents|process-binding-internalbinding-allowlist|trace-events-api|trace-events-dynamic-enable|zlib|fs-(copyfile|access|open|readdir-types)|crypto-(constants|rsa|ecdh|padding|dh|publicDecrypt|secure)|tls-(secure-context|options|min-max|set-ciphers|cipher|securepair|getprotocol|ecdh|honorcipherorder|cli-min|cli-max|client-getephemeral)|https-agent-secure|dlopen|process-dlopen).*)\.(js|mjs)$/parallel\/\1/p'
-  ls test/parallel | sed -nE 's/^(test-(navigator|process-features|inspector-has-inspector-false|intl|icu-|process-config|bootstrap-modules|repl-preview-without-inspector|coverage-with-inspector-disabled|tz-version|trace-events-api-worker-disabled).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(binding-constants|constants|fs-utils-get-dirents|process-binding-internalbinding-allowlist|trace-events|zlib|fs-(copyfile|access|open|readdir-types)|crypto-(constants|rsa|ecdh|padding|dh|publicDecrypt|secure)|tls-(secure-context|options|min-max|set-ciphers|cipher|securepair|getprotocol|ecdh|honorcipherorder|cli-min|cli-max|client-getephemeral)|https-agent-secure|dlopen|process-dlopen).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(navigator|process-features|inspector-has-inspector-false|intl|icu-|process-config|bootstrap-modules|repl-preview-without-inspector|coverage-with-inspector-disabled|tz-version).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(http-client-immediate-error|async-hooks-http-agent|worker-message-port|worker-message-channel|messagechannel|messageport|message-channel|worker-messaging|structuredClone|worker-onmessage|net-socket-destroy|net-server-close|net-connect-handle|stream-wrap|handle-wrap).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(worker|broadcastchannel|whatwg-webstreams-transfer|process-env|messaging)[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-(http-agent-handle-reuse|graph|messageport|enable-disable|nexttick|net-get-connections|pipewrap|tcpwrap|timers).*)\.js$/async-hooks\/\1/p'
@@ -255,11 +261,12 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/async-hooks | sed -nE 's/^(test-crypto.*)\.js$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(permission|cli-|options-binding|disable-proto|compile-cache|trace-env|preload|v8-flag|no-addons|repl-cli|force-repl|eval-disallow|node-run|max-old-space|pending-deprecation|set-http-max|tls-cli).*)\.(js|mjs)$/parallel\/\1/p'
   echo es-module/test-cjs-legacyMainResolve-permission
+  ls test/report | grep -v oomerror | sed -nE 's/^(test-.*)\.js$/report\/\1/p'
   ls test/module-hooks | sed -nE 's/^(test-.*permission.*)\.mjs$/module-hooks\/\1/p'
   } | grep -vE 'test-performance-gc$|test-process-env-allowed-flags-are-documented$|test-cli-node-print-help$' \
   | grep -vE 'test-permission-(allow-wasi-cli|wasi)$|test-force-repl$|test-max-old-space-size-percentage$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
-  | grep -vE 'test-trace-events-api$|test-zlib-unused-weak$' \
+  | grep -vE 'test-zlib-unused-weak$' \
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
   | grep -vE 'test-worker-(error-stack-getter-throws|stack-overflow-stack-size)$' \
   | grep -vE 'test-module-(version|print-timing)$' \

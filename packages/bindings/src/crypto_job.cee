@@ -266,6 +266,7 @@ fn jobQueued(env: Env, object: Value, job: borrow CryptoJob, run: JobRun) -> Res
     let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_work_s };
     unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
     job.phase.set(JOB_BUSY);
+    poolTraceBegin("crypto", raw as usize as u64);
     let error = unsafe { uv_queue_work(loop_, uv, jobWork, jobAfter) };
     if (error < 0) {
         unsafe { env.host().removeCleanup(jobGone, raw as *mut void); }
@@ -283,7 +284,9 @@ fn jobCallFree(raw: *mut JobCall) { let freed: Box<JobCall> = unsafe { Box.fromR
 fn jobWork(uv: *mut uv_work_s) {
     let raw = unsafe { uv_req_get_data(uv as *uv_req_s) } as *mut JobCall;
     let stop = borrow jobCallOf(raw).stop;
+    poolTraceNow("B", "crypto");
     unsafe { Ptr.toBorrowMut(raw).run.run(stop); }
+    poolTraceNow("E", "crypto");
 }
 
 /// The env is being torn down: the job is over, without JavaScript, and is cancelled if libuv has not begun it. Its end,
@@ -311,6 +314,7 @@ fn jobEnd(job: borrow CryptoJob) {
 fn jobAfter(uv: *mut uv_work_s, status: i32) {
     let raw = unsafe { uv_req_get_data(uv as *uv_req_s) } as *mut JobCall;
     let call = jobCallOf(raw);
+    poolTraceEnd("crypto", raw as usize as u64, status);
     if (!call.teardown.get()) {
         unsafe { call.host.removeCleanup(jobGone, raw as *mut void); }
         if (status == 0) { unsafe { call.host.enter(borrow JobEnding { call: call }); } }

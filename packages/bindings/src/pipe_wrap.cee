@@ -70,6 +70,15 @@ impl<region n> Start for PipeStart<n> {
     fn start(borrow this, request: *mut uv_connect_s) -> i32 => unsafe {
         uv_pipe_connect2(request, this.handle, this.name.ptr as *CChar, this.name.length, truncate<u32>(UV_PIPE_NO_TRUNCATE), streamConnected)
     };
+
+    fn told(borrow this, id: u64) {
+        if (!traceOn(TRACE_NET)) { return; }
+        let abstract = this.name.length != 0 && this.name[0] == 0;
+        let path = upToZero(this.name[(if (abstract) 1 else 0)..this.name.length]);
+        traceAdd(TRACE_NET, "b", "connect".bytes(), id, [
+            traceText(c"path_type", if (abstract) "abstract socket".bytes() else "file".bytes()), traceText(c"pipe_path", path),
+        ][..]);
+    }
 }
 
 /// connect(req, name): libuv's result; req.oncomplete runs when the pipe is connected or cannot be.

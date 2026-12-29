@@ -22,6 +22,8 @@ fn traceProcess(name: Slice<u8>) {
 /// What came of the command line.
 struct StartState {
     set: OptionSet;
+    /// As it was given, with the program's name.
+    given: Vector<Vector<u8>>;
     /// process.execArgv, and what follows the options.
     used: Vector<Vector<u8>>;
     rest: Vector<Vector<u8>>;
@@ -35,6 +37,7 @@ struct StartState {
 
 static COMMAND: Mutex<StartState> = Mutex<StartState>.constant(StartState {
     set: OptionSet { values: Vector<OptionValue>.empty() },
+    given: Vector<Vector<u8>>.empty(),
     used: Vector<Vector<u8>>.empty(),
     rest: Vector<Vector<u8>>.empty(),
     engine: Vector<Vector<u8>>.empty(),
@@ -55,6 +58,15 @@ fn commandScript() -> Result<Vector<u8>, Failure> {
     var guard = COMMAND.lock();
     let command = guard.data();
     return if (command.rest.length == 0) Ok(Vector<u8>.create()) else bytesFrom(command.rest[0].view());
+}
+
+/// The command line.
+fn commandGiven() -> Result<Vector<Vector<u8>>, Failure> {
+    var words = Vector<Vector<u8>>.create();
+    var guard = COMMAND.lock();
+    let given = borrow guard.data().given;
+    for (i in 0..given.length) { words.push(bytesFrom(given[i].view())?)?; }
+    return Ok(words);
 }
 
 /// How a process ends whose arguments are no good; the second is for those that Node looks at later.
@@ -361,12 +373,30 @@ fn configValue(into: borrow mut Vector<Vector<u8>>, name: Slice<u8>, kind: u8, v
     return Ok(true);
 }
 
+/// Raises the limit of open files to the most the process may have, as Node does for itself and so for its children. An
+/// endless one is looked for below 2^20, as the kernel has a limit of its own.
+/// Safety: the kernel reads and fills live locals of two numbers, the limit in force and the most it can be.
+fn raiseOpenFiles() {
+    var limit = [0u64; 2];
+    if (unsafe { syscall(SYS_prlimit64 as CLong, 0i32, RLIMIT_NOFILE, 0 as *void, borrow mut limit[0] as *mut u64) } != 0) { return; }
+    if (limit[0] == limit[1]) { return; }
+    let endless = limit[1] == 0xffffffffffffffffu64;
+    var least = if (endless) limit[0] else limit[1];
+    var most = if (endless) 1048576u64 else limit[1];
+    while (true) {
+        limit[0] = if (most > least) least + (most - least) / 2 else least;
+        if (unsafe { syscall(SYS_prlimit64 as CLong, 0i32, RLIMIT_NOFILE, borrow limit[0] as *u64, 0 as *void) } != 0) { most = limit[0]; } else { least = limit[0]; }
+        if (least + 1 >= most) { return; }
+    }
+}
+
 // What Edge.js's main program asks.
 
 /// Reads the command line. The answer is how the process is to end, or -1 when it goes on; what there is to say was said.
 /// Safety: `argv` is `argc` C strings, and at least the program's name.
 @export("EdgeCeeStart")
 unsafe fn commandStart(argc: i32, argv: **CChar) -> i32 {
+    raiseOpenFiles();
     var words = Vector<Vector<u8>>.create();
     for (i in 0..truncate<usize>(argc)) {
         let Ok(word) = bytesFrom(threadText(argv.add(i).read())) else { return 1; };
@@ -381,6 +411,10 @@ unsafe fn commandStart(argc: i32, argv: **CChar) -> i32 {
     {
         var guard = COMMAND.lock();
         let command = guard.data();
+        for (i in 0..words.length) {
+            let Ok(word) = bytesFrom(words[i].view()) else { return 1; };
+            if (command.given.push(word) is Err(_)) { return 1; }
+        }
         match (commandRead(command, words)) { Ok(how) => { ended = how; } Err(_) => { return 1; } }
         for (i in 0..command.errors.length) { commandSays([program.view(), ": ".bytes(), command.errors[i].view(), "\n".bytes()][..]); }
         let data = command.set.text("--icu-data-dir");

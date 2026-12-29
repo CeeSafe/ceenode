@@ -736,8 +736,31 @@ fn queryCallback<region s>(query: borrow Query, oncomplete: Value<s>, object: Va
     return Ok();
 }
 
+/// What a trace calls a query: its function's name in lib/.
+fn queryTraceName(kind: QueryKind) -> StringView<static> => match (kind) {
+    QueryKind.Reverse => "reverse",
+    QueryKind.A => "resolve4",
+    QueryKind.Any => "resolveAny",
+    QueryKind.Aaaa => "resolve6",
+    QueryKind.Caa => "resolveCaa",
+    QueryKind.Cname => "resolveCname",
+    QueryKind.Mx => "resolveMx",
+    QueryKind.Naptr => "resolveNaptr",
+    QueryKind.Ns => "resolveNs",
+    QueryKind.Ptr => "resolvePtr",
+    QueryKind.Srv => "resolveSrv",
+    QueryKind.Soa => "resolveSoa",
+    QueryKind.Tlsa => "resolveTlsa",
+    QueryKind.Txt => "resolveTxt",
+};
+
+fn queryTrace(phase: StringView, query: borrow Query, arguments: Slice<TraceArgument>) {
+    traceAdd(TRACE_DNS, phase, queryTraceName(query.kind).bytes(), query as *Query as usize as u64, arguments);
+}
+
 /// Node's CallOnComplete: oncomplete(0, answer[, extra]) on the request object, in the query's context.
 fn queryComplete<region s>(env: Env<s>, query: borrow Query, answer: Value<s>, extra: Value<s>?) -> Result<void, Failure> {
+    if (traceOn(TRACE_DNS)) { queryTrace("e", query, []); }
     let object = query.object.value(env)?;
     let oncomplete = object.get(c"oncomplete")?;
     if (oncomplete.kind()? != Kind.Function) { return Ok(); }
@@ -751,6 +774,7 @@ fn queryComplete<region s>(env: Env<s>, query: borrow Query, answer: Value<s>, e
 
 /// Node's ParseError: oncomplete(code) with c-ares's name for the status.
 fn queryFailed<region s>(env: Env<s>, query: borrow Query, status: i32) -> Result<void, Failure> {
+    if (traceOn(TRACE_DNS)) { queryTrace("e", query, [traceWhole(c"error", status as i64)][..]); }
     let object = query.object.value(env)?;
     let oncomplete = object.get(c"oncomplete")?;
     if (oncomplete.kind()? != Kind.Function) { return Ok(); }
@@ -1365,6 +1389,7 @@ fn sendQuery(call: Call, kind: QueryKind) -> Result<Value, Failure> {
             let code = if (made_ != aresOk()) made_ else aresStatus(ARES_ENOTINITIALIZED);
             return Err(env.throw_(env.error(aresCode(code))?));
         }
+        if (traceOn(TRACE_DNS)) { queryTrace("b", unsafe { Ptr.toBorrow(query as *Query) }, [traceText(c"name", upToZero(ascii.view()))][..]); }
         let _ = unsafe { ares_query_dnsrec(
             ares, ascii.view().ptr as *CChar, ARES_CLASS_IN, recordType(kind), aresAnswered, query as *mut void, 0 as *mut u16,
         ) };
@@ -1409,6 +1434,9 @@ fn sendReverse(raw: *mut AresChannel, query: *mut Query, name: Slice<u8>) -> i32
     }
     let ares = channelOf(raw).ares.get();
     if (ares.isNull()) { return aresStatus(ARES_ENOTINITIALIZED); }
+    if (traceOn(TRACE_DNS)) {
+        queryTrace("b", unsafe { Ptr.toBorrow(query as *Query) }, [traceText(c"name", upToZero(name)), traceText(c"family", if (family == AF_INET) "ipv4".bytes() else "ipv6".bytes())][..]);
+    }
     unsafe { ares_gethostbyaddr(ares, borrow address[0] as *u8 as *void, length, family, aresReversed, query as *mut void); }
     return 0;
 }
@@ -1579,6 +1607,7 @@ fn cancelQueries(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let handle = channelIn(call)? ?? { return env.undefined(); };
     let ares = channelOf(handle.channel).ares.get();
+    if (traceOn(TRACE_DNS)) { traceAdd(TRACE_DNS, "I", "cancel".bytes(), 0, []); }
     if (!ares.isNull()) { unsafe { ares_cancel(ares); } }
     return env.undefined();
 }
@@ -1765,6 +1794,10 @@ fn getaddrinfo(call: Call) -> Result<Value, Failure> {
     hints.ai_flags = flags;
     let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_getaddrinfo_s };
     unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
+    if (traceOn(TRACE_DNS)) {
+        let version = if (family == AF_INET) "ipv4".bytes() else if (family == AF_INET6) "ipv6".bytes() else "unspec".bytes();
+        traceAdd(TRACE_DNS, "b", "lookup".bytes(), raw as usize as u64, [traceText(c"hostname", upToZero(ascii.view())), traceText(c"family", version)][..]);
+    }
     let error = unsafe { uv_getaddrinfo(loop_, uv, addressesFound, ascii.view().ptr as *CChar, 0 as *CChar, borrow hints as *addrinfo) };
     if (error != 0) {
         let freed: Box<AddressLookup> = unsafe { Box.fromRaw(raw) };
@@ -1813,10 +1846,10 @@ impl<region h> Entry for AddressesGiven<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         var status = this.status;
         var results = env.null_()?;
+        var count: u32 = 0;
+        let order = this.lookup.order as i32;
         if (status == 0) {
             let list = env.array(0)?;
-            var count: u32 = 0;
-            let order = this.lookup.order as i32;
             if (order == 1) {
                 count = addressesInto(env, this.addresses, list, count, true, false)?;
                 count = addressesInto(env, this.addresses, list, count, false, true)?;
@@ -1828,6 +1861,10 @@ impl<region h> Entry for AddressesGiven<h> {
             }
             if (count == 0) { status = UV_EAI_NODATA as i32; }
             results = list;
+        }
+        if (traceOn(TRACE_DNS)) {
+            let id = this.lookup as *AddressLookup as usize as u64;
+            traceAdd(TRACE_DNS, "e", "lookup".bytes(), id, [traceWhole(c"count", count as i64), traceWhole(c"order", order as i64)][..]);
         }
         return this.lookup.held.tell(env, [env.int32(status)?, results][..]);
     }
@@ -1884,6 +1921,9 @@ fn getnameinfo(call: Call) -> Result<Value, Failure> {
     }
     let uv = borrow mut lookup.uv as *mut uv_getnameinfo_s;
     unsafe { uv_req_set_data(uv as *mut uv_req_s, raw as *mut void); }
+    if (traceOn(TRACE_DNS)) {
+        traceAdd(TRACE_DNS, "b", "lookupService".bytes(), raw as usize as u64, [traceText(c"ip", upToZero(text.view())), traceWhole(c"port", port as i64)][..]);
+    }
     let error = unsafe { uv_getnameinfo(loop_, uv, namesFound, storage as *sockaddr, NI_NAMEREQD) };
     if (error != 0) {
         let freed: Box<NameLookup> = unsafe { Box.fromRaw(raw) };
@@ -1929,6 +1969,11 @@ impl<region h> Entry for NamesGiven<h> {
         let found = this.status == 0;
         let hostname = if (found) aresString(env, this.hostname)? else env.null_()?;
         let service = if (found) aresString(env, this.service)? else env.null_()?;
+        if (traceOn(TRACE_DNS)) {
+            let id = this.lookup as *NameLookup as usize as u64;
+            let names = [traceText(c"hostname", threadText(this.hostname)), traceText(c"service", threadText(this.service))];
+            traceAdd(TRACE_DNS, "e", "lookupService".bytes(), id, names[..]);
+        }
         return this.lookup.held.tell(env, [env.int32(this.status)?, hostname, service][..]);
     }
 }

@@ -46,6 +46,8 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `worker` (`new Worker()`: its thread, limits, arguments and environment, `terminate()`, and what it is asked for: `cpuUsage()`, `getHeapStatistics()`, `getHeapSnapshot()`, `startCpuProfile()`, `startHeapProfile()`, and its part of a report) | `binding_worker.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `options` (every option of the command line, `NODE_OPTIONS`, `--env-file` and `--experimental-config-file`, for the process and for each worker, and what `lib/` asks of them) | `binding_options.cc` and the reading of options in `edge_cli.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `permission` (`--permission`: `process.permission.has()`, and the checks before files, processes, workers, addons and the inspector are used) | `binding_permission.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `report` (`process.report`, and the reports of a signal, an uncaught error and a fatal one) | the reports in `edge_process.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `trace_events` (`--trace-event-categories`, `trace_events.createTracing()`, and the events of the runtime, of V8 and of these bindings) | the stub in `edge_module_loader.cc`, which traced nothing | Node 24.13.1: the same events, where the C++ differs |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
@@ -70,8 +72,10 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 `test-structuredClone-domexception` and `-global`, `test-worker-message-port-jstransferable-nested-untransferable` and
 `-transfer-native`, `test-blob-file-backed`, `test-perf-hooks-histogram` and `test-whatwg-webstreams-transfer`), some
 forty of the options' and the permission model's (`test-permission-*`, `test-cli-permission-*`, `test-cli-node-options`,
-`test-cli-eval`, `test-dotenv-*`, `test-trace-env*`, `test-disable-proto-*` and others), and
-others that the patch's changes to the runtime mend: 191 fail in the last run, and a few more or fewer as races are lost
+`test-cli-eval`, `test-dotenv-*`, `test-trace-env*`, `test-disable-proto-*` and others), all of the trace events'
+(`test-trace-events-*`, with `test-module-print-timing`), most of the reports' (`test-error-reporting` and
+`report/test-report-fatalerror-oomerror-*`), and
+others that the patch's changes to the runtime mend: 155 fail in the last run, and a few more or fewer as races are lost
 or won. Four of them pass on the C++ build: `test-vm-cross-context`, which there loses what it throws at `'exit'`;
 `test-process-env-allowed-flags-are-documented`, as the inspector's options are taken here though Edge.js has no
 inspector; `es-module/test-vm-synthetic-module-leak`, which asks for a heap of 16 MB and has it only here, where Edge.js's
@@ -147,8 +151,8 @@ Known gaps:
   `null`. A handle dropped open is closed on garbage collection with Node's warning. Its requests are the `fs`
   binding's `FSReqCallback`s. Where Node stops the process or works on freed memory (too few
   arguments, a request that is not an `FSReqCallback`, a `bufferSize` that is not a number, a read or close after the
-  close or while a request on the handle runs) it throws. Not here: AsyncWrap's methods under `DirHandle.prototype`, a
-  promise for `kUsePromises` (lib/ never asks this binding for one), and trace events, which Edge.js does not have.
+  close or while a request on the handle runs) it throws. Not here: AsyncWrap's methods under `DirHandle.prototype` and
+  a promise for `kUsePromises` (lib/ never asks this binding for one).
 - `process_wrap` makes a Process an async resource from `new` (`PROCESSWRAP`), with HandleWrap's prototype (close,
   hasRef, ref, unref) under its own (spawn, kill), and runs `onexit` and the close callback in it, as Node does.
   Edge.js's C++ had one prototype with AsyncWrap's methods on it and called `onexit` after it had dropped the handle's
@@ -218,8 +222,7 @@ Known gaps:
   `GETNAMEINFOREQWRAP`), with names made ASCII by ada's IDNA and addresses in the order asked for, and
   `process.getActiveResourcesInfo()` lists them until their `oncomplete` is done, as Node lists its requests; Edge.js's
   C++ listed queries there as well, and made no async resource of a channel. Where Node stops the process on misuse
-  (arguments of the wrong kinds, counts or values) it throws. Not here: AsyncWrap's methods under the prototypes and
-  trace events.
+  (arguments of the wrong kinds, counts or values) it throws. Not here: AsyncWrap's methods under the prototypes.
 - `udp_wrap` follows Node's udp_wrap.cc and handle_wrap.cc: a `UDP` is a libuv handle and an async resource
   (`UDPWRAP`) from `new` to its close, held until then as Node holds a handle, under `HandleWrap`'s and `AsyncWrap`'s
   prototypes, as in Node (`getAsyncId`, `asyncReset` and `getProviderType` among them, through two small C functions
@@ -234,7 +237,7 @@ Known gaps:
   on both builds, at bindings before this one). Where Node stops the process on misuse (arguments of the wrong kinds,
   counts or values) it throws; on a handle that is closing, the calls that would use its socket return `UV_EBADF`.
   `asyncReset`'s second argument, an async id to take, is not used, as N-API makes its own. Not here: the close
-  callback as a property under a symbol (it is kept natively), and trace events.
+  callback as a property under a symbol (it is kept natively).
 - `blob` follows Node's node_blob.cc and its DataQueue: a blob is a list of parts that blobs and their slices share,
   bytes, a blob within it, or a range of a file, read when the blob is and only while the file has the size and
   modification time it had (`EINVAL` once it changed). A `BlobReader` is an async resource (`BLOBREADER`) that holds
@@ -426,7 +429,7 @@ Known gaps:
   (`STATWATCHER`) from `new`. An `FSReqCallback` is in `process.getActiveResourcesInfo()` from when its operation begins,
   where Node lists it from `new`; lib/ does both at once.
   Where Node stops the process on misuse (arguments of the wrong kinds, counts or values) it throws. Not here:
-  trace events and `--trace-sync-io`, which Edge.js does not have.
+  `--trace-sync-io`, which Edge.js does not have.
 - `stream_pipe` follows Node's stream_pipe.cc: a pipe is an async resource (`STREAMPIPE`) and a listener of both its
   streams. It asks the sink how much it wants where the sink says so, as HTTP/2 does, reads that much, writes it, and
   goes on when that is written; at the source's end it shuts the sink, and `onunpipe` is called in the check phase.
@@ -506,7 +509,8 @@ Known gaps:
   `stackSizeMb` count, which it did not, and has the process's environment changed under a lock, as Node's is, and never
   freed while it may be read: threads that shared it could crash. The engine is another version of V8 than Node's, which
   gives a heap twice Node's room on a machine of 8 to 15 GB when nothing is said of it, half as much of it young, and
-  has more in a snapshot.
+  has more in a snapshot. A worker whose heap is full ends with `ERR_WORKER_OUT_OF_MEMORY`, unless it is in a loop whose
+  optimised code never looks whether it is to stop: 64 MB later the process ends with a fatal error.
 - `options` follows Node's node_options.cc, node_options-inl.h, node_dotenv.cc, node_config_file.cc and the start in
   node.cc. One reader, over a table of Node's options that `gen-options.py` writes by asking Node, takes the command
   line, `NODE_OPTIONS`, the files of variables, the file of options and a worker's `execArgv`, so what Node refuses is
@@ -517,12 +521,24 @@ Known gaps:
   the arguments seemed to say. V8 is given what is V8's, and says itself what it does not know; as it is another version
   than Node's, a few of its flags and messages differ. Each env has a copy of the values, which nothing in JavaScript can
   change. `--trace-env` and its kin tell of every variable that is read, by JavaScript, CeeSafe or Edge.js's C++; the
-  C++ tells of those that Node's would.
+  C++ tells of those that Node's would. The start raises the process's limit of open files to the most it may have, as
+  Node's does and Edge.js's did not. An env's time starts with the env, where it started with the first who asked, whose
+  0 lib/ took for no time at all.
 - `permission` follows Node's src/permission. The allowed paths are a tree, and a path is allowed when one of them
   covers it, and not otherwise. Each binding asks before it acts, with the error that Node gives, thrown, called back or
   rejected as Node does it: `fs` and its kin, `process_wrap`, `spawn_sync`, `worker`, `process_methods` and `blob` in
-  CeeSafe, and modules, the compile cache, heap snapshots, reports and addons in Edge.js's C++, by way of one function.
+  CeeSafe, and modules, the compile cache, heap snapshots and addons in Edge.js's C++, by way of one function.
   A path is copied before it is checked, so that what is checked is what is opened.
+- `report` follows Node's node_report.cc. One writer serves `process.report`, a signal, an uncaught error, and a fatal
+  error or a full heap, when no JavaScript can run; it has a worker's part too, and its text is Node's to the space.
+  What an env's reports need is kept where it can be read without the engine. The patch tells it of V8's fatal errors.
+- `trace_events` follows Node's src/tracing. V8's tracing controller, on which `trace()` and V8's own events depend, puts
+  each event in a store of two halves (`edge/napi_trace_v8.cc`, which the patch adds); a CeeSafe thread writes one half
+  as the other fills, in V8's form and with Node's metadata after each. The events of `fs`, `fs_dir`, `net`, `dns`, the
+  pool, the loop, `vm`, promises, async resources, environments and milestones have Node's names, phases and arguments.
+  A file that cannot be opened or takes no more is said or left, and the process goes on; a name is escaped, unless lib/
+  has done it, so that the file is always JSON. Each thread of V8's
+  pool is named in the metadata, and Edge.js has another number of them.
 - `crypto` follows Node's crypto_hash.cc, crypto_hmac.cc, crypto_random.cc, crypto_timing.cc, crypto_util.cc,
   crypto_keys.cc, crypto_keygen.cc and those of each kind of key, crypto_cipher.cc, crypto_aes.cc,
   crypto_chacha20_poly1305.cc, crypto_sig.cc, crypto_dh.cc, crypto_ec.cc, crypto_hkdf.cc, crypto_pbkdf2.cc,

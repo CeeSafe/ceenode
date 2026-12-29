@@ -230,7 +230,7 @@ fn pathRead(op: FsOp, path: Slice<u8>, into: borrow mut Vector<u8>) -> Result<i3
     let work = FsWork.of(op, pathC(path)?);
     var uv: uv_fs_s;
     let raw = borrow mut uv as *mut uv_fs_s;
-    let error = unsafe { fsStart(0 as *mut uv_loop_s, raw, borrow work, fsAtOnce()) };
+    let error = unsafe { fsAsk(0 as *mut uv_loop_s, raw, borrow work, fsAtOnce()) };
     let copied: Result<void, AllocError> = if (error < 0) Ok() else into.extend(unsafe { cBytes(uv_fs_get_ptr(raw as *uv_fs_s) as *CChar) });
     unsafe { uv_fs_req_cleanup(raw); }
     copied?;
@@ -241,7 +241,7 @@ fn pathRead(op: FsOp, path: Slice<u8>, into: borrow mut Vector<u8>) -> Result<i3
 fn pathLink(target: Slice<u8>, at: Slice<u8>) -> Result<i32, Failure> {
     var work = FsWork.of(FsOp.Symlink, pathC(target)?);
     work.dest = pathC(at)?;
-    return Ok(-fsResult(borrow work));
+    return Ok(-fsQuietly(borrow work));
 }
 
 /// What is at a path, or the errno that says why it cannot be seen.
@@ -264,7 +264,7 @@ fn pathLook(path: Slice<u8>, follow: bool) -> Result<PathLook, Failure> {
     let work = FsWork.of(if (follow) FsOp.Stat else FsOp.Lstat, pathC(path)?);
     var uv: uv_fs_s;
     let raw = borrow mut uv as *mut uv_fs_s;
-    let error = unsafe { fsStart(0 as *mut uv_loop_s, raw, borrow work, fsAtOnce()) };
+    let error = unsafe { fsAsk(0 as *mut uv_loop_s, raw, borrow work, fsAtOnce()) };
     var look = PathLook { error: -error, mode: 0, dev: 0, ino: 0, atime: 0.0, mtime: 0.0 };
     if (error == 0) {
         let stat = unsafe { Ptr.toBorrow(uv_fs_get_statbuf(raw) as *uv_stat_t) };
@@ -306,17 +306,17 @@ fn pathMake(path: Slice<u8>) -> Result<i32, Failure> {
 fn pathMakeOne(path: Slice<u8>) -> Result<i32, Failure> {
     var work = FsWork.of(FsOp.Mkdir, pathC(path)?);
     work.mode = MODE_DIRECTORY;
-    let error = -fsResult(borrow work);
+    let error = -fsQuietly(borrow work);
     return Ok(if (error == EEXIST && fsKind(work.path.view()) == 1) 0 else error);
 }
 
 /// Removes a file, or a directory that is empty: 0, or an errno.
 fn pathRemove(path: Slice<u8>) -> Result<i32, Failure> {
     var work = FsWork.of(FsOp.Unlink, pathC(path)?);
-    let error = -fsResult(borrow work);
+    let error = -fsQuietly(borrow work);
     if (error != EISDIR) { return Ok(error); }
     work.op = FsOp.Rmdir;
-    return Ok(-fsResult(borrow work));
+    return Ok(-fsQuietly(borrow work));
 }
 
 // Errors of cp's and rm's own.
@@ -512,7 +512,7 @@ fn copyFile(src: Slice<u8>, dest: Slice<u8>, over: CopyOver) -> Result<i32, Fail
     var work = FsWork.of(FsOp.CopyFile, pathC(src)?);
     work.dest = pathC(dest)?;
     work.flags = if (over == CopyOver.Replace) 0 else truncate<i32>(UV_FS_COPYFILE_EXCL as i64);
-    let error = -fsResult(borrow work);
+    let error = -fsQuietly(borrow work);
     return Ok(if (over == CopyOver.Skip && error == EEXIST) 0 else error);
 }
 
@@ -523,7 +523,7 @@ fn copyTimes(env: Env, src: Slice<u8>, dest: Slice<u8>) -> Result<void, Failure>
     var work = FsWork.of(FsOp.Utime, pathC(dest)?);
     work.atime = look.atime;
     work.mtime = look.mtime;
-    let error = fsResult(borrow work);
+    let error = fsQuietly(borrow work);
     if (error < 0) { return Err(env.throw_(uvException(env, error, "utime", null, Some(dest))?)); }
     return Ok();
 }
@@ -547,7 +547,7 @@ fn fsCopyOver(call: Call) -> Result<Value, Failure> {
         var work = FsWork.of(FsOp.CopyFile, pathC(src)?);
         work.dest = pathC(dest)?;
         work.flags = mode;
-        let copied = fsResult(borrow work);
+        let copied = fsQuietly(borrow work);
         if (copied < 0) { return Err(env.throw_(uvExceptionTo(env, copied, "cp", null, Some(src), Some(dest))?)); }
     }
     if (isTrue(call.argument(3))?) { copyTimes(env, src, dest)?; }

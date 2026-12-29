@@ -218,29 +218,24 @@ unsafe fn workersStop(env: *mut napi_env__) {
     if (!raw.isNull()) { yardEmptied(raw); }
 }
 
-/// The reports of the env's workers, for its own: all are asked, and then each is waited for.
-/// Safety: as workersStop; `each` copies what it is given.
-@export("EdgeCeeWorkersReport")
-unsafe fn workersReport(env: *mut napi_env__, to: *mut void, each: extern "C" fn(*mut void, i32, *u8, usize, *u8, usize)) {
-    let raw = yardOf(env as usize as u64);
-    if (raw.isNull()) { return; }
-    var asked = Vector<ReportAsked>.create();
+/// The reports of the env's workers, for its own: all are asked, and then each is waited for. One that ends meanwhile has
+/// none.
+fn workersReports(env: u64, trigger: Slice<u8>) -> Result<Vector<Vector<u8>>, Failure> {
+    var texts = Vector<Vector<u8>>.create();
+    let raw = yardOf(env);
+    if (raw.isNull()) { return Ok(texts); }
+    var asked = Vector<Channel<Vector<u8>>>.create();
     {
         var guard = yardBox(raw).running.read();
         for (worker in guard.data().view()) {
-            let Ok(answers) = Channel<Vector<u8>>.create(1) else { return; };
-            let task = WorkerTask { id: 0, kind: ASK_REPORT, detail: 0, report: Some(ReportAnswer { to: answers.clone() }) };
-            if (workerAsk(worker as *mut Worker, task) && asked.push(ReportAsked { worker: worker, answers: answers }) is Err(_)) { return; }
+            let answers = Channel<Vector<u8>>.create(1)?;
+            let answer = ReportAnswer { to: answers.clone(), trigger: bytesFrom(trigger)? };
+            if (workerAsk(worker as *mut Worker, WorkerTask { id: 0, kind: ASK_REPORT, detail: 0, report: Some(answer) })) { asked.push(answers)?; }
         }
     }
-    for (i in 0..asked.length) {
-        let text = asked[i].answers.recv() ?? { continue; };
-        let worker = workerBox(asked[i].worker as *mut Worker);
-        each(to, worker.threadId, worker.name.view().ptr, worker.name.length, text.view().ptr, text.length);
-    }
+    for (i in 0..asked.length) { if (asked[i].recv() is Some(text)) { if (text.length != 0) { texts.push(text)?; } } }
+    return Ok(texts);
 }
-
-struct ReportAsked { worker: usize; answers: Channel<Vector<u8>>; }
 
 // The object.
 

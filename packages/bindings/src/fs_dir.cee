@@ -79,6 +79,22 @@ struct DirHandle {
 /// Safety: the DirHandle keeps its Dir until it is dropped, and is borrowed for as long.
 fn dirIn<region s>(handle: borrow(s) DirHandle) -> borrow(s) Dir => unsafe { Ptr.toBorrow(handle.dir as *Dir) };
 
+/// What a trace calls what is done with a directory.
+fn dirTraceName(op: DirOp) -> StringView<static> => match (op) {
+    DirOp.Open => "opendir",
+    DirOp.Read => "readdir",
+    DirOp.Close => "closedir",
+};
+
+fn dirTraceEnd(op: DirOp, id: u64, result: i64) {
+    if (traceOn(TRACE_DIR_ASYNC)) { traceAdd(TRACE_DIR_ASYNC, "e", dirTraceName(op).bytes(), id, [traceWhole(c"result", result)][..]); }
+}
+
+/// It begins or ends, when it is done at once.
+fn dirTraceNow(phase: StringView, op: DirOp) {
+    if (traceOn(TRACE_DIR_SYNC)) { traceAdd(TRACE_DIR_SYNC, phase, TraceName.of("fs_dir.sync.", dirTraceName(op)).view(), 0, []); }
+}
+
 /// Closes the directory, if it is open, and gives closedir's result.
 /// Safety: an open directory is libuv's, from uv_fs_opendir, and no request on it runs (the callers check `busy`);
 /// libuv frees it whatever closedir says.
@@ -87,7 +103,9 @@ fn closeNow(dir: borrow Dir) -> i32 {
     if (raw.isNull()) { return 0; }
     dir.dir.set(0 as *mut UvDir);
     var fs: uv_fs_s;
+    dirTraceNow("B", DirOp.Close);
     let error = unsafe { uv_fs_closedir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, raw as *mut uv_dir_s, 0 as extern "C" fn(*mut uv_fs_s)) };
+    dirTraceNow("E", DirOp.Close);
     unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
     return error;
 }
@@ -426,6 +444,10 @@ fn dispatch<region s>(env: Env<s>, req: Value<s>, fsRequest: borrow FsRequest, o
     let fs = unsafe { borrow mut Ptr.toBorrowMut(raw).fs as *mut uv_fs_s };
     unsafe { uv_req_set_data(fs as *mut uv_req_s, raw as *mut void); }
     fsRequestBegin(req, fsRequest);
+    if (traceOn(TRACE_DIR_ASYNC)) {
+        let given = [traceText(c"path", upToZero(request.path.view()))];
+        traceAdd(TRACE_DIR_ASYNC, "b", dirTraceName(op).bytes(), raw as usize as u64, given[0..(if (op == DirOp.Open) 1 else 0)]);
+    }
     let started = match (op) {
         DirOp.Open => unsafe { uv_fs_opendir(loop_, fs, request.path.view().ptr as *CChar, afterRequest) },
         DirOp.Read => unsafe { uv_fs_readdir(loop_, fs, dirOf(request).dir.get() as *mut uv_dir_s, afterRequest) },
@@ -434,6 +456,7 @@ fn dispatch<region s>(env: Env<s>, req: Value<s>, fsRequest: borrow FsRequest, o
     if (op == DirOp.Close) { dirOf(request).dir.set(0 as *mut UvDir); }
     if (started < 0) {
         unsafe { env.host().removeCleanup(requestTornDown, raw as *mut void); }
+        dirTraceEnd(op, raw as usize as u64, started as i64);
         let answered = answerRequest(env, request, truncate<isize>(started as i64));
         finish(request);
         let freed: Box<Request> = unsafe { Box.fromRaw(raw) };
@@ -492,6 +515,7 @@ fn afterRequest(fs: *mut uv_fs_s) {
     if (!request.teardown.get()) {
         unsafe { request.host.removeCleanup(requestTornDown, raw as *mut void); }
         let result = unsafe { uv_fs_get_result(fs as *uv_fs_s) };
+        dirTraceEnd(request.op, raw as usize as u64, result as i64);
         unsafe { request.host.enter(Answer { request: request, result: result }); }
         fsRequestLeft(unsafe { Ptr.toBorrow(request.fsRequest as *FsRequest) });
     }
@@ -607,7 +631,9 @@ fn opendirSync(call: Call) -> Result<Value, Failure> {
 fn openNow<region s>(env: Env<s>, path: Vector<u8>, named: bool) -> Result<Value<s>, Failure> {
     permit(env, SCOPE_READ, upToZero(path.view()))?;
     var fs: uv_fs_s;
+    dirTraceNow("B", DirOp.Open);
     let error = unsafe { uv_fs_opendir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, path.view().ptr as *CChar, 0 as extern "C" fn(*mut uv_fs_s)) };
+    dirTraceNow("E", DirOp.Open);
     let opened = unsafe { uv_fs_get_ptr(borrow fs as *uv_fs_s) } as *mut UvDir;
     unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
     if (error < 0) {
@@ -649,7 +675,9 @@ fn readDir(call: Call) -> Result<Value, Failure> {
         return dispatch(env, reqv, fsRequest, DirOp.Read, encoding, Some(call.receiver()), handle.dir, Vector<u8>.create());
     }
     var fs: uv_fs_s;
+    dirTraceNow("B", DirOp.Read);
     let result = unsafe { uv_fs_readdir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, dir.dir.get() as *mut uv_dir_s, 0 as extern "C" fn(*mut uv_fs_s)) };
+    dirTraceNow("E", DirOp.Read);
     if (result <= 0) {
         unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
         if (result < 0) { return Err(env.throw_(uvException(env, result, "readdir", null, null)?)); }

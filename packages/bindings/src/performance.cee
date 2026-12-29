@@ -221,6 +221,13 @@ impl<region m> Entry for Marking<m> {
     }
 }
 
+/// The milestone in a trace, at its own time.
+fn traceMilestone(index: usize, ns: u64) {
+    if (!traceOn(TRACE_BOOTSTRAP)) { return; }
+    let names = ["timeOriginTimestamp", "timeOrigin", "environment", "nodeStart", "v8Start", "loopStart", "loopExit", "bootstrapComplete"];
+    traceAddAt(TRACE_BOOTSTRAP, "I", names[index].bytes(), 0, truncate<i64>(ns / 1000), []);
+}
+
 /// The host's milestones: with no env, the process's (TIME_ORIGIN, NODE_START, V8_START); with one, the env's
 /// (ENVIRONMENT, LOOP_START, LOOP_EXIT). The loop's start counts once, as Node spins one loop.
 /// Safety: `env` is null, or a live napi_env on its own thread, which the host calls this from.
@@ -242,6 +249,13 @@ unsafe fn performanceMark(env: *mut napi_env__, milestone: u32, ns: u64) {
         Err(_) => { return; }
     };
     if (index == LOOP_START && state.marks.get()[LOOP_START] != -1.0) { return; }
+    traceMilestone(index, ns);
+    if (index == ENVIRONMENT) {
+        var guard = PROCESS.lock();
+        let process = guard.data();
+        traceMilestone(NODE_START, process.nodeStart);
+        traceMilestone(V8_START, process.v8Start);
+    }
     if (index == LOOP_START) { workerLoopStarted(env as usize as u64, ns); }
     host.enter(borrow Marking { state: state, index: index, value: toF64(ns) });
 }
@@ -728,8 +742,20 @@ fn tickerTornDown(data: *mut void) {
 fn ticked(uv: *mut uv_timer_s) {
     let ticker = tickerOf(uv as *mut uv_handle_s);
     if (ticker.phase.get() != Phase.Open) { return; }
-    let _ = ticker.recording.get().lock().data().recordDelta();
+    let recording = ticker.recording.get();
+    var guard = recording.lock();
+    let delays = guard.data();
+    let delay = delays.recordDelta();
+    if (!traceOn(TRACE_EVENT_LOOP)) { return; }
+    tickTraced(c"delay", truncate<i64>(delay));
+    tickTraced(c"min", delays.hdr.min());
+    tickTraced(c"max", delays.hdr.max());
+    tickTraced(c"mean", saturatingTruncate<i64>(delays.hdr.mean()));
+    tickTraced(c"stddev", saturatingTruncate<i64>(delays.hdr.stddev()));
 }
+
+/// A counter of the delays, which is its own only value.
+fn tickTraced(name: CStr, value: i64) { traceAdd(TRACE_EVENT_LOOP, "C", name.view().bytes(), 0, [traceWhole(c"value", truncate<i32>(value) as i64)][..]); }
 
 fn intervalOf<region s>(call: Call<s>) -> Result<borrow(s) Interval, Failure> => Native.of<Interval>(call.receiver());
 
@@ -987,7 +1013,9 @@ fn createELDHistogram(call: Call) -> Result<Value, Failure> {
 
 fn markBootstrapComplete(call: Call) -> Result<Value, Failure> {
     let env = call.env();
-    setMark(env, stateFor(env.host(), env.id())?, BOOTSTRAP_COMPLETE, toF64(hrtime()))?;
+    let ns = hrtime();
+    traceMilestone(BOOTSTRAP_COMPLETE, ns);
+    setMark(env, stateFor(env.host(), env.id())?, BOOTSTRAP_COMPLETE, toF64(ns))?;
     return env.undefined();
 }
 

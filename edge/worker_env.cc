@@ -295,36 +295,19 @@ extern "C" void EdgeCeeVariablesGet(const Variables* variables, const char* name
   (void)found(to, value.data(), value.size());
 }
 
-// process.report of the env's own thread, as JSON.
-extern "C" void EdgeCeeReportText(napi_env env, void* to, bool (*said)(void* to, const char* text, size_t length)) {
-  napi_value binding = EdgeGetReportBinding(env);
-  napi_value function = nullptr;
-  napi_value report = nullptr;
-  size_t length = 0;
-  if (binding == nullptr || napi_get_named_property(env, binding, "getReport", &function) != napi_ok ||
-      napi_call_function(env, binding, function, 0, nullptr, &report) != napi_ok ||
-      napi_get_value_string_utf8(env, report, nullptr, 0, &length) != napi_ok) {
-    return;
+// Each variable of the process, in the order that it has them.
+extern "C" void EdgeCeeVariablesEach(void* to, void (*each)(void* to, const char* name, const char* value)) {
+  uv_env_item_t* items = nullptr;
+  int count = 0;
+  {
+    std::lock_guard<std::mutex> lock(EdgeEnvironmentMutex());
+    if (uv_os_environ(&items, &count) != 0) return;
   }
-  std::string text(length + 1, '\0');
-  if (napi_get_value_string_utf8(env, report, text.data(), text.size(), &length) == napi_ok) (void)said(to, text.data(), length);
+  for (int i = 0; i < count; ++i) each(to, items[i].name, items[i].value);
+  uv_os_free_environ(items, count);
 }
 
 // CeeSafe's answers.
 extern "C" void EdgeCeeWorkersStop(napi_env env);
-extern "C" void EdgeCeeWorkersReport(napi_env env, void* to,
-                                     void (*each)(void* to, int32_t thread_id, const char* name, size_t name_length,
-                                                  const char* json, size_t json_length));
 
 void EdgeWorkerStopAllForEnv(napi_env env) { EdgeCeeWorkersStop(env); }
-
-std::vector<EdgeWorkerReportEntry> EdgeWorkerCollectReports(napi_env env) {
-  std::vector<EdgeWorkerReportEntry> reports;
-  EdgeCeeWorkersReport(
-      env, &reports,
-      [](void* to, int32_t thread_id, const char* name, size_t name_length, const char* json, size_t json_length) {
-        static_cast<std::vector<EdgeWorkerReportEntry>*>(to)->push_back(
-            {thread_id, std::string(name, name_length), std::string(json, json_length)});
-      });
-  return reports;
-}

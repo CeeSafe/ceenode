@@ -79,17 +79,23 @@ fn tcpListen(call: Call) -> Result<Value, Failure> {
 }
 
 /// What starts a TCP connection.
-struct TcpStart {
+struct TcpStart<region n> {
     handle: *mut uv_tcp_s;
     address: *sockaddr;
+    ip: Slice<n, u8>;
+    port: u32;
 }
 
-impl Start for TcpStart {
+impl<region n> Start for TcpStart<n> {
     /// Safety: the handle is an open TCP handle's and the request is the box's; libuv copies the address, which is
     /// live for the call.
     fn start(borrow this, request: *mut uv_connect_s) -> i32 => unsafe {
         uv_tcp_connect(request, this.handle, this.address, streamConnected)
     };
+
+    fn told(borrow this, id: u64) {
+        if (traceOn(TRACE_NET)) { traceAdd(TRACE_NET, "b", "connect".bytes(), id, [traceText(c"ip", this.ip), traceWhole(c"port", this.port as i64)][..]); }
+    }
 }
 
 /// connect(req, ip, port) and connect6: libuv's result; req.oncomplete runs when the socket is connected or cannot be.
@@ -110,7 +116,7 @@ fn tcpConnectWith<region s>(call: Call<s>, family: i32) -> Result<Value<s>, Fail
     let error = unsafe { addressFor(family, ip.view().ptr as *CChar, port, borrow mut storage as *mut sockaddr_storage) };
     if (error != 0) { return env.int32(error); }
     if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
-    let start = TcpStart { handle: tcpHandle(own), address: borrow storage as *sockaddr_storage as *sockaddr };
+    let start = TcpStart { handle: tcpHandle(own), address: borrow storage as *sockaddr_storage as *sockaddr, ip: upToZero(ip.view()), port: port };
     return streamConnect(env, own, call.receiver(), request, "TCPCONNECTWRAP", c"ConnectWrap", true, borrow start);
 }
 

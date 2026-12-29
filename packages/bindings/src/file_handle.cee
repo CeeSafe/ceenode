@@ -99,7 +99,9 @@ fn fileFree(raw: *mut LibuvStream) {
     if (own.phase.get() == STREAM_OPEN && fd >= 0) {
         own.phase.set(STREAM_CLOSED);
         var fs: uv_fs_s;
+        fsTraceNow("B", "fs.sync.close");
         let error = unsafe { uv_fs_close(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, fd, 0 as extern "C" fn(*mut uv_fs_s)) };
+        fsTraceNow("E", "fs.sync.close");
         unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
         if (!own.orphan.get() && !unsafe { EdgeCeeEnvCleanupStarted(own.env) }) {
             if (own.host.eventLoop() is Ok(loop_)) { notice(own.host, loop_ as *mut uv_loop_s, error, fd); }
@@ -375,11 +377,13 @@ fn fileReadOut<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>,
     own.file.pending.set(own.file.pending.get() + 1);
     let fs = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_s };
     unsafe { uv_req_set_data(fs as *mut uv_req_s, raw as *mut void); }
+    fsTraceOpen("read", raw as usize as u64);
     let error = unsafe { uv_fs_read(loop_, fs, own.file.fd.get(), borrow room as *UvBuf as *uv_buf_t, 1, own.file.offset.get(), fileReadDone) };
     if (error < 0) {
         own.file.pending.set(own.file.pending.get() - 1);
         own.file.busy.set(false);
         read.busy.set(false);
+        fsTraceEnd("read", raw as usize as u64, error as i64);
         let _ = read.handle.replace(null);
         let _ = read.buffer.replace(null);
         let _ = read.memory.replace(null);
@@ -413,6 +417,7 @@ fn fileReadDone(fs: *mut uv_fs_s) {
         fileSettled(state);
         return;
     }
+    fsTraceEnd("read", raw as usize as u64, result as i64);
     let object = read.handle.replace(null);
     let buffer = read.buffer.replace(null);
     let memory = read.memory.replace(null);
@@ -501,8 +506,10 @@ fn fileCloseOut<region s>(
     own.phase.set(STREAM_CLOSING);
     let fs = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_s };
     unsafe { uv_req_set_data(fs as *mut uv_req_s, raw as *mut void); }
+    fsTraceOpen("close", raw as usize as u64);
     let error = unsafe { uv_fs_close(loop_, fs, own.file.fd.get(), fileClosed) };
     if (error < 0) {
+        fsTraceEnd("close", raw as usize as u64, error as i64);
         unsafe { env.host().removeCleanup(fileCloseGone, raw as *mut void); }
         let freed: Box<FileClosing> = unsafe { Box.fromRaw(raw) };
         own.phase.set(STREAM_OPEN);
@@ -554,6 +561,7 @@ fn fileClosed(fs: *mut uv_fs_s) {
         fileSettled(state);
         return;
     }
+    fsTraceEnd("close", raw as usize as u64, result as i64);
     own.looped.set(true);
     unsafe { own.host.enter(borrow FileOver { own: own }); }
     if (!fileMute(own)) {

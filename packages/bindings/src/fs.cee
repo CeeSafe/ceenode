@@ -313,7 +313,9 @@ fn fsMkdir(call: Call) -> Result<Value, Failure> {
     fsPermit(env, borrow work)?;
     if (call.count() > 3) { return fsRun(call, 3, work); }
     let making = DirsMaking.of(work.path.view())?;
+    fsTraceNow("B", "fs.sync.mkdir");
     let error = dirsMakeNow(borrow making, work.mode);
+    fsTraceNow("E", "fs.sync.mkdir");
     if (error < 0) { return Err(env.throw_(fsError(env, borrow work, error, Some(upToZero(work.path.view())))?)); }
     return dirsFirst(env, borrow making);
 }
@@ -569,6 +571,16 @@ fn fsResult(work: borrow FsWork) -> i32 {
     return result;
 }
 
+/// The same, of which no trace tells.
+/// Safety: as fsNow.
+fn fsQuietly(work: borrow FsWork) -> i32 {
+    var uv: uv_fs_s;
+    let raw = borrow mut uv as *mut uv_fs_s;
+    let result = unsafe { fsAsk(0 as *mut uv_loop_s, raw, work, fsAtOnce()) };
+    unsafe { uv_fs_req_cleanup(raw); }
+    return result;
+}
+
 /// 1 for a directory, 0 for anything else that is there, or libuv's error. The path is a C string.
 /// Safety: as fsNow.
 fn fsKind(path: Slice<u8>) -> i32 {
@@ -594,8 +606,17 @@ struct FsOpened {
     fd: i32;
     ours: bool;
 
-    drop { if (this.ours) { closeFile(this.fd); } }
+    drop {
+        if (this.ours) {
+            fsTraceNow("B", "fs.sync.close");
+            closeFile(this.fd);
+            fsTraceNow("E", "fs.sync.close");
+        }
+    }
 }
+
+/// Something of several operations begins or ends, to a trace, which tells of it as one.
+fn fsTraceNow(phase: StringView, name: StringView) { if (traceOn(TRACE_FS_SYNC)) { traceAdd(TRACE_FS_SYNC, phase, name.bytes(), 0, []); } }
 
 /// Reads into the room: how much, or libuv's error.
 /// Safety: the room is the caller's, for the call.
@@ -617,16 +638,25 @@ fn fsReadFile(call: Call) -> Result<Value, Failure> {
     let flags = fsInt32(env, call.argument(1), FS_WRONG_FLAGS)?;
     let file = fsFileOf(env, call.argument(0), flags, 438)?;
     var bytes = Vector<u8>.create();
+    fsTraceNow("B", "fs.sync.read");
+    let failed = fsReadAll(file.fd, mut bytes);
+    fsTraceNow("E", "fs.sync.read");
+    let error = failed?;
+    if (error < 0) { return Err(env.throw_(uvException(env, error, "read", null, null)?)); }
+    if (bytes.length >= MAX_LENGTH) { return Err(env.throwError("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters")); }
+    return sliceText(env, UTF8, bytes.view());
+}
+
+/// Reads the rest of the file: 0, or libuv's error.
+/// Safety: as fsReadFile.
+fn fsReadAll(fd: i32, bytes: borrow mut Vector<u8>) -> Result<i32, Failure> {
     loop {
         bytes.reserve(FS_READ_ROOM)?;
         let room = unsafe { SliceMut.fromRaw(bytes.viewMut().ptr.add(bytes.length), FS_READ_ROOM) };
-        let count = fsReadInto(file.fd, room, -1);
-        if (count < 0) { return Err(env.throw_(uvException(env, truncate<i32>(count as i64), "read", null, null)?)); }
-        if (count == 0) { break; }
+        let count = fsReadInto(fd, room, -1);
+        if (count <= 0) { return Ok(truncate<i32>(count as i64)); }
         unsafe { bytes.setLength(bytes.length + truncate<usize>(count as i64)); }
     }
-    if (bytes.length >= MAX_LENGTH) { return Err(env.throwError("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters")); }
-    return sliceText(env, UTF8, bytes.view());
 }
 
 /// The file of a function that takes a descriptor, or a path to open.
@@ -658,16 +688,19 @@ fn fsWriteFile(call: Call) -> Result<Value, Failure> {
     var written: usize = 0;
     var error = 0;
     var work = FsWork.on(FsOp.Write, file.fd);
+    work.bufs.reserve(1)?;
+    fsTraceNow("B", "fs.sync.write");
     while (written < bytes.length) {
         work.bufs.truncate(0);
         work.bufs.push(UvBuf { base: unsafe { bytes.ptr.add(written) } as *mut CChar, len: bytes.length - written })?;
-        let count = fsResult(borrow work);
+        let count = fsQuietly(borrow work);
         if (count < 0) {
             error = count;
             break;
         }
         written += truncate<usize>(count as i64);
     }
+    fsTraceNow("E", "fs.sync.write");
     // A close that fails is what the caller hears of, also after a write that failed.
     var failed = "write";
     if (file.ours) {

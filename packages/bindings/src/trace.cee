@@ -1,0 +1,851 @@
+import napi;
+
+// Trace events, as Node's src/tracing and node_trace_events.cc have them: internalBinding('trace_events'), the agent that
+// starts and stops V8's tracing, and the file that the events go to. V8's own events, those of the JavaScript, the C++'s
+// and these bindings' all pass V8's controller into a store of the patch's (edge/napi_trace_v8.cc), which gives them back
+// when half of it is full, or when tracing stops, as it does for each change of the categories and as the process exits.
+//
+// The file is V8's JSONTraceWriter's: {"traceEvents":[...]}, ended and begun anew after so many events. Metadata (the
+// names of the process, its version and its threads) follows each half that is written, so that every file has it.
+
+/// The categories of Node's own events, in the order of edge/napi_trace_v8.cc's list, and edge/trace.h's.
+const TRACE_METADATA: i32 = 0;
+const TRACE_ENVIRONMENT: i32 = 1;
+const TRACE_ASYNC_HOOKS: i32 = 2;
+const TRACE_BOOTSTRAP: i32 = 3;
+const TRACE_FS_SYNC: i32 = 4;
+const TRACE_FS_ASYNC: i32 = 5;
+const TRACE_DIR_SYNC: i32 = 6;
+const TRACE_DIR_ASYNC: i32 = 7;
+const TRACE_NET: i32 = 8;
+const TRACE_DNS: i32 = 9;
+const TRACE_POOL_SYNC: i32 = 10;
+const TRACE_POOL_ASYNC: i32 = 11;
+const TRACE_EVENT_LOOP: i32 = 12;
+
+/// Events of a file, after which another is begun.
+const TRACE_EVENTS_PER_FILE: usize = 1 << 19;
+/// What is written at once while a half of the store is.
+const TRACE_WRITE_ROOM: usize = 1 << 20;
+
+/// An event, as the store gives it (EdgeCeeTraceEvent in edge/napi_trace_v8.cc).
+@repr(C)
+struct TraceEvent {
+    category: *CChar;
+    name: *CChar;
+    scope: *CChar;
+    id: u64;
+    bindId: u64;
+    at: i64;
+    cpuAt: i64;
+    lasted: u64;
+    cpuLasted: u64;
+    names: [*CChar; 2];
+    values: [u64; 2];
+    texts: [*u8; 2];
+    lengths: [usize; 2];
+    process: i32;
+    thread: i32;
+    flags: u32;
+    count: u32;
+    types: [u8; 2];
+    phase: u8;
+}
+
+/// An argument that the store takes (EdgeCeeTraceArgument in edge/trace.h).
+@repr(C)
+struct TraceGiven {
+    name: *CChar;
+    value: u64;
+    text: *u8;
+    length: usize;
+    kind: u32;
+}
+
+/// V8's kinds of values, and its flags.
+const TRACE_BOOL: u8 = 1;
+const TRACE_UNSIGNED: u8 = 2;
+const TRACE_SIGNED: u8 = 3;
+const TRACE_DOUBLE: u8 = 4;
+const TRACE_POINTER: u8 = 5;
+const TRACE_COPIED: u8 = 7;
+const TRACE_JSON: u8 = 8;
+const TRACE_HAS_ID: u32 = 2;
+const TRACE_FLOW_IN: u32 = 128;
+const TRACE_FLOW_OUT: u32 = 256;
+
+@header("time.h")
+extern "C" {
+    struct timespec { tv_sec: i64; tv_nsec: i64; }
+    const CLOCK_THREAD_CPUTIME_ID: i32;
+    fn clock_gettime(clock: i32, now: *mut timespec) -> i32;
+}
+
+extern "C" {
+    fn gettid() -> i32;
+    fn EdgeCeeTraceOn(which: i32) -> bool;
+    fn EdgeCeeTraceAdd(which: i32, phase: u8, name: *u8, length: usize, id: u64, at: i64, arguments: *TraceGiven, count: usize) -> u64;
+    fn EdgeCeeTraceStart(categories: **CChar, count: usize) -> bool;
+    fn EdgeCeeTraceStop(to: *mut void, each: extern "C" fn(*mut void, *TraceEvent));
+    fn EdgeCeeTraceWait();
+    fn EdgeCeeTraceDrain(to: *mut void, each: extern "C" fn(*mut void, *TraceEvent));
+    fn EdgeCeeTracePoolEach(to: *mut void, each: extern "C" fn(*mut void, i32));
+    fn EdgeCeeTraceFunction(env: *mut void, name: *CChar) -> *mut void;
+    fn EdgeCeeTraceFlag(env: *mut void, name: *CChar) -> *mut void;
+}
+
+// Events of these bindings.
+
+/// Whether events of the category are wanted, which costs no more than a look.
+/// Safety: V8's byte for the category lives as long as the process.
+fn traceOn(which: i32) -> bool => unsafe { EdgeCeeTraceOn(which) };
+
+enum TraceValue<region t> { Whole(i64), Text(Slice<t, u8>), Json(Slice<t, u8>) }
+
+struct TraceArgument<region t> { name: CStr<t>; value: TraceValue<t>; }
+
+fn traceWhole<region t>(name: CStr<t>, value: i64) -> TraceArgument<t> => TraceArgument { name: name, value: TraceValue.Whole(value) };
+
+fn traceText<region t>(name: CStr<t>, value: Slice<t, u8>) -> TraceArgument<t> => TraceArgument { name: name, value: TraceValue.Text(value) };
+
+/// Adds an event of a category that is on, with an id for the phases b and e, now or at the microsecond `at`.
+/// Safety: V8 copies the name and the arguments, of which there are two at most, during the call.
+fn traceAddAt(which: i32, phase: StringView, name: Slice<u8>, id: u64, at: i64, arguments: Slice<TraceArgument>) {
+    var given = [TraceGiven { name: 0 as *CChar, value: 0, text: 0 as *u8, length: 0, kind: TRACE_SIGNED as u32 }; 2];
+    for (i in 0..arguments.length) {
+        given[i].name = arguments[i].name.ptr();
+        match (arguments[i].value) {
+            TraceValue.Whole(number) => { given[i].value = truncate<u64>(number); }
+            TraceValue.Text(text) => {
+                given[i].text = text.ptr;
+                given[i].length = text.length;
+                given[i].kind = TRACE_COPIED as u32;
+            }
+            TraceValue.Json(text) => {
+                given[i].text = text.ptr;
+                given[i].length = text.length;
+                given[i].kind = TRACE_JSON as u32;
+            }
+        }
+    }
+    let _ = unsafe { EdgeCeeTraceAdd(which, phase.bytes()[0], name.ptr, name.length, id, at, given[..].ptr, arguments.length) };
+}
+
+fn traceAdd(which: i32, phase: StringView, name: Slice<u8>, id: u64, arguments: Slice<TraceArgument>) {
+    traceAddAt(which, phase, name, id, 0, arguments);
+}
+
+/// The two names in one, as `fs.sync.` and `open`, for an event.
+struct TraceName { room: [u8; 48]; length: usize; }
+
+impl TraceName {
+    fn of(first: StringView, second: StringView) -> TraceName {
+        var name = TraceName { room: [0u8; 48], length: first.length + second.length };
+        name.room[0..first.length].copyFrom(first.bytes());
+        name.room[first.length..name.length].copyFrom(second.bytes());
+        return name;
+    }
+
+    fn view(borrow this) -> Slice<u8> => this.room[0..this.length];
+}
+
+/// Work goes to libuv's pool, comes from it, and is done there: the last two on another thread than the first.
+fn poolTraceBegin(name: StringView, id: u64) { if (traceOn(TRACE_POOL_ASYNC)) { traceAdd(TRACE_POOL_ASYNC, "b", name.bytes(), id, []); } }
+
+fn poolTraceEnd(name: StringView, id: u64, status: i32) {
+    if (traceOn(TRACE_POOL_ASYNC)) { traceAdd(TRACE_POOL_ASYNC, "e", name.bytes(), id, [traceWhole(c"result", status as i64)][..]); }
+}
+
+fn poolTraceNow(phase: StringView, name: StringView) { if (traceOn(TRACE_POOL_SYNC)) { traceAdd(TRACE_POOL_SYNC, phase, name.bytes(), 0, []); } }
+
+// What an event is in the file.
+
+/// A text in JSON, in quotes; what has no short form is \u and its number.
+fn jsonTextTo(out: borrow mut Vector<u8>, text: Slice<u8>) -> Result<void, Failure> {
+    out.push(34)?;
+    for (byte in text) {
+        if (byte == 34 || byte == 92) {
+            out.push(92)?;
+            out.push(byte)?;
+        } else if (byte >= 32) { out.push(byte)?; }
+        else {
+            out.push(92)?;
+            if (byte == 8) { out.push(98)?; }
+            else if (byte == 9) { out.push(116)?; }
+            else if (byte == 10) { out.push(110)?; }
+            else if (byte == 12) { out.push(102)?; }
+            else if (byte == 13) { out.push(114)?; }
+            else {
+                let digits = "0123456789abcdef".bytes();
+                out.extend("u00".bytes())?;
+                out.push(digits[(byte >> 4) as usize])?;
+                out.push(digits[(byte & 15) as usize])?;
+            }
+        }
+    }
+    out.push(34)?;
+    return Ok();
+}
+
+/// A name in JSON: as it is when it is the inside of a JSON string already, since lib/ escapes those it knows V8 not to.
+fn traceNameTo(out: borrow mut Vector<u8>, name: Slice<u8>) -> Result<void, Failure> {
+    var whole = true;
+    var at: usize = 0;
+    while (at < name.length && whole) {
+        let byte = name[at];
+        at += 1;
+        if (byte < 32 || byte == 34) { whole = false; }
+        if (byte != 92) { continue; }
+        if (at == name.length) { whole = false; break; }
+        let next = name[at];
+        at += 1;
+        if (next == 117) {
+            whole = at + 4 <= name.length;
+            for (i in 0..4) { if (whole && !isHexDigit(name[at + i])) { whole = false; } }
+        } else if (firstOf("\"\\/bfnrt".bytes(), next, 0) is null) { whole = false; }
+    }
+    if (!whole) { return jsonTextTo(out, name); }
+    out.push(34)?;
+    out.extend(name)?;
+    out.push(34)?;
+    return Ok();
+}
+
+fn traceSigned(out: borrow mut Vector<u8>, before: StringView, number: i64) -> Result<void, Failure> {
+    out.extend(before.bytes())?;
+    out.appendNumber(number)?;
+    return Ok();
+}
+
+fn traceUnsigned(out: borrow mut Vector<u8>, before: StringView, number: u64) -> Result<void, Failure> {
+    out.extend(before.bytes())?;
+    return digitsTo(out, number, 1);
+}
+
+fn traceHex(out: borrow mut Vector<u8>, before: StringView, number: u64) -> Result<void, Failure> {
+    out.extend(before.bytes())?;
+    out.extend("\"0x".bytes())?;
+    out.appendHex(number, 1, false)?;
+    out.push(34)?;
+    return Ok();
+}
+
+/// A number as C++'s streams write one, which always looks like a fraction; one that JSON has no number for is a text.
+/// Safety: snprintf writes within the room.
+fn traceDouble(out: borrow mut Vector<u8>, number: f64) -> Result<void, Failure> {
+    if (number != number) { out.extend("\"NaN\"".bytes())?; return Ok(); }
+    if (number - number != 0.0) { out.extend(if (number < 0.0) "\"-Infinity\"".bytes() else "\"Infinity\"".bytes())?; return Ok(); }
+    var room = [0u8; 32];
+    let _ = unsafe { snprintf(borrow mut room[0] as *mut u8 as *mut CChar, room.length, c"%g".ptr(), number) };
+    let text = upToZero(room[..]);
+    var fraction = false;
+    for (byte in text) { if (byte == 46 || byte == 101) { fraction = true; } }
+    out.extend(text)?;
+    if (!fraction) { out.extend(".0".bytes())?; }
+    return Ok();
+}
+
+/// The event's object, but for what is before `args`' end.
+fn traceHead(out: borrow mut Vector<u8>, process: i32, thread: i32, at: i64, cpuAt: i64, phase: u8, category: Slice<u8>, name: Slice<u8>) -> Result<void, Failure> {
+    traceSigned(out, "{\"pid\":", process as i64)?;
+    traceSigned(out, ",\"tid\":", thread as i64)?;
+    traceSigned(out, ",\"ts\":", at)?;
+    traceSigned(out, ",\"tts\":", cpuAt)?;
+    out.extend(",\"ph\":\"".bytes())?;
+    out.push(phase)?;
+    out.extend("\",\"cat\":".bytes())?;
+    traceNameTo(out, category)?;
+    out.extend(",\"name\":".bytes())?;
+    return traceNameTo(out, name);
+}
+
+/// Safety: the event and its texts are the store's, live for the call, with two arguments at most.
+fn traceLine(out: borrow mut Vector<u8>, event: borrow TraceEvent) -> Result<void, Failure> {
+    traceHead(out, event.process, event.thread, event.at, event.cpuAt, event.phase, threadText(event.category), threadText(event.name))?;
+    traceUnsigned(out, ",\"dur\":", event.lasted)?;
+    traceUnsigned(out, ",\"tdur\":", event.cpuLasted)?;
+    if ((event.flags & (TRACE_FLOW_IN | TRACE_FLOW_OUT)) != 0) {
+        traceHex(out, ",\"bind_id\":", event.bindId)?;
+        if ((event.flags & TRACE_FLOW_IN) != 0) { out.extend(",\"flow_in\":true".bytes())?; }
+        if ((event.flags & TRACE_FLOW_OUT) != 0) { out.extend(",\"flow_out\":true".bytes())?; }
+    }
+    if ((event.flags & TRACE_HAS_ID) != 0) {
+        if (!event.scope.isNull()) {
+            out.extend(",\"scope\":".bytes())?;
+            jsonTextTo(out, threadText(event.scope))?;
+        }
+        traceHex(out, ",\"id\":", event.id)?;
+    }
+    out.extend(",\"args\":{".bytes())?;
+    for (i in 0..(if (event.count < 2) event.count as usize else 2)) {
+        if (i != 0) { out.push(44)?; }
+        traceNameTo(out, threadText(event.names[i]))?;
+        out.push(58)?;
+        let value = event.values[i];
+        let text: Slice<u8> = if (event.texts[i].isNull()) "nullptr".bytes() else unsafe { Slice.fromRaw(event.texts[i], event.lengths[i]) };
+        match (event.types[i]) {
+            TRACE_BOOL => { out.extend(if (value != 0) "true".bytes() else "false".bytes())?; }
+            TRACE_UNSIGNED => { traceUnsigned(out, "", value)?; }
+            TRACE_SIGNED => { traceSigned(out, "", truncate<i64>(value))?; }
+            TRACE_DOUBLE => { traceDouble(out, f64.fromBits(value))?; }
+            TRACE_POINTER => { traceHex(out, "", value)?; }
+            TRACE_JSON => { out.extend(text)?; }
+            _ => { jsonTextTo(out, text)?; }
+        }
+    }
+    out.extend("}}".bytes())?;
+    return Ok();
+}
+
+// The agent.
+
+struct TraceAgent {
+    /// It has a file to write to, which it has from its first start on.
+    begun: bool;
+    /// The process is exiting, and all is written.
+    over: bool;
+    /// What is traced, in order, and as often as it was asked for.
+    categories: Vector<Vector<u8>>;
+    /// Each an event, for the end of every half.
+    metadata: Vector<Vector<u8>>;
+    out: Vector<u8>;
+    pattern: Vector<u8>;
+    /// The file, or -1; the number of files; and of the events in this one, which has not begun with none.
+    fd: i32;
+    files: u64;
+    events: usize;
+}
+
+static TRACE: Mutex<TraceAgent> = Mutex<TraceAgent>.constant(TraceAgent {
+    begun: false,
+    over: false,
+    categories: Vector<Vector<u8>>.empty(),
+    metadata: Vector<Vector<u8>>.empty(),
+    out: Vector<u8>.empty(),
+    pattern: Vector<u8>.empty(),
+    fd: -1,
+    files: 0,
+    events: 0,
+});
+
+/// Negative, zero or positive, as the bytes order the texts.
+fn traceOrder(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    for (i in 0..(if (a.length < b.length) a.length else b.length)) {
+        if (a[i] != b[i]) { return if (a[i] < b[i]) -1 else 1; }
+    }
+    return if (a.length < b.length) -1 else if (a.length > b.length) 1 else 0;
+}
+
+impl TraceAgent {
+    /// The next file, whose name is the pattern with its number and the process's in their places.
+    /// Safety: libuv opens the C string, at once.
+    fn open(borrow mut this) -> Result<void, Failure> {
+        this.files += 1;
+        closeFile(this.fd);
+        this.fd = -1;
+        var path = Vector<u8>.create();
+        var at: usize = 0;
+        let pattern = this.pattern.view();
+        while (at < pattern.length) {
+            let rest = pattern[at..pattern.length];
+            if (rest.startsWith("${pid}")) {
+                digitsTo(mut path, truncate<u64>(unsafe { uv_os_getpid() }), 1)?;
+                at += 6;
+            } else if (rest.startsWith("${rotation}")) {
+                digitsTo(mut path, this.files, 1)?;
+                at += 11;
+            } else {
+                path.push(rest[0])?;
+                at += 1;
+            }
+        }
+        path.push(0)?;
+        var work = FsWork.of(FsOp.Open, path);
+        work.flags = truncate<i32>(O_CREAT + O_WRONLY + O_TRUNC);
+        work.mode = 420;
+        let fd = fsQuietly(borrow work);
+        if (fd < 0) {
+            commandSays(["Could not open trace file ".bytes(), upToZero(work.path.view()), ": ".bytes(), threadText(unsafe { uv_strerror(fd) }), "\n".bytes()][..]);
+        } else { this.fd = fd; }
+        return Ok();
+    }
+
+    /// Begins an event in the file, which is opened for the first.
+    fn next(borrow mut this) -> Result<void, Failure> {
+        if (this.events == 0) {
+            this.open()?;
+            this.out.extend("{\"traceEvents\":[".bytes())?;
+        } else { this.out.push(44)?; }
+        this.events += 1;
+        return Ok();
+    }
+
+    /// Gives the file what there is, which nobody has without one. A file that takes no more is closed, as it is.
+    fn say(borrow mut this) {
+        if (this.fd >= 0 && !fileSay(this.fd, this.out.view())) {
+            closeFile(this.fd);
+            this.fd = -1;
+        }
+        this.out.clear();
+    }
+
+    /// A half is over: the metadata, and the end of the file when it has all that it takes.
+    fn halved(borrow mut this) -> Result<void, Failure> {
+        for (i in 0..this.metadata.length) {
+            this.next()?;
+            this.out.extend(this.metadata[i].view())?;
+        }
+        if (this.events >= TRACE_EVENTS_PER_FILE) { this.ended()?; }
+        this.say();
+        return Ok();
+    }
+
+    fn ended(borrow mut this) -> Result<void, Failure> {
+        this.events = 0;
+        this.out.extend("]}".bytes())?;
+        return Ok();
+    }
+
+    /// Has V8 trace the categories, each once.
+    /// Safety: V8 copies the names, which end in a zero byte.
+    fn start(borrow mut this) -> Result<void, Failure> {
+        var names = Vector<*CChar>.create();
+        for (i in 0..this.categories.length) {
+            if (i == 0 || this.categories[i].view() != this.categories[i - 1].view()) { names.push(this.categories[i].view().ptr as *CChar)?; }
+        }
+        if (!unsafe { EdgeCeeTraceStart(names.view().ptr, names.length) }) { return Ok(); }
+        return if (this.metadata.length == 0) this.named() else Ok();
+    }
+
+    /// Has it stop, and writes what was traced.
+    /// Safety: the store gives its events during the call, on this thread, to this, which the caller has locked.
+    fn stop(borrow mut this) { unsafe { EdgeCeeTraceStop(this as *mut TraceAgent as *mut void, traceTaken); } }
+
+    /// The process's names for itself, once, on the main thread.
+    /// Safety: libuv writes the title into the room, with a zero byte.
+    fn named(borrow mut this) -> Result<void, Failure> {
+        var title = [0u8; 4096];
+        let given = commandText("--title")?;
+        if (given.length != 0) { this.metadata.push(traceNamed("process_name", "name", given.view(), 0)?)?; }
+        else if (unsafe { uv_get_process_title(borrow mut title[0] as *mut u8 as *mut CChar, title.length) } == 0 && title[0] != 0) {
+            this.metadata.push(traceNamed("process_name", "name", upToZero(title[..]), 0)?)?;
+        }
+        var own = TracePairs.create();
+        own.taken(2)?;
+        this.metadata.push(traceNamed("version", "node", own.node.view(), 0)?)?;
+        this.metadata.push(traceNamed("thread_name", "name", "JavaScriptMainThread".bytes(), 0)?)?;
+        this.metadata.push(traceMetadata("node", "process", traceMadeOf()?.view(), 0)?)?;
+        return Ok();
+    }
+}
+
+/// The store's events, and with none the end of a half. One that there is no memory for is lost.
+/// Safety: `to` is the agent that TraceAgent.stop or traceWriter gave, whose lock they hold; the event is live for the
+/// call.
+@callback
+fn traceTaken(to: *mut void, event: *TraceEvent) {
+    let agent = unsafe { Ptr.toBorrowMut(to as *mut TraceAgent) };
+    if (event.isNull()) {
+        let _ = agent.halved();
+        return;
+    }
+    if (agent.next() is Ok(_)) { let _ = traceLine(borrow mut agent.out, unsafe { Ptr.toBorrow(event) }); }
+    if (agent.out.length >= TRACE_WRITE_ROOM) { agent.say(); }
+}
+
+/// The thread that writes halves as they fill, for as long as the process runs.
+/// Safety: the store waits under its own lock, and gives its events as traceTaken's.
+@callback
+fn traceWriter(_none: *mut void) {
+    unsafe { let _ = uv_thread_setname(c"TraceEventWorker".ptr()); }
+    loop {
+        unsafe { EdgeCeeTraceWait(); }
+        var guard = TRACE.lock();
+        let agent = guard.data();
+        if (agent.over) { return; }
+        unsafe { EdgeCeeTraceDrain(agent as *mut TraceAgent as *mut void, traceTaken); }
+    }
+}
+
+/// The process exits: what is left goes to the file, which ends.
+@callback
+fn traceOver() { traceFinish(); }
+
+/// The same for an exit that has no such hooks.
+@export("EdgeCeeTraceFinish")
+fn traceFinish() {
+    var guard = TRACE.lock();
+    let agent = guard.data();
+    if (!agent.begun || agent.over) { return; }
+    agent.stop();
+    if (agent.events != 0) {
+        let _ = agent.ended();
+        agent.say();
+    }
+    closeFile(agent.fd);
+    agent.fd = -1;
+    agent.over = true;
+}
+
+/// Starts the agent, once, with the categories of the command line.
+/// Safety: the thread and the hook use only what lives as long as the process.
+fn traceAgentBegun(agent: borrow mut TraceAgent) -> Result<void, Failure> {
+    if (agent.begun) { return Ok(); }
+    agent.pattern = commandText("--trace-event-file-pattern")?;
+    let given = commandText("--trace-event-categories")?;
+    var at: usize = 0;
+    while (at < given.length) {
+        let end = firstOf(given.view(), 44, at) ?? given.length;
+        traceCategoryPut(agent, given.view()[at..end])?;
+        at = end + 1;
+    }
+    agent.begun = true;
+    var id: CULong = 0;
+    let _ = unsafe { uv_thread_create(borrow mut id as *mut CULong, traceWriter, 0 as *mut void) };
+    let _ = unsafe { atexit(traceOver) };
+    return agent.start();
+}
+
+/// Adds a category, in its place.
+fn traceCategoryPut(agent: borrow mut TraceAgent, name: Slice<u8>) -> Result<void, Failure> {
+    let category = zeroEnded(name)?;
+    var at: usize = 0;
+    while (at < agent.categories.length && traceOrder(agent.categories[at].view(), category.view()) <= 0) { at += 1; }
+    agent.categories.insert(at, category)?;
+    return Ok();
+}
+
+/// Takes one away, once.
+fn traceCategoryTake(agent: borrow mut TraceAgent, name: Slice<u8>) {
+    for (i in 0..agent.categories.length) {
+        if (upToZero(agent.categories[i].view()) == name) {
+            let _ = agent.categories.remove(i);
+            return;
+        }
+    }
+}
+
+// Metadata.
+
+/// An event of metadata: of this thread, or of the one that is given.
+/// Safety: the calls ask for numbers, and write the time into the struct.
+fn traceMetadata(name: StringView, label: StringView, json: Slice<u8>, thread: i32) -> Result<Vector<u8>, Failure> {
+    var line = Vector<u8>.create();
+    let here = unsafe { gettid() };
+    var cpu: timespec;
+    let _ = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, borrow mut cpu as *mut timespec) };
+    traceHead(
+        mut line, unsafe { uv_os_getpid() }, if (thread == 0) here else thread, truncate<i64>(hrtime() / 1000),
+        cpu.tv_sec * 1000000 + cpu.tv_nsec / 1000, 77, "__metadata".bytes(), name.bytes(),
+    )?;
+    line.extend(",\"dur\":0,\"tdur\":0,\"args\":{".bytes())?;
+    jsonTextTo(mut line, label.bytes())?;
+    line.push(58)?;
+    line.extend(json)?;
+    line.extend("}}".bytes())?;
+    return Ok(line);
+}
+
+fn traceNamed(name: StringView, label: StringView, text: Slice<u8>, thread: i32) -> Result<Vector<u8>, Failure> {
+    var json = Vector<u8>.create();
+    jsonTextTo(mut json, text)?;
+    return traceMetadata(name, label, json.view(), thread);
+}
+
+/// Tells of this thread, or of the process, while something is traced.
+fn traceTold(name: StringView, label: StringView, text: Slice<u8>) {
+    if (!traceOn(TRACE_METADATA)) { return; }
+    match (traceNamed(name, label, text, 0)) {
+        Ok(line) => { let _ = TRACE.lock().data().metadata.push(line); }
+        Err(_) => {}
+    }
+}
+
+/// Pairs of EdgeCeeVersions as JSON's, and the value of the one that is called node.
+struct TracePairs {
+    json: Vector<u8>;
+    node: Vector<u8>;
+    whole: bool;
+}
+
+impl TracePairs {
+    fn create() -> TracePairs => TracePairs { json: Vector<u8>.create(), node: Vector<u8>.create(), whole: true };
+
+    /// Safety: the C++ gives each pair before it returns.
+    fn taken(borrow mut this, which: i32) -> Result<void, Failure> {
+        unsafe { EdgeCeeVersions(which, this as *mut TracePairs as *mut void, tracePair); }
+        return if (this.whole) Ok() else Err(Failure.OutOfMemory(AllocError.OutOfMemory));
+    }
+
+    fn put(borrow mut this, name: Slice<u8>, value: Slice<u8>) -> Result<void, Failure> {
+        if (name == "node".bytes()) { this.node.extend(value)?; }
+        // Of the release, only its name and its line.
+        if (name == "headersUrl".bytes() || name == "sourceUrl".bytes()) { return Ok(); }
+        if (this.json.length != 0) { this.json.push(44)?; }
+        jsonTextTo(borrow mut this.json, name)?;
+        this.json.push(58)?;
+        return jsonTextTo(borrow mut this.json, value);
+    }
+}
+
+/// Safety: `to` is TracePairs.taken's, for its call; the texts are C strings.
+@callback
+fn tracePair(to: *mut void, name: *CChar, value: *CChar) {
+    let own = unsafe { Ptr.toBorrowMut(to as *mut TracePairs) };
+    if (own.put(threadText(name), threadText(value)) is Err(_)) { own.whole = false; }
+}
+
+/// What the process is made of.
+fn traceMadeOf() -> Result<Vector<u8>, Failure> {
+    var all = Vector<u8>.create();
+    all.extend("{\"versions\":{".bytes())?;
+    var versions = TracePairs.create();
+    versions.taken(2)?;
+    all.extend(versions.json.view())?;
+    all.extend("},".bytes())?;
+    var system = TracePairs.create();
+    system.taken(1)?;
+    all.extend(system.json.view())?;
+    all.extend(",\"release\":{".bytes())?;
+    var release = TracePairs.create();
+    release.taken(3)?;
+    all.extend(release.json.view())?;
+    all.extend("}}".bytes())?;
+    return Ok(all);
+}
+
+// The host's calls.
+
+/// The process starts, and V8's platform is there: --trace-event-categories.
+@export("EdgeCeeTraceBegin")
+fn traceBegin() {
+    match (commandText("--trace-event-categories")) {
+        Ok(given) => { if (given.length != 0) { let _ = traceAgentBegun(TRACE.lock().data()); } }
+        Err(_) => {}
+    }
+}
+
+/// The first env is made, whose number is given, and with it V8's threads.
+/// Safety: the C++ gives each thread before it returns.
+@export("EdgeCeeTraceFirst")
+fn traceFirst(env: u64) {
+    if (traceOn(TRACE_METADATA)) { unsafe { EdgeCeeTracePoolEach(0 as *mut void, tracePoolThread); } }
+    if (!traceOn(TRACE_ENVIRONMENT)) { return; }
+    var guard = COMMAND.lock();
+    let start = guard.data();
+    let _ = traceEnvironment(env, borrow start.given, borrow start.rest, borrow start.used);
+}
+
+/// An env begins, to a trace: process.argv, which is the program's name and what there is, and process.execArgv.
+fn traceEnvironment(env: u64, given: borrow Vector<Vector<u8>>, rest: borrow Vector<Vector<u8>>, used: borrow Vector<Vector<u8>>) -> Result<void, Failure> {
+    var json = Vector<u8>.create();
+    json.extend("{\"args\":[".bytes())?;
+    if (given.length != 0) { jsonTextTo(mut json, upToZero(given[0].view()))?; }
+    for (i in 0..rest.length) {
+        json.push(44)?;
+        jsonTextTo(mut json, upToZero(rest[i].view()))?;
+    }
+    json.extend("],\"exec_args\":[".bytes())?;
+    for (i in 0..used.length) {
+        if (i != 0) { json.push(44)?; }
+        jsonTextTo(mut json, upToZero(used[i].view()))?;
+    }
+    json.extend("]}".bytes())?;
+    traceAdd(TRACE_ENVIRONMENT, "b", "Environment".bytes(), env, [TraceArgument { name: c"args", value: TraceValue.Json(json.view()) }][..]);
+    return Ok();
+}
+
+@callback
+fn tracePoolThread(_none: *mut void, thread: i32) {
+    if (traceNamed("thread_name", "name", "PlatformWorkerThread".bytes(), thread) is Ok(line)) { let _ = TRACE.lock().data().metadata.push(line); }
+}
+
+/// process.title is set.
+/// Safety: the title is a C string of the caller's.
+@export("EdgeCeeTraceTitle")
+unsafe fn traceTitle(title: *CChar) { traceTold("process_name", "name", threadText(title)); }
+
+/// async_wrap's Providers, each at its number, and with the zero byte that C wants.
+const PROVIDERS: [StringView; 69] = [
+    "NONE\0", "DIRHANDLE\0", "DNSCHANNEL\0", "ELDHISTOGRAM\0", "FILEHANDLE\0", "FILEHANDLECLOSEREQ\0", "BLOBREADER\0", "FSEVENTWRAP\0",
+    "FSREQCALLBACK\0", "FSREQPROMISE\0", "GETADDRINFOREQWRAP\0", "GETNAMEINFOREQWRAP\0", "HEAPSNAPSHOT\0", "HTTP2SESSION\0", "HTTP2STREAM\0",
+    "HTTP2PING\0", "HTTP2SETTINGS\0", "HTTPINCOMINGMESSAGE\0", "HTTPCLIENTREQUEST\0", "LOCKS\0", "JSSTREAM\0", "JSUDPWRAP\0", "MESSAGEPORT\0",
+    "PIPECONNECTWRAP\0", "PIPESERVERWRAP\0", "PIPEWRAP\0", "PROCESSWRAP\0", "PROMISE\0", "QUERYWRAP\0", "QUIC_ENDPOINT\0", "QUIC_LOGSTREAM\0",
+    "QUIC_PACKET\0", "QUIC_SESSION\0", "QUIC_STREAM\0", "QUIC_UDP\0", "SHUTDOWNWRAP\0", "SIGNALWRAP\0", "STATWATCHER\0", "STREAMPIPE\0",
+    "TCPCONNECTWRAP\0", "TCPSERVERWRAP\0", "TCPWRAP\0", "TTYWRAP\0", "UDPSENDWRAP\0", "UDPWRAP\0", "SIGINTWATCHDOG\0", "WORKER\0",
+    "WORKERCPUPROFILE\0", "WORKERCPUUSAGE\0", "WORKERHEAPPROFILE\0", "WORKERHEAPSNAPSHOT\0", "WORKERHEAPSTATISTICS\0", "WRITEWRAP\0", "ZLIB\0",
+    "CHECKPRIMEREQUEST\0", "PBKDF2REQUEST\0", "KEYPAIRGENREQUEST\0", "KEYGENREQUEST\0", "KEYEXPORTREQUEST\0", "ARGON2REQUEST\0",
+    "CIPHERREQUEST\0", "DERIVEBITSREQUEST\0", "HASHREQUEST\0", "RANDOMBYTESREQUEST\0", "RANDOMPRIMEREQUEST\0", "SCRYPTREQUEST\0",
+    "SIGNREQUEST\0", "TLSWRAP\0", "VERIFYREQUEST\0",
+];
+
+/// The name of the provider with the number, or null past the last.
+@export("EdgeCeeProvider")
+fn providerName(number: usize) -> *CChar => if (number < PROVIDERS.length) PROVIDERS[number].bytes().ptr as *CChar else 0 as *CChar;
+
+/// An async resource of a native type begins (i), is about to run something (b) or has (a), or ends (d). lib/ tells of
+/// the others through async_hooks.
+/// Safety: the type is a C string of the caller's.
+@export("EdgeCeeTraceAsync")
+unsafe fn traceAsync(step: u8, type_: *CChar, id: i64, execution: i64, trigger: i64) {
+    let name = threadText(type_);
+    var native = false;
+    for (i in 0..PROVIDERS.length as usize) { if (i != 27 && upToZero(PROVIDERS[i].bytes()) == name) { native = true; } }
+    if (!native) { return; }
+    let number = truncate<u64>(id);
+    if (step == 'i' as u8) {
+        var data = Vector<u8>.create();
+        let whole = traceSigned(mut data, "{\"executionAsyncId\":", execution) is Ok(_) && traceSigned(mut data, ",\"triggerAsyncId\":", trigger) is Ok(_) && data.push(125) is Ok(_);
+        if (whole) { traceAdd(TRACE_ASYNC_HOOKS, "b", name, number, [TraceArgument { name: c"data", value: TraceValue.Json(data.view()) }][..]); }
+    } else if (step == 'd' as u8) {
+        traceAdd(TRACE_ASYNC_HOOKS, "e", name, number, []);
+    } else {
+        let callback = TraceName.of(StringView.fromUtf8(name) ?? "", "_CALLBACK");
+        traceAdd(TRACE_ASYNC_HOOKS, if (step == 'b' as u8) "b" else "e", callback.view(), number, []);
+    }
+}
+
+// The binding.
+
+struct TraceHandlerKey {}
+
+/// Tells lib/ whether async_hooks are traced, in the main thread: its handler makes the events that are JavaScript's.
+fn traceHandled(env: Env, on: bool) -> Result<void, Failure> {
+    if (!(workerOfEnv(env.id()) is null)) { return Ok(); }
+    let handler = kept<TraceHandlerKey>(env)? ?? { return Ok(); };
+    let _ = handler.call(env.undefined()?, [env.boolean(on)?][..])?;
+    return Ok();
+}
+
+/// new CategorySet(categories).
+struct TraceSet {
+    names: Vector<Vector<u8>>;
+    on: Cell<bool>;
+}
+
+impl Class for TraceSet {
+    fn name() -> CStr<static> => c"CategorySet";
+
+    fn construct(call: Call) -> Result<void, Failure> {
+        let list = call.argument(0);
+        if (!list.isArray()?) { return Err(badCall(call.env(), "The \"categories\" argument must be an array")); }
+        var names = Vector<Vector<u8>>.create();
+        for (i in 0..list.length()?) {
+            let text = list.at(i)?.toStringValue()?.utf8()?;
+            let name = upToZero(text.view());
+            var known = false;
+            for (j in 0..names.length) { if (names[j].view() == name) { known = true; } }
+            if (!known) { names.push(bytesFrom(name)?)?; }
+        }
+        return Native.attach(call.receiver(), TraceSet { names: names, on: Cell.create(false) });
+    }
+}
+
+impl Methods for TraceSet {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"enable", call: traceEnable },
+        1 => Method { name: c"disable", call: traceDisable },
+        _ => null,
+    };
+}
+
+fn traceEnable(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let set = Native.of<TraceSet>(call.receiver())?;
+    if (set.on.get() || set.names.length == 0) { return env.undefined(); }
+    var first = false;
+    {
+        var guard = TRACE.lock();
+        let agent = guard.data();
+        first = !agent.begun;
+        traceAgentBegun(agent)?;
+    }
+    if (first) { traceHandled(env, traceOn(TRACE_ASYNC_HOOKS))?; }
+    set.on.set(true);
+    traceChanged(env, set, true)?;
+    return env.undefined();
+}
+
+fn traceDisable(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let set = Native.of<TraceSet>(call.receiver())?;
+    if (!set.on.get() || set.names.length == 0) { return env.undefined(); }
+    set.on.set(false);
+    traceChanged(env, set, false)?;
+    return env.undefined();
+}
+
+/// Stops tracing, for lib/ too, and starts it with the set's categories or without them.
+fn traceChanged(env: Env, set: borrow TraceSet, on: bool) -> Result<void, Failure> {
+    TRACE.lock().data().stop();
+    traceHandled(env, false)?;
+    {
+        var guard = TRACE.lock();
+        let agent = guard.data();
+        for (i in 0..set.names.length) {
+            if (on) { traceCategoryPut(agent, set.names[i].view())?; } else { traceCategoryTake(agent, set.names[i].view()); }
+        }
+        agent.start()?;
+    }
+    return traceHandled(env, traceOn(TRACE_ASYNC_HOOKS));
+}
+
+/// getEnabledCategories(): their names, with commas between; undefined for none.
+fn traceEnabled(call: Call) -> Result<Value, Failure> {
+    var all = Vector<u8>.create();
+    {
+        var guard = TRACE.lock();
+        let categories = borrow guard.data().categories;
+        for (i in 0..categories.length) {
+            if (i != 0 && categories[i].view() == categories[i - 1].view()) { continue; }
+            if (all.length != 0) { all.push(44)?; }
+            all.extend(upToZero(categories[i].view()))?;
+        }
+    }
+    return if (all.length == 0) call.env().undefined() else call.env().decoded(all.view());
+}
+
+fn traceSetHandler(call: Call) -> Result<Value, Failure> {
+    let handler = call.argument(0);
+    if (handler.kind()? != Kind.Function) { return Err(badCall(call.env(), "The \"handler\" argument must be a function")); }
+    keep<TraceHandlerKey>(handler)?;
+    return call.env().undefined();
+}
+
+/// getCategoryEnabledBuffer(name): a Uint8Array of V8's byte for the category, which is not 0 while it is traced.
+/// Safety: V8 copies the C string, and its byte lives as long as the process.
+fn traceFlag(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.argument(0).kind()? != Kind.String) { return Err(badCall(env, "The \"category\" argument must be a string")); }
+    let name = jsCString(call.argument(0))?;
+    let array = unsafe { EdgeCeeTraceFlag(env.raw(), name.view().ptr as *CChar) };
+    return if (array.isNull()) env.undefined() else Ok(unsafe { env.adopt(array) });
+}
+
+struct TraceMethods {}
+
+impl Methods for TraceMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getEnabledCategories", call: traceEnabled },
+        1 => Method { name: c"setTraceCategoryStateUpdateHandler", call: traceSetHandler },
+        2 => Method { name: c"getCategoryEnabledBuffer", call: traceFlag },
+        _ => null,
+    };
+}
+
+/// Safety: V8's functions are handles of the scope that this runs in.
+fn traceEvents(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<TraceMethods>()?;
+    binding.set(c"CategorySet", classOf<TraceSet>(env)?)?;
+    for (name in [c"isTraceCategoryEnabled", c"trace"]) {
+        let function = unsafe { EdgeCeeTraceFunction(env.raw(), name.ptr()) };
+        if (!function.isNull()) { binding.set(name, unsafe { env.adopt(function) })?; }
+    }
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallTraceEventsBinding")
+unsafe fn installTraceEvents(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, traceEvents) as *mut napi_value__;

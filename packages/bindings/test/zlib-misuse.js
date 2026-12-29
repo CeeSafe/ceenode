@@ -261,10 +261,11 @@ async function main() {
       const z = new ZstdDecompress();
       z.init(new Uint32Array(0), undefined, new Uint32Array(2), () => {});
     }
-    globalThis.gc();
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    globalThis.gc();
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // However long a busy machine takes for them.
+    for (let i = 0; i < 300 && (i < 2 || callbacks < 600); i++) {
+      globalThis.gc();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
     assert.strictEqual(callbacks, 600);
   }
 

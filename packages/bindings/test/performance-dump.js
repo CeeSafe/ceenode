@@ -210,4 +210,11 @@ function later() {
 process.on('exit', () => {
   const t3 = perf.performance.nodeTiming;
   out('exit', t3.loopExit > 0, t3.loopExit >= t3.loopStart, M('LOOP_EXIT') > M('LOOP_START'));
+  // An env's time starts with the env, so it is past 0 by the time that JavaScript asks for it, first in a new process too.
+  for (const inside of ['', 'new (require("worker_threads").Worker)(code, { eval: true });']) {
+    const code = 'const now = require("internal/test/binding").internalBinding("timers").getLibuvNow(); console.log("time", now > 0, now < 60000);';
+    const run = inside ? `const code = ${JSON.stringify(code)}; ${inside}` : code;
+    const r = require('child_process').spawnSync(process.execPath, ['--no-warnings', '--expose-internals', '-e', run], { encoding: 'utf8' });
+    out(inside ? 'time in a worker' : 'time in a process', r.stdout.trim(), r.stderr, r.status);
+  }
 });

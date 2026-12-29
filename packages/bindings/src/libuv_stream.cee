@@ -1086,6 +1086,7 @@ fn streamConnect<region s, S: Start>(
         let freed: Box<Connecting> = unsafe { Box.fromRaw(raw) };
         return env.int32(error);
     }
+    start.told(raw as usize as u64);
     own.connecting.set(true);
     connecting.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), listed.ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
     state.current.set(id);
@@ -1095,6 +1096,8 @@ fn streamConnect<region s, S: Start>(
 /// What starts a connection: libuv's function for the handle's kind, with its arguments.
 interface Start {
     fn start(borrow this, request: *mut uv_connect_s) -> i32;
+    /// It has begun: what a trace says of it.
+    fn told(borrow this, id: u64);
 }
 
 /// libuv is done with a connection: made, failed, or cancelled by the handle's close.
@@ -1105,6 +1108,7 @@ fn streamConnected(req: *mut uv_connect_s, status: i32) {
     let raw = unsafe { uv_req_get_data(req as *uv_req_s) } as *mut Connecting;
     let connecting = unsafe { Ptr.toBorrow(raw as *Connecting) };
     if (!unsafe { EdgeCeeEnvCleanupStarted(connecting.env) }) {
+        if (traceOn(TRACE_NET)) { traceAdd(TRACE_NET, "e", "connect".bytes(), raw as usize as u64, [traceWhole(c"status", status as i64)][..]); }
         unsafe { connecting.host.enter(borrow Connected { connecting: connecting, status: status }); }
     }
     let token = connecting.token.get();
