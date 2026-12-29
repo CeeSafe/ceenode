@@ -1,0 +1,278 @@
+import napi;
+
+// The jobs that derive bytes from a password or a key, as Node's crypto_hkdf.cc, crypto_pbkdf2.cc, crypto_scrypt.cc and
+// crypto_argon2.cc. OpenSSL's own errors are not told of, as Node's are not.
+
+struct HkdfWork { md: *evp_md_st; key: Arc<SecretBytes>; salt: SecretBytes; info: SecretBytes; size: usize; }
+
+struct Pbkdf2Work { md: *evp_md_st; pass: SecretBytes; salt: SecretBytes; rounds: i32; size: usize; }
+
+struct ScryptWork { pass: SecretBytes; salt: SecretBytes; n: u64; r: u64; p: u64; most: u64; size: usize; }
+
+struct Argon2Work { kind: u32; pass: SecretBytes; salt: SecretBytes; secret: SecretBytes; extra: SecretBytes; lanes: u32; memory: u32; passes: u32; size: usize; }
+
+enum DeriveWork { Hkdf(HkdfWork), Pbkdf2(Pbkdf2Work), Scrypt(ScryptWork), Argon2(Argon2Work) }
+
+/// Safety: OpenSSL's queue is this thread's.
+fn deriveWorked(work: borrow DeriveWork, out: borrow mut SecretBytes) -> bool {
+    let made = match (work) {
+        DeriveWork.Hkdf(own) => hkdfDerived(own),
+        DeriveWork.Pbkdf2(own) => pbkdf2Derived(own),
+        DeriveWork.Scrypt(own) => scryptDerived(own),
+        DeriveWork.Argon2(own) => argon2Derived(own),
+    };
+    unsafe { ERR_clear_error(); }
+    *out = made ?? { return false; };
+    return true;
+}
+
+fn deriveMade(call: Call, provider: i32, work: DeriveWork) -> Result<void, Failure> => jobMade(call, provider, CryptoWork.Derive(work));
+
+/// The digest of an argument.
+fn derivingDigest(value: Value) -> Result<*evp_md_st, Failure> {
+    let name = cryptoName(value, "The \"digest\" argument must be a string")?;
+    let md = digestNamed(name.view());
+    return if (md.isNull()) Err(invalidDigest(value.env(), name.view())) else Ok(md);
+}
+
+/// A number of an argument's that is at least 0.
+fn derivingCount(value: Value, misuse: StringView) -> Result<i32, Failure> {
+    let count = intGiven(value)?;
+    return if (count < 0) Err(value.env().throwRangeError("ERR_OUT_OF_RANGE", misuse)) else Ok(count);
+}
+
+// HKDF.
+
+/// new HKDFJob(mode, digest, key, salt, info, length), the key a KeyObject, as lib/ gives it, or a handle.
+fn hkdfMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let md = derivingDigest(call.argument(1))?;
+    let held = if (objectLike(call.argument(2))?) keySent(call.argument(2))? else null;
+    let key = secretOf(env, borrow (held ?? keyGiven(call.argument(2))?))?;
+    let salt = cryptoInput(call.argument(3), "salt is too big")?;
+    let info = cryptoInput(call.argument(4), "info is too big")?;
+    let size = uintGiven(call.argument(5))? as usize;
+    if (hkdfMost(md) is Some(most) && size > most) { return Err(env.throwRangeError("ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length")); }
+    return deriveMade(call, PROVIDER_DERIVEBITSREQUEST, DeriveWork.Hkdf(HkdfWork { md: md, key: key, salt: salt, info: info, size: size }));
+}
+
+/// As much as HKDF gives with a digest: it counts its blocks, from 1, in a byte. Null for a digest without a size, with
+/// which it gives nothing.
+/// Safety: the digest is a constant.
+fn hkdfMost(md: *evp_md_st) -> usize? {
+    let size = unsafe { EVP_MD_get_size(md) };
+    return if (size < 0) null else Some(truncate<usize>(size as i64) * 255);
+}
+
+/// The first step is done here, as OpenSSL's refuses a key of no bytes, which Web Crypto allows.
+/// Safety: the context is live; OpenSSL copies what it is given, and writes as many bytes as there is room for.
+fn hkdfDerived(work: borrow HkdfWork) -> SecretBytes? {
+    let size = unsafe { EVP_MD_get_size(work.md) };
+    if (size < 0) { return null; }
+    var room = derivedRoom(work.size) ?? { return null; };
+    let context = KeyWork.ofKind(EVP_PKEY_HKDF);
+    let info = work.info.view();
+    let key = work.key.get().view();
+    let zeros = [0u8; 64];
+    let given = work.salt.view();
+    let salt = if (given.length == 0) zeros[0..truncate<usize>(size as i64)] else given;
+    var step = match (SecretBytes.zeros(EVP_MAX_MD_SIZE)) { Ok(own) => own, Err(_) => { return null; } };
+    let middle = step.bytes.viewMut().ptr;
+    var length = truncate<u32>(EVP_MAX_MD_SIZE);
+    unsafe {
+        if (context.raw.isNull() || EVP_PKEY_derive_init(context.raw) <= 0 || EVP_PKEY_CTX_set_hkdf_md(context.raw, work.md) <= 0) { return null; }
+        if (EVP_PKEY_CTX_add1_hkdf_info(context.raw, dataOf(info), truncate<i32>(info.length)) <= 0) { return null; }
+        if (HMAC(work.md, salt.ptr as *void, truncate<i32>(salt.length), dataOf(key), key.length, middle, borrow mut length as *mut u32).isNull()) { return null; }
+        if (EVP_PKEY_CTX_set_hkdf_mode(context.raw, EVP_PKEY_HKDEF_MODE_EXPAND_ONLY) <= 0 || EVP_PKEY_CTX_set1_hkdf_key(context.raw, middle as *u8, truncate<i32>(length)) <= 0) { return null; }
+        var made = work.size;
+        return if (EVP_PKEY_derive(context.raw, room.bytes.viewMut().ptr, borrow mut made as *mut usize) <= 0) null else Some(room);
+    }
+}
+
+// PBKDF2.
+
+/// new PBKDF2Job(mode, password, salt, iterations, length, digest).
+fn pbkdf2Made(call: Call) -> Result<void, Failure> {
+    let _ = jobLater(call)?;
+    let pass = cryptoInput(call.argument(1), "pass is too large")?;
+    let salt = cryptoInput(call.argument(2), "salt is too large")?;
+    let rounds = derivingCount(call.argument(3), "iterations must be <= 2147483647")?;
+    let size = derivingCount(call.argument(4), "length must be <= 2147483647")?;
+    let md = derivingDigest(call.argument(5))?;
+    return deriveMade(call, PROVIDER_PBKDF2REQUEST, DeriveWork.Pbkdf2(Pbkdf2Work { md: md, pass: pass, salt: salt, rounds: rounds, size: truncate<usize>(size as i64) }));
+}
+
+/// Safety: OpenSSL reads the bytes in the call, and writes as many as there is room for.
+fn pbkdf2Derived(work: borrow Pbkdf2Work) -> SecretBytes? {
+    var room = derivedRoom(work.size) ?? { return null; };
+    let pass = work.pass.view();
+    let salt = work.salt.view();
+    let made = unsafe {
+        PKCS5_PBKDF2_HMAC(dataOf(pass) as *CChar, truncate<i32>(pass.length), dataOf(salt), truncate<i32>(salt.length), work.rounds, work.md, truncate<i32>(work.size), room.bytes.viewMut().ptr)
+    };
+    return if (made == 0) null else Some(room);
+}
+
+// scrypt.
+
+/// new ScryptJob(mode, password, salt, N, r, p, the most memory, length).
+/// Safety: OpenSSL only checks the numbers when it is given no room; its queue is this thread's.
+fn scryptMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let pass = cryptoInput(call.argument(1), "pass is too large")?;
+    let salt = cryptoInput(call.argument(2), "salt is too large")?;
+    let n = uintGiven(call.argument(3))? as u64;
+    let r = uintGiven(call.argument(4))? as u64;
+    let p = uintGiven(call.argument(5))? as u64;
+    let most = memoryGiven(call.argument(6))?;
+    let size = derivingCount(call.argument(7), "The \"keylen\" argument is out of range")?;
+    let _quiet = Quiet.now();
+    if (unsafe { EVP_PBE_scrypt(0 as *CChar, 0, 0 as *u8, 0, n, r, p, most, 0 as *mut u8, 0) } != 1) { return Err(scryptWrong(env, unsafe { ERR_peek_last_error() })); }
+    return deriveMade(call, PROVIDER_SCRYPTREQUEST, DeriveWork.Scrypt(ScryptWork { pass: pass, salt: salt, n: n, r: r, p: p, most: most, size: truncate<usize>(size as i64) }));
+}
+
+/// A number of bytes, any of JavaScript's numbers, as V8's IntegerValue() reads it.
+fn memoryGiven(value: Value) -> Result<u64, Failure> {
+    if (value.kind()? != Kind.Number) { return Err(cryptoMisuse(value.env(), "The \"maxmem\" argument must be a number")); }
+    let number = value.asNumber()?;
+    if (number != number) { return Ok(0); }
+    if (number >= 9223372036854775807.0) { return Ok(0x7fffffffffffffff); }
+    return Ok(if (number <= -9223372036854775808.0) 0x8000000000000000 else truncate<u64>(truncate<i64>(number)));
+}
+
+/// Safety: OpenSSL writes at most the buffer's bytes, with a zero at the end.
+fn scryptWrong(env: Env, error: u64) -> Failure {
+    let code = "ERR_CRYPTO_INVALID_SCRYPT_PARAMS";
+    let plain = "Invalid scrypt params";
+    if (error == 0) { return env.throwRangeError(code, plain); }
+    var buffer = [0u8; 256];
+    unsafe { ERR_error_string_n(error, borrow mut buffer[0] as *mut u8 as *mut CChar, 256); }
+    var message = Vector<u8>.create();
+    if (joined(borrow mut message, [plain.bytes(), ": ".bytes(), upToZero(buffer[0..256])][..]) is Err(failure)) { return failure; }
+    return match (String.fromUtf8(message)) { Ok(text) => env.throwRangeError(code, text.view()), Err(_) => env.throwRangeError(code, plain) };
+}
+
+/// Nothing is asked of OpenSSL for no bytes.
+/// Safety: as pbkdf2Derived.
+fn scryptDerived(work: borrow ScryptWork) -> SecretBytes? {
+    if (work.size == 0) { return Some(SecretBytes.none()); }
+    var room = derivedRoom(work.size) ?? { return null; };
+    let pass = work.pass.view();
+    let salt = work.salt.view();
+    let made = unsafe {
+        EVP_PBE_scrypt(dataOf(pass) as *CChar, pass.length, dataOf(salt), salt.length, work.n, work.r, work.p, work.most, room.bytes.viewMut().ptr, work.size)
+    };
+    return if (made == 0) null else Some(room);
+}
+
+// Argon2.
+
+/// kTypeArgon2d and the others.
+const ARGON2_D: u32 = 0;
+const ARGON2_I: u32 = 1;
+const ARGON2_ID: u32 = 2;
+
+/// What RFC 9106 and OpenSSL ask of the numbers.
+const ARGON2_LEAST_SALT: usize = 8;
+const ARGON2_LEAST_SIZE: usize = 4;
+const ARGON2_LANES_MOST: u32 = 0xffffff;
+const ARGON2_LANE_BLOCKS: u32 = 8;
+const ARGON2_BLOCK: usize = 1024;
+
+/// new Argon2Job(mode, password, salt, lanes, length, memory in KiB, passes, secret, associated data, type).
+/// Node derives the bytes here too, on JavaScript's thread, to see whether the numbers are right, and again when the job
+/// runs. This only looks at the numbers, and whether there is as much memory, so that nothing waits for it.
+fn argon2Made(call: Call) -> Result<void, Failure> {
+    let _ = jobLater(call)?;
+    let work = Argon2Work {
+        pass: cryptoInput(call.argument(1), "pass is too large")?,
+        salt: cryptoInput(call.argument(2), "salt is too large")?,
+        secret: cryptoInput(call.argument(7), "secret is too large")?,
+        extra: cryptoInput(call.argument(8), "ad is too large")?,
+        lanes: uintGiven(call.argument(3))?,
+        size: uintGiven(call.argument(4))? as usize,
+        memory: uintGiven(call.argument(5))?,
+        passes: uintGiven(call.argument(6))?,
+        kind: uintGiven(call.argument(9))?,
+    };
+    if (!argon2Right(borrow work)) { return Err(call.env().throwTypeError("ERR_CRYPTO_INVALID_ARGON2_PARAMS", "Invalid Argon2 params")); }
+    return deriveMade(call, PROVIDER_ARGON2REQUEST, DeriveWork.Argon2(work));
+}
+
+/// Safety: the memory is only asked for, and given back.
+fn argon2Right(work: borrow Argon2Work) -> bool {
+    if (work.kind > ARGON2_ID || work.salt.view().length < ARGON2_LEAST_SALT || work.size < ARGON2_LEAST_SIZE || work.passes == 0) { return false; }
+    if (work.lanes == 0 || work.lanes > ARGON2_LANES_MOST || work.memory < ARGON2_LANE_BLOCKS * work.lanes) { return false; }
+    let memory = unsafe { CRYPTO_malloc((work.memory as usize) * ARGON2_BLOCK, 0 as *CChar, 0) };
+    if (memory.isNull()) {
+        unsafe { ERR_clear_error(); }
+        return false;
+    }
+    unsafe { CRYPTO_free(memory, 0 as *CChar, 0); }
+    return true;
+}
+
+/// Each has a library context of its own, as OpenSSL counts the threads of one for all that use it, and has one lock
+/// for its algorithms.
+/// Safety: the contexts are live, and OpenSSL reads the parameters, which outlive the call, in it alone.
+fn argon2Derived(work: borrow Argon2Work) -> SecretBytes? {
+    let library = OpensslLibrary { raw: unsafe { OSSL_LIB_CTX_new() } };
+    if (library.raw.isNull() || (work.lanes > 1 && unsafe { OSSL_set_max_threads(library.raw, work.lanes as u64) } != 1)) { return null; }
+    let context = KdfContext.named(borrow library, match (work.kind) { ARGON2_D => c"ARGON2D", ARGON2_I => c"ARGON2I", _ => c"ARGON2ID" });
+    if (context.raw.isNull()) { return null; }
+    var list = [lastParameter(), lastParameter(), lastParameter(), lastParameter(), lastParameter(), lastParameter(), lastParameter(), lastParameter(), lastParameter()];
+    list[0] = bytesParameter(c"pass", work.pass.view());
+    list[1] = bytesParameter(c"salt", work.salt.view());
+    list[2] = numberParameter(c"threads", borrow work.lanes);
+    list[3] = numberParameter(c"lanes", borrow work.lanes);
+    list[4] = numberParameter(c"memcost", borrow work.memory);
+    list[5] = numberParameter(c"iter", borrow work.passes);
+    var next: usize = 6;
+    if (work.extra.view().length != 0) {
+        list[next] = bytesParameter(c"ad", work.extra.view());
+        next += 1;
+    }
+    if (work.secret.view().length != 0) { list[next] = bytesParameter(c"secret", work.secret.view()); }
+    var room = derivedRoom(work.size) ?? { return null; };
+    return if (unsafe { EVP_KDF_derive(context.raw, room.bytes.viewMut().ptr, work.size, parameters(borrow list[0])) } == 1) Some(room) else null;
+}
+
+fn argon2Constants(binding: Value) -> Result<void, Failure> {
+    caresConstant(binding, c"kTypeArgon2d", truncate<i32>(ARGON2_D))?;
+    caresConstant(binding, c"kTypeArgon2i", truncate<i32>(ARGON2_I))?;
+    return caresConstant(binding, c"kTypeArgon2id", truncate<i32>(ARGON2_ID));
+}
+
+// The classes.
+
+struct HkdfJobClass {}
+struct Pbkdf2JobClass {}
+struct ScryptJobClass {}
+struct Argon2JobClass {}
+
+impl Methods for HkdfJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for Pbkdf2JobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for ScryptJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for Argon2JobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for HkdfJobClass {
+    fn name() -> CStr<static> => c"HKDFJob";
+    fn construct(call: Call) -> Result<void, Failure> => hkdfMade(call);
+}
+
+impl Class for Pbkdf2JobClass {
+    fn name() -> CStr<static> => c"PBKDF2Job";
+    fn construct(call: Call) -> Result<void, Failure> => pbkdf2Made(call);
+}
+
+impl Class for ScryptJobClass {
+    fn name() -> CStr<static> => c"ScryptJob";
+    fn construct(call: Call) -> Result<void, Failure> => scryptMade(call);
+}
+
+impl Class for Argon2JobClass {
+    fn name() -> CStr<static> => c"Argon2Job";
+    fn construct(call: Call) -> Result<void, Failure> => argon2Made(call);
+}

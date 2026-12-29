@@ -365,11 +365,13 @@ impl Class for SignJobClass {
     fn construct(call: Call) -> Result<void, Failure> => signJobMade(call);
 }
 
-/// The binding's numbers for signatures.
-fn signConstants(binding: Value) -> Result<void, Failure> {
-    caresConstant(binding, c"kSignJobModeSign", truncate<i32>(SIGN_MAKE))?;
-    caresConstant(binding, c"kSignJobModeVerify", truncate<i32>(SIGN_CHECK))?;
+/// kSigEncDER and the other.
+fn signFormConstants(binding: Value) -> Result<void, Failure> {
     caresConstant(binding, c"kSigEncDER", SIG_DER)?;
-    caresConstant(binding, c"kSigEncP1363", SIG_P1363)?;
-    return caresConstant(binding, c"RSA_PKCS1_PSS_PADDING", RSA_PSS);
+    return caresConstant(binding, c"kSigEncP1363", SIG_P1363);
+}
+
+fn signModeConstants(binding: Value) -> Result<void, Failure> {
+    caresConstant(binding, c"kSignJobModeSign", truncate<i32>(SIGN_MAKE))?;
+    return caresConstant(binding, c"kSignJobModeVerify", truncate<i32>(SIGN_CHECK));
 }

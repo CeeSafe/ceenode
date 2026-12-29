@@ -54,6 +54,8 @@ same "crypto's ciphers" "$N" crypto-cipher-dump.js
 same "crypto's signatures" "$N" crypto-sig-dump.js
 same "crypto's certificates" "$N" crypto-x509-dump.js
 same "crypto's secure contexts and root certificates" "$N" crypto-context-dump.js
+same "crypto's names and key agreement" "$N" crypto-agree-dump.js
+same "crypto's derivation" "$N" crypto-derive-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -109,6 +111,7 @@ misuse crypto-cipher-misuse.js
 misuse crypto-sig-misuse.js
 misuse crypto-x509-misuse.js
 misuse crypto-context-misuse.js
+misuse crypto-derive-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
@@ -189,9 +192,8 @@ misuse stream-under-misuse.js
 # the async hooks of its requests and of StatWatcher;
 # test-module-version and test-module-print-timing (Edge.js has no trace events) fail on both builds.
 # The crypto binding's are all of crypto's and Web Crypto's, with the async hooks of its jobs and the web-platform tests
-# (below), and test-util-types, which has a secure context's _external; key exchange and derivation are C++ still. Of
-# them one fails on both builds: async-hooks/test-crypto-pbkdf2, as the C++'s jobs are no async resources.
-# test-crypto-x509 and test-util-types fail on the C++ build.
+# (below), and test-util-types, which has a secure context's _external. async-hooks/test-crypto-pbkdf2, test-crypto-x509
+# and test-util-types fail on the C++ build.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -249,7 +251,6 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'pseudo-tty/test-(fatal-error|start-trace-sigint|trace-sigint)$|test-stdin-pause-resume$|test-stdio-pipe-redirect$' \
   | grep -vE 'test-tls-connect-abort-controller$' \
   | grep -vE 'test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
-  | grep -vE 'async-hooks/test-crypto-pbkdf2$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
 { ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-|child-process|zlib|https?-|dgram|buffer|tls|http2|crypto).*)\.js$/sequential\/\1/p'

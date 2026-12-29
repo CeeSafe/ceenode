@@ -1,0 +1,189 @@
+import napi;
+
+// What the crypto binding calls of OpenSSL to agree on keys and to derive them: Diffie-Hellman's and the curves' own
+// calls, the derivation functions, encapsulation, and MACs that are asked for by name. As openssl_keys.cee, whose types
+// these use.
+
+@header("openssl/evp.h", "openssl/hmac.h", "openssl/kdf.h", "openssl/dh.h", "openssl/ec.h", "openssl/bn.h", "openssl/objects.h", "openssl/thread.h", "openssl/crypto.h")
+extern "C" {
+    struct evp_kdf_st;
+    struct evp_kdf_ctx_st;
+    struct evp_mac_st;
+    struct evp_mac_ctx_st;
+
+    fn DH_generate_parameters_ex(dh: *mut dh_st, bits: i32, generator: i32, callback: *mut bn_gencb_st) -> i32;
+    fn DH_check(dh: *dh_st, codes: *mut i32) -> i32;
+    fn DH_check_pub_key(dh: *dh_st, key: *bignum_st, codes: *mut i32) -> i32;
+    fn DH_generate_key(dh: *mut dh_st) -> i32;
+    fn DH_compute_key(out: *mut u8, key: *bignum_st, dh: *mut dh_st) -> i32;
+    fn DH_size(dh: *dh_st) -> i32;
+    fn DH_get0_key(dh: *dh_st, public_: *mut *bignum_st, private_: *mut *bignum_st);
+    fn DH_set0_key(dh: *mut dh_st, public_: *mut bignum_st, private_: *mut bignum_st) -> i32;
+
+    fn EC_KEY_dup(key: *ec_key_st) -> *mut ec_key_st;
+    fn EC_KEY_generate_key(key: *mut ec_key_st) -> i32;
+    fn EC_KEY_check_key(key: *ec_key_st) -> i32;
+    fn EC_GROUP_new_by_curve_name(nid: i32) -> *mut ec_group_st;
+    fn EC_GROUP_free(group: *mut ec_group_st);
+    fn EC_GROUP_get_order(group: *ec_group_st, order: *mut bignum_st, ctx: *mut bignum_ctx) -> i32;
+    fn EC_POINT_mul(group: *ec_group_st, into: *mut ec_point_st, times: *bignum_st, point: *ec_point_st, other: *bignum_st, ctx: *mut bignum_ctx) -> i32;
+    fn ECDH_compute_key(out: *mut void, size: usize, public_: *ec_point_st, key: *ec_key_st, derive: extern "C" fn(*void, usize, *mut void, *mut usize) -> *mut void) -> i32;
+    fn BN_value_one() -> *bignum_st;
+
+    fn EVP_PKEY_derive_init(ctx: *mut evp_pkey_ctx_st) -> i32;
+    fn EVP_PKEY_derive_set_peer(ctx: *mut evp_pkey_ctx_st, peer: *mut evp_pkey_st) -> i32;
+    fn EVP_PKEY_derive(ctx: *mut evp_pkey_ctx_st, out: *mut u8, size: *mut usize) -> i32;
+    fn EVP_PKEY_CTX_set_hkdf_md(ctx: *mut evp_pkey_ctx_st, md: *evp_md_st) -> i32;
+    fn EVP_PKEY_CTX_add1_hkdf_info(ctx: *mut evp_pkey_ctx_st, info: *u8, length: i32) -> i32;
+    fn EVP_PKEY_CTX_set1_hkdf_key(ctx: *mut evp_pkey_ctx_st, key: *u8, length: i32) -> i32;
+    fn EVP_PKEY_CTX_set_hkdf_mode(ctx: *mut evp_pkey_ctx_st, mode: i32) -> i32;
+    fn HMAC(md: *evp_md_st, key: *void, keyLength: i32, data: *u8, length: usize, out: *mut u8, size: *mut u32) -> *mut u8;
+    fn PKCS5_PBKDF2_HMAC(pass: *CChar, passLength: i32, salt: *u8, saltLength: i32, rounds: i32, md: *evp_md_st, size: i32, out: *mut u8) -> i32;
+    fn EVP_PBE_scrypt(pass: *CChar, passLength: usize, salt: *u8, saltLength: usize, n: u64, r: u64, p: u64, most: u64, out: *mut u8, size: usize) -> i32;
+
+    fn OSSL_LIB_CTX_new() -> *mut ossl_lib_ctx_st;
+    fn OSSL_LIB_CTX_free(library: *mut ossl_lib_ctx_st);
+    fn OSSL_set_max_threads(library: *mut ossl_lib_ctx_st, most: u64) -> i32;
+    fn EVP_KDF_fetch(library: *mut ossl_lib_ctx_st, name: *CChar, properties: *CChar) -> *mut evp_kdf_st;
+    fn EVP_KDF_free(kdf: *mut evp_kdf_st);
+    fn EVP_KDF_CTX_new(kdf: *mut evp_kdf_st) -> *mut evp_kdf_ctx_st;
+    fn EVP_KDF_CTX_free(ctx: *mut evp_kdf_ctx_st);
+    fn EVP_KDF_derive(ctx: *mut evp_kdf_ctx_st, out: *mut u8, size: usize, parameters: *ossl_param_st) -> i32;
+
+    fn EVP_MAC_fetch(library: *mut ossl_lib_ctx_st, name: *CChar, properties: *CChar) -> *mut evp_mac_st;
+    fn EVP_MAC_free(mac: *mut evp_mac_st);
+    fn EVP_MAC_CTX_new(mac: *mut evp_mac_st) -> *mut evp_mac_ctx_st;
+    fn EVP_MAC_CTX_free(ctx: *mut evp_mac_ctx_st);
+    fn EVP_MAC_init(ctx: *mut evp_mac_ctx_st, key: *u8, length: usize, parameters: *ossl_param_st) -> i32;
+    fn EVP_MAC_update(ctx: *mut evp_mac_ctx_st, data: *u8, length: usize) -> i32;
+    fn EVP_MAC_final(ctx: *mut evp_mac_ctx_st, out: *mut u8, size: *mut usize, most: usize) -> i32;
+
+    fn EVP_PKEY_encapsulate_init(ctx: *mut evp_pkey_ctx_st, parameters: *ossl_param_st) -> i32;
+    fn EVP_PKEY_encapsulate(ctx: *mut evp_pkey_ctx_st, wrapped: *mut u8, wrappedSize: *mut usize, secret: *mut u8, secretSize: *mut usize) -> i32;
+    fn EVP_PKEY_decapsulate_init(ctx: *mut evp_pkey_ctx_st, parameters: *ossl_param_st) -> i32;
+    fn EVP_PKEY_decapsulate(ctx: *mut evp_pkey_ctx_st, secret: *mut u8, secretSize: *mut usize, wrapped: *u8, wrappedSize: usize) -> i32;
+
+    const ERR_LIB_DH: i32 = 5;
+    const DH_R_BAD_GENERATOR: i32 = 101;
+    const DH_R_MODULUS_TOO_SMALL: i32 = 126;
+    const DH_CHECK_PUBKEY_TOO_SMALL: u32 = 1;
+    const DH_CHECK_PUBKEY_TOO_LARGE: u32 = 2;
+    const EVP_PKEY_HKDF: i32 = 1036;
+    const EVP_PKEY_HKDEF_MODE_EXPAND_ONLY: i32 = 2;
+    const OSSL_PARAM_UNSIGNED_INTEGER: u32 = 2;
+    const OSSL_PARAM_OCTET_STRING: u32 = 5;
+}
+
+extern "C" {
+    /// Edge.js's C++ asks OpenSSL, whose type for a curve has no name that CeeSafe can give: the curves' numbers, as many as
+    /// there is room for, and how many they are.
+    fn EdgeCeeCurves(into: *mut i32, most: usize) -> usize;
+}
+
+// Owners.
+
+struct CurveGroup {
+    raw: *mut ec_group_st;
+
+    /// Safety: the group is this one's own, or null.
+    drop { unsafe { EC_GROUP_free(this.raw); } }
+}
+
+/// A library context of OpenSSL's, which has its own threads.
+struct OpensslLibrary {
+    raw: *mut ossl_lib_ctx_st;
+
+    /// Safety: the context is this one's own, or null.
+    drop { unsafe { OSSL_LIB_CTX_free(this.raw); } }
+}
+
+struct KdfContext {
+    raw: *mut evp_kdf_ctx_st;
+
+    /// Safety: the context is this one's own, or null.
+    drop { unsafe { EVP_KDF_CTX_free(this.raw); } }
+
+    /// The derivation function of this name; null inside when there is none.
+    /// Safety: the context has a reference of its own to the function.
+    fn named(library: borrow OpensslLibrary, name: CStr) -> KdfContext {
+        let kdf = unsafe { EVP_KDF_fetch(library.raw, name.ptr(), 0 as *CChar) };
+        if (kdf.isNull()) { return KdfContext { raw: 0 as *mut evp_kdf_ctx_st }; }
+        let made = KdfContext { raw: unsafe { EVP_KDF_CTX_new(kdf) } };
+        unsafe { EVP_KDF_free(kdf); }
+        return made;
+    }
+}
+
+struct MacContext {
+    raw: *mut evp_mac_ctx_st;
+
+    /// Safety: the context is this one's own, or null.
+    drop { unsafe { EVP_MAC_CTX_free(this.raw); } }
+
+    /// The MAC of this name; null inside when there is none.
+    /// Safety: as KdfContext.named.
+    fn named(name: CStr) -> MacContext {
+        let mac = unsafe { EVP_MAC_fetch(0 as *mut ossl_lib_ctx_st, name.ptr(), 0 as *CChar) };
+        if (mac.isNull()) { return MacContext { raw: 0 as *mut evp_mac_ctx_st }; }
+        let made = MacContext { raw: unsafe { EVP_MAC_CTX_new(mac) } };
+        unsafe { EVP_MAC_free(mac); }
+        return made;
+    }
+}
+
+// Parameters, in lists that end with one without a name. OpenSSL reads what they point to in the call that has the list.
+
+/// ossl_param_st, which OpenSSL documents.
+@repr(C)
+struct Parameter { key: *CChar; type_: u32; data: *mut void; size: usize; back: usize; }
+
+/// OSSL_PARAM_UNMODIFIED.
+const PARAM_UNTOUCHED: usize = 0xffffffffffffffff;
+
+fn lastParameter() -> Parameter => Parameter { key: 0 as *CChar, type_: 0, data: 0 as *mut void, size: 0, back: 0 };
+
+/// Bytes. No bytes have an address all the same, which some of OpenSSL's functions ask for.
+fn bytesParameter(name: CStr, bytes: Slice<u8>) -> Parameter {
+    let start = if (bytes.length == 0) (borrow EMPTY_BYTES as *[u8; 1]) as *u8 else bytes.ptr;
+    return Parameter { key: name.ptr(), type_: OSSL_PARAM_OCTET_STRING, data: start as *mut u8 as *mut void, size: bytes.length, back: PARAM_UNTOUCHED };
+}
+
+fn numberParameter(name: CStr, at: borrow u32) -> Parameter =>
+    Parameter { key: name.ptr(), type_: OSSL_PARAM_UNSIGNED_INTEGER, data: at as *u32 as *mut u32 as *mut void, size: 4, back: PARAM_UNTOUCHED };
+
+fn sizeParameter(name: CStr, at: borrow usize) -> Parameter =>
+    Parameter { key: name.ptr(), type_: OSSL_PARAM_UNSIGNED_INTEGER, data: at as *usize as *mut usize as *mut void, size: 8, back: PARAM_UNTOUCHED };
+
+/// A list, for a call.
+fn parameters(list: borrow Parameter) -> *ossl_param_st => list as *Parameter as *ossl_param_st;
+
+// What more than one of them does.
+
+/// Room for what is derived; null for none, which OpenSSL cannot be asked for, as for no memory.
+fn derivedRoom(size: usize) -> SecretBytes? {
+    if (size == 0) { return null; }
+    return match (SecretBytes.zeros(size)) { Ok(room) => Some(room), Err(_) => null };
+}
+
+/// A number's bytes, big-endian, with none before the first that counts; null for 0, which has none, and for no number.
+/// Safety: the number is live, and OpenSSL writes for the size that it has.
+fn numberBytes(number: *bignum_st) -> SecretBytes? {
+    if (number.isNull()) { return null; }
+    let bits = unsafe { BN_num_bits(number) };
+    var room = derivedRoom((truncate<usize>(bits as i64) + 7) / 8) ?? { return null; };
+    let out = room.bytes.viewMut();
+    return if (unsafe { BN_bn2binpad(number, out.ptr, truncate<i32>(out.length)) } < 0) null else Some(room);
+}
+
+/// Moves the first `size` bytes to the end of the room, after zeros.
+fn padded(room: borrow mut SecretBytes, size: usize) {
+    let bytes = room.bytes.viewMut();
+    if (size >= bytes.length) { return; }
+    let before = bytes.length - size;
+    var i = bytes.length;
+    while (i > before) {
+        i -= 1;
+        bytes[i] = bytes[i - before];
+    }
+    for (at in 0..before) { bytes[at] = 0; }
+}

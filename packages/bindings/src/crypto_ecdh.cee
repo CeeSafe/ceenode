@@ -1,0 +1,244 @@
+import napi;
+
+// Diffie-Hellman on the curves, as Node's crypto_ec.cc: the ECDH class, ECDHConvertKey(), getCurves(), and ECDHBitsJob,
+// under subtle.deriveBits(). The jobs that make and export such keys are in crypto_keygen.cee.
+
+/// What an ECDH owns: its curve, with its keys once it has them. setPrivateKey() puts another in its place.
+struct EcdhState { key: RefCell<EcKey>; }
+
+fn ecdhFailed(env: Env, message: StringView) -> Failure => env.throwError("ERR_CRYPTO_OPERATION_FAILED", message);
+
+/// The number of the curve of this name, OpenSSL's; an argument.
+/// Safety: the name ends with a zero byte.
+fn curveGiven(value: Value) -> Result<i32, Failure> {
+    let name = cryptoName(value, "The \"curve\" argument must be a string")?;
+    let curve = unsafe { OBJ_sn2nid(name.view().ptr as *CChar) };
+    return if (curve == NID_undef) Err(curveWrong(value.env())) else Ok(curve);
+}
+
+/// new ECDH(curve).
+/// Safety: a new key, or null.
+fn ecdhMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _quiet = Quiet.now();
+    let key = EcKey { raw: unsafe { EC_KEY_new_by_curve_name(curveGiven(call.argument(0))?) } };
+    if (key.raw.isNull()) { return Err(ecdhFailed(env, "Failed to create key using named curve")); }
+    return Native.attach(call.receiver(), EcdhState { key: RefCell.create(key) });
+}
+
+/// The object's key. It is there as long as no other is put in its place, which setPrivateKey() alone does, last.
+fn ecdhKey(call: Call) -> Result<*mut ec_key_st, Failure> => Ok(Native.of<EcdhState>(call.receiver())?.key.read().data().raw);
+
+/// The point that bytes are, on the group's curve; null when they are none.
+/// Safety: the group is live, and OpenSSL reads the bytes in the call.
+fn pointOf(group: *ec_group_st, bytes: Slice<u8>) -> EcPoint? {
+    let point = EcPoint { raw: unsafe { EC_POINT_new(group) } };
+    if (point.raw.isNull() || unsafe { EC_POINT_oct2point(group, point.raw, dataOf(bytes), bytes.length, 0 as *mut bignum_ctx) } == 0) { return null; }
+    return Some(point);
+}
+
+/// A point as a Buffer, in the form that an argument has.
+/// Safety: the group and the point are live, and OpenSSL writes as many bytes as it said it would.
+fn pointBuffer<region s>(env: Env<s>, group: *ec_group_st, point: *ec_point_st, form: u32) -> Result<Value<s>, Failure> {
+    let none = 0 as *mut bignum_ctx;
+    let size = unsafe { EC_POINT_point2oct(group, point, form, 0 as *mut u8, 0, none) };
+    if (size == 0) { return Err(ecdhFailed(env, "Failed to get public key length")); }
+    var room = SecretBytes.zeros(size)?;
+    if (unsafe { EC_POINT_point2oct(group, point, form, room.bytes.viewMut().ptr, size, none) } == 0) { return Err(ecdhFailed(env, "Failed to get public key")); }
+    return env.buffer(room.view());
+}
+
+/// generateKeys().
+/// Safety: the key is the object's, and nothing else uses it meanwhile.
+fn ecdhGenerate(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let key = ecdhKey(call)?;
+    let _quiet = Quiet.now();
+    return if (unsafe { EC_KEY_generate_key(key) } == 0) Err(ecdhFailed(env, "Failed to generate key")) else env.undefined();
+}
+
+/// OpenSSL's callback for what is made of a secret, which is the secret itself, as much as there is room for: what it does
+/// itself without a callback, which CeeSafe has no null for.
+/// Safety: OpenSSL gives the secret and the room, each with its size, live in this call.
+@callback
+fn secretAsIs(secret: *void, length: usize, out: *mut void, size: *mut usize) -> *mut void {
+    unsafe {
+        let count = if (size.read() < length) size.read() else length;
+        for (i in 0..count) { (out as *mut u8).add(i).write((secret as *u8).add(i).read()); }
+        size.write(count);
+    }
+    return out;
+}
+
+/// What a private key and a point agree on, as many bytes as the curve's field has; null when OpenSSL cannot compute it.
+/// Safety: the key and the point are live, and OpenSSL writes as many bytes as there is room for.
+fn curveSecret(key: *ec_key_st, point: *ec_point_st) -> SecretBytes? {
+    let group = unsafe { EC_KEY_get0_group(key) };
+    if (group.isNull() || point.isNull()) { return null; }
+    var room = derivedRoom((truncate<usize>(unsafe { EC_GROUP_get_degree(group) } as i64) + 7) / 8) ?? { return null; };
+    let out = room.bytes.viewMut();
+    return if (unsafe { ECDH_compute_key(out.ptr as *mut void, out.length, point, key, secretAsIs) } <= 0) null else Some(room);
+}
+
+/// computeSecret(the other's public key): a Buffer, or the name of the error that lib/ is to throw.
+/// Safety: the key is the object's.
+fn ecdhCompute(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let key = ecdhKey(call)? as *ec_key_st;
+    let given = cryptoInput(call.argument(0), "buffer is too big")?;
+    let _quiet = Quiet.now();
+    if (unsafe { EC_KEY_check_key(key) } != 1) { return Err(env.throwRangeError("ERR_CRYPTO_INVALID_KEYPAIR", "Invalid key pair")); }
+    let point = pointOf(unsafe { EC_KEY_get0_group(key) }, given.view()) ?? { return env.string("ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY"); };
+    let secret = curveSecret(key, point.raw as *ec_point_st) ?? { return Err(ecdhFailed(env, "Failed to compute ECDH key")); };
+    return env.buffer(secret.view());
+}
+
+/// getPublicKey(form).
+/// Safety: the group and the point are the object's.
+fn ecdhPublic(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let key = ecdhKey(call)? as *ec_key_st;
+    let form = uintGiven(call.argument(0))?;
+    let _quiet = Quiet.now();
+    let point = unsafe { EC_KEY_get0_public_key(key) };
+    if (point.isNull()) { return Err(ecdhFailed(env, "Failed to get ECDH public key")); }
+    return pointBuffer(env, unsafe { EC_KEY_get0_group(key) }, point, form);
+}
+
+/// getPrivateKey().
+/// Safety: the number is the object's.
+fn ecdhPrivate(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let bytes = numberBytes(unsafe { EC_KEY_get0_private_key(ecdhKey(call)? as *ec_key_st) }) ?? { return Err(ecdhFailed(env, "Failed to get ECDH private key")); };
+    return env.buffer(bytes.view());
+}
+
+/// Whether a private key is one of the curve's: at least 1, and below the group's order.
+/// Safety: the group and the numbers are live.
+fn curveHas(group: *ec_group_st, number: borrow BigNumber) -> bool {
+    let order = BigNumber.made();
+    if (order.raw.isNull() || unsafe { BN_cmp(number.raw as *bignum_st, BN_value_one()) } < 0) { return false; }
+    return unsafe { EC_GROUP_get_order(group, order.raw, 0 as *mut bignum_ctx) } != 0 && unsafe { BN_cmp(number.raw as *bignum_st, order.raw as *bignum_st) } < 0;
+}
+
+/// setPrivateKey(key), with the public key that it has. Nothing changes when it cannot be.
+/// Safety: the new key is owned here until it is the object's, when nothing uses the old one.
+fn ecdhSetPrivate(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let old = ecdhKey(call)? as *ec_key_st;
+    let given = cryptoInput(call.argument(0), "key is too big")?;
+    let _quiet = Quiet.now();
+    let number = BigNumber.of(given.view());
+    if (number.raw.isNull()) { return Err(ecdhFailed(env, "Failed to convert Buffer to BN")); }
+    let group = unsafe { EC_KEY_get0_group(old) };
+    if (!curveHas(group, borrow number)) { return Err(env.throwRangeError("ERR_CRYPTO_INVALID_KEYTYPE", "Private key is not valid for specified curve.")); }
+    let key = EcKey { raw: unsafe { EC_KEY_dup(old) } };
+    if (key.raw.isNull() || unsafe { EC_KEY_set_private_key(key.raw, number.raw as *bignum_st) } != 1) { return Err(ecdhFailed(env, "Failed to convert BN to a private key")); }
+    let point = EcPoint { raw: unsafe { EC_POINT_new(group) } };
+    let none = 0 as *bignum_st;
+    if (point.raw.isNull() || unsafe { EC_POINT_mul(group, point.raw, EC_KEY_get0_private_key(key.raw as *ec_key_st), 0 as *ec_point_st, none, 0 as *mut bignum_ctx) } == 0) {
+        return Err(ecdhFailed(env, "Failed to generate ECDH public key"));
+    }
+    if (unsafe { EC_KEY_set_public_key(key.raw, point.raw as *ec_point_st) } != 1) { return Err(ecdhFailed(env, "Failed to set generated public key")); }
+    let _ = Native.of<EcdhState>(call.receiver())?.key.replace(key);
+    return env.undefined();
+}
+
+/// setPublicKey(key).
+/// Safety: OpenSSL copies the point.
+fn ecdhSetPublic(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let key = ecdhKey(call)?;
+    let given = cryptoInput(call.argument(0), "buffer is too big")?;
+    let _quiet = Quiet.now();
+    let point = pointOf(unsafe { EC_KEY_get0_group(key as *ec_key_st) }, given.view()) ?? { return Err(ecdhFailed(env, "Failed to convert Buffer to EC_POINT")); };
+    if (unsafe { EC_KEY_set_public_key(key, point.raw as *ec_point_st) } != 1) { return Err(ecdhFailed(env, "Failed to set EC_POINT as the public key")); }
+    return env.undefined();
+}
+
+struct EcdhClass {}
+
+impl Methods for EcdhClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"generateKeys", call: ecdhGenerate },
+        1 => Method { name: c"computeSecret", call: ecdhCompute },
+        2 => Method { name: c"getPublicKey", call: ecdhPublic },
+        3 => Method { name: c"getPrivateKey", call: ecdhPrivate },
+        4 => Method { name: c"setPublicKey", call: ecdhSetPublic },
+        5 => Method { name: c"setPrivateKey", call: ecdhSetPrivate },
+        _ => null,
+    };
+}
+
+impl Class for EcdhClass {
+    fn name() -> CStr<static> => c"ECDH";
+    fn construct(call: Call) -> Result<void, Failure> => ecdhMade(call);
+}
+
+/// ECDHConvertKey(key, curve, form): a public key in another form; an empty string for no bytes.
+/// Safety: the group is owned here.
+fn ecdhConvert(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = cryptoInput(call.argument(0), "key is too big")?;
+    if (given.view().length == 0) { return env.string(""); }
+    let _quiet = Quiet.now();
+    let group = CurveGroup { raw: unsafe { EC_GROUP_new_by_curve_name(curveGiven(call.argument(1))?) } };
+    if (group.raw.isNull()) { return Err(ecdhFailed(env, "Failed to get EC_GROUP")); }
+    let own = group.raw as *ec_group_st;
+    let point = pointOf(own, given.view()) ?? { return Err(ecdhFailed(env, "Failed to convert Buffer to EC_POINT")); };
+    return pointBuffer(env, own, point.raw as *ec_point_st, uintGiven(call.argument(2))?);
+}
+
+/// getCurves(): the names of the curves that OpenSSL has.
+/// Safety: OpenSSL writes as many as there is room for; the names are constants.
+fn getCurves(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let names = env.array(0)?;
+    let count = unsafe { EdgeCeeCurves(0 as *mut i32, 0) };
+    if (count == 0) { return Ok(names); }
+    var curves = Vector<i32>.withCapacity(count)?;
+    for (_i in 0..count) { curves.push(0)?; }
+    if (unsafe { EdgeCeeCurves(curves.viewMut().ptr, count) } != count) { return Ok(names); }
+    for (i in 0..count) { names.setAt(truncate<u32>(i), env.latin1(unsafe { cText(OBJ_nid2sn(curves.view()[i])) })?)?; }
+    return Ok(names);
+}
+
+// The job.
+
+/// new ECDHBitsJob(mode, public key's handle, private key's handle).
+fn ecdhBitsMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let public_ = keyGiven(call.argument(1))?;
+    let private_ = keyGiven(call.argument(2))?;
+    if (private_.kind != KEY_PRIVATE || public_.kind != KEY_PUBLIC) { return Err(keyKindWrong(env)); }
+    return jobMade(call, PROVIDER_DERIVEBITSREQUEST, CryptoWork.Agree(AgreeWork { curves: true, public_: pairOf(env, borrow public_)?, private_: pairOf(env, borrow private_)? }));
+}
+
+/// As agreed, for Web Crypto: keys of X25519 and X448, or two that are right of one curve.
+/// Safety: OpenSSL's keys of curves are the keys' own.
+fn curvesAgreed(work: borrow AgreeWork) -> SecretBytes? {
+    let id = keyId(borrow work.private_);
+    if (id == EVP_PKEY_X25519 || id == EVP_PKEY_X448) { return agreed(work); }
+    unsafe {
+        let private_ = EVP_PKEY_get0_EC_KEY(work.private_.ptr());
+        let public_ = EVP_PKEY_get0_EC_KEY(work.public_.ptr());
+        if (private_.isNull() || public_.isNull() || EC_KEY_check_key(private_) != 1 || EC_KEY_check_key(public_) != 1) { return null; }
+        return curveSecret(private_, EC_KEY_get0_public_key(public_));
+    }
+}
+
+struct EcdhBitsClass {}
+
+impl Methods for EcdhBitsClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for EcdhBitsClass {
+    fn name() -> CStr<static> => c"ECDHBitsJob";
+    fn construct(call: Call) -> Result<void, Failure> => ecdhBitsMade(call);
+}
+
+/// OPENSSL_EC_NAMED_CURVE and the other.
+fn curveConstants(binding: Value) -> Result<void, Failure> {
+    caresConstant(binding, c"OPENSSL_EC_NAMED_CURVE", OPENSSL_EC_NAMED_CURVE)?;
+    return caresConstant(binding, c"OPENSSL_EC_EXPLICIT_CURVE", OPENSSL_EC_EXPLICIT_CURVE);
+}

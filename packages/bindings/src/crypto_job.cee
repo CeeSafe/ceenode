@@ -27,6 +27,10 @@ enum CryptoWork {
     KeyExport(KeyExportWork),
     Cipher(CipherWork),
     Sign(SignWork),
+    Agree(AgreeWork),
+    Derive(DeriveWork),
+    Kem(KemWork),
+    Kmac(KmacWork),
 }
 
 /// Whether the work is to be given up: the env ends, or, for work on JavaScript's own thread, JavaScript is stopped.
@@ -69,6 +73,10 @@ impl JobRun {
             CryptoWork.KeyExport(work) => keyExportWorked(work, borrow mut this.out, borrow mut this.number),
             CryptoWork.Cipher(work) => cipherWorked(work, borrow mut this.out, borrow mut this.number),
             CryptoWork.Sign(work) => signWorked(work, borrow mut this.out, borrow mut this.number),
+            CryptoWork.Agree(work) => agreeWorked(work, borrow mut this.out),
+            CryptoWork.Derive(work) => deriveWorked(work, borrow mut this.out),
+            CryptoWork.Kem(work) => kemWorked(work, borrow mut this.out, borrow mut this.number),
+            CryptoWork.Kmac(work) => kmacWorked(work, borrow mut this.out),
         };
         if (!this.done) {
             var next = unsafe { ERR_get_error() };
@@ -83,13 +91,15 @@ impl JobRun {
     /// The result, for JavaScript.
     fn result<region s>(borrow this, env: Env<s>, object: Value<s>) -> Result<Value<s>, Failure> => match (borrow this.work) {
         CryptoWork.Hash(_) => cryptoArrayBuffer(env, this.out.view()),
-        CryptoWork.Hmac(work) => hmacResult(env, work, this.out.view()),
+        CryptoWork.Hmac(work) => macResult(env, work.verify, work.signature.view(), this.out.view()),
         CryptoWork.Random(work) => randomResult(env, object, work),
         CryptoWork.Prime(work) => primeResult(env, work),
         CryptoWork.CheckPrime(_) => env.boolean(this.number != 0),
         CryptoWork.KeyPair(work) => keyPairResult(env, work),
         CryptoWork.SecretKey(_) => handleMade(env, KeyData.secret(SecretBytes.of(this.out.view())?)?),
-        CryptoWork.KeyExport(_) | CryptoWork.Cipher(_) => cryptoArrayBuffer(env, this.out.view()),
+        CryptoWork.KeyExport(_) | CryptoWork.Cipher(_) | CryptoWork.Agree(_) | CryptoWork.Derive(_) => cryptoArrayBuffer(env, this.out.view()),
+        CryptoWork.Kem(work) => kemResult(env, work, this.out.view(), this.number),
+        CryptoWork.Kmac(work) => macResult(env, work.verify, work.signature.view(), this.out.view()),
         CryptoWork.Sign(work) => if (work.verify) env.boolean(this.number != 0) else cryptoArrayBuffer(env, this.out.view()),
     };
 
@@ -110,6 +120,8 @@ impl JobRun {
     /// Throws what a job that runs at once does when it fails, if that is not to give the error.
     fn thrown(borrow this, env: Env) -> Result<void, Failure> => match (borrow this.work) {
         CryptoWork.Sign(_) => if (this.done) Ok() else Err(signThrown(env, this.number, this.errors.view())),
+        CryptoWork.Agree(work) => if (this.done) Ok() else agreeThrown(env, work, this.errors.view()),
+        CryptoWork.Kem(work) => if (this.done) Ok() else Err(kemThrown(env, work)),
         _ => Ok(),
     };
 

@@ -751,15 +751,22 @@ impl Class for RsaJobClass {
     fn construct(call: Call) -> Result<void, Failure> => rsaJobMade(call);
 }
 
-/// The binding's numbers for ciphers.
-fn cipherConstants(binding: Value) -> Result<void, Failure> {
+/// kKeyVariantAES_CTR_128 and the others.
+fn aesConstants(binding: Value) -> Result<void, Failure> {
     var i: u32 = 0;
     while (aesVariant(i) is Some(variant)) {
         caresConstant(binding, variant.constant, truncate<i32>(i))?;
         i += 1;
     }
+    return Ok();
+}
+
+fn webCipherConstants(binding: Value) -> Result<void, Failure> {
     caresConstant(binding, c"kWebCryptoCipherEncrypt", truncate<i32>(WEB_ENCRYPT))?;
-    caresConstant(binding, c"kWebCryptoCipherDecrypt", truncate<i32>(WEB_DECRYPT))?;
+    return caresConstant(binding, c"kWebCryptoCipherDecrypt", truncate<i32>(WEB_DECRYPT));
+}
+
+fn rsaConstants(binding: Value) -> Result<void, Failure> {
     caresConstant(binding, c"kKeyVariantRSA_SSA_PKCS1_v1_5", 0)?;
     caresConstant(binding, c"kKeyVariantRSA_PSS", truncate<i32>(RSA_VARIANT_PSS))?;
     return caresConstant(binding, c"kKeyVariantRSA_OAEP", truncate<i32>(RSA_VARIANT_OAEP));

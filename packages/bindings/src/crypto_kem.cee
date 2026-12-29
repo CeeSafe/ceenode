@@ -1,0 +1,167 @@
+import napi;
+
+// Encapsulation, as Node's crypto_kem.cc: the jobs under crypto.encapsulate() and decapsulate(), and subtle's; and KMAC,
+// as crypto_kmac.cc: the job under subtle.sign() and verify().
+
+/// `wrapped` is null for a job that makes a secret, and wraps it.
+struct KemWork { key: EvpKey; wrapped: SecretBytes?; }
+
+/// new KEMEncapsulateJob(mode, key, format, encoding, passphrase).
+fn encapsulateMade(call: Call) -> Result<void, Failure> {
+    let _ = jobLater(call)?;
+    let quiet = Quiet.now();
+    let key = pairOf(call.env(), borrow eitherGiven(call, 1)?)?;
+    return jobMade(call, PROVIDER_DERIVEBITSREQUEST, CryptoWork.Kem(KemWork { key: key, wrapped: null }));
+}
+
+/// new KEMDecapsulateJob(mode, key, format, encoding, passphrase, ciphertext).
+fn decapsulateMade(call: Call) -> Result<void, Failure> {
+    let _ = jobLater(call)?;
+    let quiet = Quiet.now();
+    let key = pairOf(call.env(), borrow privateOrHandle(call, 1)?)?;
+    let wrapped = cryptoInput(call.argument(5), "ciphertext is too big")?;
+    return jobMade(call, PROVIDER_DERIVEBITSREQUEST, CryptoWork.Kem(KemWork { key: key, wrapped: Some(wrapped) }));
+}
+
+/// The secret, and after its bytes, which the number counts, the wrapped one when it is made here. What OpenSSL has
+/// against it is not told of.
+/// Safety: OpenSSL's queue is this thread's.
+fn kemWorked(work: borrow KemWork, out: borrow mut SecretBytes, number: borrow mut i32) -> bool {
+    let context = KeyWork.ofKey(borrow work.key);
+    let made = if (context.raw.isNull()) null else match (borrow work.wrapped) {
+        Some(wrapped) => decapsulated(borrow context, wrapped.view()),
+        null => encapsulated(borrow context, number),
+    };
+    unsafe { ERR_clear_error(); }
+    *out = made ?? { return false; };
+    return true;
+}
+
+/// Safety: the context is live, and OpenSSL writes as many bytes as it said it would at most.
+fn encapsulated(context: borrow KeyWork, number: borrow mut i32) -> SecretBytes? {
+    var wrappedSize: usize = 0;
+    var secretSize: usize = 0;
+    let wrappedAt = borrow mut wrappedSize as *mut usize;
+    let secretAt = borrow mut secretSize as *mut usize;
+    let none = 0 as *mut u8;
+    if (unsafe { EVP_PKEY_encapsulate_init(context.raw, 0 as *ossl_param_st) } <= 0) { return null; }
+    if (unsafe { EVP_PKEY_encapsulate(context.raw, none, wrappedAt, none, secretAt) } <= 0 || secretSize == 0 || wrappedSize == 0) { return null; }
+    let split = secretSize;
+    var room = derivedRoom(split + wrappedSize) ?? { return null; };
+    let start = room.bytes.viewMut().ptr;
+    if (unsafe { EVP_PKEY_encapsulate(context.raw, start.add(split), wrappedAt, start, secretAt) } <= 0) { return null; }
+    *number = truncate<i32>(split);
+    return Some(room);
+}
+
+/// Safety: as encapsulated.
+fn decapsulated(context: borrow KeyWork, wrapped: Slice<u8>) -> SecretBytes? {
+    var size: usize = 0;
+    let at = borrow mut size as *mut usize;
+    let from = dataOf(wrapped);
+    if (unsafe { EVP_PKEY_decapsulate_init(context.raw, 0 as *ossl_param_st) } <= 0) { return null; }
+    if (unsafe { EVP_PKEY_decapsulate(context.raw, 0 as *mut u8, at, from, wrapped.length) } <= 0) { return null; }
+    var room = derivedRoom(size) ?? { return null; };
+    return if (unsafe { EVP_PKEY_decapsulate(context.raw, room.bytes.viewMut().ptr, at, from, wrapped.length) } <= 0) null else Some(room);
+}
+
+/// The secret, a Buffer, or [secret, wrapped].
+fn kemResult<region s>(env: Env<s>, work: borrow KemWork, bytes: Slice<u8>, number: i32) -> Result<Value<s>, Failure> {
+    if (!(borrow work.wrapped is null)) { return env.buffer(bytes); }
+    let split = truncate<usize>(number as i64);
+    let both = env.array(2)?;
+    both.setAt(0, env.buffer(bytes[0..split])?)?;
+    both.setAt(1, env.buffer(bytes[split..bytes.length])?)?;
+    return Ok(both);
+}
+
+/// What a job that runs at once throws, rather than gives.
+fn kemThrown(env: Env, work: borrow KemWork) -> Failure =>
+    env.throwError("ERR_CRYPTO_OPERATION_FAILED", if (borrow work.wrapped is null) "Failed to perform encapsulation" else "Failed to perform decapsulation");
+
+struct EncapsulateClass {}
+struct DecapsulateClass {}
+
+impl Methods for EncapsulateClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+impl Methods for DecapsulateClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for EncapsulateClass {
+    fn name() -> CStr<static> => c"KEMEncapsulateJob";
+    fn construct(call: Call) -> Result<void, Failure> => encapsulateMade(call);
+}
+
+impl Class for DecapsulateClass {
+    fn name() -> CStr<static> => c"KEMDecapsulateJob";
+    fn construct(call: Call) -> Result<void, Failure> => decapsulateMade(call);
+}
+
+fn kemConstants(binding: Value) -> Result<void, Failure> {
+    caresConstant(binding, c"kKEMEncapsulate", 0)?;
+    return caresConstant(binding, c"kKEMDecapsulate", 1);
+}
+
+// KMAC.
+
+struct KmacWork { verify: bool; wide: bool; key: Arc<SecretBytes>; custom: SecretBytes; size: usize; input: SecretBytes; signature: SecretBytes; }
+
+/// new KmacJob(mode, kSignJobModeSign or Verify, key's handle, "KMAC128" or "KMAC256", customization, length, data,
+/// signature).
+fn kmacMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let way = uintGiven(call.argument(1))?;
+    if (way > SIGN_CHECK) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"signMode\" argument must be kSignJobModeSign or kSignJobModeVerify")); }
+    let key = secretOf(env, borrow keyGiven(call.argument(2))?)?;
+    let name = cryptoName(call.argument(3), "The \"algorithm\" argument must be a string")?;
+    let wide = bytesAre(upToZero(name.view()), "KMAC256");
+    if (!wide && !bytesAre(upToZero(name.view()), "KMAC128")) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"algorithm\" argument must be KMAC128 or KMAC256")); }
+    return jobMade(call, PROVIDER_SIGNREQUEST, CryptoWork.Kmac(KmacWork {
+        verify: way == SIGN_CHECK,
+        wide: wide,
+        key: key,
+        custom: inputOrNone(call.argument(4), "customization is too big")?,
+        size: uintGiven(call.argument(5))? as usize,
+        input: cryptoInput(call.argument(6), "data is too big")?,
+        signature: inputOrNone(call.argument(7), "signature is too big")?,
+    }));
+}
+
+/// A copy of a job's input, or no bytes for undefined.
+fn inputOrNone(value: Value, tooBig: StringView) -> Result<SecretBytes, Failure> => if (value.kind()? == Kind.Undefined) Ok(SecretBytes.none()) else cryptoInput(value, tooBig);
+
+/// A code of no bytes is none, without asking OpenSSL.
+/// Safety: the context is live, and OpenSSL reads the parameters, which outlive the call, in it alone, and writes as
+/// many bytes as there is room for.
+fn kmacWorked(work: borrow KmacWork, out: borrow mut SecretBytes) -> bool {
+    if (work.size == 0) { return true; }
+    let key = work.key.get().view();
+    if (key.length == 0) { return false; }
+    let context = MacContext.named(if (work.wide) c"KMAC256" else c"KMAC128");
+    if (context.raw.isNull()) { return false; }
+    var list = [sizeParameter(c"size", borrow work.size), lastParameter(), lastParameter()];
+    if (work.custom.view().length != 0) { list[1] = bytesParameter(c"custom", work.custom.view()); }
+    if (unsafe { EVP_MAC_init(context.raw, key.ptr, key.length, parameters(borrow list[0])) } != 1) { return false; }
+    let input = work.input.view();
+    if (unsafe { EVP_MAC_update(context.raw, dataOf(input), input.length) } != 1) { return false; }
+    var room = derivedRoom(work.size) ?? { return false; };
+    var size: usize = work.size;
+    if (unsafe { EVP_MAC_final(context.raw, room.bytes.viewMut().ptr, borrow mut size as *mut usize, work.size) } != 1) { return false; }
+    *out = room;
+    return true;
+}
+
+/// The code, or whether the signature is it, told in the same time wherever they differ.
+/// Safety: both are read for the same length.
+fn macResult<region s>(env: Env<s>, verify: bool, given: Slice<u8>, code: Slice<u8>) -> Result<Value<s>, Failure> {
+    if (!verify) { return cryptoArrayBuffer(env, code); }
+    return env.boolean(code.length > 0 && code.length == given.length && unsafe { CRYPTO_memcmp(code.ptr as *void, given.ptr as *void, code.length) } == 0);
+}
+
+struct KmacJobClass {}
+
+impl Methods for KmacJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for KmacJobClass {
+    fn name() -> CStr<static> => c"KmacJob";
+    fn construct(call: Call) -> Result<void, Failure> => kmacMade(call);
+}

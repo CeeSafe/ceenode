@@ -43,7 +43,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `tls_wrap` (`tls`, and so `https` and `http2` over it: handshakes, sessions and tickets, ALPN, SNI, OCSP, pre-shared keys, client certificates, what `getPeerCertificate()`, `getCipher()` and the like say, and TLS over any stream, TLS among them) | `edge_tls_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `http2` (`http2`: sessions and streams of clients and servers over any stream, headers, trailers, server push, flow control, padding, priorities, pings, settings, ALTSVC, ORIGIN and GOAWAY, and its entries in `perf_hooks`) | `binding_http2.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `messaging` (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `structuredClone()`, and what is sent to a worker and from one: ports, files, blobs, block lists, socket addresses, histograms, keys and certificates among them) | `binding_messaging.cc` | Node 24.13.1: the same output, where the C++ differs |
-| `crypto`, its first three parts: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`); key exchange and derivation are still C++ | these parts of `binding_crypto.cc` and `edge_crypto_binding.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
 - `packages/napi`: N-API made safe. A value cannot outlive its call, and native state is given back only as its own type.
@@ -489,18 +489,21 @@ Known gaps:
   provider has no serializer here, so nothing can be sent with it. Where Node stops the process on misuse (arguments
   of the wrong kinds, a port used at the wrong time) it throws or does nothing. Objects of the `serdes` binding, which
   the V8 provider makes, are cloned as empty ones, where Node refuses them.
-- `crypto`, so far, follows Node's crypto_hash.cc, crypto_hmac.cc, crypto_random.cc, crypto_timing.cc, crypto_util.cc,
+- `crypto` follows Node's crypto_hash.cc, crypto_hmac.cc, crypto_random.cc, crypto_timing.cc, crypto_util.cc,
   crypto_keys.cc, crypto_keygen.cc and those of each kind of key, crypto_cipher.cc, crypto_aes.cc,
-  crypto_chacha20_poly1305.cc, crypto_sig.cc, crypto_x509.cc, crypto_spkac.cc and crypto_context.cc, over the OpenSSL
-  that Edge.js builds. Edge.js's C++ still makes the binding, and CeeSafe puts its part on it first. A job (`HashJob`,
+  crypto_chacha20_poly1305.cc, crypto_sig.cc, crypto_dh.cc, crypto_ec.cc, crypto_hkdf.cc, crypto_pbkdf2.cc,
+  crypto_scrypt.cc, crypto_argon2.cc, crypto_kem.cc, crypto_kmac.cc, crypto_x509.cc, crypto_spkac.cc and
+  crypto_context.cc, over the OpenSSL that Edge.js builds, whose own C++ for it is no longer in the build. The binding
+  has Node's names in Node's order, and none besides, where the C++ had some fifty of its own. A job (`HashJob`,
   `RandomPrimeJob`, `RsaKeyPairGenJob`, `AESCipherJob`, `SignJob` and the others) is one CeeSafe type with the work in
   it, which runs at once or in libuv's pool, and an async resource either way; Edge.js's C++ ran most of those that
   should be in the pool on JavaScript's own thread. What a job is given it copies, and wipes when it is done; random
   bytes go straight into the caller's memory, which is held, or by way of a copy where JavaScript could shrink it
   meanwhile. A prime, or a key that takes a search, is given up when its thread ends. An env keeps each digest that it
   has fetched from OpenSSL, under the numbers that lib/ asks for it by, as Node's does. A key is held once, by all its
-  handles, jobs and messages, in any thread, and a secret one's bytes are wiped with the last of them. What is still
-  C++ looks into a handle through one function, and has a handle made through another. A passphrase that is not given
+  handles, jobs and messages, in any thread, and a secret one's bytes are wiped with the last of them. Node
+  derives an Argon2 secret twice, first on JavaScript's thread, to see whether the numbers are right: this only checks
+  the numbers there, so that `argon2()` does not hold the loop up. A passphrase that is not given
   is an error, never a question on the terminal. A cipher or a digest is its object's until `final()` or `sign()`, and
   gone from there on. OpenSSL's errors are cleared before each call, so that each tells its own. The root certificates
   are read once in a process, in a thread of their own that starts as TLS is loaded, and an env's contexts share one

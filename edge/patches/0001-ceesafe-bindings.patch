@@ -812,10 +812,10 @@ index ac9f331d..46abb4f7 100644
                if (this.pendingPulls.length !== 0) {
                  // A case of waiting pull finished (= not yet canceled)
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..7051d127 100644
+index d6364884..3fc25d38 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,52 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,53 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -856,6 +856,7 @@ index d6364884..7051d127 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_config.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_constants.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_credentials.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_crypto.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs_dir.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
@@ -868,86 +869,67 @@ index d6364884..7051d127 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
 +  )
 +endif()
-diff --git a/src/crypto/edge_crypto_binding.cc b/src/crypto/edge_crypto_binding.cc
-index 3dcf7a0c..224698fa 100644
---- a/src/crypto/edge_crypto_binding.cc
-+++ b/src/crypto/edge_crypto_binding.cc
-@@ -37,6 +37,28 @@
- #include <openssl/x509v3.h>
- #include <uv.h>
- 
-+bool EdgeCryptoKeyBytes(napi_env env, napi_value value, std::vector<uint8_t>* out) {
-+  int32_t type = 0;
-+  EVP_PKEY* pkey = nullptr;
-+  const uint8_t* data = nullptr;
-+  size_t size = 0;
-+  if (value == nullptr || !EdgeCeeKeyLook(env, value, &type, &pkey, &data, &size)) return false;
-+  out->clear();
-+  if (pkey == nullptr) {
-+    if (size != 0) out->assign(data, data + size);
-+    return true;
-+  }
-+  ncrypto::EVPKeyPointer key(pkey);
-+  ncrypto::BIOPointer bio(BIO_new(BIO_s_mem()));
-+  char* text = nullptr;
-+  if (bio && (type == 2 ? PEM_write_bio_PKCS8PrivateKey(bio.get(), pkey, nullptr, nullptr, 0, nullptr, nullptr)
-+                        : PEM_write_bio_PUBKEY(bio.get(), pkey)) == 1) {
-+    const long length = BIO_get_mem_data(bio.get(), &text);
-+    if (length > 0) out->assign(text, text + length);
-+  }
-+  return true;
-+}
-+
- namespace edge::crypto {
- namespace {
- 
-@@ -203,7 +225,7 @@ class CryptoByteSpan {
-   }
- 
-   bool AcquireKey(napi_env env, napi_value value) {
--    if (Acquire(env, value, true)) return true;
-+    if (Acquire(env, value, true) || EdgeCryptoKeyBytes(env, value, &owned_)) return true;
-     napi_value export_fn = nullptr;
-     napi_valuetype type = napi_undefined;
-     if (value == nullptr ||
-@@ -3968,6 +3990,11 @@ EVP_PKEY* ParsePrivateKeyWithPassphrase(const uint8_t* data,
-   return ParsePrivateKeyWithPassphraseImpl(data, len, passphrase, passphrase_len, has_passphrase);
- }
- 
-+extern "C" const char* const* EdgeCeeRootCertificates(size_t* count) {
-+  *count = sizeof(kBundledRootCerts) / sizeof(kBundledRootCerts[0]);
-+  return kBundledRootCerts;
-+}
-+
- napi_value CryptoGetBundledRootCertificates(napi_env env, napi_callback_info /*info*/) {
-   std::vector<std::string> certs;
-   certs.reserve(sizeof(kBundledRootCerts) / sizeof(kBundledRootCerts[0]));
-diff --git a/src/crypto/edge_crypto_binding.h b/src/crypto/edge_crypto_binding.h
-index 1734255a..a69a6fce 100644
---- a/src/crypto/edge_crypto_binding.h
-+++ b/src/crypto/edge_crypto_binding.h
-@@ -7,11 +7,21 @@
- 
- #include <cstddef>
- #include <cstdint>
+diff --git a/src/crypto/CMakeLists.txt b/src/crypto/CMakeLists.txt
+index d846dc19..a5bb39ba 100644
+--- a/src/crypto/CMakeLists.txt
++++ b/src/crypto/CMakeLists.txt
+@@ -3,3 +3,6 @@ set(EDGE_CRYPTO_SOURCES
+   "${CMAKE_CURRENT_LIST_DIR}/edge_crypto_binding.cc"
+   "${EDGE_ROOT}/src/edge_crypto.cc"
+ )
++if(EDGE_CEESAFE_BINDINGS)
++  set(EDGE_CRYPTO_SOURCES "${CMAKE_CURRENT_LIST_DIR}/edge_crypto_ceesafe.cc")
++endif()
+diff --git a/src/crypto/edge_crypto_ceesafe.cc b/src/crypto/edge_crypto_ceesafe.cc
+new file mode 100644
+index 00000000..38f6a86f
+--- /dev/null
++++ b/src/crypto/edge_crypto_ceesafe.cc
+@@ -0,0 +1,44 @@
++// What CeeSafe's crypto binding asks of Edge.js.
++#include <algorithm>
++#include <cstddef>
 +#include <vector>
- 
- #include "js_native_api.h"
- 
- typedef struct evp_pkey_st EVP_PKEY;
- 
-+// CeeSafe's: whether a value is a key's handle, and what it has: its type, and a reference to a key of OpenSSL's, which is
-+// then the caller's, or a secret key's bytes, which stay the handle's; and a new handle, or null with an exception pending.
-+extern "C" bool EdgeCeeKeyLook(
-+    napi_env env, napi_value value, int32_t* type, EVP_PKEY** pkey, const uint8_t** data, size_t* size);
-+extern "C" napi_value EdgeCeeKeyHandle(napi_env env, int32_t type, EVP_PKEY* pkey);
 +
-+// Whether a value is a key's handle, and its key: a secret one's bytes, or another in PEM.
-+bool EdgeCryptoKeyBytes(napi_env env, napi_value value, std::vector<uint8_t>* out);
++#include <openssl/ec.h>
 +
- namespace edge::crypto {
- 
- napi_value InstallCryptoBinding(napi_env env);
++#include "edge_module_loader.h"
++#include "node_api.h"
++
++namespace {
++
++const char* const kRootCertificates[] = {
++#ifndef NODE_WANT_INTERNALS
++#define NODE_WANT_INTERNALS 1
++#endif
++#include "node_root_certs.h"
++};
++
++}  // namespace
++
++extern "C" const char* const* EdgeCeeRootCertificates(size_t* count) {
++  *count = sizeof(kRootCertificates) / sizeof(kRootCertificates[0]);
++  return kRootCertificates;
++}
++
++// The numbers of the curves that OpenSSL has, as many as there is room for, and how many they are.
++extern "C" size_t EdgeCeeCurves(int* into, size_t most) {
++  std::vector<EC_builtin_curve> curves(EC_get_builtin_curves(nullptr, 0));
++  const size_t count = EC_get_builtin_curves(curves.data(), curves.size());
++  for (size_t i = 0; i < std::min(count, most); i++) into[i] = curves[i].nid;
++  return count;
++}
++
++// Has lib/'s classes of keys made. False with an exception pending when it fails.
++extern "C" bool EdgeCeeKeysLoaded(napi_env env) {
++  napi_value ignored = nullptr;
++  if (EdgeRequireBuiltin(env, "internal/crypto/keys", &ignored)) return true;
++  bool pending = false;
++  if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
++    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone key object");
++  }
++  return false;
++}
 diff --git a/src/edge_active_resource.h b/src/edge_active_resource.h
 index 4e5b0c7e..416ed480 100644
 --- a/src/edge_active_resource.h
@@ -3001,171 +2983,8 @@ index aef5e762..866c3081 100644
  void AsyncWrapPushContext(napi_env env,
                            double async_id,
                            double trigger_async_id,
-diff --git a/src/internal_binding/binding_crypto.cc b/src/internal_binding/binding_crypto.cc
-index 005b5431..e6af43ff 100644
---- a/src/internal_binding/binding_crypto.cc
-+++ b/src/internal_binding/binding_crypto.cc
-@@ -265,6 +265,7 @@ std::vector<uint8_t> ValueToBytes(napi_env env, napi_value value) {
-       (void)unofficial_napi_release_buffer_lease(env, lease, false);
-     }
-   }
-+  if (EdgeCryptoKeyBytes(env, value, &out)) return out;
-   if (value != nullptr) {
-     napi_value export_fn = nullptr;
-     napi_valuetype t = napi_undefined;
-@@ -3336,6 +3337,28 @@ void NativeKeyObjectFinalize(napi_env env, void* data, void* /*hint*/) {
-   delete wrap;
- }
- 
-+// A handle's key, as the code here has always had it, for as long as this lives; null for any other value.
-+class HeldKey {
-+ public:
-+  HeldKey(napi_env env, napi_value value) {
-+    const uint8_t* data = nullptr;
-+    size_t size = 0;
-+    held_ = value != nullptr && EdgeCeeKeyLook(env, value, &wrap_.key_type, &wrap_.native_pkey, &data, &size);
-+    if (size != 0) wrap_.key_data.assign(data, data + size);
-+  }
-+  ~HeldKey() {
-+    EVP_PKEY_free(wrap_.native_pkey);
-+    OPENSSL_cleanse(wrap_.key_data.data(), wrap_.key_data.size());
-+  }
-+  HeldKey(const HeldKey&) = delete;
-+  HeldKey& operator=(const HeldKey&) = delete;
-+  KeyObjectWrap* get() { return held_ ? &wrap_ : nullptr; }
-+
-+ private:
-+  KeyObjectWrap wrap_;
-+  bool held_ = false;
-+};
-+
- KeyObjectWrap* UnwrapKeyObject(napi_env env, napi_value this_arg) {
-   if (this_arg == nullptr) return nullptr;
-   void* data = nullptr;
-@@ -5383,27 +5406,8 @@ napi_value CreateKeyObjectHandleValue(napi_env env, int32_t key_type, const std:
- }
- 
- napi_value CreateNativeKeyObjectHandleValue(napi_env env, int32_t key_type, EVP_PKEY* pkey) {
--  if (pkey == nullptr) return Undefined(env);
--  napi_value binding = GetBinding(env);
--  if (binding == nullptr) return Undefined(env);
--  napi_value ctor = nullptr;
--  if (napi_get_named_property(env, binding, "KeyObjectHandle", &ctor) != napi_ok || ctor == nullptr) {
--    return Undefined(env);
--  }
--  napi_valuetype ctor_type = napi_undefined;
--  if (napi_typeof(env, ctor, &ctor_type) != napi_ok || ctor_type != napi_function) return Undefined(env);
--
--  napi_value handle = nullptr;
--  if (napi_new_instance(env, ctor, 0, nullptr, &handle) != napi_ok || handle == nullptr) return Undefined(env);
--
--  KeyObjectWrap* wrap = UnwrapKeyObject(env, handle);
--  if (wrap == nullptr || EVP_PKEY_up_ref(pkey) != 1) return Undefined(env);
--  wrap->key_type = key_type;
--  wrap->key_data.clear();
--  wrap->key_passphrase.clear();
--  wrap->has_key_passphrase = false;
--  wrap->native_pkey = pkey;
--  return handle;
-+  napi_value handle = pkey != nullptr ? EdgeCeeKeyHandle(env, key_type, pkey) : nullptr;
-+  return handle != nullptr ? handle : Undefined(env);
- }
- 
- bool ExportRsaPublic(EVP_PKEY* pkey,
-@@ -6291,7 +6295,8 @@ bool GetSecretKeyFromHandle(napi_env env,
-                             std::string* error_code,
-                             std::string* error_message) {
-   if (out_key == nullptr || error_code == nullptr || error_message == nullptr) return false;
--  KeyObjectWrap* wrap = UnwrapKeyObject(env, handle);
-+  HeldKey held(env, handle);
-+  KeyObjectWrap* wrap = held.get();
-   if (wrap == nullptr) {
-     *error_code = "ERR_INVALID_ARG_TYPE";
-     *error_message = "Invalid key handle";
-@@ -6313,7 +6318,8 @@ EVP_PKEY* GetAsymmetricKeyFromValue(napi_env env,
-                                     std::string* error_code,
-                                     std::string* error_message) {
-   if (error_code == nullptr || error_message == nullptr) return nullptr;
--  if (KeyObjectWrap* wrap = UnwrapKeyObject(env, key_value)) {
-+  HeldKey held(env, key_value);
-+  if (KeyObjectWrap* wrap = held.get()) {
-     if (require_private && wrap->key_type != kKeyTypePrivate) {
-       *error_code = "ERR_CRYPTO_INVALID_KEYTYPE";
-       *error_message = "Invalid key type";
-@@ -6887,8 +6893,10 @@ napi_value DeriveBitsJobRun(napi_env env,
-     return FinalizeJobRunResult(env, this_arg, wrap, result);
-   }
- 
--  KeyObjectWrap* public_wrap = UnwrapKeyObject(env, GetRefValue(env, wrap->args[0]));
--  KeyObjectWrap* private_wrap = UnwrapKeyObject(env, GetRefValue(env, wrap->args[1]));
-+  HeldKey public_held(env, GetRefValue(env, wrap->args[0]));
-+  HeldKey private_held(env, GetRefValue(env, wrap->args[1]));
-+  KeyObjectWrap* public_wrap = public_held.get();
-+  KeyObjectWrap* private_wrap = private_held.get();
-   if (public_wrap == nullptr || private_wrap == nullptr) {
-     napi_value result = BuildJobErrorResult(env, "ERR_CRYPTO_OPERATION_FAILED", invalid_message);
-     return FinalizeJobRunResult(env, this_arg, wrap, result);
-@@ -8081,7 +8089,8 @@ napi_value RSACipherJobRun(napi_env env, napi_callback_info info) {
-   }
- 
-   const int32_t mode = GetInt32Value(env, GetRefValue(env, wrap->args[0]), 0);
--  KeyObjectWrap* key_wrap = UnwrapKeyObject(env, GetRefValue(env, wrap->args[1]));
-+  HeldKey held(env, GetRefValue(env, wrap->args[1]));
-+  KeyObjectWrap* key_wrap = held.get();
-   if (key_wrap == nullptr) {
-     napi_value result = BuildJobErrorResult(env, "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", "Invalid key object");
-     return FinalizeJobRunResult(env, this_arg, wrap, result);
-@@ -8828,7 +8837,7 @@ napi_value X509HandleCheckPrivateKey(napi_env env, napi_callback_info info) {
-   if (wrap == nullptr || argc < 1) return Undefined(env);
-   std::string error_code;
-   std::string error_message;
--  EVP_PKEY* pkey = GetAsymmetricKeyFromValue(env, nullptr, argv[0], true, &error_code, &error_message);
-+  EVP_PKEY* pkey = GetAsymmetricKeyFromValue(env, argv[0], nullptr, true, &error_code, &error_message);
-   if (pkey == nullptr) return Undefined(env);
-   ncrypto::EVPKeyPointer key(pkey);
-   napi_value out = nullptr;
-@@ -8843,7 +8852,7 @@ napi_value X509HandleVerify(napi_env env, napi_callback_info info) {
-   if (wrap == nullptr || argc < 1) return Undefined(env);
-   std::string error_code;
-   std::string error_message;
--  EVP_PKEY* pkey = GetAsymmetricKeyFromValue(env, nullptr, argv[0], true, &error_code, &error_message);
-+  EVP_PKEY* pkey = GetAsymmetricKeyFromValue(env, argv[0], nullptr, false, &error_code, &error_message);
-   if (pkey == nullptr) return Undefined(env);
-   ncrypto::EVPKeyPointer key(pkey);
-   napi_value out = nullptr;
-@@ -9027,9 +9036,12 @@ void EnsureClass(napi_env env,
- 
- }  // namespace
- 
-+extern "C" napi_value EdgeCeeCrypto(napi_env env, napi_value binding);
-+
- napi_value InitCrypto(napi_env env) {
-   napi_value out = EdgeInstallCryptoBinding(env);
-   if (out == nullptr || IsUndefined(env, out)) return Undefined(env);
-+  if (EdgeCeeCrypto(env, out) == nullptr) return nullptr;
- 
-   auto& st = EnsureState(env);
-   if (st.binding_ref == nullptr) napi_create_reference(env, out, 1, &st.binding_ref);
-@@ -9602,6 +9614,17 @@ bool EdgeCryptoGetSecureContextHolderFromObject(napi_env env,
-   return *out != nullptr;
- }
- 
-+// For CeeSafe's keys: lib/'s classes of them are made when it is loaded. False with an exception pending when it fails.
-+extern "C" bool EdgeCeeKeysLoaded(napi_env env) {
-+  napi_value ignored = nullptr;
-+  if (EdgeRequireBuiltin(env, "internal/crypto/keys", &ignored)) return true;
-+  bool pending = false;
-+  if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
-+    napi_throw_error(env, "ERR_CRYPTO_OPERATION_FAILED", "Failed to clone key object");
-+  }
-+  return false;
-+}
-+
- napi_value EdgeCryptoCreateNativeKeyObjectCloneData(napi_env env, napi_value value) {
-   NativeKeyObjectWrap* wrap = UnwrapNativeKeyObject(env, value);
-   if (wrap == nullptr) return nullptr;
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..dc01e77d 100644
+index 2f0cb465..b85ea90f 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
 @@ -7,36 +7,36 @@ namespace internal_binding {
@@ -3177,15 +2996,16 @@ index 2f0cb465..dc01e77d 100644
 -napi_value InitConfig(napi_env env);
 -napi_value InitConstants(napi_env env);
 -napi_value InitCredentials(napi_env env);
+-napi_value InitCrypto(napi_env env);
+-napi_value InitFs(napi_env env);
+-napi_value InitFsDir(napi_env env);
+-napi_value InitFsEventWrap(napi_env env);
 +extern "C" napi_value InitBlob(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitBlockList(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitConfig(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitConstants(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitCredentials(napi_env env);  // or CeeSafe's
- napi_value InitCrypto(napi_env env);
--napi_value InitFs(napi_env env);
--napi_value InitFsDir(napi_env env);
--napi_value InitFsEventWrap(napi_env env);
++extern "C" napi_value InitCrypto(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitFs(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitFsDir(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitFsEventWrap(napi_env env);  // or CeeSafe's

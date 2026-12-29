@@ -568,14 +568,6 @@ fn hmacWorked(work: borrow HmacWork, out: borrow mut SecretBytes) -> bool {
     return true;
 }
 
-/// The code, or whether the signature is it, told in the same time wherever they differ.
-/// Safety: both are read for the same length.
-fn hmacResult<region s>(env: Env<s>, work: borrow HmacWork, code: Slice<u8>) -> Result<Value<s>, Failure> {
-    if (!work.verify) { return cryptoArrayBuffer(env, code); }
-    let given = work.signature.view();
-    return env.boolean(code.length > 0 && code.length == given.length && unsafe { CRYPTO_memcmp(code.ptr as *void, given.ptr as *void, code.length) } == 0);
-}
-
 struct HmacJobClass {}
 
 impl Methods for HmacJobClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }

@@ -1,6 +1,6 @@
 'use strict';
 // Workers that end while libuv's pool still has requests of theirs: file operations, file handles, directories, blobs,
-// watchers of stats, lookups, compression, digests, random bytes, primes, keys, ciphers and signatures. libuv can be
+// watchers of stats, lookups, compression, digests, random bytes, primes, keys, ciphers, signatures and derivation. libuv can be
 // done with those when the worker's env is gone, and nothing of the env may be touched then; when something is, the heap is
 // corrupted and the process ends by a signal.
 // Run with --expose-internals. PARTS=handle,watch runs only those; ROUNDS is how many workers each has.
@@ -12,7 +12,7 @@ const path = require('path');
 if (isMainThread) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-end-'));
   for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(dir, `f${i}`), 'x'.repeat(1000));
-  const all = 'stat,promise,readdir,mkdirp,read,open,handle,stream,opendir,blob,watch,lookup,names,gzip,hash,random,prime,keys,cipher,sign';
+  const all = 'stat,promise,readdir,mkdirp,read,open,handle,stream,opendir,blob,watch,lookup,names,gzip,hash,random,prime,keys,cipher,sign,derive,agree';
   const parts = (process.env.PARTS || all).split(',');
   const rounds = Number(process.env.ROUNDS || 0);
   const ways = ['terminate', 'spin', 'exit', 'throw'];
@@ -70,8 +70,10 @@ if (isMainThread) {
     keys: () => require('crypto').generateKeyPair('rsa', { modulusLength: 1024 }, () => crypto.subtle.generateKey('X25519', true, ['deriveKey']).then((pair) => crypto.subtle.exportKey('spki', pair.publicKey)).then(again, again)),
     cipher: () => crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['encrypt']).then((key) => crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, buffer)).then(again, again),
     sign: () => { const { sign, verify, generateKeyPairSync } = require('crypto'); pair ??= generateKeyPairSync('rsa', { modulusLength: 2048 }); sign('sha256', buffer, pair.privateKey, (error, signature) => verify('sha256', buffer, pair.publicKey, signature, again)); },
+    derive: () => { const { hkdf, pbkdf2, scrypt, argon2 } = require('crypto'); hkdf('sha256', 'key', 'salt', 'info', 5000, () => pbkdf2('pass', 'salt', 2000, 64, 'sha512', () => scrypt('pass', 'salt', 64, { N: 1024 }, () => argon2('argon2id', { message: 'pass', nonce: 'saltsalt', parallelism: 4, tagLength: 64, memory: 512, passes: 2 }, again)))); },
+    agree: () => { const { diffieHellman, encapsulate, decapsulate, generateKeyPairSync } = require('crypto'); kem ??= generateKeyPairSync('ml-kem-768'); x ??= generateKeyPairSync('x25519'); diffieHellman(x, () => encapsulate(kem.publicKey, (error, made) => decapsulate(kem.privateKey, made.ciphertext, again))); },
   };
-  let pair;
+  let pair, kem, x;
   function again() { parts[part](); }
   for (let i = 0; i < (part === 'watch' ? 1 : 6); i++) again();
   if (how === 'spin') { const end = Date.now() + 100; while (Date.now() < end); }

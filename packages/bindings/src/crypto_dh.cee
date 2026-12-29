@@ -1,0 +1,307 @@
+import napi;
+
+// Diffie-Hellman, as Node's crypto_dh.cc: the DiffieHellman and DiffieHellmanGroup classes, and DHBitsJob, under
+// crypto.diffieHellman(). The jobs that make and export such keys are in crypto_keygen.cee.
+// OpenSSL's search for a prime is given up when JavaScript is stopped, as the search of a job is.
+
+/// What a DiffieHellman owns: its parameters, with the keys that it has been given or has made.
+struct DhState { dh: DhParts; }
+
+/// The two classes have methods of one another's names, and may not have each other's objects.
+struct DhGroupState { own: DhState; }
+
+/// Whose object a method is called on.
+interface DhOwner {
+    fn state<region s>(object: Value<s>) -> Result<borrow(s) DhState, Failure>;
+    fn attach(object: Value, state: DhState) -> Result<void, Failure>;
+}
+
+struct DhClass {}
+struct DhGroupClass {}
+
+impl DhOwner for DhClass {
+    fn state<region s>(object: Value<s>) -> Result<borrow(s) DhState, Failure> => Native.of<DhState>(object);
+    fn attach(object: Value, state: DhState) -> Result<void, Failure> => Native.attach(object, state);
+}
+
+impl DhOwner for DhGroupClass {
+    fn state<region s>(object: Value<s>) -> Result<borrow(s) DhState, Failure> => Ok(borrow Native.of<DhGroupState>(object)?.own);
+    fn attach(object: Value, state: DhState) -> Result<void, Failure> => Native.attach(object, DhGroupState { own: state });
+}
+
+/// Throws an error of OpenSSL's Diffie-Hellman, by its reason.
+/// Safety: OpenSSL's queue is this thread's.
+fn dhWrong(env: Env, reason: i32) -> Failure {
+    unsafe {
+        ERR_clear_error();
+        ERR_new();
+        ERR_set_error(ERR_LIB_DH, reason, 0 as *CChar);
+        return cryptoFailure(env, ERR_get_error(), null);
+    }
+}
+
+fn dhParametersWrong(env: Env) -> Failure => env.throwTypeError("ERR_INVALID_ARG_VALUE", "Invalid DH parameters");
+
+/// The parameters with this prime and generator; null when OpenSSL does not take them.
+/// Safety: OpenSSL has the numbers once it has taken them.
+fn dhOf(prime: BigNumber, generator: BigNumber) -> DhParts? {
+    var p = prime;
+    var g = generator;
+    if (p.raw.isNull() || g.raw.isNull()) { return null; }
+    let dh = DhParts { raw: unsafe { DH_new() } };
+    if (dh.raw.isNull() || unsafe { DH_set0_pqg(dh.raw, p.raw, 0 as *mut bignum_st, g.raw) } != 1) { return null; }
+    p.given();
+    g.given();
+    return Some(dh);
+}
+
+/// Safety: the number is live.
+fn numberOf(word: i32) -> BigNumber {
+    let made = BigNumber.made();
+    if (made.raw.isNull() || unsafe { BN_set_word(made.raw, truncate<u64>(word as i64)) } != 1) { return BigNumber { raw: 0 as *mut bignum_st }; }
+    return made;
+}
+
+/// new DiffieHellman(prime or its bits, generator).
+/// Safety: the numbers and the parameters are live, and the search ends in the call.
+fn dhMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    if (call.count() != 2) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "Constructor must have two arguments")); }
+    let _quiet = Quiet.now();
+    let first = call.argument(0);
+    let second = call.argument(1);
+    if (int32Valued(first)?) {
+        let bits = first.asInt32()?;
+        if (bits < 2) { return Err(dhWrong(env, DH_R_MODULUS_TOO_SMALL)); }
+        if (!int32Valued(second)?) { return Err(cryptoMisuse(env, "Second argument must be an int32")); }
+        let generator = second.asInt32()?;
+        if (generator < 2) { return Err(dhWrong(env, DH_R_BAD_GENERATOR)); }
+        let dh = DhParts { raw: unsafe { DH_new() } };
+        let stop = JobStop { gone: AtomicBool.create(false), here: Some(env.host()) };
+        let steps = PrimeSteps.of(borrow stop);
+        if (dh.raw.isNull() || steps.raw.isNull() || unsafe { DH_generate_parameters_ex(dh.raw, bits, generator, steps.raw) } != 1) { return Err(dhParametersWrong(env)); }
+        return dhBegun<DhClass>(call, dh);
+    }
+    let prime = BigNumber.of(cryptoInput(first, "prime is too big")?.view());
+    if (prime.raw.isNull()) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "Invalid prime")); }
+    let generator = if (int32Valued(second)?) dhGenerator(second.asInt32()?) else BigNumber.of(cryptoInput(second, "generator is too big")?.view());
+    if (generator.raw.isNull() || unsafe { BN_get_word(generator.raw as *bignum_st) } < 2) { return Err(dhWrong(env, DH_R_BAD_GENERATOR)); }
+    return dhBegun<DhClass>(call, dhOf(prime, generator) ?? { return Err(dhParametersWrong(env)); });
+}
+
+/// None inside for one that cannot be.
+fn dhGenerator(word: i32) -> BigNumber => if (word < 2) BigNumber { raw: 0 as *mut bignum_st } else numberOf(word);
+
+/// new DiffieHellmanGroup(name).
+fn dhGroupMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let name = cryptoName(call.argument(0), "Group name must be a string")?;
+    let prime = groupPrime(name.view());
+    if (prime.raw.isNull()) { return Err(env.throwError("ERR_CRYPTO_UNKNOWN_DH_GROUP", "Unknown DH group")); }
+    return dhBegun<DhGroupClass>(call, dhOf(prime, numberOf(2)) ?? { return Err(dhParametersWrong(env)); });
+}
+
+/// How an object has verifyError: a property of its own, whose getter its class has.
+struct DhVerifyKey<K> {}
+/// Object.defineProperty, as it was when the binding was made.
+struct DhDefineKey {}
+
+/// Gives the object being made its parameters.
+fn dhBegun<K: DhOwner>(call: Call, dh: DhParts) -> Result<void, Failure> {
+    let env = call.env();
+    K.attach(call.receiver(), DhState { dh: dh })?;
+    let define = kept<DhDefineKey>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The crypto binding is not set up")); };
+    let how = kept<DhVerifyKey<K>>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "The crypto binding is not set up")); };
+    let _ = define.call(env.undefined()?, [call.receiver(), env.string("verifyError")?, how][..])?;
+    return Ok();
+}
+
+/// verifyError: what OpenSSL has against the parameters, as its flags.
+/// Safety: the parameters are the object's.
+fn dhCheck<K: DhOwner>(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = K.state(call.receiver())?;
+    let _quiet = Quiet.now();
+    var codes: i32 = 0;
+    if (unsafe { DH_check(own.dh.raw as *dh_st, borrow mut codes as *mut i32) } != 1) { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Checking DH parameters failed")); }
+    return env.int32(codes);
+}
+
+enum DhNumber { Prime, Generator, Public, Private }
+
+/// One of the numbers, as a Buffer, or throws `missing` when there is none, or it is 0.
+/// Safety: OpenSSL gives the addresses of the parameters' own numbers.
+fn dhNumber<region s>(env: Env<s>, own: borrow DhState, which: DhNumber, missing: StringView) -> Result<Value<s>, Failure> {
+    var number = 0 as *bignum_st;
+    let at = borrow mut number as *mut *bignum_st;
+    let none = 0 as *mut *bignum_st;
+    let dh = own.dh.raw as *dh_st;
+    match (which) {
+        DhNumber.Prime => { unsafe { DH_get0_pqg(dh, at, none, none); } }
+        DhNumber.Generator => { unsafe { DH_get0_pqg(dh, none, none, at); } }
+        DhNumber.Public => { unsafe { DH_get0_key(dh, at, none); } }
+        DhNumber.Private => { unsafe { DH_get0_key(dh, none, at); } }
+    }
+    let bytes = numberBytes(number) ?? { return Err(env.throwError("ERR_CRYPTO_INVALID_STATE", missing)); };
+    return env.buffer(bytes.view());
+}
+
+fn dhPrime<K: DhOwner>(call: Call) -> Result<Value, Failure> => dhNumber(call.env(), K.state(call.receiver())?, DhNumber.Prime, "p is null");
+fn dhBase<K: DhOwner>(call: Call) -> Result<Value, Failure> => dhNumber(call.env(), K.state(call.receiver())?, DhNumber.Generator, "g is null");
+fn dhPublic<K: DhOwner>(call: Call) -> Result<Value, Failure> =>
+    dhNumber(call.env(), K.state(call.receiver())?, DhNumber.Public, "No public key - did you forget to generate one?");
+fn dhPrivate<K: DhOwner>(call: Call) -> Result<Value, Failure> =>
+    dhNumber(call.env(), K.state(call.receiver())?, DhNumber.Private, "No private key - did you forget to generate one?");
+
+/// generateKeys(): the public key, a new one unless there is one already, or a private one that has its public one.
+/// Safety: the parameters are the object's, and nothing else uses them meanwhile.
+fn dhGenerate<K: DhOwner>(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = K.state(call.receiver())?;
+    let _quiet = Quiet.now();
+    let failed = "Key generation failed";
+    if (unsafe { DH_generate_key(own.dh.raw) } == 0) { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", failed)); }
+    var number = 0 as *bignum_st;
+    unsafe { DH_get0_key(own.dh.raw as *dh_st, borrow mut number as *mut *bignum_st, 0 as *mut *bignum_st); }
+    let bytes = numberBytes(number) ?? { return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", failed)); };
+    return env.buffer(bytes.view());
+}
+
+/// computeSecret(the other's public key): as many bytes as the prime has, or none when OpenSSL cannot compute it.
+/// Safety: OpenSSL writes as many bytes as the prime has at most.
+fn dhCompute<K: DhOwner>(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = K.state(call.receiver())?;
+    let given = cryptoInput(call.argument(0), "secret is too big")?;
+    let _quiet = Quiet.now();
+    let peer = BigNumber.of(given.view());
+    let dh = own.dh.raw;
+    var codes: i32 = 0;
+    if (peer.raw.isNull() || unsafe { DH_check_pub_key(dh as *dh_st, peer.raw as *bignum_st, borrow mut codes as *mut i32) } != 1) { return Err(dhPeerWrong(env)); }
+    if ((truncate<u32>(codes) & DH_CHECK_PUBKEY_TOO_SMALL) != 0) { return Err(env.throwRangeError("ERR_CRYPTO_INVALID_KEYLEN", "Supplied key is too small")); }
+    if ((truncate<u32>(codes) & DH_CHECK_PUBKEY_TOO_LARGE) != 0) { return Err(env.throwRangeError("ERR_CRYPTO_INVALID_KEYLEN", "Supplied key is too large")); }
+    if (codes != 0) { return Err(dhPeerWrong(env)); }
+    let most = unsafe { DH_size(dh as *dh_st) };
+    var room = derivedRoom(if (most < 0) 0 else truncate<usize>(most as i64)) ?? { return env.buffer("".bytes()); };
+    let size = unsafe { DH_compute_key(room.bytes.viewMut().ptr, peer.raw as *bignum_st, dh) };
+    if (size < 0) { return env.buffer("".bytes()); }
+    padded(borrow mut room, truncate<usize>(size as i64));
+    return env.buffer(room.view());
+}
+
+fn dhPeerWrong(env: Env) -> Failure => env.throwRangeError("ERR_CRYPTO_INVALID_KEYTYPE", "Unspecified validation error");
+
+/// setPublicKey(key) and setPrivateKey(key), which may be any numbers.
+/// Safety: OpenSSL has the number once it has taken it.
+fn dhSet<K: DhOwner>(call: Call, secret: bool) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = K.state(call.receiver())?;
+    let given = cryptoInput(call.argument(0), "buf is too big")?;
+    let _quiet = Quiet.now();
+    var number = BigNumber.of(given.view());
+    let none = 0 as *mut bignum_st;
+    if (number.raw.isNull() || unsafe { DH_set0_key(own.dh.raw, if (secret) none else number.raw, if (secret) number.raw else none) } != 1) {
+        return Err(env.throwError("ERR_CRYPTO_OPERATION_FAILED", "Failed to set the key"));
+    }
+    number.given();
+    return env.undefined();
+}
+
+fn dhSetPublic<K: DhOwner>(call: Call) -> Result<Value, Failure> => dhSet<K>(call, false);
+fn dhSetPrivate<K: DhOwner>(call: Call) -> Result<Value, Failure> => dhSet<K>(call, true);
+
+fn dhMethod<K: DhOwner>(index: usize) -> Method<static>? => match (index) {
+    0 => Method { call: dhGenerate<K>, name: c"generateKeys" },
+    1 => Method { call: dhCompute<K>, name: c"computeSecret" },
+    2 => Method { call: dhPrime<K>, name: c"getPrime" },
+    3 => Method { call: dhBase<K>, name: c"getGenerator" },
+    4 => Method { call: dhPublic<K>, name: c"getPublicKey" },
+    5 => Method { call: dhPrivate<K>, name: c"getPrivateKey" },
+    6 => Method { call: dhSetPublic<K>, name: c"setPublicKey" },
+    7 => Method { call: dhSetPrivate<K>, name: c"setPrivateKey" },
+    _ => null,
+};
+
+impl Methods for DhClass { fn method(index: usize) -> Method<static>? => dhMethod<DhClass>(index); }
+impl Methods for DhGroupClass { fn method(index: usize) -> Method<static>? => dhMethod<DhGroupClass>(index); }
+
+impl Class for DhClass {
+    fn name() -> CStr<static> => c"DiffieHellman";
+    fn construct(call: Call) -> Result<void, Failure> => dhMade(call);
+}
+
+impl Class for DhGroupClass {
+    fn name() -> CStr<static> => c"DiffieHellmanGroup";
+    fn construct(call: Call) -> Result<void, Failure> => dhGroupMade(call);
+}
+
+/// The getter of verifyError, for a class's objects.
+struct DhGetters<K> {}
+
+impl<K: DhOwner> Methods for DhGetters<K> {
+    fn method(index: usize) -> Method<static>? => if (index == 0) Some(Method { call: dhCheck<K>, name: c"verifyError" }) else null;
+}
+
+/// A class on the binding, with the descriptor of what its objects have of their own. The descriptor has no prototype,
+/// so that nothing that JavaScript puts on Object's is taken for a part of it.
+fn dhClass<K: Class + DhOwner>(binding: Value) -> Result<void, Failure> {
+    let env = binding.env();
+    binding.set(K.name(), classOf<K>(env)?)?;
+    let object = env.global()?.get(c"Object")?;
+    let model = env.object()?;
+    model.getters<DhGetters<K>>(false)?;
+    let how = object.get(c"getOwnPropertyDescriptor")?.call(object, [model, env.string("verifyError")?][..])?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [how, env.null_()?][..])?;
+    keep<DhVerifyKey<K>>(how)?;
+    return keep<DhDefineKey>(object.get(c"defineProperty")?);
+}
+
+// The job.
+
+/// Which agreement it is: crypto.diffieHellman()'s, of any kind of key that has one, or Web Crypto's, of the curves.
+struct AgreeWork { curves: bool; public_: EvpKey; private_: EvpKey; }
+
+/// new DHBitsJob(mode, public key's handle, private key's handle); either's key may be given for the public one.
+fn dhBitsMade(call: Call) -> Result<void, Failure> {
+    let env = call.env();
+    let _ = jobLater(call)?;
+    let public_ = keyGiven(call.argument(1))?;
+    let private_ = keyGiven(call.argument(2))?;
+    if (private_.kind != KEY_PRIVATE) { return Err(keyKindWrong(env)); }
+    return jobMade(call, PROVIDER_DERIVEBITSREQUEST, CryptoWork.Agree(AgreeWork { curves: false, public_: pairOf(env, borrow public_)?, private_: pairOf(env, borrow private_)? }));
+}
+
+/// What the two keys agree on, with zeros before it to the size that OpenSSL said; null when they do not.
+/// Safety: the context is live, and OpenSSL writes as many bytes as it said it would at most.
+fn agreed(work: borrow AgreeWork) -> SecretBytes? {
+    let context = KeyWork.ofKey(borrow work.private_);
+    if (context.raw.isNull() || unsafe { EVP_PKEY_derive_init(context.raw) } <= 0) { return null; }
+    if (unsafe { EVP_PKEY_derive_set_peer(context.raw, work.public_.ptr() as *mut evp_pkey_st) } <= 0) { return null; }
+    var size: usize = 0;
+    if (unsafe { EVP_PKEY_derive(context.raw, 0 as *mut u8, borrow mut size as *mut usize) } <= 0) { return null; }
+    var room = derivedRoom(size) ?? { return null; };
+    if (unsafe { EVP_PKEY_derive(context.raw, room.bytes.viewMut().ptr, borrow mut size as *mut usize) } <= 0) { return null; }
+    padded(borrow mut room, size);
+    return Some(room);
+}
+
+fn agreeWorked(work: borrow AgreeWork, out: borrow mut SecretBytes) -> bool {
+    *out = (if (work.curves) curvesAgreed(work) else agreed(work)) ?? { return false; };
+    return true;
+}
+
+/// What a job that runs at once throws when OpenSSL said why, rather than gives.
+/// Safety: OpenSSL's names are constants.
+fn agreeThrown(env: Env, work: borrow AgreeWork, errors: Slice<u64>) -> Result<void, Failure> {
+    if (work.curves || errors.length == 0) { return Ok(); }
+    return Err(env.throw_(unsafe { cryptoErrorWith(env, errors[0], null, errors[1..errors.length])? }));
+}
+
+struct DhBitsClass {}
+
+impl Methods for DhBitsClass { fn method(index: usize) -> Method<static>? => JobMethods.method(index); }
+
+impl Class for DhBitsClass {
+    fn name() -> CStr<static> => c"DHBitsJob";
+    fn construct(call: Call) -> Result<void, Failure> => dhBitsMade(call);
+}

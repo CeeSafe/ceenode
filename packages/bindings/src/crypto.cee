@@ -1,11 +1,12 @@
 import napi;
 
-// `internalBinding('crypto')`, as far as it is CeeSafe's: digests and HMAC (crypto_hash.cee), random bytes and primes
-// (crypto_random.cee), keys (crypto_keys.cee), what makes and exports them (crypto_keygen.cee), ciphers
-// (crypto_cipher.cee), and signatures (crypto_sig.cee), whose jobs are in crypto_job.cee, certificates
-// (crypto_x509.cee), the contexts of TLS (crypto_context.cee) with what they trust (crypto_roots.cee), and here what Node's crypto_util.cc and crypto_timing.cc have:
-// the FIPS switch, engines, OpenSSL's secure heap, its security level, and timingSafeEqual(). Edge.js's C++ makes the
-// binding, with the rest (key exchange and derivation), and has these put on it.
+// `internalBinding('crypto')`, with its names in Node's order: digests and HMAC (crypto_hash.cee), random bytes and
+// primes (crypto_random.cee), keys (crypto_keys.cee), what makes and exports them (crypto_keygen.cee), ciphers
+// (crypto_cipher.cee), signatures (crypto_sig.cee), Diffie-Hellman (crypto_dh.cee) and that of the curves
+// (crypto_ecdh.cee), derivation (crypto_derive.cee), encapsulation and KMAC (crypto_kem.cee), whose jobs are in
+// crypto_job.cee, certificates (crypto_x509.cee), the contexts of TLS (crypto_context.cee) with what they trust
+// (crypto_roots.cee), and here what Node's crypto_util.cc and crypto_timing.cc have: the FIPS switch, engines, OpenSSL's
+// secure heap, its security level, and timingSafeEqual().
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 
 /// timingSafeEqual(a, b): whether two buffers of one length are the same, told in the same time wherever they differ.
@@ -151,46 +152,103 @@ fn secureHeapUsed(call: Call) -> Result<Value, Failure> {
     return call.env().bigintUnsigned(used as u64);
 }
 
-struct CryptoFunctions {}
+// The binding's functions, in groups that lie between its classes.
 
-impl Methods for CryptoFunctions {
+struct CipherFunctions {}
+struct CurveFunctions {}
+struct HashFunctions {}
+struct KeyFunctions {}
+struct RootFunctions {}
+struct SpkacFunctions {}
+struct SwitchFunctions {}
+struct HeapFunctions {}
+struct CertificateFunctions {}
+
+impl Methods for CipherFunctions {
     fn method(index: usize) -> Method<static>? => match (index) {
-        0 => Method { name: c"getHashes", call: getHashes },
-        1 => Method { name: c"getCachedAliases", call: getCachedAliases },
-        2 => Method { name: c"oneShotDigest", call: oneShotDigest },
-        3 => Method { name: c"timingSafeEqual", call: timingSafeEqual },
-        4 => Method { name: c"setEngine", call: setEngine },
-        5 => Method { name: c"getFipsCrypto", call: getFipsCrypto },
-        6 => Method { name: c"setFipsCrypto", call: setFipsCrypto },
-        7 => Method { name: c"testFipsCrypto", call: testFipsCrypto },
-        8 => Method { name: c"secureBuffer", call: secureBuffer },
-        9 => Method { name: c"secureHeapUsed", call: secureHeapUsed },
-        10 => Method { name: c"getOpenSSLSecLevelCrypto", call: getSecurityLevel },
-        11 => Method { name: c"createNativeKeyObjectClass", call: nativeKeyClass },
-        12 => Method { name: c"getSSLCiphers", call: getSslCiphers },
-        13 => Method { name: c"getCiphers", call: getCiphers },
-        14 => Method { name: c"publicEncrypt", call: publicEncrypt },
-        15 => Method { name: c"privateDecrypt", call: privateDecrypt },
-        16 => Method { name: c"privateEncrypt", call: privateEncrypt },
-        17 => Method { name: c"publicDecrypt", call: publicDecrypt },
-        18 => Method { name: c"getCipherInfo", call: getCipherInfo },
-        19 => Method { name: c"parseX509", call: parseX509 },
-        20 => Method { name: c"certVerifySpkac", call: spkacVerify },
-        21 => Method { name: c"certExportPublicKey", call: spkacKey },
-        22 => Method { name: c"certExportChallenge", call: spkacChallenge },
-        23 => Method { name: c"getBundledRootCertificates", call: getBundledRoots },
-        24 => Method { name: c"getSystemCACertificates", call: getSystemRoots },
-        25 => Method { name: c"getExtraCACertificates", call: getExtraRoots },
-        26 => Method { name: c"getUserRootCertificates", call: getGivenRoots },
-        27 => Method { name: c"resetRootCertStore", call: resetRoots },
-        28 => Method { name: c"startLoadingCertificatesOffThread", call: rootsEarly },
+        0 => Method { name: c"getSSLCiphers", call: getSslCiphers },
+        1 => Method { name: c"getCiphers", call: getCiphers },
+        2 => Method { name: c"publicEncrypt", call: publicEncrypt },
+        3 => Method { name: c"privateDecrypt", call: privateDecrypt },
+        4 => Method { name: c"privateEncrypt", call: privateEncrypt },
+        5 => Method { name: c"publicDecrypt", call: publicDecrypt },
+        6 => Method { name: c"getCipherInfo", call: getCipherInfo },
         _ => null,
     };
 }
 
-/// The crypto binding that Edge.js's C++ has made, with CeeSafe's part on it.
+impl Methods for CurveFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"ECDHConvertKey", call: ecdhConvert },
+        1 => Method { name: c"getCurves", call: getCurves },
+        _ => null,
+    };
+}
+
+impl Methods for HashFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getHashes", call: getHashes },
+        1 => Method { name: c"getCachedAliases", call: getCachedAliases },
+        2 => Method { name: c"oneShotDigest", call: oneShotDigest },
+        _ => null,
+    };
+}
+
+impl Methods for KeyFunctions {
+    fn method(index: usize) -> Method<static>? => if (index == 0) Some(Method { name: c"createNativeKeyObjectClass", call: nativeKeyClass }) else null;
+}
+
+impl Methods for RootFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getBundledRootCertificates", call: getBundledRoots },
+        1 => Method { name: c"getSystemCACertificates", call: getSystemRoots },
+        2 => Method { name: c"getExtraCACertificates", call: getExtraRoots },
+        3 => Method { name: c"resetRootCertStore", call: resetRoots },
+        4 => Method { name: c"getUserRootCertificates", call: getGivenRoots },
+        5 => Method { name: c"startLoadingCertificatesOffThread", call: rootsEarly },
+        _ => null,
+    };
+}
+
+impl Methods for SpkacFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"certVerifySpkac", call: spkacVerify },
+        1 => Method { name: c"certExportPublicKey", call: spkacKey },
+        2 => Method { name: c"certExportChallenge", call: spkacChallenge },
+        3 => Method { name: c"timingSafeEqual", call: timingSafeEqual },
+        _ => null,
+    };
+}
+
+impl Methods for SwitchFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setEngine", call: setEngine },
+        1 => Method { name: c"getFipsCrypto", call: getFipsCrypto },
+        2 => Method { name: c"setFipsCrypto", call: setFipsCrypto },
+        3 => Method { name: c"testFipsCrypto", call: testFipsCrypto },
+        _ => null,
+    };
+}
+
+impl Methods for HeapFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"secureBuffer", call: secureBuffer },
+        1 => Method { name: c"secureHeapUsed", call: secureHeapUsed },
+        2 => Method { name: c"getOpenSSLSecLevelCrypto", call: getSecurityLevel },
+        _ => null,
+    };
+}
+
+impl Methods for CertificateFunctions {
+    fn method(index: usize) -> Method<static>? => if (index == 0) Some(Method { name: c"parseX509", call: parseX509 }) else null;
+}
+
+/// A class that is no job, on the binding, under its name.
+fn cryptoClass<C: Class>(binding: Value) -> Result<void, Failure> => binding.set(C.name(), classOf<C>(binding.env())?);
+
+/// What the binding's functions keep for the env.
 /// Safety: the description is a constant C string, and the symbol a value of the env's, in the call's scope.
-fn cryptoPart<region s>(env: Env<s>, binding: Value<s>) -> Result<Value<s>, Failure> {
+fn cryptoKeeps(env: Env) -> Result<void, Failure> {
     let cache = env.object()?;
     Native.attach(cache, DigestCache {
         mds: RefCell.create(Vector<*mut evp_md_st>.create()),
@@ -200,52 +258,80 @@ fn cryptoPart<region s>(env: Env<s>, binding: Value<s>) -> Result<Value<s>, Fail
     keep<DigestCacheKey>(cache)?;
     let symbol = unsafe { EdgeCeePrivateSymbol(env.raw(), c"ceesafe:randomview".ptr()) };
     if (symbol.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No private symbol")); }
-    keep<RandomViewKey>(unsafe { env.adopt(symbol) })?;
-    binding.methods<CryptoFunctions>()?;
-    // Node's has no name of its own.
-    binding.get(c"timingSafeEqual")?.define(c"name", env.string("")?, false, false, true)?;
-    binding.set(c"Hash", classOf<HashClass>(env)?)?;
-    binding.set(c"Hmac", classOf<HmacClass>(env)?)?;
+    return keep<RandomViewKey>(unsafe { env.adopt(symbol) });
+}
+
+fn cryptoBinding(env: Env) -> Result<Value, Failure> {
+    cryptoKeeps(env)?;
+    let binding = env.object()?;
+    jobClass<AesJobClass>(binding)?;
+    aesConstants(binding)?;
+    jobClass<ChachaJobClass>(binding)?;
+    cryptoClass<CipherClass>(binding)?;
+    binding.methods<CipherFunctions>()?;
+    webCipherConstants(binding)?;
+    dhClass<DhClass>(binding)?;
+    dhClass<DhGroupClass>(binding)?;
+    jobClass<DhPairClass>(binding)?;
+    jobClass<DhExportClass>(binding)?;
+    jobClass<DhBitsClass>(binding)?;
+    jobClass<DsaPairClass>(binding)?;
+    cryptoClass<EcdhClass>(binding)?;
+    binding.methods<CurveFunctions>()?;
+    jobClass<EcdhBitsClass>(binding)?;
+    jobClass<EcPairClass>(binding)?;
+    jobClass<EcExportClass>(binding)?;
+    curveConstants(binding)?;
+    cryptoClass<HashClass>(binding)?;
+    binding.methods<HashFunctions>()?;
     jobClass<HashJobClass>(binding)?;
+    jobClass<HkdfJobClass>(binding)?;
+    cryptoClass<HmacClass>(binding)?;
     jobClass<HmacJobClass>(binding)?;
-    jobClass<RandomJobClass>(binding)?;
-    jobClass<PrimeJobClass>(binding)?;
-    jobClass<CheckPrimeJobClass>(binding)?;
+    jobClass<KindPairClass>(binding)?;
+    jobClass<SecretKeyJobClass>(binding)?;
     let handle = classOf<KeyHandleClass>(env)?;
     binding.set(c"KeyObjectHandle", handle)?;
     keep<KeyHandleClass>(handle)?;
     keyConstants(binding)?;
+    signFormConstants(binding)?;
+    binding.methods<KeyFunctions>()?;
+    jobClass<Pbkdf2JobClass>(binding)?;
+    jobClass<RandomJobClass>(binding)?;
+    jobClass<PrimeJobClass>(binding)?;
+    jobClass<CheckPrimeJobClass>(binding)?;
     jobClass<RsaPairClass>(binding)?;
-    jobClass<DsaPairClass>(binding)?;
-    jobClass<EcPairClass>(binding)?;
-    jobClass<KindPairClass>(binding)?;
-    jobClass<DhPairClass>(binding)?;
-    jobClass<SecretKeyJobClass>(binding)?;
     jobClass<RsaExportClass>(binding)?;
-    jobClass<DhExportClass>(binding)?;
-    jobClass<EcExportClass>(binding)?;
-    binding.set(c"CipherBase", classOf<CipherClass>(env)?)?;
-    jobClass<AesJobClass>(binding)?;
-    jobClass<ChachaJobClass>(binding)?;
     jobClass<RsaJobClass>(binding)?;
-    cipherConstants(binding)?;
-    binding.set(c"Sign", classOf<SignClass>(env)?)?;
-    binding.set(c"Verify", classOf<VerifyClass>(env)?)?;
-    jobClass<SignJobClass>(binding)?;
-    signConstants(binding)?;
-    keep<CertificateClass>(classOf<CertificateClass>(env)?)?;
-    certificateConstants(binding)?;
+    rsaConstants(binding)?;
     contextsOn(binding)?;
+    binding.methods<RootFunctions>()?;
+    cryptoClass<SignClass>(binding)?;
+    jobClass<SignJobClass>(binding)?;
+    signModeConstants(binding)?;
+    caresConstant(binding, c"RSA_PKCS1_PSS_PADDING", RSA_PSS)?;
+    binding.methods<SpkacFunctions>()?;
+    // Node's has no name of its own.
+    binding.get(c"timingSafeEqual")?.define(c"name", env.string("")?, false, false, true)?;
+    binding.methods<SwitchFunctions>()?;
     caresConstant(binding, c"kCryptoJobAsync", truncate<i32>(CRYPTO_JOB_ASYNC))?;
     caresConstant(binding, c"kCryptoJobSync", truncate<i32>(CRYPTO_JOB_SYNC))?;
+    binding.methods<HeapFunctions>()?;
+    cryptoClass<VerifyClass>(binding)?;
+    binding.methods<CertificateFunctions>()?;
+    keep<CertificateClass>(classOf<CertificateClass>(env)?)?;
+    certificateConstants(binding)?;
+    jobClass<Argon2JobClass>(binding)?;
+    argon2Constants(binding)?;
+    jobClass<EncapsulateClass>(binding)?;
+    jobClass<DecapsulateClass>(binding)?;
+    kemConstants(binding)?;
+    jobClass<KmacJobClass>(binding)?;
+    jobClass<ScryptJobClass>(binding)?;
     return Ok(binding);
 }
 
-/// Puts CeeSafe's part on the binding; null with an exception pending when it cannot.
-/// Safety: `enterWith`'s; Edge.js's C++ calls this with its env and the object that it has made there.
-@export("EdgeCeeCrypto")
-unsafe fn cryptoInstalled(env: *mut napi_env__, binding: *mut napi_value__) -> *mut napi_value__ =>
-    enterWith(env as *mut void, binding as *mut void, cryptoOn) as *mut napi_value__;
-
-/// Safety: as cryptoInstalled.
-fn cryptoOn(env: Env, binding: *mut void) -> Result<Value, Failure> => cryptoPart(env, unsafe { env.adopt(binding) });
+/// Safety: Edge.js's registry calls it with a live env, in a scope of handles.
+@export("InitCrypto")
+unsafe fn initCrypto(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, cryptoBinding) as *mut napi_value__;
