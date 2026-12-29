@@ -868,6 +868,7 @@ fn createBlobFromFilePath(call: Call) -> Result<Value, Failure> {
             null => { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"path\" argument must be a string or a view")); }
         }
     }
+    permit(env, SCOPE_READ, path.view())?;
     path.push(0)?;
     let stat = statFile(borrow path) ?? {
         return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "Unable to open file as blob"));
@@ -1004,10 +1005,10 @@ fn blobBinding(env: Env) -> Result<Value, Failure> {
     let store = env.object()?;
     Native.attach(store, Store { entries: RefCell.create(Vector<Stored>.create()) })?;
     keep<StoreKey>(store)?;
-    let global = env.global()?;
-    keep<ConstructKey>(global.get(c"Reflect")?.get(c"construct")?)?;
-    keep<ObjectKey>(global.get(c"Object")?)?;
-    keep<TransferKey>(global.get(c"ArrayBuffer")?.get(c"prototype")?.get(c"transfer")?)?;
+    let builtins = env.builtins()?;
+    keep<ConstructKey>(builtins.get(c"construct")?)?;
+    keep<ObjectKey>(builtins.get(c"Object")?)?;
+    keep<TransferKey>(builtins.get(c"bufferTransfer")?)?;
     return Ok(binding);
 }
 

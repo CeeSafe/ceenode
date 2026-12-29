@@ -107,14 +107,6 @@ unsafe fn peerCertificateHandle<region s>(env: Env<s>, ssl: *mut ssl_st, server:
 
 // How a certificate did.
 
-/// Whether --use-system-ca was given.
-fn systemCa(env: Env) -> Result<bool, Failure> {
-    let options = bindingOf(env, "options")?;
-    let values = options.get(c"getCLIOptionsValues")?.call(options, [])?;
-    let option = values.get(c"--use-system-ca")?;
-    return Ok(option.kind()? == Kind.Boolean && option.asBool()?);
-}
-
 /// The name of a verification's error that Node has one for; "UNSPECIFIED" for the others.
 fn verifyCode(error: i64) -> StringView<static> => match (error) {
     2 => "UNABLE_TO_GET_ISSUER_CERT",
@@ -177,7 +169,7 @@ unsafe fn verifyErrorOf<region s>(env: Env<s>, ssl: *mut ssl_st) -> Result<Value
     var reason = Vector<u8>.create();
     reason.extend(cText(X509_verify_cert_error_string(result)))?;
     if (result == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE as i64 || result == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT as i64 ||
-        (result == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT as i64 && !systemCa(env)?)) {
+        (result == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT as i64 && !optionOn(env, "--use-system-ca")?)) {
         reason.extend("; if the root CA is installed locally, try running Node.js with --use-system-ca".bytes())?;
     }
     let error = env.errorWith(env.latin1(reason.view())?)?;

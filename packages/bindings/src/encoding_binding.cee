@@ -219,12 +219,9 @@ fn decodeText<region s>(env: Env<s>, bytes: Slice<u8>, fatal: bool) -> Result<Va
 fn bytesOf<region s>(env: Env<s>, input: Value<s>) -> Result<SliceMut<s, u8>?, Failure> {
     if (unsafe { input.contents()? } is Some(bytes)) { return Ok(Some(bytes)); }
     if (!input.isObject()) { return Ok(null); }
-    let global = env.global()?;
-    let shared = global.get(c"SharedArrayBuffer")?;
-    if (shared.kind()? != Kind.Function) { return Ok(null); }
-    let object = global.get(c"Object")?;
-    let descriptor = object.get(c"getOwnPropertyDescriptor")?.call(object, [shared.get(c"prototype")?, env.string("byteLength")?][..])?;
-    let getter = descriptor.get(c"get")?;
+    let builtins = env.builtins()?;
+    let getter = builtins.get(c"sharedByteLength")?;
+    if (getter.kind()? != Kind.Function) { return Ok(null); }
     match (getter.call(input, [])) {
         Ok(_) => {}
         Err(Failure.Pending) => {
@@ -233,7 +230,7 @@ fn bytesOf<region s>(env: Env<s>, input: Value<s>) -> Result<SliceMut<s, u8>?, F
         }
         Err(failure) => { return Err(failure); }
     }
-    let view = global.get(c"Uint8Array")?.construct([input][..])?;
+    let view = builtins.get(c"Uint8Array")?.construct([input][..])?;
     return unsafe { view.contents() };
 }
 

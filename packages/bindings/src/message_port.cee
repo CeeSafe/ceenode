@@ -485,7 +485,7 @@ fn vmRealm<region s>(env: Env<s>, sandbox: Value<s>) -> Result<Realm<s>, Failure
 
 /// Puts one class's prototype under another's.
 fn portInherit(env: Env, class_: Value, base: Value) -> Result<void, Failure> {
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, base.get(c"prototype")?][..])?;
     return Ok();
 }
@@ -999,7 +999,7 @@ impl Methods for Messaging {
 
 fn messaging(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
-    keep<IteratorKey>(env.global()?.get(c"Symbol")?.get(c"iterator")?)?;
+    keep<IteratorKey>(env.builtins()?.get(c"iterator")?)?;
     let realm = mainRealm(env)?;
     binding.set(c"MessageChannel", classOf<MessageChannelClass>(env)?)?;
     binding.set(c"MessagePort", realm.record.get(c"MessagePort")?)?;

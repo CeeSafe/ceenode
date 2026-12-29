@@ -144,19 +144,6 @@ fn castInt32(n: f64) -> i32 {
 fn errnameChecked(env: Env) -> bool =>
     envArrayOf(env.id(), ERRNAME_NOT_PENDING) is Some(_) || envArrayOf(env.id(), ERRNAME_WARNED) is Some(_);
 
-/// Whether --pending-deprecation is on, as lib/internal/options.js reads it: from internalBinding('options').
-/// Safety: Edge.js gives its internalBinding function, live in the env, or null.
-fn pendingDeprecation(env: Env) -> Result<bool, Failure> {
-    let raw = unsafe { EdgeGetInternalBinding(env.raw()) };
-    if (raw.isNull()) { return Ok(false); }
-    let internalBinding = unsafe { env.adopt(raw) };
-    if (internalBinding.kind()? != Kind.Function) { return Ok(false); }
-    let options = internalBinding.call(env.undefined()?, [env.string("options")?][..])?;
-    let values = options.get(c"getCLIOptionsValues")?.call(options, [])?;
-    let pending = values.get(c"--pending-deprecation")?;
-    return Ok(pending.kind()? == Kind.Boolean && pending.asBool()?);
-}
-
 /// Node's ProcessEmitDeprecationWarning: process.emitWarning(message, 'DeprecationWarning', code), if it is a function.
 fn emitDeprecation(env: Env, message: StringView, code: StringView) -> Result<void, Failure> {
     let process = env.global()?.get(c"process")?;
@@ -172,7 +159,7 @@ fn emitDeprecation(env: Env, message: StringView, code: StringView) -> Result<vo
 fn errname(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     if (!errnameChecked(env)) {
-        if (pendingDeprecation(env)?) {
+        if (optionOn(env, "--pending-deprecation")?) {
             keepEnvArray(env.host(), env.id(), ERRNAME_WARNED, env.object()?)?;
             emitDeprecation(
                 env,
@@ -196,13 +183,14 @@ fn getErrorMessage(call: Call) -> Result<Value, Failure> {
 
 /// getErrorMap(): a Map from each code to [name, message], in UV_ERRNO_MAP's order. It is made as V8's Map::New and
 /// Map::Set make one, which nothing in JavaScript can change: with lib/'s primordials, Map and MapPrototypeSet, as they
-/// were before any code ran; without them, with the global Map.
+/// were before any code ran; without them, with the env's builtins.
 /// Safety: Edge.js gives its per-context exports, live in the env, or null.
 fn getErrorMap(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let raw = unsafe { EdgeGetPerContextExports(env.raw()) };
-    var mapClass = env.global()?.get(c"Map")?;
-    var setter = mapClass.get(c"prototype")?.get(c"set")?;
+    let builtins = env.builtins()?;
+    var mapClass = builtins.get(c"Map")?;
+    var setter = builtins.get(c"mapSet")?;
     var uncurried = false;
     if (!raw.isNull()) {
         let exports = unsafe { env.adopt(raw) };

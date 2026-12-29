@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58d164cc..178f8f63 100644
+index 58d164cc..c00a3f0a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -325,6 +325,37 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
+@@ -325,6 +325,41 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
  elseif(EDGE_NAPI_PROVIDER STREQUAL "quickjs")
    target_link_libraries(edge_runtime PUBLIC napi_quickjs)
  endif()
@@ -36,16 +36,30 @@ index 58d164cc..178f8f63 100644
 +  target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
 +  # The bindings in the module loader's file that CeeSafe has.
 +  target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
++  # The command line and the permission model are CeeSafe's too.
++  foreach(edge_objects edge_loader edge_runtime_core edge_bindings)
++    target_compile_definitions(${edge_objects} PRIVATE EDGE_CEESAFE_OPTIONS=1)
++  endforeach()
 +endif()
  if(EDGE_IS_WASIX_TARGET)
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
+@@ -353,6 +388,9 @@ target_compile_definitions(edge_cli
+     EDGE_VERSION_COMMIT="${EDGE_VERSION_COMMIT}"
+     EDGE_VERSION_SUFFIX="${EDGE_VERSION_SUFFIX}"
+ )
++if(EDGE_CEESAFE_BINDINGS)
++  target_compile_definitions(edge_cli PRIVATE EDGE_CEESAFE_OPTIONS=1)
++endif()
+ if(ENABLE_TRACING)
+   target_compile_definitions(edge_cli PRIVATE ENABLE_TRACING=1)
+ endif()
 diff --git a/ceesafe/napi_memory.cc b/ceesafe/napi_memory.cc
 new file mode 100644
-index 00000000..eaf49962
+index 00000000..123d1889
 --- /dev/null
 +++ b/ceesafe/napi_memory.cc
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,51 @@
 +// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 +#include "node_api.h"
 +
@@ -60,8 +74,10 @@ index 00000000..eaf49962
 +extern "C" napi_value EdgeCeeMemoryBuffer(napi_env, void*, size_t, void (*)(void*, size_t, void*)) { return nullptr; }
 +extern "C" bool EdgeCeeLazyProperty(napi_value, napi_value, bool, void*) { return false; }
 +extern "C" void EdgeCeeEngineFlags(const char*, size_t) {}
++extern "C" int32_t EdgeCeeEngineArguments(int32_t count, char**) { return count; }
 +extern "C" void EdgeCeeHeapDefaults(uint64_t, uint64_t, uint64_t*) {}
 +extern "C" void EdgeCeeStackLimit(void*) {}
++extern "C" void EdgeCeeTraceVariable(napi_env, const char*, const char*, size_t) {}
 +
 +extern "C" void EdgeCeeMessageLookAt(napi_env env, napi_value value, uint64_t, uint32_t* look) {
 +  for (int i = 0; i < 6; ++i) look[i] = 0;
@@ -97,10 +113,10 @@ index 00000000..eaf49962
 +extern "C" int32_t EdgeCeeMessageReaderValue(napi_env, void*, napi_value*) { return 2; }
 diff --git a/ceesafe/napi_memory_v8.cc b/ceesafe/napi_memory_v8.cc
 new file mode 100644
-index 00000000..930c63fa
+index 00000000..cf8abf0f
 --- /dev/null
 +++ b/ceesafe/napi_memory_v8.cc
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,96 @@
 +// An extension of the V8 provider's: a share in the memory of an ArrayBuffer, and an ArrayBuffer over memory of
 +// CeeSafe's, which is freed with the last share. The object, which is all that a reference or
 +// a buffer lease keeps, has the memory no more once it is transferred.
@@ -177,6 +193,12 @@ index 00000000..930c63fa
 +  v8::V8::SetFlagsFromString(flags, length);
 +}
 +
++// Takes V8's own out of the words, of which the first is the program's name, and answers how many are left.
++extern "C" int32_t EdgeCeeEngineArguments(int32_t count, char** words) {
++  v8::V8::SetFlagsFromCommandLine(&count, words, true);
++  return count;
++}
++
 +// Where the thread's stack ends for JavaScript. V8 has forgotten what it was told as the isolate was made.
 +extern "C" void EdgeCeeStackLimit(void* limit) {
 +  v8::Isolate::GetCurrent()->SetStackLimit(reinterpret_cast<uintptr_t>(limit));
@@ -193,10 +215,10 @@ index 00000000..930c63fa
 +}
 diff --git a/ceesafe/napi_message_v8.cc b/ceesafe/napi_message_v8.cc
 new file mode 100644
-index 00000000..5d0bf81a
+index 00000000..938ef78c
 --- /dev/null
 +++ b/ceesafe/napi_message_v8.cc
-@@ -0,0 +1,618 @@
+@@ -0,0 +1,673 @@
 +// An extension of the V8 provider's: V8's ValueSerializer and ValueDeserializer, for CeeSafe's messaging. What V8 does
 +// not know, the objects of the runtime's own, it asks CeeSafe about, and CeeSafe makes the errors; the rest is as in
 +// Node's node_messaging.cc. What V8 itself holds of a message (its bytes, the memory of buffers, compiled WebAssembly
@@ -205,6 +227,7 @@ index 00000000..5d0bf81a
 +
 +#include <algorithm>
 +#include <cstdint>
++#include <cstdio>
 +#include <cstdlib>
 +#include <memory>
 +#include <new>
@@ -213,6 +236,9 @@ index 00000000..5d0bf81a
 +#include <utility>
 +#include <vector>
 +
++#if defined(__GLIBC__) || defined(__APPLE__)
++#include <execinfo.h>
++#endif
 +#include <v8.h>
 +
 +#include "internal/napi_v8_env.h"
@@ -551,6 +577,49 @@ index 00000000..5d0bf81a
 +  void (*warn)(napi_env env, napi_value value);
 +};
 +
++// CeeSafe's: what the env does as one of its variables is used, or the process for a null env. 1 for --trace-env, 2 for
++// --trace-env-js-stack, 4 for --trace-env-native-stack.
++extern "C" uint32_t EdgeCeeTracesVariables(napi_env env);
++
++// Node's TraceEnvVar: says what is done, with the variable unless it is null, and shows where.
++extern "C" void EdgeCeeTraceVariable(napi_env env, const char* what, const char* name, size_t length) {
++  const uint32_t traces = EdgeCeeTracesVariables(env);
++  if ((traces & 1) != 0) {
++    if (name == nullptr) {
++      std::fprintf(stderr, "[--trace-env] %s\n", what);
++    } else {
++      std::fprintf(stderr, "[--trace-env] %s \"%.*s\"\n", what, static_cast<int>(length), name);
++    }
++  }
++#if defined(__GLIBC__) || defined(__APPLE__)
++  if ((traces & 4) != 0) {
++    void* frames[256];
++    const int count = backtrace(frames, 256);
++    char** names = backtrace_symbols(frames, count);
++    std::fprintf(stderr, "----- Native stack trace -----\n\n");
++    for (int i = 1; names != nullptr && i < count; ++i) std::fprintf(stderr, "%2d: %s\n", i, names[i]);
++    std::free(names);
++  }
++#endif
++  v8::Isolate* isolate = v8::Isolate::TryGetCurrent();
++  if ((traces & 2) == 0 || isolate == nullptr) return;
++  v8::HandleScope scope(isolate);
++  v8::Local<v8::StackTrace> stack = v8::StackTrace::CurrentStackTrace(isolate, 10, v8::StackTrace::kDetailed);
++  if (stack->GetFrameCount() == 0) return;
++  std::fprintf(stderr, "\n----- JavaScript stack trace -----\n\n");
++  for (int i = 0; i < stack->GetFrameCount(); ++i) {
++    v8::Local<v8::StackFrame> frame = stack->GetFrame(isolate, i);
++    v8::String::Utf8Value function(isolate, frame->GetFunctionName());
++    v8::String::Utf8Value script(isolate, frame->GetScriptName());
++    const bool named = frame->IsEval() || function.length() != 0;
++    const char* file = *script != nullptr ? *script : "(null)";
++    std::fprintf(stderr, named ? "%d: %s (%s:%d:%d)\n" : "%d: %s%s:%d:%d\n", i + 1,
++                 frame->IsEval() ? "[eval]" : named ? *function : "", file, frame->GetLineNumber(), frame->GetColumn());
++    if (frame->IsEval()) break;
++  }
++  std::fprintf(stderr, "\n\n");
++}
++
 +namespace {
 +
 +struct EnvironmentObject {
@@ -568,8 +637,11 @@ index 00000000..5d0bf81a
 +  return *text != nullptr ? std::string(*text, text.length()) : std::string();
 +}
 +
-+bool Get(const EnvironmentObject& own, v8::Local<v8::Name> name, std::string* value) {
-+  return own.variables->get(own.env, Text(own.env->isolate, name.As<v8::String>()), value);
++bool Get(const EnvironmentObject& own, const char* what, v8::Local<v8::Name> name, std::string* value) {
++  const std::string key = Text(own.env->isolate, name.As<v8::String>());
++  const bool found = own.variables->get(own.env, key, value);
++  EdgeCeeTraceVariable(own.env, what, key.data(), key.size());
++  return found;
 +}
 +
 +v8::Intercepted GetVariable(v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
@@ -579,7 +651,7 @@ index 00000000..5d0bf81a
 +  }
 +  std::string value;
 +  v8::Local<v8::String> string;
-+  if (!Get(EnvironmentOf(info), name, &value) ||
++  if (!Get(EnvironmentOf(info), "get", name, &value) ||
 +      !v8::String::NewFromUtf8(info.GetIsolate(), value.data(), v8::NewStringType::kNormal, static_cast<int>(value.size()))
 +           .ToLocal(&string)) {
 +    return v8::Intercepted::kNo;
@@ -598,13 +670,15 @@ index 00000000..5d0bf81a
 +  v8::Local<v8::String> key;
 +  v8::Local<v8::String> string;
 +  if (!name->ToString(context).ToLocal(&key) || !value->ToString(context).ToLocal(&string)) return v8::Intercepted::kYes;
-+  own.variables->set(own.env, Text(isolate, key), Text(isolate, string));
++  const std::string variable = Text(isolate, key);
++  own.variables->set(own.env, variable, Text(isolate, string));
++  EdgeCeeTraceVariable(own.env, "set", variable.data(), variable.size());
 +  return v8::Intercepted::kYes;
 +}
 +
 +v8::Intercepted QueryVariable(v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer>& info) {
 +  std::string value;
-+  if (!name->IsString() || !Get(EnvironmentOf(info), name, &value)) return v8::Intercepted::kNo;
++  if (!name->IsString() || !Get(EnvironmentOf(info), "query", name, &value)) return v8::Intercepted::kNo;
 +  info.GetReturnValue().Set(v8::None);
 +  return v8::Intercepted::kYes;
 +}
@@ -612,7 +686,9 @@ index 00000000..5d0bf81a
 +v8::Intercepted DeleteVariable(v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean>& info) {
 +  if (name->IsString()) {
 +    const EnvironmentObject& own = EnvironmentOf(info);
-+    own.variables->unset(own.env, Text(info.GetIsolate(), name.As<v8::String>()));
++    const std::string variable = Text(info.GetIsolate(), name.As<v8::String>());
++    own.variables->unset(own.env, variable);
++    EdgeCeeTraceVariable(own.env, "delete", variable.data(), variable.size());
 +  }
 +  info.GetReturnValue().Set(true);
 +  return v8::Intercepted::kYes;
@@ -620,6 +696,7 @@ index 00000000..5d0bf81a
 +
 +void ListVariables(const v8::PropertyCallbackInfo<v8::Array>& info) {
 +  const EnvironmentObject& own = EnvironmentOf(info);
++  EdgeCeeTraceVariable(own.env, "enumerate environment variables", nullptr, 0);
 +  v8::Isolate* isolate = info.GetIsolate();
 +  std::vector<v8::Local<v8::Value>> names;
 +  for (const std::string& key : own.variables->keys(own.env)) {
@@ -829,10 +906,10 @@ index ac9f331d..46abb4f7 100644
                if (this.pendingPulls.length !== 0) {
                  // A case of waiting pull finished (= not yet canceled)
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..8a6b8b42 100644
+index d6364884..209ecf4c 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,55 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,56 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -881,6 +958,7 @@ index d6364884..8a6b8b42 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_messaging.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_permission.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_stream_pipe.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_worker.cc"
@@ -1094,7 +1172,7 @@ index e9a6aa8a..cf7bfdaf 100644
  
  #endif  // EDGE_CARES_WRAP_H_
 diff --git a/src/edge_cli.cc b/src/edge_cli.cc
-index 6bc4b604..d437fd1e 100644
+index 6bc4b604..18788576 100644
 --- a/src/edge_cli.cc
 +++ b/src/edge_cli.cc
 @@ -36,6 +36,7 @@
@@ -1105,24 +1183,21 @@ index 6bc4b604..d437fd1e 100644
  #include "edge_stream_base.h"
  #include "edge_timers_host.h"
  #include "edge_runtime_platform.h"
-@@ -46,6 +47,8 @@
- #include "edge_worker_control.h"
- #include "edge_worker_env.h"
+@@ -230,9 +231,13 @@ int RunWithFreshEnv(const std::function<int(napi_env)>& runner,
  
-+extern "C" void EdgeCeeEngineFlags(const char* flags, size_t length);
-+
- #if !defined(_WIN32)
- namespace node {
- void InitializeStdio();
-@@ -238,12 +241,17 @@ int RunWithFreshEnv(const std::function<int(napi_env)>& runner,
+   unofficial_napi_env_create_options create_options{};
+   EdgeInitializeNapiEnvCreateOptions(&create_options);
++#ifdef EDGE_CEESAFE_OPTIONS
++  const std::string engine_flags;  // CeeSafe has given them to V8
++#else
+   const std::string engine_flags = BuildSupportedV8Flags(
+       options.raw_exec_argv != nullptr ? *options.raw_exec_argv
+                                        : std::vector<std::string>{});
++#endif
+   unofficial_napi_runtime_options runtime_options{};
+   runtime_options.size = sizeof(runtime_options);
    runtime_options.version = UNOFFICIAL_NAPI_RUNTIME_OPTIONS_VERSION;
-   runtime_options.engine_flags = engine_flags.data();
-   runtime_options.engine_flags_length = engine_flags.size();
-+  static constexpr char kNoFreeze[] = "--no-freeze-flags-after-init";
-+  EdgeCeeEngineFlags(kNoFreeze, sizeof(kNoFreeze) - 1);
-   if (unofficial_napi_configure_runtime(&runtime_options) != napi_ok) {
-     if (error_out != nullptr) {
-       *error_out = "Failed to configure JavaScript runtime";
+@@ -244,6 +249,9 @@ int RunWithFreshEnv(const std::function<int(napi_env)>& runner,
      }
      return 1;
    }
@@ -1132,16 +1207,185 @@ index 6bc4b604..d437fd1e 100644
  
    napi_env env = nullptr;
    unofficial_napi_env_owner env_owner = nullptr;
-@@ -411,7 +419,8 @@ std::string BuildSupportedV8Flags(
-   bool has_import_attributes = false;
-   bool has_no_import_attributes = false;
-   for (const auto& token : raw_exec_argv) {
--    if (IsSupportedV8ProfilerFlag(token)) {
-+    if (IsSupportedV8ProfilerFlag(token) || token == "--allow-natives-syntax" || token == "--allow_natives_syntax" ||
-+        token == "--expose-externalize-string" || token == "--expose_externalize_string") {
-       if (!flags.empty()) flags.push_back(' ');
-       flags += token;
-     }
+@@ -1264,6 +1272,130 @@ int EdgeRunCliScript(const char* script_path,
+       init_options);
+ }
+ 
++#ifdef EDGE_CEESAFE_OPTIONS
++// CeeSafe reads the command line. EdgeCeeStart answers -1 for a process that goes on, or how it ends, having said why.
++extern "C" int EdgeCeeStart(int argc, const char* const* argv);
++extern "C" void EdgeCeeStartWords(int which, void* to, void (*each)(void* to, const char* word, size_t length));
++extern "C" bool EdgeCeeStartOn(const char* option);
++extern "C" void EdgeCeeEngineFlags(const char* flags, size_t length);
++
++namespace {
++
++enum StartWords { kStartUsed, kStartRest, kStartFlags, kStartOfHost, kStartRun, kStartCompletion };
++
++std::vector<std::string> ReadStartWords(StartWords which) {
++  std::vector<std::string> words;
++  EdgeCeeStartWords(which, &words, [](void* to, const char* word, size_t length) {
++    static_cast<std::vector<std::string>*>(to)->emplace_back(word, length);
++  });
++  return words;
++}
++
++int RunPrecompileFromCli(const std::vector<std::string>& paths,
++                         bool without_cache,
++                         const RuntimeInitOptions& init_options,
++                         std::string* error_out) {
++  static constexpr std::pair<const char*, const char*> kOthers[] = {
++      {"--check", "--check"},       {"[has_eval_string]", "--eval"}, {"--interactive", "--interactive"},
++      {"--test", "--test"},         {"--watch", "--watch"},
++  };
++  const char* conflicting = without_cache ? "--no-bytecode-cache" : nullptr;
++  for (const auto& [option, name] : kOthers) {
++    if (conflicting == nullptr && EdgeCeeStartOn(option)) conflicting = name;
++  }
++  if (conflicting != nullptr || paths.empty()) {
++    *error_out = FormatCliError(conflicting != nullptr
++                                    ? std::string("either --precompile or ") + conflicting + " can be used, not both"
++                                    : "--precompile requires at least one file or directory");
++    return 9;
++  }
++  return RunWithFreshEnv([&](napi_env env) { return edge_precompile::RunPrecompile(env, paths, error_out); }, error_out,
++                         init_options);
++}
++
++// The rest of Node's start, and what its StartExecution chooses between.
++int RunStartedCli(int argc, const char* const* argv, std::string* error_out) {
++  if (const int ended = EdgeCeeStart(argc, argv); ended >= 0) return ended;
++
++  if (const std::vector<std::string> run = ReadStartWords(kStartRun); !run.empty() && !run[0].empty()) {
++    int from = 1;
++    while (from < argc && std::strcmp(argv[from], "--") != 0) ++from;
++    const int ended =
++        RunCliPackageScript(run[0], std::vector<std::string>(argv + std::min(from + 1, argc), argv + argc), error_out);
++    if (!error_out->empty() && error_out->back() == '\n') error_out->pop_back();  // main() ends it with one
++    return ended;
++  }
++  if (EdgeCeeStartOn("--version")) {
++    std::cout << NODE_COMPAT_VERSION << "\n";
++    return 0;
++  }
++  if (EdgeCeeStartOn("--completion-bash")) {
++    for (const std::string& text : ReadStartWords(kStartCompletion)) std::cout << text << "\n";
++    return 0;
++  }
++  if (EdgeCeeStartOn("--v8-options")) {
++    EdgeCeeEngineFlags("--help", 6);  // V8 prints them, and ends the process
++    return 0;
++  }
++
++  EdgeSetExecArgv(ReadStartWords(kStartUsed));
++  const std::vector<std::string> flags = ReadStartWords(kStartFlags);
++  std::vector<std::string> rest = ReadStartWords(kStartRest);
++  // Builtins' bytecode is cached unless told not to be, and that of the user's files only when told so.
++  bool precompile = false;
++  int cache = 0;
++  for (const std::string& word : ReadStartWords(kStartOfHost)) {
++    if (word == "--precompile") precompile = true;
++    if (word == "--bytecode-cache") cache = 1;
++    if (word == "--no-bytecode-cache") cache = -1;
++  }
++  // A syntax check writes nothing next to what it checks.
++  const bool check = EdgeCeeStartOn("--check");
++  if (cache == -1 || check) {
++    edge_bytecode_cache::SetCacheDisabledFromCli();
++  } else if (cache == 1 || precompile) {
++    edge_bytecode_cache::SetSidecarsEnabledFromCli();
++  }
++
++  RuntimeInitOptions init_options;
++  init_options.raw_exec_argv = &flags;
++  init_options.effective_exec_argv = &flags;
++  EdgeSetScriptArgv(rest);
++  if (precompile) return RunPrecompileFromCli(rest, cache == -1, init_options, error_out);
++
++  const std::string first = rest.empty() ? "" : rest[0];
++  const bool interactive = EdgeCeeStartOn("--interactive");
++  const char* main = nullptr;
++  if (first == "inspect") {
++    main = "internal/main/inspect";
++  } else if (EdgeCeeStartOn("--help")) {
++    main = "internal/main/print_help";
++  } else if (EdgeCeeStartOn("--prof-process")) {
++    main = "internal/main/prof_process";
++  } else if (EdgeCeeStartOn("[has_eval_string]") && !interactive) {
++    main = "internal/main/eval_string";
++  } else if (check) {
++    main = "internal/main/check_syntax";
++  } else if (EdgeCeeStartOn("--test")) {
++    main = "internal/main/test_runner";
++  } else if (EdgeCeeStartOn("--watch")) {
++    main = "internal/main/watch_mode";
++  } else if (!first.empty() && first != "-") {
++    rest.erase(rest.begin());
++    EdgeSetScriptArgv(rest);
++    return EdgeRunCliScript(first.c_str(), &flags, error_out);
++  } else if (interactive || StdinIsTTY()) {
++    PrepareEnvForRepl();
++    main = "internal/main/repl";
++  } else {
++    main = "internal/main/eval_stdin";
++  }
++  return RunCliBuiltin(";", main, nullptr, error_out, init_options);
++}
++
++}  // namespace
++#endif  // EDGE_CEESAFE_OPTIONS
++
+ int EdgeRunCli(int argc, const char* const* argv, std::string* error_out) {
+   CliStartupTracer startup_trace;
+   EDGE_STARTUP_TRACE(startup_trace, "cli.enter");
+@@ -1394,6 +1526,10 @@ int EdgeRunCli(int argc, const char* const* argv, std::string* error_out) {
+     EDGE_STARTUP_TRACE(startup_trace, "cli.dispatch.safe-mode");
+     return EdgeRunSafeModeCommand(forwarded_args, wasmer_bin, wasmer_package, error_out);
+   }
++#ifdef EDGE_CEESAFE_OPTIONS
++  EDGE_STARTUP_TRACE(startup_trace, "cli.dispatch.started");
++  return RunStartedCli(argc, argv, error_out);
++#else
+   if (argc > 1 && argv[1] != nullptr &&
+       (std::strcmp(argv[1], "-v") == 0 || std::strcmp(argv[1], "--version") == 0)) {
+     EDGE_STARTUP_TRACE(startup_trace, "cli.dispatch.version");
+@@ -1875,6 +2011,7 @@ int EdgeRunCli(int argc, const char* const* argv, std::string* error_out) {
+   }
+   EDGE_STARTUP_TRACE(startup_trace, "cli.dispatch.script");
+   return EdgeRunCliScript(argv[script_index], &effective_state.effective_tokens, error_out);
++#endif  // EDGE_CEESAFE_OPTIONS
+ }
+ 
+ int EdgeRunEnvCli(int argc, const char* const* argv, std::string* error_out) {
+diff --git a/src/edge_compile_cache.cc b/src/edge_compile_cache.cc
+index 9ce40805..ad29d3fc 100644
+--- a/src/edge_compile_cache.cc
++++ b/src/edge_compile_cache.cc
+@@ -28,6 +28,7 @@
+ #include "edge_bytecode_cache.h"
+ #include "edge_bytecode_io.h"
+ #include "edge_path.h"
++#include "edge_runtime.h"
+ #include "node_version.h"
+ 
+ namespace edge_compile_cache {
+@@ -292,6 +293,16 @@ EnableResult Enable(napi_env env, const std::string& dir, bool portable) {
+   const std::string tagged_directory = (std::filesystem::path(directory) / cache_tag).string();
+   Debug("[compile cache] resolved path %s + %s -> %s\n", dir.c_str(), cache_tag.c_str(), tagged_directory.c_str());
+ 
++  for (const EdgePermissionScope scope : {kEdgePermissionWrite, kEdgePermissionRead}) {
++    if (EdgePermit(env, scope, tagged_directory, false)) continue;
++    result.status = EnableStatus::kFailed;
++    result.message = std::string("Skipping compile cache because ") +
++                     (scope == kEdgePermissionWrite ? "write" : "read") + " permission for " + tagged_directory +
++                     " is not granted";
++    Debug("[compile cache] %s.\n", result.message.c_str());
++    return result;
++  }
++
+   std::error_code ec;
+   std::filesystem::create_directories(tagged_directory, ec);
+   if (!ec && !std::filesystem::is_directory(tagged_directory, ec)) {
 diff --git a/src/edge_encoding.h b/src/edge_encoding.h
 index 3cc9b7cb..9b1f885b 100644
 --- a/src/edge_encoding.h
@@ -1486,12 +1730,15 @@ index 35d5a3f7..4db0afce 100644
    int32_t status = 0;
    napi_get_value_int32(env, argv[1], &status);
 diff --git a/src/edge_loader_bindings.h b/src/edge_loader_bindings.h
-index bbf23764..3d4ed857 100644
+index bbf23764..215b3a10 100644
 --- a/src/edge_loader_bindings.h
 +++ b/src/edge_loader_bindings.h
-@@ -8,6 +8,6 @@ napi_value EdgeInstallContextifyBinding(napi_env env);
+@@ -6,8 +6,8 @@
+ napi_value EdgeInstallBuiltinsBinding(napi_env env);
+ napi_value EdgeInstallContextifyBinding(napi_env env);
  napi_value EdgeInstallModulesBinding(napi_env env);
- napi_value EdgeInstallOptionsBinding(napi_env env);
+-napi_value EdgeInstallOptionsBinding(napi_env env);
++extern "C" napi_value EdgeInstallOptionsBinding(napi_env env);  // or CeeSafe's
  napi_value EdgeInstallTraceEventsBinding(napi_env env);
 -napi_value EdgeInstallUvBinding(napi_env env);
 +extern "C" napi_value EdgeInstallUvBinding(napi_env env);  // or CeeSafe's
@@ -1516,10 +1763,18 @@ index 578819de..9d0ca2ee 100644
    EdgeInitializeCliProcess();
    std::string error;
 diff --git a/src/edge_module_loader.cc b/src/edge_module_loader.cc
-index 7a08c8a6..b1722132 100644
+index 7a08c8a6..80b51e0b 100644
 --- a/src/edge_module_loader.cc
 +++ b/src/edge_module_loader.cc
-@@ -184,10 +184,11 @@ static void ContextifyScriptFinalize(napi_env env, void* data, void* /*hint*/) {
+@@ -20,6 +20,7 @@
+ #include "edge_pipe_wrap.h"
+ #include "edge_process.h"
+ #include "edge_process_wrap.h"
++#include "edge_runtime.h"
+ #include "edge_signal_wrap.h"
+ #include "edge_spawn_sync.h"
+ #include "edge_stream_wrap.h"
+@@ -184,10 +185,11 @@ static void ContextifyScriptFinalize(napi_env env, void* data, void* /*hint*/) {
    auto* instance = static_cast<ContextifyScriptInstance*>(data);
    if (instance == nullptr) return;
    ModuleLoaderState* state = GetModuleLoaderState(env);
@@ -1535,7 +1790,25 @@ index 7a08c8a6..b1722132 100644
    DestroyContextifyScriptInstance(env, instance, false);
  }
  
-@@ -1419,6 +1420,7 @@ static napi_value BuiltinsSetInternalLoadersCallback(napi_env env, napi_callback
+@@ -843,7 +845,8 @@ std::optional<fs::path> ParsePathOrFileUrl(const std::string& input) {
+   return fs::path(input);
+ }
+ 
+-bool TraverseNearestParentPackageConfig(const fs::path& check_path,
++bool TraverseNearestParentPackageConfig(napi_env env,
++                                        const fs::path& check_path,
+                                         SerializedPackageConfigData* out,
+                                         bool* invalid_out = nullptr) {
+   if (invalid_out != nullptr) *invalid_out = false;
+@@ -853,6 +856,7 @@ bool TraverseNearestParentPackageConfig(const fs::path& check_path,
+     if (current_path.empty() || current_path.parent_path() == current_path) {
+       return false;
+     }
++    if (!EdgePermit(env, kEdgePermissionRead, current_path.string(), false)) return false;
+     if (current_path.filename() == "node_modules") {
+       return false;
+     }
+@@ -1419,6 +1423,7 @@ static napi_value BuiltinsSetInternalLoadersCallback(napi_env env, napi_callback
    return undefined;
  }
  
@@ -1543,7 +1816,7 @@ index 7a08c8a6..b1722132 100644
  static bool AddUvErrorMapEntry(napi_env env, napi_value map, int32_t code, const char* name, const char* message) {
    napi_value code_key = nullptr;
    napi_value name_val = nullptr;
-@@ -1443,6 +1445,7 @@ static bool AddUvErrorMapEntry(napi_env env, napi_value map, int32_t code, const
+@@ -1443,6 +1448,7 @@ static bool AddUvErrorMapEntry(napi_env env, napi_value map, int32_t code, const
    if (napi_call_function(env, map, set_fn, 2, argv, &ignored) != napi_ok) return false;
    return true;
  }
@@ -1551,16 +1824,21 @@ index 7a08c8a6..b1722132 100644
  
  static napi_value CreateMapObject(napi_env env) {
    napi_value global = nullptr;
-@@ -1591,7 +1594,7 @@ static bool PreservePendingNativeBuiltinExceptionWithContext(napi_env env, const
+@@ -1591,12 +1597,7 @@ static bool PreservePendingNativeBuiltinExceptionWithContext(napi_env env, const
      return ThrowNativeBuiltinExecutionError(env, id, "builtin threw");
    }
  
 -  if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr && environment->exiting()) {
-+  if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr && (environment->exiting() || EdgeWorkerEnvStopRequested(env))) {
-     return false;
-   }
+-    return false;
+-  }
+-
+-  std::fprintf(stderr, "Failed to execute builtin '%s':\n", id.c_str());
+-  return false;
++  return false;  // whoever catches it, or does not, has it to tell
+ }
  
-@@ -2005,6 +2008,7 @@ static std::vector<std::string> ParseAllowedFlagsFromDocs() {
+ static std::string LastNapiErrorMessage(napi_env env) {
+@@ -2005,6 +2006,7 @@ static std::vector<std::string> ParseAllowedFlagsFromDocs() {
    return out;
  }
  
@@ -1568,7 +1846,7 @@ index 7a08c8a6..b1722132 100644
  static napi_value UvGetErrorMapCallback(napi_env env, napi_callback_info /*info*/) {
    napi_value err_map = CreateMapObject(env);
    if (err_map == nullptr) return nullptr;
-@@ -2055,6 +2059,7 @@ static napi_value UvErrNameCallback(napi_env env, napi_callback_info info) {
+@@ -2055,6 +2057,7 @@ static napi_value UvErrNameCallback(napi_env env, napi_callback_info info) {
    }
    return out;
  }
@@ -1576,23 +1854,48 @@ index 7a08c8a6..b1722132 100644
  
  std::string GetEnvironmentOptionValue(napi_env env, const char* name) {
    if (name == nullptr || name[0] == '\0') return {};
-@@ -2316,7 +2321,7 @@ static napi_value OptionsGetCLIOptionsValuesCallback(napi_env env, napi_callback
-       {"--max-http-header-size", 16 * 1024},
-       {"--network-family-autoselection-attempt-timeout", 250},
-       {"--secure-heap", 0},
--      {"--secure-heap-min", 0},
-+      {"--secure-heap-min", 2},
-       {"--stack-trace-limit", 10},
-       {"--test-concurrency", 0},
-       {"--test-coverage-branches", 0},
-@@ -2383,6 +2388,7 @@ static napi_value OptionsGetCLIOptionsValuesCallback(napi_env env, napi_callback
-   bool saw_preserve_symlinks_main_cli = false;
-   bool saw_redirect_warnings_cli = false;
-   bool saw_use_env_proxy_cli = false;
-+  if (EnvironmentOptionEnabled(env, "NODE_USE_SYSTEM_CA")) SetBoolProperty(env, out, "--use-system-ca", true);
+@@ -2072,6 +2075,7 @@ bool EnvironmentOptionEnabled(napi_env env, const char* name) {
+   return GetEnvironmentOptionValue(env, name) == "1";
+ }
  
-   const std::vector<std::string> tokens = GetEffectiveCliTokens(env);
-   for (size_t i = 0; i < tokens.size(); i++) {
++#ifndef EDGE_CEESAFE_OPTIONS  // CeeSafe's binding
+ static std::vector<std::string> GetEffectiveCliTokens(napi_env env) {
+   napi_value process = GetGlobalNamedProperty(env, "process");
+   std::vector<std::string> raw_exec_argv = GetStringArrayProperty(env, process, "execArgv");
+@@ -2780,6 +2784,7 @@ static napi_value OptionsGetNamespaceOptionsInputTypeCallback(napi_env env, napi
+   if (map == nullptr) return UndefinedValue(env);
+   return map;
+ }
++#endif  // EDGE_CEESAFE_OPTIONS
+ 
+ static napi_value ModulesReadPackageJSONCallback(napi_env env, napi_callback_info info) {
+   size_t argc = 4;
+@@ -2792,6 +2797,7 @@ static napi_value ModulesReadPackageJSONCallback(napi_env env, napi_callback_inf
+   if (path_input.empty()) return UndefinedValue(env);
+   std::optional<fs::path> maybe_path = ParsePathOrFileUrl(path_input);
+   if (!maybe_path.has_value()) return UndefinedValue(env);
++  if (!EdgePermit(env, kEdgePermissionRead, path_input)) return nullptr;
+ 
+   SerializedPackageConfigData package_config;
+   const ParsePackageStatus status = ParseSerializedPackageConfig(*maybe_path, &package_config);
+@@ -2834,7 +2840,7 @@ static napi_value ModulesGetNearestParentPackageJSONTypeCallback(napi_env env, n
+ 
+   SerializedPackageConfigData package_config;
+   bool invalid = false;
+-  if (!TraverseNearestParentPackageConfig(*check_path, &package_config, &invalid)) {
++  if (!TraverseNearestParentPackageConfig(env, *check_path, &package_config, &invalid)) {
+     if (invalid) {
+       ThrowInvalidPackageConfig(env, (check_path->parent_path() / "package.json").lexically_normal().string());
+       return nullptr;
+@@ -2863,7 +2869,7 @@ static napi_value ModulesGetNearestParentPackageJSONCallback(napi_env env, napi_
+ 
+   SerializedPackageConfigData package_config;
+   bool invalid = false;
+-  if (!TraverseNearestParentPackageConfig(*check_path, &package_config, &invalid)) {
++  if (!TraverseNearestParentPackageConfig(env, *check_path, &package_config, &invalid)) {
+     if (invalid) {
+       ThrowInvalidPackageConfig(env, (check_path->parent_path() / "package.json").lexically_normal().string());
+       return nullptr;
 @@ -3202,7 +3208,10 @@ static void SetContextifyHostDefinedOption(napi_env env, napi_value target, napi
    napi_value value = id_value;
    if (value == nullptr) napi_get_undefined(env, &value);
@@ -1622,7 +1925,39 @@ index 7a08c8a6..b1722132 100644
    state->contextify_scripts.push_back(instance);
    return instance;
  }
-@@ -4688,6 +4700,7 @@ static napi_value GetOrCreateTraceEventsBinding(napi_env env) {
+@@ -3521,6 +3533,7 @@ static napi_value ContextifyScriptRunInContextCallback(napi_env env, napi_callba
+   if (argc >= 5 && argv[4] != nullptr) {
+     napi_get_value_bool(env, argv[4], &break_on_first_line);
+   }
++  if (break_on_first_line && !EdgePermit(env, kEdgePermissionInspector, "PauseOnNextJavascriptStatement")) return nullptr;
+ 
+   napi_value code_value = GetNamedPropertyOrUndefined(env, this_arg, "contextifyCode");
+   napi_value filename_value = GetNamedPropertyOrUndefined(env, this_arg, "contextifyFilename");
+@@ -3783,6 +3796,23 @@ static napi_value ContextifyMakeContextCallback(napi_env env, napi_callback_info
+     return nullptr;
+   }
+ 
++#ifdef EDGE_CEESAFE_OPTIONS
++  if (EdgeCeeDisablesProto()) {
++    // The prototype of a literal, as the sandbox may have an Object of its own.
++    napi_value code = nullptr;
++    napi_value filename = nullptr;
++    napi_value prototype = nullptr;
++    if (napi_create_string_utf8(env, "({}).__proto__", NAPI_AUTO_LENGTH, &code) != napi_ok ||
++        napi_create_string_utf8(env, "node:vm", NAPI_AUTO_LENGTH, &filename) != napi_ok) {
++      return nullptr;
++    }
++    const unofficial_napi_js_source source = unofficial_napi_js_source_from_text(code);
++    if (unofficial_napi_run_script(env, realm, &source, filename, 0, 0, -1, false, false, false, nullptr, &prototype) != napi_ok ||
++        !EdgeCeeDisableProto(env, prototype)) {
++      return nullptr;
++    }
++  }
++#endif
+   napi_value context_symbol = GetUtilPrivateSymbolByName(env, "contextify_context_private_symbol");
+   if (context_symbol != nullptr) {
+     napi_value true_value = nullptr;
+@@ -4688,6 +4718,7 @@ static napi_value GetOrCreateTraceEventsBinding(napi_env env) {
    return binding;
  }
  
@@ -1630,7 +1965,7 @@ index 7a08c8a6..b1722132 100644
  static napi_value CreateUvBinding(napi_env env) {
    napi_value undefined = nullptr;
    napi_get_undefined(env, &undefined);
-@@ -4736,6 +4749,7 @@ static napi_value CreateUvBinding(napi_env env) {
+@@ -4736,6 +4767,7 @@ static napi_value CreateUvBinding(napi_env env) {
  
    return out;
  }
@@ -1638,7 +1973,23 @@ index 7a08c8a6..b1722132 100644
  
  static napi_value CreateContextifyBinding(napi_env env) {
    napi_value undefined = nullptr;
-@@ -5682,6 +5696,26 @@ napi_value EdgeInstallModulesBinding(napi_env env) {
+@@ -4940,6 +4972,7 @@ static napi_value CreateModulesBinding(napi_env env) {
+   return out;
+ }
+ 
++#ifndef EDGE_CEESAFE_OPTIONS  // CeeSafe's binding
+ static napi_value CreateOptionsBinding(napi_env env) {
+   napi_value undefined = nullptr;
+   napi_get_undefined(env, &undefined);
+@@ -4988,6 +5021,7 @@ static napi_value CreateOptionsBinding(napi_env env) {
+ 
+   return out;
+ }
++#endif  // EDGE_CEESAFE_OPTIONS
+ 
+ static napi_value NativeGetInternalBindingCallback(napi_env env, napi_callback_info info) {
+   size_t argc = 1;
+@@ -5682,17 +5716,41 @@ napi_value EdgeInstallModulesBinding(napi_env env) {
    return CreateModulesBinding(env);
  }
  
@@ -1662,10 +2013,13 @@ index 7a08c8a6..b1722132 100644
 +  return function;
 +}
 +
++#ifndef EDGE_CEESAFE_OPTIONS  // CeeSafe's binding
  napi_value EdgeInstallOptionsBinding(napi_env env) {
    return CreateOptionsBinding(env);
  }
-@@ -5690,9 +5724,11 @@ napi_value EdgeInstallTraceEventsBinding(napi_env env) {
++#endif  // EDGE_CEESAFE_OPTIONS
+ 
+ napi_value EdgeInstallTraceEventsBinding(napi_env env) {
    return GetOrCreateTraceEventsBinding(env);
  }
  
@@ -1764,7 +2118,7 @@ index 2817c77b..f2acb351 100644
  
  #endif  // EDGE_PIPE_WRAP_H_
 diff --git a/src/edge_process.cc b/src/edge_process.cc
-index 203e43e7..93e45e06 100644
+index 203e43e7..f50658b8 100644
 --- a/src/edge_process.cc
 +++ b/src/edge_process.cc
 @@ -1,4 +1,7 @@
@@ -1971,7 +2325,30 @@ index 203e43e7..93e45e06 100644
  #endif
        } else {
          EdgeWorkerEnvUnsetLocalEnvVar(env, key);
-@@ -5026,11 +5066,9 @@ void ReportBindingFinalize(napi_env env, void* data, void* hint) {
+@@ -4402,6 +4442,10 @@ napi_value ProcessMethodsGetActiveResourcesInfoCallback(napi_env env, napi_callb
+ }
+ 
+ napi_value ProcessMethodsDlopenCallback(napi_env env, napi_callback_info info) {
++  if (EdgeExecArgvHasFlag("--no-addons")) {
++    ThrowErrorWithCode(env, "ERR_DLOPEN_DISABLED", "Cannot load native addon because loading addons is disabled.");
++    return nullptr;
++  }
+   size_t argc = 3;
+   napi_value argv[3] = {nullptr, nullptr, nullptr};
+   if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok) {
+@@ -4782,6 +4826,11 @@ napi_value ReportWriteReportCallback(napi_env env, napi_callback_info info) {
+   ReportBindingState* state = GetReportState(env);
+   if (state == nullptr) return nullptr;
+ 
++  std::error_code cwd_error;
++  if (!EdgePermit(env, kEdgePermissionWrite,
++                  requested_file.empty() ? std::filesystem::current_path(cwd_error).string() : requested_file)) {
++    return nullptr;
++  }
+   const std::string filename = ResolveReportFilename(state, requested_file);
+ 
+   napi_value report_obj = BuildReportObject(env, event_message, trigger, filename, argc >= 4 ? argv[3] : nullptr);
+@@ -5026,11 +5075,9 @@ void ReportBindingFinalize(napi_env env, void* data, void* hint) {
    OomErrorReportCallback(env, location, is_heap_oom, detail);
  }
  
@@ -1983,7 +2360,7 @@ index 203e43e7..93e45e06 100644
  
  void EdgeSetProcessArgv0(const std::string& argv0) {
    g_edge_argv0 = argv0;
-@@ -5041,6 +5079,111 @@ std::string EdgeGetProcessExecPath() {
+@@ -5041,6 +5088,111 @@ std::string EdgeGetProcessExecPath() {
    return g_edge_exec_path;
  }
  
@@ -2095,7 +2472,7 @@ index 203e43e7..93e45e06 100644
  napi_status EdgeInstallProcessObject(napi_env env,
                                        const std::string& current_script_path,
                                        const std::vector<std::string>& exec_argv,
-@@ -5369,6 +5512,8 @@ napi_status EdgeInstallProcessObject(napi_env env,
+@@ -5369,6 +5521,8 @@ napi_status EdgeInstallProcessObject(napi_env env,
      DeleteRefIfPresent(env, &state.binding_ref);
      DeleteRefIfPresent(env, &state.hrtime_buffer_ref);
      DeleteRefIfPresent(env, &state.emit_warning_sync_ref);
@@ -2104,7 +2481,7 @@ index 203e43e7..93e45e06 100644
      napi_value binding = nullptr;
      status = napi_create_object(env, &binding);
      if (status != napi_ok || binding == nullptr) return (status == napi_ok) ? napi_generic_failure : status;
-@@ -5437,6 +5582,10 @@ napi_status EdgeInstallProcessObject(napi_env env,
+@@ -5437,6 +5591,10 @@ napi_status EdgeInstallProcessObject(napi_env env,
        }
      }
      UpdateHrtimeBuffer(env, false);
@@ -2162,7 +2539,7 @@ index d3d7e0e3..fe3791fd 100644
  
  #endif  // EDGE_PROCESS_WRAP_H_
 diff --git a/src/edge_runtime.cc b/src/edge_runtime.cc
-index a1793128..23612310 100644
+index a1793128..fbe63b8b 100644
 --- a/src/edge_runtime.cc
 +++ b/src/edge_runtime.cc
 @@ -29,6 +29,15 @@
@@ -2195,6 +2572,19 @@ index a1793128..23612310 100644
  namespace {
  
  thread_local std::string g_edge_current_script_path;
+@@ -627,9 +643,9 @@ void NormalizeAssertionPropertyBlock(std::string* message) {
+ 
+   const size_t line_start = message->rfind('\n', block_pos - 1);
+   if (line_start == std::string::npos) return;
+-  if (block_pos >= 2 && message->compare(block_pos - 2, 2, " {") == 0) {
+-    return;
+-  }
++  const size_t last_frame = message->rfind("\n    at ", block_pos);
++  const size_t begun = message->find(" {\n", last_frame == std::string::npos ? 0 : last_frame + 1);
++  if (begun != std::string::npos && begun <= block_pos) return;
+   message->insert(block_pos, " {");
+ }
+ 
 @@ -905,8 +921,14 @@ bool IsProcessExiting(napi_env env) {
    return napi_get_value_bool(env, exiting_value, &exiting) == napi_ok && exiting;
  }
@@ -2325,7 +2715,42 @@ index a1793128..23612310 100644
    if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
      (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
      EmitProcessLifecycleEvent(env, "exit", GetProcessExitCodeOrZero(env), true);
-@@ -2472,10 +2538,8 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
+@@ -2260,6 +2326,7 @@ std::string ExtractProcessTitleFromExecArgv(const std::vector<std::string>& exec
+   return title;
+ }
+ 
++#ifndef EDGE_CEESAFE_OPTIONS  // CeeSafe's binding
+ edge_options::EffectiveCliState BuildEffectiveCliStateForCurrentEnv(
+     napi_env env,
+     const std::vector<std::string>& raw_exec_argv) {
+@@ -2370,6 +2437,26 @@ void ParseNodeStyleFlagsFromSource(napi_env env, const char* source_text) {
+       g_edge_effective_exec_argv.end(), source_flag_tokens.begin(), source_flag_tokens.end());
+   g_edge_process_title = ExtractProcessTitleFromExecArgv(g_edge_effective_exec_argv);
+ }
++#endif  // EDGE_CEESAFE_OPTIONS
++
++#ifdef EDGE_CEESAFE_OPTIONS
++// CeeSafe begins the env's options, and gives them as flags. False with an exception pending.
++extern "C" bool EdgeCeeOptionsBegin(napi_env env, void* to, void (*each)(void* to, const char* word, size_t length));
++
++bool BeginOptions(napi_env env) {
++  if (EdgeWorkerEnvOwnsProcessState(env)) g_edge_exec_argv = g_edge_cli_exec_argv;
++  g_edge_effective_exec_argv.clear();
++  const bool begun = EdgeCeeOptionsBegin(env, &g_edge_effective_exec_argv, [](void* to, const char* word, size_t length) {
++    static_cast<std::vector<std::string>*>(to)->emplace_back(word, length);
++  });
++  g_edge_process_title = ExtractProcessTitleFromExecArgv(g_edge_effective_exec_argv);
++  if (EdgeWorkerEnvOwnsProcessState(env)) {  // the compile cache's, which is made later here
++    EdgeTraceVariable(nullptr, "NODE_DEBUG_NATIVE");
++    EdgeTraceVariable(nullptr, "NODE_COMPILE_CACHE");
++  }
++  return begun;
++}
++#endif
+ 
+ bool IsPowerOfTwo(uint64_t value) {
+   return value != 0 && (value & (value - 1)) == 0;
+@@ -2472,13 +2559,11 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
      }
      return false;
    }
@@ -2333,30 +2758,50 @@ index a1793128..23612310 100644
 -
 -  if (!has_secure_heap) secure_heap = 0;
 -  if (!has_secure_heap_min) secure_heap_min = 0;
-+  if (secure_heap < 2) return true;
++  if (secure_heap == 0) return true;
 +  secure_heap_min = std::max<uint64_t>(2, std::min<uint64_t>({secure_heap, secure_heap_min, INT32_MAX}));
  
    std::string error;
-   if (!IsPowerOfTwo(secure_heap)) {
-@@ -2500,6 +2564,10 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
+-  if (!IsPowerOfTwo(secure_heap)) {
++  if (secure_heap != 1 && !IsPowerOfTwo(secure_heap)) {
+     error += "--secure-heap must be a power of 2";
+   }
+   if (!IsPowerOfTwo(secure_heap_min)) {
+@@ -2492,14 +2577,14 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
+ 
+   if (CRYPTO_secure_malloc_initialized() == 0 &&
+       CRYPTO_secure_malloc_init(static_cast<size_t>(secure_heap), static_cast<size_t>(secure_heap_min)) != 1) {
+-    if (error_out != nullptr) {
+-      *error_out = "Failed to initialize OpenSSL secure heap";
+-    }
+-    return false;
++    std::fprintf(stderr, "Unable to initialize openssl secure heap.\n");
+   }
    return true;
  }
  
 +extern "C" bool EdgeCeeFipsStart();
-+// `system` is 1 for --use-system-ca, 0 for --no-use-system-ca, and -1 for neither.
-+extern "C" void EdgeCeeRootsStart(bool openssl, int system);
++extern "C" void EdgeCeeRootsStart(bool openssl, bool system);  // --use-openssl-ca, --use-system-ca
 +
  bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
                                    std::string* error_out) {
  #if OPENSSL_VERSION_MAJOR < 3
-@@ -2561,6 +2629,28 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+@@ -2531,6 +2616,7 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+   }
+ 
+   std::string env_openssl_conf;
++  EdgeTraceVariable(nullptr, "OPENSSL_CONF");
+   if (const char* env = std::getenv("OPENSSL_CONF"); env != nullptr && env[0] != '\0') {
+     env_openssl_conf = env;
+     conf_file = env_openssl_conf.c_str();
+@@ -2561,6 +2647,27 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
      return false;
    }
  
 +  if ((ExecArgvHasFlagIn(exec_argv, "--enable-fips") || ExecArgvHasFlagIn(exec_argv, "--force-fips")) &&
 +      !EdgeCeeFipsStart()) {
 +    if (error_out != nullptr) {
-+      *error_out = "OpenSSL error when trying to enable FIPS:\n" + GetOpenSslErrorString();
++      *error_out = EdgeGetProcessExecPath() + ": OpenSSL error when trying to enable FIPS:\n" + GetOpenSslErrorString();
 +    }
 +    return false;
 +  }
@@ -2366,30 +2811,66 @@ index a1793128..23612310 100644
 +#else
 +  bool openssl_ca = false;
 +#endif
-+  int system_ca = -1;
++  bool system_ca = false;
 +  for (const std::string& option : exec_argv) {
 +    if (option == "--use-openssl-ca") openssl_ca = true;
 +    if (option == "--use-bundled-ca") openssl_ca = false;
-+    if (option == "--use-system-ca") system_ca = 1;
-+    if (option == "--no-use-system-ca") system_ca = 0;
++    if (option == "--use-system-ca") system_ca = true;
 +  }
 +  EdgeCeeRootsStart(openssl_ca, system_ca);
 +
    openssl_config_loaded = true;
    return true;
  #endif
-@@ -2589,7 +2679,9 @@ bool CliSourceRunsMainEntry(const char* source_text) {
+@@ -2589,7 +2696,12 @@ bool CliSourceRunsMainEntry(const char* source_text) {
  }
  
  bool ShouldExposeGc() {
 -  return ExecArgvHasFlag("--expose-gc") || ExecArgvHasFlag("--expose_gc");
++#ifdef EDGE_CEESAFE_OPTIONS
++  return false;
++#endif
 +  static std::atomic<bool> exposed{false};
 +  if (ExecArgvHasFlag("--expose-gc") || ExecArgvHasFlag("--expose_gc")) exposed = true;
 +  return exposed;
  }
  
  bool ShouldEnableSharedArrayBufferPerContext() {
-@@ -3328,6 +3420,11 @@ int RunScriptWithGlobals(napi_env env,
+@@ -2914,7 +3026,14 @@ int RunScriptWithGlobals(napi_env env,
+     }
+     return 1;
+   }
++#ifdef EDGE_CEESAFE_OPTIONS
++  if (!BeginOptions(env)) {
++    if (error_out != nullptr) *error_out = "Failed to read the options";
++    return 1;
++  }
++#else
+   ParseNodeStyleFlagsFromSource(env, source_text);
++#endif
+   if (!ConfigureSecureHeapFromExecArgv(error_out)) {
+     return 1;
+   }
+@@ -3102,6 +3221,18 @@ int RunScriptWithGlobals(napi_env env,
+     if (should_abort_worker_bootstrap()) return 1;
+     return 1;
+   }
++#ifdef EDGE_CEESAFE_OPTIONS
++  if (EdgeCeeDisablesProto()) {
++    napi_value object = nullptr;
++    napi_value prototype = nullptr;
++    if (napi_get_named_property(env, global, "Object", &object) != napi_ok ||
++        napi_get_named_property(env, object, "prototype", &prototype) != napi_ok ||
++        !EdgeCeeDisableProto(env, prototype)) {
++      if (error_out != nullptr) *error_out = "Failed to disable __proto__";
++      return 1;
++    }
++  }
++#endif
+   if (!execute_bootstrapper("internal/per_context/domexception", nullptr)) {
+     if (should_abort_worker_bootstrap()) return 1;
+     return 1;
+@@ -3328,6 +3459,11 @@ int RunScriptWithGlobals(napi_env env,
    // Keep it open while the entry source runs so a nested napi_make_callback()
    // cannot drain nextTick or microtasks in the middle of that source.
    edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
@@ -2401,7 +2882,7 @@ index a1793128..23612310 100644
    if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\0') {
      if (EdgeExecuteBuiltin(env, selected_main_builtin_id, &result)) {
        status = napi_ok;
-@@ -3353,6 +3450,7 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3353,6 +3489,7 @@ int RunScriptWithGlobals(napi_env env,
      }
      status = napi_run_script(env, script, &result);
    }
@@ -2409,7 +2890,7 @@ index a1793128..23612310 100644
    entry_callback_scope.Close();
    if (status == napi_ok) {
      napi_value wait_target = result;
-@@ -3667,6 +3765,7 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
+@@ -3667,6 +3804,7 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
    }
  
    EdgeCallbackTrace(env, "scope.checkpoint.begin");
@@ -2417,23 +2898,107 @@ index a1793128..23612310 100644
    edge::HandleScope scope(env);
    if (!scope.is_open()) {
      return scope.status();
-@@ -4041,3 +4140,5 @@ void EdgeSetScriptArgv(const std::vector<std::string>& script_argv) {
+@@ -3922,48 +4060,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
+   const char* fs_script_path = normalized_script_path.empty() ? script_path : normalized_script_path.c_str();
+   std::string source = ";";
+   g_edge_current_script_path = script_path;
+-  std::string restore_cwd;
+-#if !defined(_WIN32)
+-  {
+-    const char* node_test_dir = std::getenv("NODE_TEST_DIR");
+-    if (node_test_dir != nullptr && fs_script_path != nullptr) {
+-      const std::string script_path_s(fs_script_path);
+-      const std::string test_dir_s(node_test_dir);
+-      if (!test_dir_s.empty() && script_path_s.rfind(test_dir_s, 0) == 0) {
+-        char cwd_buf[4096] = {'\0'};
+-        if (getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) {
+-          restore_cwd = cwd_buf;
+-        }
+-        const std::size_t pos = test_dir_s.find_last_of('/');
+-        if (pos != std::string::npos) {
+-          const std::string node_root = test_dir_s.substr(0, pos);
+-          chdir(node_root.c_str());
+-        }
+-      }
+-    }
+-    if (restore_cwd.empty() && fs_script_path != nullptr) {
+-      const std::string script_path_s(fs_script_path);
+-      constexpr std::string_view kVendoredTestAlias = "/.workspace/test/";
+-      constexpr std::string_view kVendoredWorkspaceDir = "/.workspace";
+-      const std::size_t alias_pos = script_path_s.find(kVendoredTestAlias);
+-      if (alias_pos != std::string::npos) {
+-        char cwd_buf[4096] = {'\0'};
+-        if (getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) {
+-          const std::string cwd(cwd_buf);
+-          const std::string alias_root =
+-              script_path_s.substr(0, alias_pos + kVendoredWorkspaceDir.size());
+-          if (cwd == alias_root) {
+-            restore_cwd = cwd;
+-            const std::string inferred_test_dir = script_path_s.substr(0, alias_pos);
+-            if (!inferred_test_dir.empty()) {
+-              chdir(inferred_test_dir.c_str());
+-            }
+-          }
+-        }
+-      }
+-    }
+-  }
+-#endif
+   const int rc =
+       RunScriptWithGlobals(
+           env,
+@@ -3973,11 +4069,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
+           error_out,
+           keep_event_loop_alive,
+           EdgeBootstrapMode::kMainThread);
+-#if !defined(_WIN32)
+-  if (!restore_cwd.empty()) {
+-    chdir(restore_cwd.c_str());
+-  }
+-#endif
+   g_edge_current_script_path.clear();
+   return rc;
+ }
+@@ -4041,3 +4132,5 @@ void EdgeSetScriptArgv(const std::vector<std::string>& script_argv) {
  void EdgeSetExecArgv(const std::vector<std::string>& exec_argv) {
    g_edge_cli_exec_argv = exec_argv;
  }
 +
 +const std::vector<std::string>& EdgeExecArgv() { return g_edge_exec_argv; }
 diff --git a/src/edge_runtime.h b/src/edge_runtime.h
-index e0666b27..ae69b390 100644
+index e0666b27..9cb24cfd 100644
 --- a/src/edge_runtime.h
 +++ b/src/edge_runtime.h
-@@ -35,7 +35,8 @@ bool EdgeValidateOpenSslCsprng();
+@@ -35,7 +35,31 @@ bool EdgeValidateOpenSslCsprng();
  void EdgeSetCurrentScriptPath(const std::string& script_path);
  void EdgeSetScriptArgv(const std::vector<std::string>& script_argv);
  void EdgeSetExecArgv(const std::vector<std::string>& exec_argv);
 -bool EdgeExecArgvHasFlag(const char* flag);
 +const std::vector<std::string>& EdgeExecArgv();  // the thread's own, whatever process.execArgv has become
 +extern "C" bool EdgeExecArgvHasFlag(const char* flag);  // C, for CeeSafe
++
++// Says that a variable of the env, or of the process for a null env, was used, if it is to be said.
++#ifdef EDGE_CEESAFE_OPTIONS
++extern "C" void EdgeCeeTraceVariable(napi_env env, const char* what, const char* name, size_t length);
++inline void EdgeTraceVariable(napi_env env, std::string_view name) { EdgeCeeTraceVariable(env, "get", name.data(), name.size()); }
++#else
++inline void EdgeTraceVariable(napi_env, std::string_view) {}
++#endif
++
++enum EdgePermissionScope : size_t { kEdgePermissionRead = 1, kEdgePermissionWrite = 2, kEdgePermissionInspector = 6 };
++#ifdef EDGE_CEESAFE_OPTIONS
++extern "C" bool EdgeCeeDisablesProto();
++extern "C" bool EdgeCeeDisableProto(napi_env env, napi_value prototype);
++extern "C" bool EdgeCeePermit(napi_env env, size_t scope, const char* resource, size_t length, bool throws);
++#endif
++// Whether the env may do this; if not, ERR_ACCESS_DENIED has been thrown when `throws`.
++inline bool EdgePermit(napi_env env, EdgePermissionScope scope, const std::string& resource, bool throws = true) {
++#ifdef EDGE_CEESAFE_OPTIONS
++  return EdgeCeePermit(env, scope, resource.data(), resource.size(), throws);
++#else
++  return true;
++#endif
++}
  bool EdgeReadExecArgvUint64Option(const char* prefix, uint64_t* out, bool* found);
  bool EdgeFinalizeFatalExceptionNow(napi_env env,
                                     napi_value exception,
@@ -3185,7 +3750,7 @@ index ab3b88e4..d8b2e927 100644
  
  #endif  // EDGE_URL_PATTERN_H_
 diff --git a/src/edge_util.cc b/src/edge_util.cc
-index 3a7f5edb..1b80c9c7 100644
+index 3a7f5edb..1a6e9628 100644
 --- a/src/edge_util.cc
 +++ b/src/edge_util.cc
 @@ -31,6 +31,9 @@
@@ -3213,7 +3778,27 @@ index 3a7f5edb..1b80c9c7 100644
    std::string module_id;
    std::string key;
    bool enumerable = true;
-@@ -733,6 +742,11 @@ napi_value DefineLazyPropertiesCallback(napi_env env, napi_callback_info info) {
+@@ -506,19 +515,6 @@ napi_value GuessHandleType(napi_env env, napi_callback_info info) {
+     return Undefined(env);
+   }
+   uv_handle_type t = uv_guess_handle(static_cast<uv_file>(fd));
+-#ifndef _WIN32
+-  if (fd == 0 && t == UV_FILE) {
+-    struct stat fd_stat {};
+-    struct stat null_stat {};
+-    if (fstat(fd, &fd_stat) == 0 &&
+-        stat("/dev/null", &null_stat) == 0 &&
+-        S_ISCHR(fd_stat.st_mode) &&
+-        S_ISCHR(null_stat.st_mode) &&
+-        fd_stat.st_rdev == null_stat.st_rdev) {
+-      t = UV_NAMED_PIPE;
+-    }
+-  }
+-#endif
+   napi_value result = nullptr;
+   if (napi_create_uint32(env, GetUVHandleTypeCode(t), &result) != napi_ok || result == nullptr) {
+     return Undefined(env);
+@@ -733,6 +729,11 @@ napi_value DefineLazyPropertiesCallback(napi_env env, napi_callback_info info) {
      data->enumerable = enumerable;
      LazyPropertyData* raw_data = data.get();
      store.entries.emplace_back(std::move(data));
@@ -3225,7 +3810,7 @@ index 3a7f5edb..1b80c9c7 100644
  
      napi_property_descriptor descriptor = {
          .utf8name = raw_data->key.c_str(),
-@@ -1003,6 +1017,14 @@ std::string_view TrimSpaces(std::string_view input) {
+@@ -1003,6 +1004,14 @@ std::string_view TrimSpaces(std::string_view input) {
  
  std::map<std::string, std::string> ParseDotenvContent(const std::string& input) {
    std::map<std::string, std::string> store;
@@ -3240,7 +3825,7 @@ index 3a7f5edb..1b80c9c7 100644
  
    std::string lines = input;
    lines.erase(std::remove(lines.begin(), lines.end(), '\r'), lines.end());
-@@ -1132,8 +1154,10 @@ napi_value ParseEnvCallback(napi_env env, napi_callback_info info) {
+@@ -1132,8 +1141,10 @@ napi_value ParseEnvCallback(napi_env env, napi_callback_info info) {
  
    for (const auto& [key, value] : parsed) {
      napi_value value_v = nullptr;
@@ -3253,7 +3838,7 @@ index 3a7f5edb..1b80c9c7 100644
      }
    }
  
-@@ -1256,7 +1280,7 @@ bool InstallShouldAbortToggle(napi_env env, napi_value binding) {
+@@ -1256,7 +1267,7 @@ bool InstallShouldAbortToggle(napi_env env, napi_value binding) {
  }
  
  enum class TypeCheckKind : uintptr_t {
@@ -3389,8 +3974,41 @@ index aef5e762..866c3081 100644
  void AsyncWrapPushContext(napi_env env,
                            double async_id,
                            double trigger_async_id,
+diff --git a/src/internal_binding/binding_heap_utils.cc b/src/internal_binding/binding_heap_utils.cc
+index 88a367ab..b121bdab 100644
+--- a/src/internal_binding/binding_heap_utils.cc
++++ b/src/internal_binding/binding_heap_utils.cc
+@@ -1,7 +1,10 @@
+ #include "internal_binding/binding_initializers.h"
+ 
++#include "edge_runtime.h"
+ #include "internal_binding/helpers.h"
+ 
++#include <filesystem>
++
+ #include <string>
+ 
+ namespace internal_binding {
+@@ -47,9 +50,16 @@ napi_value HeapUtilsTriggerHeapSnapshot(napi_env env, napi_callback_info info) {
+   if (argc >= 1 && argv[0] != nullptr) {
+     napi_valuetype t = napi_undefined;
+     if (napi_typeof(env, argv[0], &t) == napi_ok && t == napi_string) {
+-      return argv[0];
++      size_t length = 0;
++      napi_get_value_string_utf8(env, argv[0], nullptr, 0, &length);
++      std::string path(length + 1, '\0');
++      napi_get_value_string_utf8(env, argv[0], path.data(), path.size(), &length);
++      path.resize(length);
++      return EdgePermit(env, kEdgePermissionWrite, path) ? argv[0] : nullptr;
+     }
+   }
++  std::error_code ec;
++  if (!EdgePermit(env, kEdgePermissionWrite, std::filesystem::current_path(ec).string())) return nullptr;
+ 
+   napi_value out = nullptr;
+   napi_create_string_utf8(env, "HeapSnapshot.heapsnapshot", NAPI_AUTO_LENGTH, &out);
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..9b53f0ce 100644
+index 2f0cb465..81d6fec4 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
 @@ -7,36 +7,36 @@ namespace internal_binding {
@@ -3427,8 +4045,9 @@ index 2f0cb465..9b53f0ce 100644
  napi_value InitMksnapshot(napi_env env);
  napi_value InitModuleWrap(napi_env env);
 -napi_value InitPerformance(napi_env env);
+-napi_value InitPermission(napi_env env);
 +extern "C" napi_value InitPerformance(napi_env env);  // or CeeSafe's
- napi_value InitPermission(napi_env env);
++extern "C" napi_value InitPermission(napi_env env);  // or CeeSafe's
  napi_value InitSea(napi_env env);
  napi_value InitSerdes(napi_env env);
 -napi_value InitStreamPipe(napi_env env);

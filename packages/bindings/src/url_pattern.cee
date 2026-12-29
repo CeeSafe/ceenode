@@ -2040,12 +2040,12 @@ impl Methods for UrlPatternMethods {
 /// The binding: { URLPattern }, whose prototype has the getters, then exec and test, then its constructor, in Node's
 /// order. The primordials it runs on are kept first.
 fn urlPatternBinding(env: Env) -> Result<Value, Failure> {
-    let global = env.global()?;
-    let regexp = global.get(c"RegExp")?;
+    let builtins = env.builtins()?;
+    let regexp = builtins.get(c"RegExp")?;
     let primordials = env.array(3)?;
     primordials.setAt(0, regexp)?;
     primordials.setAt(1, regexp.get(c"prototype")?.get(c"exec")?)?;
-    primordials.setAt(2, global.get(c"Object")?.get(c"create")?)?;
+    primordials.setAt(2, builtins.get(c"create")?)?;
     keep<PatternPrimordials>(primordials)?;
     let class_ = defineClass<UrlPattern>(env)?;
     let prototype = class_.get(c"prototype")?;

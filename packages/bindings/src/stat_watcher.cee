@@ -243,6 +243,7 @@ fn statStart(call: Call) -> Result<Value, Failure> {
     if (poll.phase.get() == Phase.Gone) { return env.undefined(); }
     if (call.count() != 2) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "start() takes the filename and the interval")); }
     let path = fsPath(env, call.argument(0))?;
+    permit(env, SCOPE_READ, upToZero(path.view()))?;
     let interval = exactUint32(call.argument(1))? ?? {
         return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"interval\" argument must be a uint32"));
     };
@@ -310,7 +311,7 @@ fn statWatcher<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
     let class_ = classOf<StatWatcherClass>(env)?;
     let handleWrap = classOf<StatHandleWrap>(env)?;
     requestInherit(env, handleWrap)?;
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, handleWrap.get(c"prototype")?][..])?;
     return Ok(class_);
 }

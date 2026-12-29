@@ -376,8 +376,7 @@ struct Flight {
 }
 
 /// Node's --test-udp-no-try-send: every send waits for libuv.
-/// Safety: Edge.js reads its arguments, which do not change once the process has started.
-fn noTrySend() -> bool => unsafe { EdgeExecArgvHasFlag(c"--test-udp-no-try-send".ptr()) };
+fn noTrySend(env: Env) -> Result<bool, Failure> => optionOn(env, "--test-udp-no-try-send");
 
 /// send(req, list, count, port, address, hasCallback), or send(req, list, count, hasCallback) on a connected socket:
 /// the buffers of `list`, its first `count`, as one datagram. The length plus one when it went at once; 0 when it
@@ -443,7 +442,7 @@ fn sendWith(call: Call, family: i32) -> Result<Value, Failure> {
     for (i in 0usize..bufs.length) { size += bufs[i].len; }
     var first: usize = 0;
     var skip: usize = 0;
-    if (!noTrySend()) {
+    if (!noTrySend(env)?) {
         let tried = unsafe { uv_udp_try_send(udp.handle.get(), bufs.view().ptr as *uv_buf_t, truncate<u32>(bufs.length), addr) };
         if (tried >= 0) {
             var sent = truncate<usize>(tried);
@@ -1141,7 +1140,7 @@ fn udpHandleIn(value: Value) -> Result<*mut void, Failure> {
 
 fn udpWrap(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let setPrototypeOf = object.get(c"setPrototypeOf")?;
     let asyncWrap = classOf<UdpAsyncWrap>(env)?.get(c"prototype")?;
     let handleWrap = classOf<UdpHandleWrap>(env)?.get(c"prototype")?;

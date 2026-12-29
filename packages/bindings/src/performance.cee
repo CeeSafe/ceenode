@@ -474,7 +474,7 @@ fn fill(call: Call, asBigInt: bool) -> Result<Value, Failure> {
     let state = stateFor(env.host(), env.id())?;
     let set = match (state.mapSet.read().data()) {
         Some(set) => set.value(env)?,
-        null => env.global()?.get(c"Map")?.get(c"prototype")?.get(c"set")?,
+        null => env.builtins()?.get(c"mapSet")?,
     };
     for (i in 0..steps.length) {
         let key = env.number(steps[i].percentile)?;
@@ -1060,10 +1060,10 @@ fn performance(env: Env) -> Result<Value, Failure> {
     // The event-loop histogram's class, with HandleWrap's prototype under its own, as Node's template inherits it.
     let interval = classOf<Interval>(env)?;
     let handleWrap = classOf<HandleWrap>(env)?;
-    let setPrototypeOf = env.global()?.get(c"Object")?.get(c"setPrototypeOf")?;
+    let setPrototypeOf = env.builtins()?.get(c"setPrototypeOf")?;
     let _ = setPrototypeOf.call(env.undefined()?, [interval.get(c"prototype")?, handleWrap.get(c"prototype")?][..])?;
     let _ = state.intervalClass.replace(Some(Reference.of(interval)?));
-    let _ = state.mapSet.replace(Some(Reference.of(env.global()?.get(c"Map")?.get(c"prototype")?.get(c"set")?)?));
+    let _ = state.mapSet.replace(Some(Reference.of(env.builtins()?.get(c"mapSet")?)?));
 
     let buffer = env.arrayBuffer(STATE_BYTES)?;
     let observers = env.typedArray(Typed.Uint32, buffer, OBSERVERS_OFFSET, ENTRY_TYPES)?;

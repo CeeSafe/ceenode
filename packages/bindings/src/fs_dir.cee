@@ -588,6 +588,10 @@ fn opendir(call: Call) -> Result<Value, Failure> {
     let reqv = call.argument(2);
     if (reqv.kind()? != Kind.Undefined) {
         let fsRequest = fsRequestOf(env, reqv)?;
+        if (!permitted(env, SCOPE_READ, upToZero(path.view()))?) {
+            fsRequestTell(env, reqv, fsRequest, accessDenied(env, SCOPE_READ, upToZero(path.view()))?, true)?;
+            return env.undefined();
+        }
         return dispatch(env, reqv, fsRequest, DirOp.Open, encoding, null, 0 as *mut Dir, path);
     }
     return openNow(env, path, true);
@@ -601,6 +605,7 @@ fn opendirSync(call: Call) -> Result<Value, Failure> {
 
 /// Safety: as opendir.
 fn openNow<region s>(env: Env<s>, path: Vector<u8>, named: bool) -> Result<Value<s>, Failure> {
+    permit(env, SCOPE_READ, upToZero(path.view()))?;
     var fs: uv_fs_s;
     let error = unsafe { uv_fs_opendir(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, path.view().ptr as *CChar, 0 as extern "C" fn(*mut uv_fs_s)) };
     let opened = unsafe { uv_fs_get_ptr(borrow fs as *uv_fs_s) } as *mut UvDir;

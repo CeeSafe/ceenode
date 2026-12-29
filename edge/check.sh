@@ -57,6 +57,8 @@ same "crypto's certificates" "$N" crypto-x509-dump.js
 same "crypto's secure contexts and root certificates" "$N" crypto-context-dump.js
 same "crypto's names and key agreement" "$N" crypto-agree-dump.js
 same "crypto's derivation" "$N" crypto-derive-dump.js
+same options "$N" options-dump.js
+same permission "$N" permission-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -114,6 +116,9 @@ misuse crypto-sig-misuse.js
 misuse crypto-x509-misuse.js
 misuse crypto-context-misuse.js
 misuse crypto-derive-misuse.js
+misuse options-misuse.js
+misuse builtins-misuse.js
+misuse permission-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
@@ -166,8 +171,7 @@ misuse stream-under-misuse.js
 # The process_methods binding's are process's, with the usage of memory and of the processor, the files of variables
 # and the tests that abort. Of them, test-process-finalization fails when V8 collects its worker's object before the
 # worker ends, which hangs on how much has been allocated by then, on any build;
-# test-process-load-env-file, -execve-permission-fail, test-dotenv-node-options and -edge-cases need Node's
-# permission model; and test-process-versions lists what Node is built of. The last four fail on both builds.
+# and test-process-versions lists what Node is built of, and fails on both builds.
 # The tty_wrap binding's are tty's, those of test/pseudo-tty, which the runner gives a pseudo-terminal each, the
 # process's own streams', the console's and readline's, those of writes and ends over Edge.js's stream base, which a
 # TTY shares with pipes and sockets, and the async hooks of handles and their requests. Of them three of pseudo-tty
@@ -197,6 +201,11 @@ misuse stream-under-misuse.js
 # The crypto binding's are all of crypto's and Web Crypto's, with the async hooks of its jobs and the web-platform tests
 # (below), and test-util-types, which has a secure context's _external. async-hooks/test-crypto-pbkdf2, test-crypto-x509
 # and test-util-types fail on the C++ build.
+# The options and permission bindings' are those of the command line, NODE_OPTIONS, files of variables and of options, the
+# compile cache and --permission, which the C++ build ignores. Of them test-process-env-allowed-flags-are-documented and
+# test-cli-node-print-help want a build without an inspector to refuse --cpu-prof, --inspect and their kin, which are
+# taken here, and do nothing; two of WASI need its binding; test-force-repl wants Node's greeting, and Edge.js has its
+# own; and test-max-old-space-size-percentage fails on a machine of more than 4 GB, the most that Edge.js's V8 takes.
 cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blocklist|socketaddress|string-decoder|stringbytes|buffer-tostring|signal|process-remove-all-signal-listeners|process-(uid-gid|euid-egid|getgroups|setgroups|initgroups|env)|safe-get-env|module-globalpaths-nodepath|child-process-uid-gid|worker-process-env).*)\.js$/parallel\/\1/p'
   echo async-hooks/test-signalwrap; echo async-hooks/test-graph.signal; echo async-hooks/test-fseventwrap
   ls test/parallel | sed -nE 's/^(test-fs-(promises-)?watch.*)\.js$/parallel\/\1/p'
@@ -244,13 +253,17 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/async-hooks | sed -nE 's/^(test-(fsreqcallback|statwatcher|graph\.fsreq|graph\.statwatcher).*)\.js$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(crypto|webcrypto|openssl-ca-options|util-types)[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-crypto.*)\.js$/async-hooks\/\1/p'
-  } | grep -vE 'test-performance-gc$' \
+  ls test/parallel | sed -nE 's/^(test-(permission|cli-|options-binding|disable-proto|compile-cache|trace-env|preload|v8-flag|no-addons|repl-cli|force-repl|eval-disallow|node-run|max-old-space|pending-deprecation|set-http-max|tls-cli).*)\.(js|mjs)$/parallel\/\1/p'
+  echo es-module/test-cjs-legacyMainResolve-permission
+  ls test/module-hooks | sed -nE 's/^(test-.*permission.*)\.mjs$/module-hooks\/\1/p'
+  } | grep -vE 'test-performance-gc$|test-process-env-allowed-flags-are-documented$|test-cli-node-print-help$' \
+  | grep -vE 'test-permission-(allow-wasi-cli|wasi)$|test-force-repl$|test-max-old-space-size-percentage$' \
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
   | grep -vE 'test-trace-events-api$|test-zlib-unused-weak$' \
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
   | grep -vE 'test-worker-(error-stack-getter-throws|stack-overflow-stack-size)$' \
   | grep -vE 'test-module-(version|print-timing)$' \
-  | grep -vE 'test-process-(finalization|load-env-file|execve-permission-fail|versions)$|test-dotenv-(node-options|edge-cases)$' \
+  | grep -vE 'test-process-(finalization|versions)$' \
   | grep -vE 'pseudo-tty/test-(fatal-error|start-trace-sigint|trace-sigint)$|test-stdin-pause-resume$|test-stdio-pipe-redirect$' \
   | grep -vE 'test-tls-connect-abort-controller$' \
   | grep -vE 'test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \

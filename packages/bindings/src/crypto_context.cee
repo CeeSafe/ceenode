@@ -732,6 +732,7 @@ fn contextEngineKey(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let _ = contextLive(call)?;
     if (call.count() != 2) { return Err(cryptoMisuse(env, "The arguments must be a key's name and an engine's")); }
+    engineAllowed(env)?;
     let id = contextNamed(call.argument(1))?;
     let name = contextNamed(call.argument(0))?;
     let own = contextLive(call)?;
@@ -755,6 +756,7 @@ fn contextClientEngine(call: Call) -> Result<Value, Failure> {
     let own = contextLive(call)?;
     let id = contextText(call, "The \"clientCertEngine\" argument must be of type string")?;
     if (own.clientEngine.get()) { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: The SecureContext has a client certificate engine")); }
+    engineAllowed(env)?;
     let _quiet = Quiet.now();
     let engine = Engine.named(id.view());
     if (engine.raw.isNull()) { return Err(engineMissing(env, id.view())); }

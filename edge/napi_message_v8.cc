@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -14,6 +15,9 @@
 #include <utility>
 #include <vector>
 
+#if defined(__GLIBC__) || defined(__APPLE__)
+#include <execinfo.h>
+#endif
 #include <v8.h>
 
 #include "internal/napi_v8_env.h"
@@ -352,6 +356,49 @@ struct EdgeCeeEnvironment {
   void (*warn)(napi_env env, napi_value value);
 };
 
+// CeeSafe's: what the env does as one of its variables is used, or the process for a null env. 1 for --trace-env, 2 for
+// --trace-env-js-stack, 4 for --trace-env-native-stack.
+extern "C" uint32_t EdgeCeeTracesVariables(napi_env env);
+
+// Node's TraceEnvVar: says what is done, with the variable unless it is null, and shows where.
+extern "C" void EdgeCeeTraceVariable(napi_env env, const char* what, const char* name, size_t length) {
+  const uint32_t traces = EdgeCeeTracesVariables(env);
+  if ((traces & 1) != 0) {
+    if (name == nullptr) {
+      std::fprintf(stderr, "[--trace-env] %s\n", what);
+    } else {
+      std::fprintf(stderr, "[--trace-env] %s \"%.*s\"\n", what, static_cast<int>(length), name);
+    }
+  }
+#if defined(__GLIBC__) || defined(__APPLE__)
+  if ((traces & 4) != 0) {
+    void* frames[256];
+    const int count = backtrace(frames, 256);
+    char** names = backtrace_symbols(frames, count);
+    std::fprintf(stderr, "----- Native stack trace -----\n\n");
+    for (int i = 1; names != nullptr && i < count; ++i) std::fprintf(stderr, "%2d: %s\n", i, names[i]);
+    std::free(names);
+  }
+#endif
+  v8::Isolate* isolate = v8::Isolate::TryGetCurrent();
+  if ((traces & 2) == 0 || isolate == nullptr) return;
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::StackTrace> stack = v8::StackTrace::CurrentStackTrace(isolate, 10, v8::StackTrace::kDetailed);
+  if (stack->GetFrameCount() == 0) return;
+  std::fprintf(stderr, "\n----- JavaScript stack trace -----\n\n");
+  for (int i = 0; i < stack->GetFrameCount(); ++i) {
+    v8::Local<v8::StackFrame> frame = stack->GetFrame(isolate, i);
+    v8::String::Utf8Value function(isolate, frame->GetFunctionName());
+    v8::String::Utf8Value script(isolate, frame->GetScriptName());
+    const bool named = frame->IsEval() || function.length() != 0;
+    const char* file = *script != nullptr ? *script : "(null)";
+    std::fprintf(stderr, named ? "%d: %s (%s:%d:%d)\n" : "%d: %s%s:%d:%d\n", i + 1,
+                 frame->IsEval() ? "[eval]" : named ? *function : "", file, frame->GetLineNumber(), frame->GetColumn());
+    if (frame->IsEval()) break;
+  }
+  std::fprintf(stderr, "\n\n");
+}
+
 namespace {
 
 struct EnvironmentObject {
@@ -369,8 +416,11 @@ std::string Text(v8::Isolate* isolate, v8::Local<v8::String> string) {
   return *text != nullptr ? std::string(*text, text.length()) : std::string();
 }
 
-bool Get(const EnvironmentObject& own, v8::Local<v8::Name> name, std::string* value) {
-  return own.variables->get(own.env, Text(own.env->isolate, name.As<v8::String>()), value);
+bool Get(const EnvironmentObject& own, const char* what, v8::Local<v8::Name> name, std::string* value) {
+  const std::string key = Text(own.env->isolate, name.As<v8::String>());
+  const bool found = own.variables->get(own.env, key, value);
+  EdgeCeeTraceVariable(own.env, what, key.data(), key.size());
+  return found;
 }
 
 v8::Intercepted GetVariable(v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
@@ -380,7 +430,7 @@ v8::Intercepted GetVariable(v8::Local<v8::Name> name, const v8::PropertyCallback
   }
   std::string value;
   v8::Local<v8::String> string;
-  if (!Get(EnvironmentOf(info), name, &value) ||
+  if (!Get(EnvironmentOf(info), "get", name, &value) ||
       !v8::String::NewFromUtf8(info.GetIsolate(), value.data(), v8::NewStringType::kNormal, static_cast<int>(value.size()))
            .ToLocal(&string)) {
     return v8::Intercepted::kNo;
@@ -399,13 +449,15 @@ v8::Intercepted SetVariable(v8::Local<v8::Name> name, v8::Local<v8::Value> value
   v8::Local<v8::String> key;
   v8::Local<v8::String> string;
   if (!name->ToString(context).ToLocal(&key) || !value->ToString(context).ToLocal(&string)) return v8::Intercepted::kYes;
-  own.variables->set(own.env, Text(isolate, key), Text(isolate, string));
+  const std::string variable = Text(isolate, key);
+  own.variables->set(own.env, variable, Text(isolate, string));
+  EdgeCeeTraceVariable(own.env, "set", variable.data(), variable.size());
   return v8::Intercepted::kYes;
 }
 
 v8::Intercepted QueryVariable(v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Integer>& info) {
   std::string value;
-  if (!name->IsString() || !Get(EnvironmentOf(info), name, &value)) return v8::Intercepted::kNo;
+  if (!name->IsString() || !Get(EnvironmentOf(info), "query", name, &value)) return v8::Intercepted::kNo;
   info.GetReturnValue().Set(v8::None);
   return v8::Intercepted::kYes;
 }
@@ -413,7 +465,9 @@ v8::Intercepted QueryVariable(v8::Local<v8::Name> name, const v8::PropertyCallba
 v8::Intercepted DeleteVariable(v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Boolean>& info) {
   if (name->IsString()) {
     const EnvironmentObject& own = EnvironmentOf(info);
-    own.variables->unset(own.env, Text(info.GetIsolate(), name.As<v8::String>()));
+    const std::string variable = Text(info.GetIsolate(), name.As<v8::String>());
+    own.variables->unset(own.env, variable);
+    EdgeCeeTraceVariable(own.env, "delete", variable.data(), variable.size());
   }
   info.GetReturnValue().Set(true);
   return v8::Intercepted::kYes;
@@ -421,6 +475,7 @@ v8::Intercepted DeleteVariable(v8::Local<v8::Name> name, const v8::PropertyCallb
 
 void ListVariables(const v8::PropertyCallbackInfo<v8::Array>& info) {
   const EnvironmentObject& own = EnvironmentOf(info);
+  EdgeCeeTraceVariable(own.env, "enumerate environment variables", nullptr, 0);
   v8::Isolate* isolate = info.GetIsolate();
   std::vector<v8::Local<v8::Value>> names;
   for (const std::string& key : own.variables->keys(own.env)) {

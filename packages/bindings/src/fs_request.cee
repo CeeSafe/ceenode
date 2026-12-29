@@ -311,6 +311,61 @@ fn fsError<region s>(env: Env<s>, work: borrow FsWork, error: i32, path: Slice<u
     return uvExceptionTo(env, error, fsSyscall(work.op), null, path, dest);
 }
 
+// What an operation may do.
+
+/// What the operation needs to be allowed: the scope for the path, or for the one it goes to; null past the last.
+struct FsNeed { scope: usize; dest: bool; }
+
+fn fsNeed(work: borrow FsWork, index: usize) -> FsNeed? {
+    let here = match (work.op) {
+        FsOp.Access | FsOp.Stat | FsOp.Statfs | FsOp.Scandir | FsOp.Readlink => fsNeedOf(index, [SCOPE_READ][..], 1),
+        FsOp.Symlink | FsOp.Link | FsOp.Rename => fsNeedOf(index, [SCOPE_READ, SCOPE_WRITE, SCOPE_WRITE][..], 2),
+        FsOp.CopyFile => fsNeedOf(index, [SCOPE_READ, SCOPE_WRITE][..], 1),
+        FsOp.Unlink | FsOp.Rmdir | FsOp.Mkdir | FsOp.Mkdirp | FsOp.Chmod | FsOp.Chown | FsOp.Lchown | FsOp.Utime | FsOp.Lutime |
+            FsOp.Mkdtemp => fsNeedOf(index, [SCOPE_WRITE][..], 1),
+        FsOp.Open | FsOp.OpenHandle => fsNeedToOpen(work.flags, index),
+        _ => null,
+    };
+    return here;
+}
+
+/// The need at `index`, of which those from `there` on are for the path that the operation goes to.
+fn fsNeedOf(index: usize, scopes: Slice<usize>, there: usize) -> FsNeed? =>
+    if (index < scopes.length) Some(FsNeed { scope: scopes[index], dest: index >= there }) else null;
+
+fn fsNeedToOpen(flags: i32, index: usize) -> FsNeed? {
+    let given = truncate<u32>(flags);
+    let way = given & 3;
+    let writes = way != truncate<u32>(O_RDONLY) ||
+        (given & (truncate<u32>(O_APPEND) | truncate<u32>(O_CREAT) | truncate<u32>(O_TRUNC))) != 0;
+    if (way == truncate<u32>(O_WRONLY)) { return fsNeedOf(index, [SCOPE_WRITE][..], 1); }
+    return if (writes) fsNeedOf(index, [SCOPE_READ, SCOPE_WRITE][..], 2) else fsNeedOf(index, [SCOPE_READ][..], 1);
+}
+
+/// Whether what is not allowed is thrown also when there is a request, which then never hears of it.
+fn fsThrowsDenied(op: FsOp) -> bool => match (op) {
+    FsOp.Symlink | FsOp.Readlink | FsOp.Rmdir | FsOp.Mkdir | FsOp.Mkdirp | FsOp.Chmod | FsOp.Utime | FsOp.Lutime | FsOp.OpenHandle => true,
+    _ => false,
+};
+
+/// The error for the first thing that the operation needs and the env may not; null when it may do all of it.
+fn fsDenied<region s>(env: Env<s>, work: borrow FsWork) -> Result<Value<s>?, Failure> {
+    if (!isLimited(env)?) { return Ok(null); }
+    var index: usize = 0;
+    while (fsNeed(work, index) is Some(need)) {
+        let path = upToZero(if (need.dest) work.dest.view() else work.path.view());
+        if (!permitted(env, need.scope, path)?) { return Ok(Some(accessDenied(env, need.scope, path)?)); }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+/// Throws that error.
+fn fsPermit(env: Env, work: borrow FsWork) -> Result<void, Failure> {
+    if (fsDenied(env, work)? is Some(error)) { return Err(env.throw_(error)); }
+    return Ok();
+}
+
 // At once.
 
 /// Errors of stat and lstat that are answered with undefined.
@@ -320,6 +375,7 @@ enum FsQuiet { None, NoEntry, NoEntryOrDirectory }
 /// Does the operation now, and answers it or throws.
 /// Safety: `uv` is a C local that libuv fills for the call, and is cleaned up once, on every path.
 fn fsNow<region s>(env: Env<s>, work: borrow FsWork, quiet: FsQuiet) -> Result<Value<s>, Failure> {
+    fsPermit(env, work)?;
     var uv: uv_fs_s;
     let raw = borrow mut uv as *mut uv_fs_s;
     let error = unsafe { fsStart(0 as *mut uv_loop_s, raw, work, fsAtOnce()) };
@@ -524,9 +580,14 @@ struct FsCall {
 fn fsCallOf<region h>(raw: *mut FsCall) -> borrow(h) FsCall => unsafe { Ptr.toBorrow(raw as *FsCall) };
 
 /// The operation goes to libuv, for the request. An error that libuv gives at once is told now, as Node's AsyncCall does,
-/// and names no path.
-fn fsLater<region s>(env: Env<s>, ask: FsAsk<s>, work: FsWork) -> Result<Value<s>, Failure> =>
-    fsLaterWith(env, ask, work, KeptPieces { held: Vector<HeldMemory>.create(), bytes: Vector<u8>.create() }, null, 0);
+/// and names no path; so is one for what the env may not do.
+fn fsLater<region s>(env: Env<s>, ask: FsAsk<s>, work: FsWork) -> Result<Value<s>, Failure> {
+    if (fsDenied(env, borrow work)? is Some(error)) {
+        fsRequestTell(env, ask.object, ask.request, error, true)?;
+        return Ok(ask.answer);
+    }
+    return fsLaterWith(env, ask, work, KeptPieces { held: Vector<HeldMemory>.create(), bytes: Vector<u8>.create() }, null, 0);
+}
 
 /// Safety: the box is libuv's from a dispatch that succeeds until fsDone, and freed here otherwise; the hook goes before
 /// it does. The request lives in its object, which the box holds.

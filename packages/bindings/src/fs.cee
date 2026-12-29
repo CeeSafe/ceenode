@@ -7,7 +7,7 @@ import napi;
 // StatWatcher is in stat_watcher.cee, and FileHandle in file_handle.cee.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a request used twice), this
 // throws.
-// Not here: the permission model's checks, trace events and --trace-sync-io, which Edge.js has no model for.
+// Not here: trace events and --trace-sync-io, which Edge.js has no model for.
 
 /// How much of a file is read at a time when its size is not known.
 const FS_READ_ROOM: usize = 8192;
@@ -169,6 +169,7 @@ const FS_WRONG_MODE: StringView<static> = "The \"mode\" argument must be an int3
 
 /// The operation, for the request at `index` when there are arguments enough, and otherwise now.
 fn fsRun<region s>(call: Call<s>, index: usize, work: FsWork) -> Result<Value<s>, Failure> {
+    if (fsThrowsDenied(work.op)) { fsPermit(call.env(), borrow work)?; }
     if (call.count() > index) { return fsLater(call.env(), fsAsked(call, index, work.bigint)?, work); }
     return fsNow(call.env(), borrow work, FsQuiet.None);
 }
@@ -231,6 +232,7 @@ fn fsOpenHandle(call: Call) -> Result<Value, Failure> => fsRunOr(call, 3, 4, fsO
 /// Safety: as fsNow.
 fn fsRunOr<region s>(call: Call<s>, index: usize, ctx: usize, work: FsWork) -> Result<Value<s>, Failure> {
     let env = call.env();
+    fsPermit(env, borrow work)?;
     if (fsAskedIf(call, index, false)? is Some(ask)) { return fsLater(env, ask, work); }
     let told = fsContext(call, ctx)?;
     var uv: uv_fs_s;
@@ -308,6 +310,7 @@ fn fsMkdir(call: Call) -> Result<Value, Failure> {
     if (call.argument(2).kind()? != Kind.Boolean) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"recursive\" argument must be of type boolean")); }
     if (!call.argument(2).asBool()?) { return fsRun(call, 3, work); }
     work.op = FsOp.Mkdirp;
+    fsPermit(env, borrow work)?;
     if (call.count() > 3) { return fsRun(call, 3, work); }
     let making = DirsMaking.of(work.path.view())?;
     let error = dirsMakeNow(borrow making, work.mode);
@@ -552,6 +555,7 @@ fn fsWriteString(call: Call) -> Result<Value, Failure> {
 fn fsExists(call: Call) -> Result<Value, Failure> {
     fsNeeds(call, 1)?;
     let work = FsWork.of(FsOp.Access, fsPath(call.env(), call.argument(0))?);
+    fsPermit(call.env(), borrow work)?;
     return call.env().boolean(fsResult(borrow work) == 0);
 }
 
@@ -631,6 +635,7 @@ fn fsFileOf(env: Env, value: Value, flags: i32, mode: i32) -> Result<FsOpened, F
     var work = FsWork.of(FsOp.Open, fsPath(env, value)?);
     work.flags = flags;
     work.mode = mode;
+    fsPermit(env, borrow work)?;
     let fd = fsResult(borrow work);
     if (fd < 0) { return Err(env.throw_(fsError(env, borrow work, fd, Some(upToZero(work.path.view())))?)); }
     return Ok(FsOpened { fd: fd, ours: true });
@@ -683,7 +688,9 @@ fn fsFormat(call: Call) -> Result<Value, Failure> {
     if (call.count() != 1 || call.argument(0).kind()? != Kind.String) {
         return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string"));
     }
-    let fd = fsResult(borrow FsWork.of(FsOp.Open, fsPath(env, call.argument(0))?));
+    let work = FsWork.of(FsOp.Open, fsPath(env, call.argument(0))?);
+    fsPermit(env, borrow work)?;
+    let fd = fsResult(borrow work);
     if (fd < 0) { return env.int32(FORMAT_JAVASCRIPT); }
     let file = FsOpened { fd: fd, ours: true };
     var magic: [u8; 4] = [0xff; 4];

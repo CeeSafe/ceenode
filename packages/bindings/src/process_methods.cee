@@ -151,6 +151,7 @@ fn chdir(call: Call) -> Result<Value, Failure> {
         return Err(badCall(env, "The \"directory\" argument must be of type string"));
     }
     let path = zeroEnded(call.argument(0).utf8()?.view())?;
+    permit(env, SCOPE_READ, unended(path))?;
     let error = unsafe { uv_chdir(path.view().ptr as *CChar) };
     if (error == 0) { return env.undefined(); }
     var stayed = Vector<u8>.create();
@@ -473,6 +474,7 @@ fn execveCall(call: Call) -> Result<Value, Failure> {
         return Err(badCall(env, "process.execve takes a string and two arrays"));
     }
     let file = zeroEnded(call.argument(0).utf8()?.view())?;
+    permit(env, SCOPE_CHILD, unended(file))?;
     let arguments = execStrings(env, call.argument(1), "Failed to deserialize argument.")?;
     let environment = execStrings(env, call.argument(2), "Failed to deserialize environment variable.")?;
     if (!persistStream(0) || !persistStream(1) || !persistStream(2)) { return Err(errnoFailure(env, errno(), "fcntl")); }
@@ -693,40 +695,62 @@ enum EnvFile {
     NotRead,
 }
 
+/// What reading a file came to: libuv's error or 0, and whether the file was opened.
+struct TextRead { error: i32; opened: bool; }
+
 /// Reads the file at `path` into `into`.
 /// Safety: `fs` is a C local that libuv fills for each call; the path ends with a zero byte; a read writes at most
 /// the buffer's length.
-fn readEnvFile(path: borrow Vector<u8>, into: borrow mut Vector<u8>) -> Result<EnvFile, Failure> {
+fn textRead(path: Vector<u8>, into: borrow mut Vector<u8>) -> Result<TextRead, Failure> {
     let none = 0 as *mut uv_loop_s;
     let sync = 0 as extern "C" fn(*mut uv_fs_s);
     var fs: uv_fs_s;
     let fd = unsafe { uv_fs_open(none, borrow mut fs as *mut uv_fs_s, path.view().ptr as *CChar, 0, 438, sync) };
     unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
-    if (fd < 0) { return Ok(EnvFile.NotOpened); }
+    if (fd < 0) { return Ok(TextRead { error: fd, opened: false }); }
     var buffer = [0u8; 8192];
-    var result = EnvFile.Valid;
+    var error: i32 = 0;
     while (true) {
         var room = UvBuf { base: borrow mut buffer[0] as *mut u8 as *mut CChar, len: buffer.length };
         let read = unsafe { uv_fs_read(none, borrow mut fs as *mut uv_fs_s, fd, borrow room as *UvBuf as *uv_buf_t, 1, -1, sync) };
         unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
-        if (read < 0) {
-            result = EnvFile.NotRead;
-            break;
-        }
-        if (read == 0) { break; }
+        if (read < 0) { error = read; }
+        if (read <= 0) { break; }
         if (into.extend(buffer[0..truncate<usize>(read)]) is Err(e)) {
             closeFile(fd);
             return Err(Failure.OutOfMemory(e));
         }
     }
     closeFile(fd);
-    return Ok(result);
+    return Ok(TextRead { error: error, opened: true });
+}
+
+/// Reads the file of variables at `path`, which ends with a zero byte, into `into`.
+fn readEnvFile(path: Vector<u8>, into: borrow mut Vector<u8>) -> Result<EnvFile, Failure> {
+    let read = textRead(path, into)?;
+    if (read.error == 0) { return Ok(EnvFile.Valid); }
+    return Ok(if (read.opened) EnvFile.NotRead else EnvFile.NotOpened);
+}
+
+/// Gives the env's environment the variables that it does not have. A name or a value passes through a string, as Node's
+/// do, so bytes that are not UTF-8 become U+FFFD.
+/// Safety: the C strings end with zero bytes and live for the calls they are given to.
+fn variablesAdded(env: Env, store: Vector<EnvPair>) -> Result<void, Failure> {
+    let order = keyOrder(store)?;
+    for (i in 0..order.length) {
+        let pair = borrow store[order[i]];
+        let name = zeroEnded(pair.key.view())?;
+        if (unsafe { EdgeProcessEnvHas(env.raw(), name.view().ptr as *CChar) }) { continue; }
+        let key = zeroEnded(env.decoded(pair.key.view())?.utf8()?.view())?;
+        let value = zeroEnded(env.decoded(pair.value.view())?.utf8()?.view())?;
+        unsafe { EdgeProcessEnvSet(env.raw(), key.view().ptr as *CChar, value.view().ptr as *CChar); }
+    }
+    return Ok();
 }
 
 /// loadEnvFile(path): the variables of the file, `.env` without a path, for the environment, where it does not have
-/// them yet. A name or a value passes through a string, as Node's do, so bytes that are not UTF-8 become U+FFFD.
-/// Safety: a view's bytes are copied before anything else runs; the C strings end with zero bytes and live for the
-/// calls they are given to.
+/// them yet.
+/// Safety: a view's bytes are copied before anything else runs.
 fn loadEnvFile(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     var path = Vector<u8>.create();
@@ -741,8 +765,9 @@ fn loadEnvFile(call: Call) -> Result<Value, Failure> {
     } else {
         path = zeroEnded(".env".bytes())?;
     }
+    permit(env, SCOPE_READ, unended(path))?;
     var content = Vector<u8>.create();
-    match (readEnvFile(path, mut content)?) {
+    match (readEnvFile(zeroEnded(unended(path))?, mut content)?) {
         EnvFile.Valid => {}
         EnvFile.NotOpened => {
             return Err(env.throw_(uvException(env, UV_ENOENT as i32, "open", null, Some(unended(path)))?));
@@ -758,15 +783,7 @@ fn loadEnvFile(call: Call) -> Result<Value, Failure> {
     }
     var store = Vector<EnvPair>.create();
     parseDotenv(content.view(), mut store)?;
-    let order = keyOrder(store)?;
-    for (i in 0..order.length) {
-        let pair = borrow store[order[i]];
-        let name = zeroEnded(pair.key.view())?;
-        if (unsafe { EdgeProcessEnvHas(env.raw(), name.view().ptr as *CChar) }) { continue; }
-        let key = zeroEnded(env.decoded(pair.key.view())?.utf8()?.view())?;
-        let value = zeroEnded(env.decoded(pair.value.view())?.utf8()?.view())?;
-        unsafe { EdgeProcessEnvSet(env.raw(), key.view().ptr as *CChar, value.view().ptr as *CChar); }
-    }
+    variablesAdded(env, store)?;
     return env.undefined();
 }
 

@@ -353,6 +353,7 @@ fn fsRmSync(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let owned = fsPath(env, call.argument(0))?;
     let path = upToZero(owned.view());
+    permit(env, SCOPE_WRITE, path)?;
     let look = pathLook(path, false)?;
     if (look.none()) { return env.undefined(); }
     var retries = fsInt32(env, call.argument(1), "The \"maxRetries\" argument must be an int32")?;
@@ -442,6 +443,8 @@ fn fsCopyCheck(call: Call) -> Result<Value, Failure> {
     let dest = upToZero(destOwned.view());
     let dereference = isTrue(call.argument(2))?;
     let recursive = isTrue(call.argument(3))?;
+    permit(env, SCOPE_READ, src)?;
+    permit(env, SCOPE_WRITE, dest)?;
     let from = pathLook(src, !dereference)?;
     if (from.error != 0) {
         return Err(env.throw_(uvException(env, -from.error, if (dereference) "stat" else "lstat", null, Some(src))?));
@@ -534,6 +537,8 @@ fn fsCopyOver(call: Call) -> Result<Value, Failure> {
     let src = upToZero(srcOwned.view());
     let dest = upToZero(destOwned.view());
     let mode = fsMode(env, call.argument(2))?;
+    permit(env, SCOPE_READ, src)?;
+    permit(env, SCOPE_WRITE, dest)?;
     let error = pathRemove(dest)?;
     if (error != 0) { return Err(copyFailed(env, if (error == ENOENT) 0 else error, "unlink", dest)?); }
     if (mode == 0) {
@@ -656,12 +661,12 @@ fn fsLegacyMain(call: Call) -> Result<Value, Failure> {
     if (textIfString(call, 1)? is Some(main)) {
         named = mainResolved(package_.view(), main.view())?;
         for (i in 0..MAIN_ENDS_OF_MAIN) {
-            if (mainThere(named.view(), i)?) { return env.uint32(truncate<u32>(i)); }
+            if (mainThere(env, named.view(), i)?) { return env.uint32(truncate<u32>(i)); }
         }
     }
     let index = mainResolved(package_.view(), "./index".bytes())?;
     for (i in MAIN_ENDS_OF_MAIN..MAIN_ENDS.length) {
-        if (mainThere(index.view(), i)?) { return env.uint32(truncate<u32>(i)); }
+        if (mainThere(env, index.view(), i)?) { return env.uint32(truncate<u32>(i)); }
     }
     if (named.length == 0) {
         named = index;
@@ -674,9 +679,10 @@ fn fsLegacyMain(call: Call) -> Result<Value, Failure> {
     return Err(copyRefused(env, "ERR_MODULE_NOT_FOUND", ["Cannot find package '".bytes(), named.view(), "' imported from ".bytes(), from.view()][..])?);
 }
 
-fn mainThere(path: Slice<u8>, end: usize) -> Result<bool, Failure> {
+fn mainThere(env: Env, path: Slice<u8>, end: usize) -> Result<bool, Failure> {
     var whole = bytesFrom(path)?;
     whole.extend(MAIN_ENDS[end].bytes())?;
+    permit(env, SCOPE_READ, whole.view())?;
     whole.push(0)?;
     return Ok(fsKind(whole.view()) == 0);
 }

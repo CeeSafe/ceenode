@@ -1,6 +1,6 @@
 'use strict';
 // The uv binding misused: the arguments that Node CHECKs or reads as raw memory, and stops on; errname's warning with
-// process.emitWarning replaced, throwing, calling errname again, or gone, and with the options it reads failing; many
+// process.emitWarning replaced, throwing, calling errname again, or gone, and with lib/'s options replaced; many
 // envs (workers), each warned once, ended while they call; and memory over many rounds. Run with --expose-internals
 // --expose-gc. Prints "uv misuse: ok".
 const assert = require('assert');
@@ -59,8 +59,9 @@ if (process.argv[2] === 'gone') {
 }
 if (process.argv[2] === 'options') {
   const options = internalBinding('options');
+  // The option is read from the process itself, so what lib/ is told of it makes no difference.
   options.getCLIOptionsValues = () => { throw new Error('no options'); };
-  throws(() => uv.errname(-2), (e) => assert.strictEqual(e.message, 'no options'));
+  assert.strictEqual(uv.errname(-2), 'ENOENT');
   options.getCLIOptionsValues = () => ({ '--pending-deprecation': 'yes' });
   assert.strictEqual(uv.errname(-2), 'ENOENT');
   console.log('options: ok');

@@ -874,7 +874,7 @@ fn fileHandle<region s>(env: Env<s>, fsRequest: Value<s>) -> Result<Value<s>, Fa
     let read = defineClass<FileReadReqClass>(env)?;
     let reading = read.get(c"prototype")?;
     let _ = reading.remove(c"constructor")?;
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let _ = object.get(c"setPrototypeOf")?.call(object, [reading, fsRequest.get(c"prototype")?][..])?;
     keep<FileReadReqKey>(read)?;
     let close = defineClass<FileCloseReqClass>(env)?;

@@ -1,0 +1,495 @@
+import napi;
+
+// The start of the process, as Node's InitializeNodeWithArgsInternal has it: the options, which come from the environment,
+// from the files that --env-file and --experimental-config-file name, from NODE_OPTIONS and from the command line, each
+// over the one before, and what the engine is to know of them. Edge.js's main program starts with EdgeCeeStart and asks
+// for what came of it; each env asks for its own as it begins.
+
+extern "C" {
+    /// Gives V8 its options, of `count` words with the program's name first, and answers how many are left, which it
+    /// has put first.
+    fn EdgeCeeEngineArguments(count: i32, words: *mut *mut CChar) -> i32;
+    fn EdgeCeeEngineFlags(flags: *CChar, length: usize);
+    fn EdgeCeeTraceVariable(env: *mut napi_env__, what: *CChar, name: *CChar, length: usize);
+}
+
+/// Says that the process read one of its variables, if it is to be said.
+/// Safety: the texts live for the call.
+fn traceProcess(name: Slice<u8>) {
+    unsafe { EdgeCeeTraceVariable(0 as *mut napi_env__, c"get".ptr(), name.ptr as *CChar, name.length); }
+}
+
+/// What came of the command line.
+struct StartState {
+    set: OptionSet;
+    /// process.execArgv, and what follows the options.
+    used: Vector<Vector<u8>>;
+    rest: Vector<Vector<u8>>;
+    /// Those of the engine, and Edge.js's own.
+    engine: Vector<Vector<u8>>;
+    ofHost: Vector<Vector<u8>>;
+    /// The variables of the files.
+    files: Vector<EnvPair>;
+    errors: Vector<Vector<u8>>;
+}
+
+static COMMAND: Mutex<StartState> = Mutex<StartState>.constant(StartState {
+    set: OptionSet { values: Vector<OptionValue>.empty() },
+    used: Vector<Vector<u8>>.empty(),
+    rest: Vector<Vector<u8>>.empty(),
+    engine: Vector<Vector<u8>>.empty(),
+    ofHost: Vector<Vector<u8>>.empty(),
+    files: Vector<EnvPair>.empty(),
+    errors: Vector<Vector<u8>>.empty(),
+});
+
+/// The options that the process was started with.
+fn commandOptions() -> Result<OptionSet, Failure> {
+    var guard = COMMAND.lock();
+    let command = guard.data();
+    return if (command.set.values.length == 0) OptionSet.unset() else command.set.copy();
+}
+
+/// What the process was told to run; empty for nothing.
+fn commandScript() -> Result<Vector<u8>, Failure> {
+    var guard = COMMAND.lock();
+    let command = guard.data();
+    return if (command.rest.length == 0) Ok(Vector<u8>.create()) else bytesFrom(command.rest[0].view());
+}
+
+/// How a process ends whose arguments are no good; the second is for those that Node looks at later.
+const EXIT_ARGUMENTS: i32 = 9;
+const EXIT_ARGUMENTS_LATER: i32 = 12;
+/// Nothing is wrong.
+const GOES_ON: i32 = -1;
+
+/// Reads it all, to the first thing that is wrong.
+/// Safety: the process's environment is read before anything else runs.
+fn commandRead(command: borrow mut StartState, argv: Vector<Vector<u8>>) -> Result<i32, Failure> {
+    let process = 0 as *mut void;
+    let trusted = !secure();
+    command.set = OptionSet.unset()?;
+    if (trusted && optionVariable(process, c"NODE_USE_SYSTEM_CA").view() == "1".bytes()) { command.set.setOn("--use-system-ca", true); }
+    optionsFromVariables(mut command.set, process, trusted)?;
+
+    commandFiles(command, argv)?;
+    var options: Vector<u8>? = null;
+    for (i in 0..command.files.length) {
+        if (command.files[i].key.view() == "NODE_OPTIONS".bytes()) { options = Some(bytesFrom(command.files[i].value.view())?); }
+    }
+    var spaced = Vector<Vector<u8>>.create();
+    if (configPath(argv)? is Some(path)) {
+        let config = configRead(path.view())?;
+        if (borrow config.wrong is Some(wrong)) {
+            var said = bytesFrom(path.view())?;
+            said.extend(wrong.view())?;
+            command.errors.push(said)?;
+        }
+        var text = options.take() ?? Vector<u8>.create();
+        var own = Vector<u8>.create();
+        for (i in 0..config.flags.length) {
+            own.push(32)?;
+            own.extend(config.flags[i].view())?;
+        }
+        // An option's value cannot bring in others.
+        if (optionsOfVariable(own.view(), mut command.errors)?.length != config.flags.length) {
+            optionWrong(mut command.errors, "The number of NODE_OPTIONS doesn't match the number of flags in the config file")?;
+        }
+        text.extend(own.view())?;
+        if (text.length != 0) { options = Some(text); }
+        spaced = config.spaced;
+    }
+    if (trusted) { if (variableOf(process, c"NODE_OPTIONS") is Some(text)) { options = Some(text); } }
+    if (options is Some(text)) {
+        let words = optionsOfVariable(text.view(), mut command.errors)?;
+        if (command.errors.length != 0) { return Ok(EXIT_ARGUMENTS); }
+        let ended = commandPart(command, words, true, false, argv[0].view())?;
+        if (ended != GOES_ON) { return Ok(ended); }
+    }
+    if (command.errors.length != 0) { return Ok(EXIT_ARGUMENTS); }
+    let ended = commandPart(command, spaced, false, false, argv[0].view())?;
+    if (ended != GOES_ON) { return Ok(ended); }
+    let program = bytesFrom(argv[0].view())?;
+    var words = Vector<Vector<u8>>.create();
+    for (i in 1..argv.length) { words.push(bytesFrom(argv[i].view())?)?; }
+    let last = commandPart(command, words, false, true, program.view())?;
+    if (tracesOf(command.set) != 0) { TRACED.store(true); }
+    if (last == GOES_ON && trusted && command.set.text("--icu-data-dir").length == 0) {
+        command.set.setText("--icu-data-dir", optionVariable(process, c"NODE_ICU_DATA").view())?;
+    }
+    return Ok(last);
+}
+
+/// Reads some arguments into the options, those of the command line itself or others, and has V8 take what it knows.
+fn commandPart(command: borrow mut StartState, given: Vector<Vector<u8>>, variable: bool, own: bool, program: Slice<u8>) -> Result<i32, Failure> {
+    var read = optionsRead(mut command.set, given, variable, true)?;
+    if (read.errors.length != 0) {
+        command.errors = read.errors;
+        return Ok(EXIT_ARGUMENTS);
+    }
+    if (own) {
+        command.used = read.used;
+        command.rest = read.rest;
+        command.ofHost = read.ofHost;
+    }
+    let reverts = borrow command.set.of("--security-revert").list;
+    if (reverts.length != 0) {
+        var said = bytesFrom("Error: Attempt to revert an unknown CVE [".bytes())?;
+        said.extend(reverts[0].view())?;
+        said.push(93)?;
+        command.errors.push(said)?;
+        return Ok(EXIT_ARGUMENTS_LATER);
+    }
+    if (!optionMay(command.set.text("--disable-proto"), ["delete", "throw"][..])) {
+        optionWrong(mut command.errors, "invalid mode passed to --disable-proto")?;
+        return Ok(EXIT_ARGUMENTS_LATER);
+    }
+    var words = Vector<Vector<u8>>.create();
+    words.push(zeroEnded(program)?)?;
+    var imports = true;
+    for (i in 0..read.unknown.length) {
+        let word = read.unknown[i].view();
+        if (word == "--no-js-source-phase-imports".bytes()) { imports = false; }
+        // Edge.js stops the process itself, with what Node tells as it does.
+        if (word == "--abort-on-uncaught-exception".bytes() || word == "--abort_on_uncaught_exception".bytes()) {
+            command.set.setOn("--abort-on-uncaught-exception", true);
+            continue;
+        }
+        words.push(zeroEnded(word)?)?;
+        command.engine.push(bytesFrom(word)?)?;
+    }
+    if (imports) { engineFlag("--js-source-phase-imports"); }
+    if (optionHeapSize(command.set)? is Some(megabytes)) { words.push(zeroEnded($"--max_old_space_size={megabytes}".toString()?.bytes())?)?; }
+    engineTakes(words, mut command.errors)?;
+    return Ok(if (command.errors.length != 0) EXIT_ARGUMENTS else GOES_ON);
+}
+
+/// The heap that --max-old-space-size-percentage comes to, in megabytes; null without it.
+/// Safety: libuv only answers.
+fn optionHeapSize(set: borrow OptionSet) -> Result<u64?, Failure> {
+    let share = optionShare(set.text("--max-old-space-size-percentage"))? ?? { return Ok(null); };
+    let constrained = unsafe { uv_get_constrained_memory() };
+    let memory = if (constrained > 0 && constrained != 0xffffffffffffffff) constrained else unsafe { uv_get_total_memory() };
+    return Ok(Some(truncate<u64>(round<f64>(memory / 1048576) * share / 100.0)));
+}
+
+/// Safety: V8 reads the text in the call.
+fn engineFlag(flag: StringView) { unsafe { EdgeCeeEngineFlags(flag.bytes().ptr as *CChar, flag.length); } }
+
+/// Gives the words, each with a zero byte at its end, to V8. What it leaves is no option, but for the one of Node's
+/// that this V8 has no more.
+/// Safety: the list and its words live for the call, which only changes the list.
+fn engineTakes(words: Vector<Vector<u8>>, errors: borrow mut Vector<Vector<u8>>) -> Result<void, Failure> {
+    var list = Vector<*mut CChar>.create();
+    for (i in 0..words.length) { list.push(words[i].view().ptr as *mut CChar)?; }
+    let left = unsafe { EdgeCeeEngineArguments(truncate<i32>(words.length), borrow mut list[0] as *mut *mut CChar) };
+    for (i in 1..truncate<usize>(left)) {
+        let word = threadText(list[i] as *CChar);
+        var name = bytesFrom(word[0..word.indexOfByte(61u8) ?? word.length])?;
+        for (k in 2..name.length) { if (name[k] == 95u8) { name[k] = 45; } }
+        if (name.view() == "--huge-max-old-generation-size".bytes()) { continue; }
+        var said = bytesFrom("bad option: ".bytes())?;
+        said.extend(word)?;
+        errors.push(said)?;
+    }
+    return Ok();
+}
+
+// The files.
+
+/// Reads the files that --env-file and --env-file-if-exists name, wherever they are before a --.
+fn commandFiles(command: borrow mut StartState, argv: borrow Vector<Vector<u8>>) -> Result<void, Failure> {
+    for (i in 0..argv.length) {
+        let word = argv[i].view();
+        if (word == "--".bytes()) { break; }
+        let equals = word.indexOfByte(61u8);
+        let name = if (equals is Some(at)) word[0..at] else word;
+        let optional = name == "--env-file-if-exists".bytes();
+        if (!optional && name != "--env-file".bytes()) { continue; }
+        if (equals is null && i + 1 == argv.length) { break; }
+        let path = if (equals is Some(at)) word[at + 1..word.length] else argv[i + 1].view();
+        var content = Vector<u8>.create();
+        match (readEnvFile(zeroEnded(path)?, mut content)?) {
+            EnvFile.Valid => { parseDotenv(content.view(), mut command.files)?; }
+            EnvFile.NotRead => { optionSaid(mut command.errors, path, ": invalid format")?; }
+            EnvFile.NotOpened => {
+                if (!optional) { optionSaid(mut command.errors, path, ": not found")?; }
+                else { commandSays(["".bytes(), path, " not found. Continuing without it.\n".bytes()][..]); }
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Says this on the standard error.
+fn commandSays(parts: Slice<Slice<u8>>) { for (part in parts) { toStderr(part); } }
+
+/// The config file that the arguments name, or null.
+fn configPath(argv: borrow Vector<Vector<u8>>) -> Result<Vector<u8>?, Failure> {
+    let option = "--experimental-config-file".bytes();
+    var usual = false;
+    for (i in 0..argv.length) {
+        let word = argv[i].view();
+        if (word == option) {
+            if (i + 1 < argv.length) { return Ok(Some(bytesFrom(argv[i + 1].view())?)); }
+        } else if (word.startsWith(option)) {
+            if (word[option.length] == 61u8) { return Ok(Some(bytesFrom(word[option.length + 1..word.length])?)); }
+        } else if (word.startsWith("--experimental-default-config-file".bytes())) { usual = true; }
+    }
+    return Ok(if (usual) Some(bytesFrom("node.config.json".bytes())?) else null);
+}
+
+/// What a config file has: options that NODE_OPTIONS may have, and those of its other parts, as arguments.
+struct Config {
+    flags: Vector<Vector<u8>>;
+    spaced: Vector<Vector<u8>>;
+    seen: Vector<Vector<u8>>;
+    /// What is wrong with the file, once it has been said why.
+    wrong: Vector<u8>?;
+}
+
+/// Safety: libuv's text is a constant.
+fn configRead(path: Slice<u8>) -> Result<Config, Failure> {
+    var config = Config { flags: Vector<Vector<u8>>.create(), spaced: Vector<Vector<u8>>.create(), seen: Vector<Vector<u8>>.create(), wrong: null };
+    var content = Vector<u8>.create();
+    let error = textRead(zeroEnded(path)?, mut content)?.error;
+    if (error != 0) {
+        commandSays(["Cannot read configuration from ".bytes(), path, ": ".bytes(), uvText(error, true)?.view(), "\n".bytes()][..]);
+        config.wrong = Some(bytesFrom(": not found".bytes())?);
+        return Ok(config);
+    }
+    config.wrong = Some(bytesFrom(": invalid content".bytes())?);
+    // Node's reader looks at the first character before it reads any further.
+    var at: usize = 0;
+    while (at < content.length && (content[at] == 32u8 || (content[at] >= 9u8 && content[at] <= 13u8))) { at += 1; }
+    if (at < content.length && content[at] != 123u8) {
+        commandSays(["Root value unexpected not an object for ".bytes(), path, "\n\n".bytes()][..]);
+        return Ok(config);
+    }
+    let root = jsonRead(content.view())? ?? {
+        commandSays(["Can't parse ".bytes(), path, "\n".bytes()][..]);
+        return Ok(config);
+    };
+    let Json.Table(parts) = borrow root else {
+        commandSays(["Root value unexpected not an object for ".bytes(), path, "\n\n".bytes()][..]);
+        return Ok(config);
+    };
+    for (i in 0..parts.length) {
+        let name = parts[i].name.view();
+        let names = configOptions(name) ?? { continue; };
+        let Json.Table(fields) = borrow parts[i].value else {
+            commandSays(["\"".bytes(), name, "\" value unexpected for ".bytes(), path, " (should be an object)\n".bytes()][..]);
+            return Ok(config);
+        };
+        for (k in 0..fields.length) { if (!configOption(mut config, name, names, fields[k])?) { return Ok(config); } }
+    }
+    config.wrong = null;
+    return Ok(config);
+}
+
+/// The options that a part of the file may have, with tabs between them, which nothing stands for when they are those of
+/// NODE_OPTIONS. Null for what is no part.
+fn configOptions(part: Slice<u8>) -> StringView<static>? {
+    if (part == "nodeOptions".bytes()) { return Some(""); }
+    for (i in 0..OPTION_SPACES.length / 2) { if (OPTION_SPACES[2 * i].bytes() == part) { return Some(OPTION_SPACES[2 * i + 1]); } }
+    return null;
+}
+
+/// Takes one of its options. False when it is wrong, and it has been said how.
+fn configOption(config: borrow mut Config, part: Slice<u8>, names: StringView, field: borrow JsonField) -> Result<bool, Failure> {
+    var name = bytesFrom("--".bytes())?;
+    name.extend(field.name.view())?;
+    var option = optionNamed(name.view(), true);
+    if (option is Some(index)) {
+        var here = names.length == 0 && optionIs(index, OPTION_ALLOWED);
+        var each = names.split("\t");
+        while (each.next() is Some(one)) { here = here || one.bytes() == name.view(); }
+        if (!here) { option = null; }
+    }
+    let index = option ?? {
+        commandSays(["Unknown or not allowed option ".bytes(), field.name.view(), " for namespace ".bytes(), part, "\n".bytes()][..]);
+        return Ok(false);
+    };
+    for (i in 0..config.seen.length) {
+        if (config.seen[i].view() == name.view()) {
+            commandSays(["Option ".bytes(), name.view(), " is already defined\n".bytes()][..]);
+            return Ok(false);
+        }
+    }
+    config.seen.push(bytesFrom(name.view())?)?;
+    let kind = optionKind(index);
+    if (kind == OPTION_NOTHING || kind == OPTION_ENGINE) {
+        commandSays([if (kind == OPTION_NOTHING) "No-op flag ".bytes() else "V8 flag ".bytes(), name.view(), " is currently not supported\n".bytes()][..]);
+        return Ok(false);
+    }
+    let into = if (names.length == 0) borrow mut config.flags else borrow mut config.spaced;
+    if (configValue(into, name.view(), kind, field.value)?) { return Ok(true); }
+    commandSays(["Invalid value for ".bytes(), name.view(), "\n".bytes()][..]);
+    return Ok(false);
+}
+
+/// Puts the option with its value there, as arguments. False for a value that is not of its kind.
+fn configValue(into: borrow mut Vector<Vector<u8>>, name: Slice<u8>, kind: u8, value: borrow Json) -> Result<bool, Failure> {
+    match (value) {
+        Json.Flag(on) => {
+            if (kind != OPTION_FLAG) { return Ok(false); }
+            var flag = bytesFrom(if (on) "--".bytes() else "--no-".bytes())?;
+            flag.extend(name[2..name.length])?;
+            into.push(flag)?;
+        }
+        Json.Text(text) => {
+            if (kind != OPTION_TEXT && kind != OPTION_LIST) { return Ok(false); }
+            optionFlag(into, name, text.view())?;
+        }
+        Json.List(items) => {
+            if (kind != OPTION_LIST) { return Ok(false); }
+            for (i in 0..items.length) {
+                let Json.Text(text) = borrow items[i] else { return Ok(false); };
+                optionFlag(into, name, text.view())?;
+            }
+        }
+        Json.Number(digits) => {
+            if (kind != OPTION_INTEGER && kind != OPTION_UNSIGNED && kind != OPTION_PORT) { return Ok(false); }
+            // Only one that is whole, and comes back as it was, is of the kind.
+            let unsigned = kind != OPTION_INTEGER;
+            let said = optionDigits(optionWhole(digits.view(), unsigned)?, unsigned)?;
+            if (said.bytes() != digits.view()) { return Ok(false); }
+            optionFlag(into, name, digits.view())?;
+        }
+        _ => { return Ok(false); }
+    }
+    return Ok(true);
+}
+
+// What Edge.js's main program asks.
+
+/// Reads the command line. The answer is how the process is to end, or -1 when it goes on; what there is to say was said.
+/// Safety: `argv` is `argc` C strings, and at least the program's name.
+@export("EdgeCeeStart")
+unsafe fn commandStart(argc: i32, argv: **CChar) -> i32 {
+    var words = Vector<Vector<u8>>.create();
+    for (i in 0..truncate<usize>(argc)) {
+        let Ok(word) = bytesFrom(threadText(argv.add(i).read())) else { return 1; };
+        if (words.push(word) is Err(_)) { return 1; }
+    }
+    if (words.length == 0) { return 1; }
+    let Ok(program) = bytesFrom(words[0].view()) else { return 1; };
+    engineFlag("--no-freeze-flags-after-init");
+    engineFlag("--rehash-snapshot");
+    var ended: i32 = 1;
+    var asked = false;
+    {
+        var guard = COMMAND.lock();
+        let command = guard.data();
+        match (commandRead(command, words)) { Ok(how) => { ended = how; } Err(_) => { return 1; } }
+        for (i in 0..command.errors.length) { commandSays([program.view(), ": ".bytes(), command.errors[i].view(), "\n".bytes()][..]); }
+        let data = command.set.text("--icu-data-dir");
+        asked = data.length == 0 || data == (processGet("NODE_ICU_DATA\0".bytes()) ?? Vector<u8>.create()).view();
+    }
+    // The option is over the variable, which is then not read. This looks at the options, so they are let go of first.
+    if (ended == GOES_ON && asked && !secure()) { traceProcess("NODE_ICU_DATA".bytes()); }
+    return ended;
+}
+
+const WORDS_USED: i32 = 0;
+const WORDS_REST: i32 = 1;
+const WORDS_FLAGS: i32 = 2;
+const WORDS_OF_HOST: i32 = 3;
+const WORDS_RUN: i32 = 4;
+const WORDS_COMPLETION: i32 = 5;
+
+/// Gives `each` some words of the start: process.execArgv, what follows the options, all options as flags, Edge.js's own,
+/// what --run runs, or what --completion-bash says.
+/// Safety: `each` takes `to` and a word that lives for its call.
+@export("EdgeCeeStartWords")
+unsafe fn commandWords(which: i32, to: *mut void, each: extern "C" fn(*mut void, *u8, usize)) {
+    let Ok(words) = commandWordsOf(which) else { return; };
+    for (i in 0..words.length) { each(to, words[i].view().ptr, words[i].length); }
+}
+
+fn commandWordsOf(which: i32) -> Result<Vector<Vector<u8>>, Failure> {
+    var guard = COMMAND.lock();
+    let command = guard.data();
+    if (which == WORDS_FLAGS) { return commandFlags(command.set, command.engine); }
+    var words = Vector<Vector<u8>>.create();
+    if (which == WORDS_RUN || which == WORDS_COMPLETION) {
+        words.push(if (which == WORDS_RUN) bytesFrom(command.set.text("--run"))? else commandCompletion()?)?;
+        return Ok(words);
+    }
+    let from = if (which == WORDS_USED) borrow command.used else if (which == WORDS_REST) borrow command.rest else borrow command.ofHost;
+    for (i in 0..from.length) { words.push(bytesFrom(from[i].view())?)?; }
+    return Ok(words);
+}
+
+/// Options, and the engine's, as flags.
+fn commandFlags(set: borrow OptionSet, engine: borrow Vector<Vector<u8>>) -> Result<Vector<Vector<u8>>, Failure> {
+    var flags = optionsAsFlags(set)?;
+    for (i in 0..engine.length) { flags.push(bytesFrom(engine[i].view())?)?; }
+    if (set.on("--abort-on-uncaught-exception")) { flags.push(bytesFrom("--abort-on-uncaught-exception".bytes())?)?; }
+    return Ok(flags);
+}
+
+/// Whether a flag is on for the process.
+/// Safety: `name` is a C string.
+@export("EdgeCeeStartOn")
+unsafe fn commandOn(name: *CChar) -> bool {
+    let wanted = threadText(name);
+    var guard = COMMAND.lock();
+    let set = borrow guard.data().set;
+    for (i in 0..set.values.length) { if (OPTIONS[i].bytes() == wanted) { return set.values[i].on; } }
+    return false;
+}
+
+/// The script that --completion-bash prints.
+fn commandCompletion() -> Result<Vector<u8>, Failure> {
+    var out = Vector<u8>.create();
+    out.extend("_node_complete() {\n  local cur_word options\n  cur_word=\"${COMP_WORDS[COMP_CWORD]}\"\n  if [[ \"${cur_word}\" == -* ]] ; then\n    COMPREPLY=( $(compgen -W '".bytes())?;
+    for (name in OPTIONS[..]) {
+        if (name.bytes()[0] == 91u8) { continue; }
+        out.extend(name.bytes())?;
+        out.push(32)?;
+    }
+    for (i in 0..OPTION_ALIASES.length / 2) {
+        if (i != 0) { out.push(32)?; }
+        out.extend(OPTION_ALIASES[2 * i].bytes())?;
+    }
+    out.extend("' -- \"${cur_word}\") )\n    return 0\n  else\n    COMPREPLY=( $(compgen -f \"${cur_word}\") )\n    return 0\n  fi\n}\ncomplete -o filenames -o nospace -o bashdefault -F _node_complete node node_g".bytes())?;
+    return Ok(out);
+}
+
+// The beginning of an env.
+
+/// Where an env's flags go.
+struct FlagsTaker { to: *mut void; each: extern "C" fn(*mut void, *u8, usize); }
+
+/// Begins the env's options and what they allow, sets the variables of the files that the process was given and that the
+/// env does not have, and gives `each` its options as flags. False when it cannot, with an exception pending.
+/// Safety: `enterWith`'s; `each` as commandWords's.
+@export("EdgeCeeOptionsBegin")
+unsafe fn optionsBegin(env: *mut napi_env__, to: *mut void, each: extern "C" fn(*mut void, *u8, usize)) -> bool {
+    var taker = FlagsTaker { to: to, each: each };
+    return !enterWith(env as *mut void, borrow mut taker as *mut FlagsTaker as *mut void, optionsBegun).isNull();
+}
+
+/// Safety: `data` is optionsBegin's.
+fn optionsBegun(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let taker = unsafe { Ptr.toBorrowMut(data as *mut FlagsTaker) };
+    let own = envOptions(env)?;
+    var files = Vector<EnvPair>.create();
+    var engine = Vector<Vector<u8>>.create();
+    {
+        var guard = COMMAND.lock();
+        let command = guard.data();
+        // A watcher's children read the files for themselves, each time.
+        if (own.now.on("[has_env_file_string]") && !own.now.on("--watch")) {
+            for (i in 0..command.files.length) {
+                files.push(EnvPair { key: bytesFrom(command.files[i].key.view())?, value: bytesFrom(command.files[i].value.view())? })?;
+            }
+        }
+        for (i in 0..command.engine.length) { engine.push(bytesFrom(command.engine[i].view())?)?; }
+    }
+    variablesAdded(env, files)?;
+    let flags = commandFlags(own.now, engine)?;
+    for (i in 0..flags.length) { unsafe { (taker.each)(taker.to, flags[i].view().ptr, flags[i].length); } }
+    return env.undefined();
+}

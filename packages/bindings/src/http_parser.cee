@@ -954,20 +954,9 @@ fn castUint32(n: f64) -> u32 {
 /// Where Node's default for maxHeaderSize is kept: --max-http-header-size, read once for each env.
 struct MaxHeaderSizeKept {}
 
-/// Safety: Edge.js gives its internalBinding function, live in the env, or null.
 fn defaultMaxHeaderSize(env: Env) -> Result<u64, Failure> {
     if (kept<MaxHeaderSizeKept>(env)? is Some(holder)) { return Ok(castUint64(holder.get(c"size")?.asNumber()?)); }
-    var size = 16384.0;
-    let raw = unsafe { EdgeGetInternalBinding(env.raw()) };
-    if (!raw.isNull()) {
-        let internalBinding = unsafe { env.adopt(raw) };
-        if (internalBinding.kind()? == Kind.Function) {
-            let options = internalBinding.call(env.undefined()?, [env.string("options")?][..])?;
-            let values = options.get(c"getCLIOptionsValues")?.call(options, [])?;
-            let option = values.get(c"--max-http-header-size")?;
-            if (option.kind()? == Kind.Number) { size = option.asNumber()?; }
-        }
-    }
+    let size = round<f64>(optionNumber(env, "--max-http-header-size")?);
     let holder = env.object()?;
     holder.set(c"size", env.number(size)?)?;
     keep<MaxHeaderSizeKept>(holder)?;

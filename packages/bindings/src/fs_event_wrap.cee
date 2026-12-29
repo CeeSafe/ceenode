@@ -263,6 +263,7 @@ fn startWatch(call: Call) -> Result<Value, Failure> {
         return Err(env.throwTypeError("ERR_MISSING_ARGS", "start() takes the path, persistent, recursive and encoding"));
     }
     let path = pathOf(env, call.argument(0))?;
+    permit(env, SCOPE_READ, upToZero(path.view()))?;
     if (watch.phase.get() != Phase.Unmade) { return env.int32(UV_EINVAL as i32); }
     let persistent = isTrue(call.argument(1))?;
     let flags: u32 = if (isTrue(call.argument(2))?) UV_FS_EVENT_RECURSIVE as u32 else 0;
@@ -380,7 +381,7 @@ fn fsEventWrap(env: Env) -> Result<Value, Failure> {
     descriptor.set(c"get", holder.get(c"")?)?;
     descriptor.set(c"enumerable", env.boolean(false)?)?;
     descriptor.set(c"configurable", env.boolean(false)?)?;
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let constructor = prototype.get(c"constructor")?;
     let _ = prototype.remove(c"constructor")?;
     let _ = object.get(c"defineProperty")?.call(object, [prototype, env.string("initialized")?, descriptor][..])?;

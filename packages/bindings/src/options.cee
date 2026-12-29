@@ -1,0 +1,325 @@
+import napi;
+
+// Node's options binding: what each option of the command line is for the env, and what options there are. An env has
+// options of its own, which it begins with: the main one those that the process was started with (command_line.cee), and
+// a worker those it was made with (worker.cee). The permissions that they give are permission.cee's.
+
+/// An env's options.
+struct EnvOptions {
+    /// As the env began, which is what a worker that is given none begins with.
+    begun: OptionSet;
+    now: OptionSet;
+    allows: Allowance;
+}
+
+/// The env's options, which it begins with at the first call.
+fn envOptions<region s>(env: Env<s>) -> Result<borrow(s) EnvOptions, Failure> {
+    if (kept<EnvOptions>(env)? is Some(object)) { return Native.of<EnvOptions>(object); }
+    let worker = workerOfEnv(env.id());
+    let begun = match (worker) { Some(own) => own.options.copy()?, null => commandOptions()? };
+    var now = begun.copy()?;
+    if (tracesOf(now) != 0) { TRACED.store(true); }
+    let allows = allowanceOf(mut now, if (worker is null) commandScript()? else Vector<u8>.create())?;
+    let object = env.object()?;
+    Native.attach(object, EnvOptions { begun: begun, now: now, allows: allows })?;
+    keep<EnvOptions>(object)?;
+    return Native.of<EnvOptions>(object);
+}
+
+/// Some env, or the process, says what variables it uses.
+static TRACED: AtomicBool = AtomicBool.constant(false);
+
+/// What --trace-env and the like come to, as EdgeCeeTraceVariable numbers them.
+fn tracesOf(set: borrow OptionSet) -> u32 =>
+    (if (set.on("--trace-env")) 1u32 else 0) | (if (set.on("--trace-env-js-stack")) 2u32 else 0) |
+        (if (set.on("--trace-env-native-stack")) 4u32 else 0);
+
+/// Safety: as `enterWith`'s for an env, and null is for the process.
+@export("EdgeCeeTracesVariables")
+unsafe fn tracesVariables(env: *mut napi_env__) -> u32 {
+    if (!TRACED.load()) { return 0; }
+    var traces: u32 = 0;
+    if (env.isNull()) {
+        let Ok(set) = commandOptions() else { return 0; };
+        return tracesOf(set);
+    }
+    let _ = enterWith(env as *mut void, borrow mut traces as *mut u32 as *mut void, tracesAsked);
+    return traces;
+}
+
+/// Safety: `data` is tracesVariables's.
+fn tracesAsked(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let own = envOptions(env)?;
+    unsafe { (data as *mut u32).write(tracesOf(own.now)); }
+    return env.undefined();
+}
+
+/// Whether a flag is on for the env.
+fn optionOn(env: Env, name: StringView) -> Result<bool, Failure> => Ok(envOptions(env)?.now.on(name));
+
+fn optionNumber(env: Env, name: StringView) -> Result<i64, Failure> => Ok(envOptions(env)?.now.number(name));
+
+/// What the options come to, as arguments that say it.
+fn optionsAsFlags(set: borrow OptionSet) -> Result<Vector<Vector<u8>>, Failure> {
+    var flags = Vector<Vector<u8>>.create();
+    for (i in 0..OPTIONS.length) {
+        let name = OPTIONS[i].bytes();
+        let kind = optionKind(i);
+        if (name[0] == 91u8 || kind == OPTION_NOTHING || kind == OPTION_ENGINE) { continue; }
+        let value = borrow set.values[optionPlace(OPTIONS[i])];
+        if (kind == OPTION_FLAG) {
+            if (value.on == optionIs(i, OPTION_BY_DEFAULT)) { continue; }
+            var flag = Vector<u8>.create();
+            if (value.on) { flag.extend(name)?; } else {
+                flag.extend("--no-".bytes())?;
+                flag.extend(name[2..name.length])?;
+            }
+            flags.push(flag)?;
+        } else if (kind == OPTION_LIST) {
+            for (k in 0..value.list.length) { optionFlag(mut flags, name, value.list[k].view())?; }
+        } else if (kind == OPTION_TEXT) {
+            if (value.text.length != 0) { optionFlag(mut flags, name, value.text.view())?; }
+        } else if (kind == OPTION_PORT) {
+            var place = bytesFrom(value.text.view())?;
+            if (value.number != 0) {
+                if (place.length != 0) { place.push(58)?; }
+                place.extend(optionDigits(value.number, false)?.bytes())?;
+            }
+            if (place.length != 0) { optionFlag(mut flags, name, place.view())?; }
+        } else {
+            optionFlag(mut flags, name, optionDigits(value.number, kind == OPTION_UNSIGNED)?.bytes())?;
+        }
+    }
+    return Ok(flags);
+}
+
+fn optionFlag(flags: borrow mut Vector<Vector<u8>>, name: Slice<u8>, value: Slice<u8>) -> Result<void, Failure> {
+    var flag = bytesFrom(name)?;
+    flag.push(61)?;
+    flag.extend(value)?;
+    flags.push(flag)?;
+    return Ok();
+}
+
+fn optionDigits(number: i64, unsigned: bool) -> Result<String, AllocError> {
+    let natural = truncate<u64>(number);
+    return if (unsigned) $"{natural}".toString() else $"{number}".toString();
+}
+
+// The binding.
+
+/// An option's value; a flag's opposite is told beside it.
+fn optionValue<region s>(env: Env<s>, option: usize, value: borrow OptionValue) -> Result<Value<s>, Failure> {
+    let kind = optionKind(option);
+    if (kind == OPTION_FLAG || OPTIONS[option] == "--abort-on-uncaught-exception") { return env.boolean(value.on); }
+    if (kind == OPTION_INTEGER) { return env.int64(value.number); }
+    if (kind == OPTION_UNSIGNED) {
+        let text = env.string(optionDigits(value.number, true)?.view())?;
+        return env.number(text.toNumber()?);
+    }
+    if (kind == OPTION_TEXT) { return env.decoded(value.text.view()); }
+    if (kind == OPTION_LIST) {
+        let list = env.array(value.list.length)?;
+        for (i in 0..value.list.length) { list.setAt(truncate<u32>(i), env.decoded(value.list[i].view())?)?; }
+        return Ok(list);
+    }
+    if (kind == OPTION_PORT) {
+        let place = env.nullObject()?;
+        place.set(c"host", env.decoded(value.text.view())?)?;
+        place.set(c"port", env.int64(value.number)?)?;
+        return Ok(place);
+    }
+    return env.undefined();
+}
+
+/// getCLIOptionsValues(): each option's, and before a flag's the opposite one's.
+fn getCliOptionsValues(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = envOptions(env)?;
+    let values = env.nullObject()?;
+    for (i in 0..OPTIONS.length) {
+        let value = borrow own.now.values[optionPlace(OPTIONS[i])];
+        if (optionKind(i) == OPTION_FLAG) {
+            var opposite = bytesFrom("--no".bytes())?;
+            opposite.extend(OPTIONS[i].bytes()[1..OPTIONS[i].length])?;
+            values.setProperty(env.decoded(opposite.view())?, env.boolean(!value.on)?)?;
+        }
+        values.setProperty(env.string(OPTIONS[i])?, optionValue(env, i, value)?)?;
+    }
+    return Ok(values);
+}
+
+/// Maps as native code makes them, which nothing in JavaScript can change: with lib/'s primordials.
+struct MapMaker<region s> { class: Value<s>; setter: Value<s>; }
+
+impl<region s> MapMaker<s> {
+    /// Safety: Edge.js gives its per-context exports, live in the env, or null.
+    fn of(env: Env<s>, class: CStr) -> Result<MapMaker<s>, Failure> {
+        let raw = unsafe { EdgeGetPerContextExports(env.raw()) };
+        if (raw.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "No primordials")); }
+        let primordials = unsafe { env.adopt(raw) }.get(c"primordials")?;
+        return Ok(MapMaker { class: primordials.get(class)?, setter: primordials.get(c"MapPrototypeSet")? });
+    }
+
+    fn empty(this) -> Result<Value<s>, Failure> => this.class.construct([]);
+
+    fn put(this, map: Value, key: Value, value: Value) -> Result<void, Failure> {
+        let _ = this.setter.call(map.env().undefined()?, [map, key, value][..])?;
+        return Ok();
+    }
+}
+
+/// getCLIOptionsInfo(): what options and what aliases there are, in Maps that nobody can change the methods of.
+fn getCliOptionsInfo(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let maker = MapMaker.of(env, c"SafeMap")?;
+    let options = maker.empty()?;
+    for (i in 0..OPTIONS.length) {
+        let info = env.nullObject()?;
+        info.set(c"helpText", env.string(OPTION_HELP[i])?)?;
+        info.set(c"envVarSettings", env.int32(if (optionIs(i, OPTION_ALLOWED)) 0 else 1)?)?;
+        info.set(c"type", env.uint32(optionKind(i) as u32)?)?;
+        info.set(c"defaultIsTrue", env.boolean(optionIs(i, OPTION_BY_DEFAULT))?)?;
+        maker.put(options, env.string(OPTIONS[i])?, info)?;
+    }
+    let aliases = maker.empty()?;
+    for (i in 0..OPTION_ALIASES.length / 2) {
+        let stands = env.array(0)?;
+        var parts = OPTION_ALIASES[2 * i + 1].split("\t");
+        var index: u32 = 0;
+        while (parts.next() is Some(part)) {
+            stands.setAt(index, env.string(part)?)?;
+            index += 1;
+        }
+        maker.put(aliases, env.string(OPTION_ALIASES[2 * i])?, stands)?;
+    }
+    let both = env.nullObject()?;
+    both.set(c"options", options)?;
+    both.set(c"aliases", aliases)?;
+    return Ok(both);
+}
+
+/// getOptionsAsFlags(): an array of what the options come to, as arguments.
+fn getOptionsAsFlags(call: Call) -> Result<Value, Failure> => workerRefused(call.env(), optionsAsFlags(borrow envOptions(call.env())?.now)?);
+
+/// getEmbedderOptions(): what an embedder of Node may ask of it, which nobody did.
+fn getEmbedderOptions(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let none = env.nullObject()?;
+    none.set(c"shouldNotRegisterESMLoader", env.boolean(false)?)?;
+    none.set(c"noGlobalSearchPaths", env.boolean(false)?)?;
+    none.set(c"noBrowserGlobals", env.boolean(false)?)?;
+    none.set(c"hasEmbedderPreload", env.boolean(false)?)?;
+    return Ok(none);
+}
+
+/// What typeof says of the option's value in a config file, or array.
+fn optionTypeOf(option: usize) -> StringView<static> {
+    let kind = optionKind(option);
+    if (kind == OPTION_LIST) { return "array"; }
+    if (kind == OPTION_TEXT) { return "string"; }
+    return if (kind == OPTION_FLAG) "boolean" else "number";
+}
+
+/// getEnvOptionsInputType(): a Map from each option that NODE_OPTIONS may have to what its value is.
+fn getEnvOptionsInputType(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let maker = MapMaker.of(env, c"Map")?;
+    let types = maker.empty()?;
+    for (i in 0..OPTIONS.length) {
+        if (optionIs(i, OPTION_ALLOWED) && optionKind(i) != OPTION_NOTHING && optionKind(i) != OPTION_ENGINE) { maker.put(types, env.string(OPTIONS[i])?, env.string(optionTypeOf(i))?)?; }
+    }
+    return Ok(types);
+}
+
+/// getNamespaceOptionsInputType(): a Map from each other part of a config file to such a Map.
+fn getNamespaceOptionsInputType(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let maker = MapMaker.of(env, c"Map")?;
+    let spaces = maker.empty()?;
+    for (i in 0..OPTION_SPACES.length / 2) {
+        let types = maker.empty()?;
+        var names = OPTION_SPACES[2 * i + 1].split("\t");
+        while (names.next() is Some(name)) { maker.put(types, env.string(name)?, env.string(optionTypeOf(optionPlace(name)))?)?; }
+        maker.put(spaces, env.string(OPTION_SPACES[2 * i])?, types)?;
+    }
+    return Ok(spaces);
+}
+
+struct OptionsMethods {}
+
+impl Methods for OptionsMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getCLIOptionsValues", call: getCliOptionsValues },
+        1 => Method { name: c"getCLIOptionsInfo", call: getCliOptionsInfo },
+        2 => Method { name: c"getOptionsAsFlags", call: getOptionsAsFlags },
+        3 => Method { name: c"getEmbedderOptions", call: getEmbedderOptions },
+        4 => Method { name: c"getEnvOptionsInputType", call: getEnvOptionsInputType },
+        5 => Method { name: c"getNamespaceOptionsInputType", call: getNamespaceOptionsInputType },
+        _ => null,
+    };
+}
+
+fn optionsBinding(env: Env) -> Result<Value, Failure> {
+    // Every env's bootstrap has this binding, long before a program runs.
+    let _ = env.builtins()?;
+    let binding = env.object()?;
+    binding.methods<OptionsMethods>()?;
+    let settings = env.object()?;
+    settings.set(c"kAllowedInEnvvar", env.int32(0)?)?;
+    settings.set(c"kDisallowedInEnvvar", env.int32(1)?)?;
+    binding.set(c"envSettings", settings)?;
+    let types = env.object()?;
+    types.set(c"kNoOp", env.uint32(OPTION_NOTHING as u32)?)?;
+    types.set(c"kV8Option", env.uint32(OPTION_ENGINE as u32)?)?;
+    types.set(c"kBoolean", env.uint32(OPTION_FLAG as u32)?)?;
+    types.set(c"kInteger", env.uint32(OPTION_INTEGER as u32)?)?;
+    types.set(c"kUInteger", env.uint32(OPTION_UNSIGNED as u32)?)?;
+    types.set(c"kString", env.uint32(OPTION_TEXT as u32)?)?;
+    types.set(c"kHostPort", env.uint32(OPTION_PORT as u32)?)?;
+    types.set(c"kStringList", env.uint32(OPTION_LIST as u32)?)?;
+    binding.set(c"types", types)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallOptionsBinding")
+unsafe fn installOptions(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, optionsBinding) as *mut napi_value__;
+
+// --disable-proto, which each context is made with: Object.prototype.__proto__ is gone, or throws.
+
+fn protoRefused(call: Call) -> Result<Value, Failure> {
+    let message = "Accessing Object.prototype.__proto__ has been disallowed with --disable-proto=throw";
+    return Err(call.env().throwError("ERR_PROTO_ACCESS", message));
+}
+
+struct ProtoMethods {}
+
+impl Methods for ProtoMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"__proto__", call: protoRefused },
+        1 => Method { name: c"__proto__", call: protoRefused },
+        _ => null,
+    };
+}
+
+/// Whether --disable-proto was given.
+@export("EdgeCeeDisablesProto")
+fn disablesProto() -> bool {
+    var guard = COMMAND.lock();
+    let command = guard.data();
+    return command.set.values.length != 0 && command.set.text("--disable-proto").length != 0;
+}
+
+/// Does to a context's Object.prototype what the option says. False when an exception kept it from that.
+/// Safety: as `inspect`'s.
+@export("EdgeCeeDisableProto")
+unsafe fn disableProto(env: *mut napi_env__, prototype: *mut napi_value__) -> bool =>
+    !inspect(env as *mut void, prototype as *mut void, protoDisabled).isNull();
+
+fn protoDisabled(prototype: Value) -> Result<*mut void, Failure> {
+    if (commandOptions()?.text("--disable-proto") == "delete".bytes()) { prototype.remove(c"__proto__")?; }
+    else { prototype.accessor<ProtoMethods>(0, Some(1), false, true)?; }
+    return Ok(1 as usize as *mut void);
+}

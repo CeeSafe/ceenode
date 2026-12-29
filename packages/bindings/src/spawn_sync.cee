@@ -746,6 +746,14 @@ fn resultOf<region s>(env: Env<s>, runner: borrow Runner) -> Result<Value<s>, Fa
 /// after that, or kept for good if the loop would not close.
 fn spawn(call: Call) -> Result<Value, Failure> {
     let env = call.env();
+    if (isLimited(env)?) {
+        var file = Vector<u8>.create();
+        if (objectLike(call.argument(0))?) {
+            let given = call.argument(0).get(c"file")?;
+            if (given.kind()? == Kind.String) { file = given.utf8()?; }
+        }
+        permit(env, SCOPE_CHILD, file.view())?;
+    }
     let raw = Box.intoRaw(Box.create(Runner {
         loopUv: Cell.create(0 as *mut uv_loop_s),
         processUv: Cell.create(0 as *mut uv_process_s),

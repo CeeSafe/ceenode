@@ -264,6 +264,7 @@ fn spawnWith<region s>(call: Call<s>, process: borrow ProcessHandle, child: borr
         return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "options must be an object"));
     }
     let file = fileOption(env, options.get(c"file")?)?;
+    permit(env, SCOPE_CHILD, upToZero(file.view()))?;
     var flags: u32 = 0;
     var uid: u32 = 0;
     var gid: u32 = 0;
@@ -446,7 +447,7 @@ fn processWrap(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
     let class_ = classOf<ProcessClass>(env)?;
     let handleWrap = classOf<ProcessHandleWrap>(env)?;
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, handleWrap.get(c"prototype")?][..])?;
     binding.set(c"Process", class_)?;
     return Ok(binding);

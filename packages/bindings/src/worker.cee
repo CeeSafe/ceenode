@@ -271,6 +271,7 @@ impl Class for WorkerClass {
     /// Safety: the box is the object's from when it is attached.
     fn construct(call: Call) -> Result<void, Failure> {
         let env = call.env();
+        permit(env, SCOPE_WORKER, "".bytes())?;
         let object = call.receiver();
         let _ = workerText(call.argument(0))?;
         let name = workerText(call.argument(6))?;
@@ -281,14 +282,21 @@ impl Class for WorkerClass {
         unsafe { EdgeCeeThreadAbout(env.raw(), borrow mut about[0] as *mut i32); }
 
         let variables = workerVariables(env, call.argument(1))?;
-        let arguments = workerArguments(call, variables.raw)? ?? { return Native.attach(object, WorkerOwner { worker: 0 as *mut Worker }); };
+        var given = workerArguments(call, variables.raw)? ?? { return Native.attach(object, WorkerOwner { worker: 0 as *mut Worker }); };
+        let isInternal = streamTrue(call.argument(5))?;
+        // Lib's own workers do not wait for a debugger.
+        if (isInternal) {
+            given.options.setOn("--inspect-brk", false);
+            given.options.setOn("--inspect-wait", false);
+        }
         let yard = yardFor(env)?;
         let (here, there) = PortHold.pair()?;
         let raw = Box.intoRaw(Box.create(Worker {
             threadId: truncate<i32>(WORKER_IDS.fetchAdd(1) + 1),
             name: name,
-            arguments: arguments,
-            isInternal: streamTrue(call.argument(5))?,
+            arguments: given.arguments,
+            options: given.options,
+            isInternal: isInternal,
             tracksFds: flag.asBool()? || about[3] != 0,
             variables: variables,
             matter: Mutex<WorkerMatter>.create(WorkerMatter {
@@ -377,11 +385,11 @@ fn workerVariables(env: Env, given: Value) -> Result<Variables, Failure> {
     return Ok(made);
 }
 
-/// The value of an environment's NODE_OPTIONS.
+/// The variable's value in an environment, which is null for the process's own.
 /// Safety: the text outlives the call, which copies the value there.
-fn workerNodeOptions(variables: *mut void) -> Vector<u8>? {
+fn variableOf(variables: *mut void, name: CStr) -> Vector<u8>? {
     var found = FoundText { text: Vector<u8>.create(), found: false };
-    unsafe { EdgeCeeVariablesGet(variables, c"NODE_OPTIONS".ptr(), borrow mut found as *mut FoundText as *mut void, textFound); }
+    unsafe { EdgeCeeVariablesGet(variables, name.ptr(), borrow mut found as *mut FoundText as *mut void, textFound); }
     return if (found.found) Some(found.text) else null;
 }
 
@@ -396,36 +404,43 @@ fn textFound(to: *mut void, text: *CChar, length: usize) -> bool {
     return out.text.extend(unsafe { Slice.fromRaw(text as *u8, length) }) is Ok(_);
 }
 
-/// The command-line arguments of a new worker, each with a zero byte after it: those given, or else this thread's, but
-/// for those that are for a process. Null when some are refused, which the object has then been told.
+/// How a worker begins: process.execArgv, each with a zero byte after it, and the options.
+struct WorkerStart { arguments: Vector<Vector<u8>>; options: OptionSet; }
+
+/// The command-line arguments of a new worker: those given, or else this thread's, but for those that are for a process,
+/// and what they and the environment make of the options. Null when some are refused, which the object has then been told.
 /// Safety: the env is the call's, and the environment's share is this function's own.
-fn workerArguments(call: Call, variables: *mut void) -> Result<Vector<Vector<u8>>?, Failure> {
+fn workerArguments(call: Call, variables: *mut void) -> Result<WorkerStart?, Failure> {
     let env = call.env();
+    let own = borrow envOptions(env)?.begun;
     let given = call.argument(2);
     let ofEnv = call.argument(1).isObject() || call.argument(1).kind()? == Kind.Function;
     let listed = given.isArray()?;
-    if (!ofEnv && !listed) { return Ok(Some(workerInherited(true)?)); }
+    if (!ofEnv && !listed) { return Ok(Some(WorkerStart { arguments: workerInherited(true)?, options: own.copy()? })); }
 
-    var seen = Vector<OptionSeen>.create();
-    if (workerNodeOptions(variables) is Some(options)) {
+    var set = OptionSet.unset()?;
+    optionsFromVariables(mut set, variables, true)?;
+    if (variableOf(variables, c"NODE_OPTIONS") is Some(options)) {
         var errors = Vector<Vector<u8>>.create();
         let words = optionsOfVariable(options.view(), borrow mut errors)?;
-        let own = Variables { raw: unsafe { EdgeCeeVariablesOf(env.raw()) } };
-        let same = match (workerNodeOptions(own.raw)) { Some(parents) => parents.view() == options.view(), null => false };
-        let read = if (errors.length == 0) optionsRead(borrow mut seen, words, true, same)? else OptionsRead { used: Vector<Vector<u8>>.create(), unknown: Vector<Vector<u8>>.create(), errors: errors };
-        if (read.errors.length != 0 && ofEnv) {
-            call.receiver().set(c"invalidNodeOptions", workerRefused(env, read.errors)?)?;
+        let ours = Variables { raw: unsafe { EdgeCeeVariablesOf(env.raw()) } };
+        let same = match (variableOf(ours.raw, c"NODE_OPTIONS")) { Some(parents) => parents.view() == options.view(), null => false };
+        if (errors.length == 0) { errors = optionsRead(mut set, words, true, same)?.errors; }
+        if (errors.length != 0 && ofEnv) {
+            call.receiver().set(c"invalidNodeOptions", workerRefused(env, errors)?)?;
             return Ok(null);
         }
     }
-    let read = optionsRead(borrow mut seen, if (listed) workerListed(given)? else workerInherited(false)?, false, false)?;
+    let read = optionsRead(mut set, if (listed) workerListed(given)? else workerInherited(false)?, false, false)?;
     if (read.errors.length != 0 || (listed && read.unknown.length != 0)) {
         call.receiver().set(c"invalidExecArgv", workerRefused(env, if (read.errors.length != 0) read.errors else read.unknown)?)?;
         return Ok(null);
     }
+    // The process's own are the process's, whatever was said.
+    for (i in 0..OPTIONS.length) { if (optionIs(i, OPTION_OF_PROCESS)) { set.values[i] = own.values[i].copy()?; } }
     var arguments = read.used;
     for (i in 0..arguments.length) { arguments[i].push(0)?; }
-    return Ok(Some(arguments));
+    return Ok(Some(WorkerStart { arguments: arguments, options: set }));
 }
 
 fn workerListed(array: Value) -> Result<Vector<Vector<u8>>, Failure> {

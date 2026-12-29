@@ -1,0 +1,486 @@
+import napi;
+
+// Node's options and the reading of them, as node_options.cc and its options parser (node_options-inl.h) have it: what
+// each option is, from the command line, from NODE_OPTIONS and from a config file, whose arguments are read alike, or for
+// a worker from its execArgv and NODE_OPTIONS; what is wrong with them comes back as text. An option of the process's own
+// is no option to a worker, which refuses it, or lets it be in a NODE_OPTIONS that is the parent's.
+
+extern "C" {
+    fn strtoul(text: *CChar, end: *mut *mut CChar, base: i32) -> CULong;
+    fn strtol(text: *CChar, end: *mut *mut CChar, base: i32) -> CLong;
+    fn strtod(text: *CChar, end: *mut *mut CChar) -> f64;
+}
+
+/// What an option is, of whichever kind: whether a flag is on, a number, a text, a host with its port as the number, or
+/// a list.
+struct OptionValue {
+    on: bool;
+    number: i64;
+    text: Vector<u8>;
+    list: Vector<Vector<u8>>;
+
+    fn copy(borrow this) -> Result<OptionValue, Failure> {
+        var list = Vector<Vector<u8>>.create();
+        for (i in 0..this.list.length) { list.push(bytesFrom(this.list[i].view())?)?; }
+        return Ok(OptionValue { on: this.on, number: this.number, text: bytesFrom(this.text.view())?, list: list });
+    }
+}
+
+/// What every option is, by its place in OPTIONS.
+struct OptionSet { values: Vector<OptionValue>; }
+
+impl OptionSet {
+    fn empty() -> OptionSet => OptionSet { values: Vector<OptionValue>.empty() };
+
+    /// Those of a program without arguments.
+    fn unset() -> Result<OptionSet, Failure> {
+        var values = Vector<OptionValue>.withCapacity(OPTIONS.length)?;
+        for (i in 0..OPTIONS.length) {
+            let given = OPTION_DEFAULTS[i].bytes();
+            let kind = optionKind(i);
+            var value = OptionValue { on: optionIs(i, OPTION_IS_ON), number: 0, text: Vector<u8>.create(), list: Vector<Vector<u8>>.create() };
+            if (kind == OPTION_INTEGER || kind == OPTION_UNSIGNED) { value.number = optionWhole(given, false)?; }
+            else if (kind == OPTION_PORT) {
+                let colon = given.lastIndexOf(":".bytes()) ?? given.length;
+                value.text.extend(given[0..colon])?;
+                value.number = optionWhole(given[colon + 1..given.length], false)?;
+            } else {
+                value.text.extend(given)?;
+            }
+            values.push(value)?;
+        }
+        return Ok(OptionSet { values: values });
+    }
+
+    fn copy(borrow this) -> Result<OptionSet, Failure> {
+        var values = Vector<OptionValue>.withCapacity(this.values.length)?;
+        for (i in 0..this.values.length) { values.push(this.values[i].copy()?)?; }
+        return Ok(OptionSet { values: values });
+    }
+
+    fn of(borrow this, name: StringView) -> borrow OptionValue => borrow this.values[optionPlace(name)];
+
+    fn on(borrow this, name: StringView) -> bool => this.values[optionPlace(name)].on;
+
+    fn number(borrow this, name: StringView) -> i64 => this.values[optionPlace(name)].number;
+
+    fn text(borrow this, name: StringView) -> Slice<u8> => this.values[optionPlace(name)].text.view();
+
+    fn setOn(borrow mut this, name: StringView, on: bool) { this.values[optionPlace(name)].on = on; }
+
+    fn setText(borrow mut this, name: StringView, text: Slice<u8>) -> Result<void, Failure> {
+        this.values[optionPlace(name)].text = bytesFrom(text)?;
+        return Ok();
+    }
+}
+
+/// Where an option that Node has is. Two of them are one flag.
+fn optionPlace(name: StringView) -> usize {
+    let wanted = if (name == "--debug-brk") "--debug" else name;
+    for (i in 0..OPTIONS.length) { if (OPTIONS[i] == wanted) { return i; } }
+    return OPTIONS.length;
+}
+
+fn optionKind(option: usize) -> u8 => OPTION_KINDS[option] & 7;
+
+/// Whether the option has one of the numbers added.
+fn optionIs(option: usize, what: u8) -> bool => (OPTION_KINDS[option] & what) != 0;
+
+/// Flags that an option turns on, also when it is said no to, if so it is written here; those in brackets are Node's own,
+/// which nobody can give. Each pair is the option and the flag.
+const OPTION_IMPLIES: [StringView<static>; 34] = [
+    "--inspect-brk", "--inspect",
+    "--inspect-brk-node", "--inspect",
+    "--inspect-wait", "--inspect",
+    "--env-file", "[has_env_file_string]",
+    "--env-file-if-exists", "[has_env_file_string]",
+    "--trace-env-js-stack", "--trace-env",
+    "--trace-env-native-stack", "--trace-env",
+    "--watch-path", "--watch",
+    "--eval", "[has_eval_string]",
+    "--experimental-transform-types", "--strip-types",
+    "--experimental-transform-types", "--enable-source-maps",
+    "--report-signal", "--report-on-signal",
+    "--harmony-shadow-realm", "--experimental-shadow-realm",
+    "--build-snapshot-config", "--build-snapshot",
+    "--use-openssl-ca", "[ssl_openssl_cert_store]",
+    "--node-memory-debug", "--debug-arraybuffer-allocations",
+    "--node-memory-debug", "--verify-base-objects",
+];
+
+/// And flags that one turns off.
+const OPTION_IMPLIES_NOT: [StringView<static>; 4] = [
+    "--no-harmony-shadow-realm", "--experimental-shadow-realm",
+    "--use-bundled-ca", "[ssl_openssl_cert_store]",
+];
+
+/// Edge.js's own options of the command line, which are not Node's.
+const OPTIONS_OF_HOST: [StringView<static>; 2] = ["--bytecode-cache", "--precompile"];
+
+/// What came of reading some arguments: those that were options, with their values; those that are for the engine, or are
+/// no option here; Edge.js's own; what is wrong; and what follows the options.
+struct OptionsRead {
+    used: Vector<Vector<u8>>;
+    unknown: Vector<Vector<u8>>;
+    ofHost: Vector<Vector<u8>>;
+    errors: Vector<Vector<u8>>;
+    rest: Vector<Vector<u8>>;
+}
+
+/// The arguments still to read: first those that stand for an alias, which are nobody's words.
+struct OptionWords {
+    given: Vector<Vector<u8>>;
+    at: usize;
+    made: Vector<Vector<u8>>;
+    used: Vector<Vector<u8>>;
+
+    fn isEmpty(borrow this) -> bool => this.made.length == 0 && this.at >= this.given.length;
+
+    fn first(borrow this) -> Slice<u8> => if (this.made.length != 0) this.made[0].view() else this.given[this.at].view();
+
+    fn next(borrow mut this) -> Result<Vector<u8>, Failure> {
+        if (this.made.length != 0) { return Ok(this.made.remove(0)); }
+        let word = bytesFrom(this.given[this.at].view())?;
+        this.at += 1;
+        if (word.view() != "--".bytes()) { this.used.push(bytesFrom(word.view())?)?; }
+        return Ok(word);
+    }
+
+    fn rest(borrow this) -> Result<Vector<Vector<u8>>, Failure> {
+        var rest = Vector<Vector<u8>>.create();
+        for (i in 0..this.made.length) { rest.push(bytesFrom(this.made[i].view())?)?; }
+        for (i in this.at..this.given.length) { rest.push(bytesFrom(this.given[i].view())?)?; }
+        return Ok(rest);
+    }
+}
+
+fn optionNamed(name: Slice<u8>, ofProcessToo: bool) -> usize? {
+    for (i in 0..OPTIONS.length) {
+        if (OPTIONS[i].bytes() == name) { return if (optionIs(i, OPTION_OF_PROCESS) && !ofProcessToo) null else Some(i); }
+    }
+    return null;
+}
+
+/// What stands for an alias; null for no alias, and for one of an option that a worker cannot have.
+fn aliasNamed(name: Slice<u8>, after: StringView, ofProcessToo: bool) -> StringView<static>? {
+    for (i in 0..OPTION_ALIASES.length / 2) {
+        let alias = OPTION_ALIASES[2 * i].bytes();
+        if (alias.length != name.length + after.length || !alias.startsWith(name) || !alias.endsWith(after.bytes())) { continue; }
+        let stands = OPTION_ALIASES[2 * i + 1];
+        let to = match (stands.splitOnce("\t")) { Some(halves) => halves.left, null => stands };
+        // What is an alias in its turn is of the same options.
+        let known = optionNamed(to.bytes(), true) ?? { return Some(stands); };
+        return if (optionIs(known, OPTION_OF_PROCESS) && !ofProcessToo) null else Some(stands);
+    }
+    return null;
+}
+
+fn optionSaid(list: borrow mut Vector<Vector<u8>>, about: Slice<u8>, text: StringView) -> Result<void, Failure> {
+    var said = Vector<u8>.create();
+    said.extend(about)?;
+    said.extend(text.bytes())?;
+    list.push(said)?;
+    return Ok();
+}
+
+/// Reads the arguments into the set, to the first that is no option, or until something is wrong, and then looks at what
+/// the set has. `variable` says that they are NODE_OPTIONS's.
+fn optionsRead(set: borrow mut OptionSet, given: Vector<Vector<u8>>, variable: bool, ofProcessToo: bool) -> Result<OptionsRead, Failure> {
+    var words = OptionWords { given: given, at: 0, made: Vector<Vector<u8>>.create(), used: Vector<Vector<u8>>.create() };
+    var unknown = Vector<Vector<u8>>.create();
+    var ofHost = Vector<Vector<u8>>.create();
+    var errors = Vector<Vector<u8>>.create();
+    while (!words.isEmpty() && errors.length == 0) {
+        if (words.first().length <= 1 || words.first()[0] != 45u8) { break; }
+        let word = words.next()?;
+        if (word.view() == "--".bytes()) {
+            if (variable) { optionSaid(mut errors, word.view(), " is not allowed in NODE_OPTIONS")?; }
+            break;
+        }
+        let equals = if (word[1] == 45u8) word.view().indexOfByte(61u8) else null;
+        // The name as it was written, which the errors have.
+        let written = if (equals is Some(at)) word[0..at + 1] else word.view();
+        var name = bytesFrom(if (equals is Some(at)) word[0..at] else word.view())?;
+        for (i in 2..name.length) { if (name[i] == 95u8) { name[i] = 45; } }
+        var negated = false;
+        if (name.view().startsWith("--no-".bytes())) {
+            for (_ in 0..3) { let _ = name.remove(2); }
+            negated = true;
+        }
+        while (true) {
+            let valued = !words.isEmpty() && words.first().length != 0 && words.first()[0] != 45u8;
+            let stands = aliasNamed(name.view(), "", ofProcessToo) ??
+                (if (equals is Some(_)) aliasNamed(name.view(), "=", ofProcessToo) else null) ??
+                (if (valued) aliasNamed(name.view(), " <arg>", ofProcessToo) else null) ?? { break; };
+            let same = optionStands(stands, mut name, mut words.made)?;
+            if (same) { break; }
+        }
+        if (ofProcessToo && !variable && optionAmong(name.view(), OPTIONS_OF_HOST[..])) {
+            ofHost.push(word)?;
+            continue;
+        }
+        let option = optionNamed(name.view(), ofProcessToo);
+        if (variable && match (option) { Some(i) => !optionIs(i, OPTION_ALLOWED), null => true }) {
+            optionSaid(mut errors, written, " is not allowed in NODE_OPTIONS")?;
+            break;
+        }
+        optionImplies(set, name.view(), negated)?;
+        // The one flag that is the engine's too.
+        if (!negated && name.view() == "--experimental-shadow-realm".bytes()) { unknown.push(bytesFrom("--harmony-shadow-realm".bytes())?)?; }
+        let index = option ?? {
+            unknown.push(word)?;
+            continue;
+        };
+        let kind = optionKind(index);
+        if (negated && kind != OPTION_FLAG && kind != OPTION_ENGINE) {
+            optionSaid(mut errors, word.view(), " is an invalid negation because it is not a boolean option")?;
+            break;
+        }
+        var value = Vector<u8>.create();
+        if (kind > OPTION_FLAG) {
+            if (equals is Some(at)) { value.extend(word[at + 1..word.length])?; }
+            else if (!words.isEmpty()) { value = words.next()?; }
+            else {
+                optionSaid(mut errors, written, " requires an argument")?;
+                break;
+            }
+            let missing = if (equals is Some(_)) value.length == 0 else value.length != 0 && value[0] == 45u8;
+            if (missing) {
+                optionSaid(mut errors, written, " requires an argument")?;
+                break;
+            }
+            // \- stands for a - at the start of an argument of its own.
+            if (equals is null && value.length > 1 && value[0] == 92u8 && value[1] == 45u8) { let _ = value.remove(0); }
+        }
+        if (kind == OPTION_ENGINE || OPTIONS[index] == "--stack-trace-limit") { unknown.push(word)?; }
+        optionPut(mut set.values[optionPlace(OPTIONS[index])], kind, !negated, value, mut errors)?;
+    }
+    let rest = words.rest()?;
+    optionsLookedAt(set, ofProcessToo, mut errors)?;
+    return Ok(OptionsRead { used: words.used, unknown: unknown, ofHost: ofHost, errors: errors, rest: rest });
+}
+
+fn optionPut(into: borrow mut OptionValue, kind: u8, on: bool, value: Vector<u8>, errors: borrow mut Vector<Vector<u8>>) -> Result<void, Failure> {
+    if (kind == OPTION_FLAG) { into.on = on; }
+    else if (kind == OPTION_INTEGER || kind == OPTION_UNSIGNED) { into.number = optionWhole(value.view(), kind == OPTION_UNSIGNED)?; }
+    else if (kind == OPTION_TEXT) { into.text = value; }
+    else if (kind == OPTION_LIST) { into.list.push(value)?; }
+    else if (kind == OPTION_PORT) { optionPort(into, value.view(), errors)?; }
+    return Ok();
+}
+
+/// Turns on, or off, what the option brings with it.
+fn optionImplies(set: borrow mut OptionSet, name: Slice<u8>, negated: bool) -> Result<void, Failure> {
+    var said = Vector<u8>.create();
+    if (negated) {
+        said.extend("--no-".bytes())?;
+        said.extend(name[2..name.length])?;
+    } else {
+        said.extend(name)?;
+    }
+    for (i in 0..OPTION_IMPLIES.length / 2) { if (OPTION_IMPLIES[2 * i].bytes() == said.view()) { set.setOn(OPTION_IMPLIES[2 * i + 1], true); } }
+    for (i in 0..OPTION_IMPLIES_NOT.length / 2) { if (OPTION_IMPLIES_NOT[2 * i].bytes() == said.view()) { set.setOn(OPTION_IMPLIES_NOT[2 * i + 1], false); } }
+    return Ok();
+}
+
+/// Puts what stands for an alias in its place: the first argument as the name, and the others before those to come. The
+/// answer is whether the name is the one it was.
+fn optionStands(stands: StringView, name: borrow mut Vector<u8>, made: borrow mut Vector<Vector<u8>>) -> Result<bool, Failure> {
+    var parts = stands.split("\t");
+    var index: usize = 0;
+    var same = false;
+    while (parts.next() is Some(part)) {
+        if (index == 0) {
+            same = name.view() == part.bytes();
+            name.clear();
+            name.extend(part.bytes())?;
+        } else {
+            made.insert(index - 1, bytesFrom(part.bytes())?)?;
+        }
+        index += 1;
+    }
+    return Ok(same);
+}
+
+/// Where the inspector listens when only a host is given.
+const INSPECTOR_PORT: i64 = 9229;
+
+/// [host:]port, or a host, which is what has anything but digits: only the port can be wrong.
+fn optionPort(into: borrow mut OptionValue, value: Slice<u8>, errors: borrow mut Vector<Vector<u8>>) -> Result<void, Failure> {
+    let colon = value.lastIndexOf(":".bytes());
+    let host = optionUnbracketed(value);
+    var digits = colon is null;
+    if (digits) { for (byte in value) { digits = digits && byte >= 48 && byte <= 57; } }
+    if (host.length < value.length || (colon is null && !digits)) {
+        into.text = bytesFrom(host)?;
+        into.number = INSPECTOR_PORT;
+        return Ok();
+    }
+    var port: u32 = 0;
+    for (i in (match (colon) { Some(at) => at + 1, null => 0 })..value.length) {
+        if (value[i] < 48 || value[i] > 57 || port > 65535) { break; }
+        port = port * 10 + (value[i] - 48) as u32;
+    }
+    if (port > 65535 || (port != 0 && port < 1024)) { optionSaid(errors, "must be 0 or in range 1024 to 65535.".bytes(), "")?; }
+    if (colon is Some(at)) { if (at != 0) { into.text = bytesFrom(optionUnbracketed(value[0..at]))?; } }
+    into.number = port as i64;
+    return Ok();
+}
+
+fn optionUnbracketed<region s>(value: Slice<s, u8>) -> Slice<s, u8> =>
+    if (value.length > 1 && value[0] == 91u8 && value[value.length - 1] == 93u8) value[1..value.length - 1] else value;
+
+/// The number that the text begins with, as C reads one.
+/// Safety: the text has a zero byte after it, and is C's only for the call.
+fn optionWhole(value: Slice<u8>, unsigned: bool) -> Result<i64, Failure> {
+    let text = zeroEnded(value)?;
+    let raw = text.view().ptr as *CChar;
+    if (unsigned) { return Ok(truncate<i64>(unsafe { strtoul(raw, 0 as *mut *mut CChar, 10) } as u64)); }
+    return Ok(unsafe { strtol(raw, 0 as *mut *mut CChar, 10) } as i64);
+}
+
+fn optionAmong(value: Slice<u8>, choices: Slice<StringView>) -> bool {
+    for (i in 0..choices.length) { if (choices[i].bytes() == value) { return true; } }
+    return false;
+}
+
+/// What a text option may be, where it is given.
+fn optionMay(value: Slice<u8>, choices: Slice<StringView>) -> bool => value.length == 0 || optionAmong(value, choices);
+
+/// What Node looks at once the options are read: PerProcessOptions::CheckOptions for a process, and those of
+/// PerIsolateOptions, EnvironmentOptions and DebugOptions.
+fn optionsLookedAt(set: borrow mut OptionSet, ofProcessToo: bool, errors: borrow mut Vector<Vector<u8>>) -> Result<void, Failure> {
+    if (ofProcessToo) { optionsOfProcess(set, errors)?; }
+    let percentage = set.text("--max-old-space-size-percentage");
+    if (percentage.length != 0 && optionShare(percentage)? is null) {
+        var said = bytesFrom("--max-old-space-size-percentage must be greater than 0 and up to 100. Got: ".bytes())?;
+        said.extend(percentage)?;
+        errors.push(said)?;
+    }
+    if (!optionMay(set.text("--input-type"), ["commonjs", "module", "commonjs-typescript", "module-typescript"][..])) {
+        optionWrong(errors, "--input-type must be \"module\",\"commonjs\", \"module-typescript\" or \"commonjs-typescript\"")?;
+    }
+    let check = set.on("--check");
+    let evaluates = set.on("[has_eval_string]");
+    if (check && evaluates) { optionWrong(errors, "either --check or --eval can be used, not both")?; }
+    if (!optionMay(set.text("--unhandled-rejections"), ["warn-with-error-code", "throw", "strict", "warn", "none"][..])) {
+        optionWrong(errors, "invalid value for --unhandled-rejections")?;
+    }
+    if (set.on("--tls-min-v1.3") && set.on("--tls-max-v1.2")) {
+        optionWrong(errors, "either --tls-min-v1.3 or --tls-max-v1.2 can be used, not both")?;
+    }
+    if (set.number("--heapsnapshot-near-heap-limit") < 0) { optionWrong(errors, "--heapsnapshot-near-heap-limit must not be negative")?; }
+    if (!optionMay(set.text("--trace-require-module"), ["all", "no-node-modules"][..])) {
+        optionWrong(errors, "invalid value for --trace-require-module")?;
+    }
+    let interactive = set.on("--interactive");
+    if (set.on("--test")) {
+        if (!optionAmong(set.text("--test-isolation"), ["none", "process"][..])) { optionWrong(errors, "invalid value for --test-isolation")?; }
+        if (check) { optionWrong(errors, "either --test or --check can be used, not both")?; }
+        if (evaluates) { optionWrong(errors, "either --test or --eval can be used, not both")?; }
+        if (interactive) { optionWrong(errors, "either --test or --interactive can be used, not both")?; }
+        if (set.of("--watch-path").list.length != 0) { optionWrong(errors, "--watch-path cannot be used in combination with --test")?; }
+    }
+    if (set.on("--watch")) {
+        if (check) { optionWrong(errors, "either --watch or --check can be used, not both")?; }
+        else if (evaluates) { optionWrong(errors, "either --watch or --eval can be used, not both")?; }
+        else if (interactive) { optionWrong(errors, "either --watch or --interactive can be used, not both")?; }
+        else if (set.on("--test-force-exit")) { optionWrong(errors, "either --watch or --test-force-exit can be used, not both")?; }
+    }
+    let folder = bytesFrom(set.text("--diagnostic-dir"))?;
+    if (!set.on("--cpu-prof")) {
+        if (set.text("--cpu-prof-name").length != 0) { optionWrong(errors, "--cpu-prof-name must be used with --cpu-prof")?; }
+        if (set.text("--cpu-prof-dir").length != 0) { optionWrong(errors, "--cpu-prof-dir must be used with --cpu-prof")?; }
+        if (set.number("--cpu-prof-interval") != 1000) { optionWrong(errors, "--cpu-prof-interval must be used with --cpu-prof")?; }
+    } else if (set.text("--cpu-prof-dir").length == 0) { set.setText("--cpu-prof-dir", folder.view())?; }
+    if (!set.on("--heap-prof")) {
+        if (set.text("--heap-prof-name").length != 0) { optionWrong(errors, "--heap-prof-name must be used with --heap-prof")?; }
+        if (set.text("--heap-prof-dir").length != 0) { optionWrong(errors, "--heap-prof-dir must be used with --heap-prof")?; }
+        if (set.number("--heap-prof-interval") != 524288) { optionWrong(errors, "--heap-prof-interval must be used with --heap-prof")?; }
+    } else if (set.text("--heap-prof-dir").length == 0) { set.setText("--heap-prof-dir", folder.view())?; }
+    if (set.on("--debug")) {
+        optionWrong(errors, "[DEP0062]: `node --debug` and `node --debug-brk` are invalid. Please use `node --inspect` and `node --inspect-brk` instead.")?;
+    }
+    var places = set.text("--inspect-publish-uid").split(",".bytes());
+    while (places.next() is Some(place)) {
+        if (place != "stderr".bytes() && place != "http".bytes()) { optionWrong(errors, "--inspect-publish-uid destination can be stderr or http")?; }
+    }
+    return Ok();
+}
+
+fn optionsOfProcess(set: borrow mut OptionSet, errors: borrow mut Vector<Vector<u8>>) -> Result<void, Failure> {
+    if (set.on("--use-openssl-ca") && set.on("--use-bundled-ca")) { optionWrong(errors, "either --use-openssl-ca or --use-bundled-ca can be used, not both")?; }
+    let heap = set.number("--secure-heap");
+    if (heap >= 2) {
+        if (!isPowerOfTwo(heap)) { optionWrong(errors, "--secure-heap must be a power of 2")?; }
+        var smallest = set.number("--secure-heap-min");
+        if (smallest > heap) { smallest = heap; }
+        if (smallest > 0x7fffffff) { smallest = 0x7fffffff; }
+        if (smallest < 2) { smallest = 2; }
+        set.values[optionPlace("--secure-heap-min")].number = smallest;
+        if (!isPowerOfTwo(smallest)) { optionWrong(errors, "--secure-heap-min must be a power of 2")?; }
+    }
+    if (!optionAmong(set.text("--use-largepages"), ["off", "on", "silent"][..])) { optionWrong(errors, "invalid value for --use-largepages")?; }
+    return Ok();
+}
+
+fn isPowerOfTwo(number: i64) -> bool => (truncate<u64>(number) & truncate<u64>(number - 1)) == 0;
+
+/// A percentage above 0 and up to 100, or null.
+/// Safety: as optionWhole.
+fn optionShare(text: Slice<u8>) -> Result<f64?, Failure> {
+    let ended = zeroEnded(text)?;
+    var end = 0 as *mut CChar;
+    let number = unsafe { strtod(ended.view().ptr as *CChar, borrow mut end as *mut *mut CChar) };
+    let whole = end as usize == ended.view().ptr as usize + upToZero(ended.view()).length;
+    return Ok(if (whole && number > 0.0 && number <= 100.0) Some(number) else null);
+}
+
+fn optionWrong(errors: borrow mut Vector<Vector<u8>>, text: StringView) -> Result<void, Failure> => optionSaid(errors, "".bytes(), text);
+
+/// The arguments that NODE_OPTIONS has: parted by spaces, but for what is in double quotes, where \ takes the character
+/// after it as it is.
+fn optionsOfVariable(text: Slice<u8>, errors: borrow mut Vector<Vector<u8>>) -> Result<Vector<Vector<u8>>, Failure> {
+    var words = Vector<Vector<u8>>.create();
+    var quoted = false;
+    var begins = true;
+    var i: usize = 0;
+    while (i < text.length) {
+        var byte = text[i];
+        i += 1;
+        if (byte == 92 && quoted) {
+            if (i == text.length) {
+                optionWrong(errors, "invalid value for NODE_OPTIONS (invalid escape)\n")?;
+                return Ok(words);
+            }
+            byte = text[i];
+            i += 1;
+        } else if (byte == 32 && !quoted) {
+            begins = true;
+            continue;
+        } else if (byte == 34) {
+            quoted = !quoted;
+            continue;
+        }
+        if (begins) { words.push(Vector<u8>.create())?; }
+        begins = false;
+        let last = words.length - 1;
+        words[last].push(byte)?;
+    }
+    if (quoted) { optionWrong(errors, "invalid value for NODE_OPTIONS (unterminated string)\n")?; }
+    return Ok(words);
+}
+
+/// What an environment says of the options beside NODE_OPTIONS (HandleEnvOptions), before anything else does. `variable`
+/// gives a variable's value.
+fn optionsFromVariables(set: borrow mut OptionSet, variables: *mut void, trusted: bool) -> Result<void, Failure> {
+    if (!trusted) { return Ok(); }
+    set.setOn("--pending-deprecation", optionVariable(variables, c"NODE_PENDING_DEPRECATION").view() == "1".bytes());
+    set.setOn("--preserve-symlinks", optionVariable(variables, c"NODE_PRESERVE_SYMLINKS").view() == "1".bytes());
+    set.setOn("--preserve-symlinks-main", optionVariable(variables, c"NODE_PRESERVE_SYMLINKS_MAIN").view() == "1".bytes());
+    set.setOn("--use-env-proxy", optionVariable(variables, c"NODE_USE_ENV_PROXY").view() == "1".bytes());
+    return set.setText("--redirect-warnings", optionVariable(variables, c"NODE_REDIRECT_WARNINGS").view());
+}
+
+/// A variable's value, empty when it is not set.
+fn optionVariable(variables: *mut void, name: CStr) -> Vector<u8> => variableOf(variables, name) ?? Vector<u8>.create();

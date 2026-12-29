@@ -8,6 +8,9 @@ struct Kept {
     entries: RefCell<Vector<KeptEntry>>;
 }
 
+/// What Env.builtins keeps its object under.
+struct Builtins {}
+
 struct KeptEntry {
     key: u64;
     value: Reference;

@@ -892,7 +892,7 @@ fn streamWrapPrototype<region s>(env: Env<s>, handleWrap: Value<s>) -> Result<Va
     prototype.set(c"isStreamBase", env.boolean(true)?)?;
     prototype.accessor<StreamGetters>(5, Some(6), false, false)?;
     prototype.define(c"constructor", class_, true, false, true)?;
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let _ = object.get(c"setPrototypeOf")?.call(object, [prototype, handleWrap][..])?;
     return Ok(prototype);
 }
@@ -905,7 +905,7 @@ struct StreamAsyncKey {}
 /// Safety: the descriptions are constant C strings, and the symbols values of the env's, in the call's scope.
 fn streamClasses(env: Env) -> Result<void, Failure> {
     if (kept<StreamWrapKey>(env)? is Some(_)) { return Ok(); }
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let asyncWrap = classOf<StreamAsyncWrap>(env)?;
     let handleWrap = classOf<StreamHandleWrap>(env)?.get(c"prototype")?;
     let _ = object.get(c"setPrototypeOf")?.call(object, [handleWrap, asyncWrap.get(c"prototype")?][..])?;
@@ -925,7 +925,7 @@ fn streamClasses(env: Env) -> Result<void, Failure> {
 fn streamInherit<region s>(env: Env<s>, class_: Value<s>) -> Result<void, Failure> {
     streamClasses(env)?;
     let streamWrap = kept<StreamWrapKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The stream classes are not made")); };
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, streamWrap.get(c"prototype")?][..])?;
     return Ok();
 }
@@ -934,7 +934,7 @@ fn streamInherit<region s>(env: Env<s>, class_: Value<s>) -> Result<void, Failur
 fn requestInherit<region s>(env: Env<s>, class_: Value<s>) -> Result<void, Failure> {
     streamClasses(env)?;
     let asyncWrap = kept<StreamAsyncKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The stream classes are not made")); };
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, asyncWrap.get(c"prototype")?][..])?;
     return Ok();
 }

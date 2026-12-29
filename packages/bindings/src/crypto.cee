@@ -92,6 +92,13 @@ fn getSecurityLevel(call: Call) -> Result<Value, Failure> {
     return env.int32(level);
 }
 
+/// An engine is code that the permissions cannot limit.
+fn engineAllowed(env: Env) -> Result<void, Failure> {
+    if (!isLimited(env)?) { return Ok(); }
+    return Err(env.throwError("ERR_CRYPTO_CUSTOM_ENGINE_NOT_SUPPORTED",
+        "Programmatic selection of OpenSSL engines is unsupported while the experimental permission model is enabled"));
+}
+
 /// setEngine(id, flags): whether the engine is there, or can be loaded from the file of that name, and is now what
 /// OpenSSL uses for what the flags say.
 /// Safety: OpenSSL copies the strings, and the engine is let go of here.
@@ -99,6 +106,7 @@ fn setEngine(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let id = cryptoName(call.argument(0), "The \"id\" argument must be a string")?;
     let flags = truncate<u32>(call.argument(1).toInt32()? as i64);
+    engineAllowed(env)?;
     let name = id.view().ptr as *CChar;
     var set = false;
     unsafe {

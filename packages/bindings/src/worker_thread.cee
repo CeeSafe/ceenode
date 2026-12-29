@@ -114,6 +114,7 @@ struct Worker {
     name: Vector<u8>;
     /// Each with a zero byte after it.
     arguments: Vector<Vector<u8>>;
+    options: OptionSet;
     isInternal: bool;
     tracksFds: bool;
     variables: Variables;
@@ -201,7 +202,7 @@ fn workerThread(data: *mut void) {
     yardWoken(worker.yard);
 }
 
-fn nameOf(worker: borrow Worker) -> Result<Vector<u8>, Failure> => optionZeroed(worker.name.view());
+fn nameOf(worker: borrow Worker) -> Result<Vector<u8>, Failure> => zeroEnded(worker.name.view());
 
 /// Makes the env, runs it and takes it down.
 /// Safety: all on the worker's thread. The env is told of to others only between two holds of the lock, and closed when
@@ -252,7 +253,8 @@ fn workerRun(raw: *mut Worker, stackLimit: usize) {
         matter.stopped = true;
         if (matter.told) { told = true; }
         if (matter.exitCode == 0) { matter.exitCode = code; }
-        if (!told && code != 0 && !wrong.isNull() && matter.wrong.length == 0) { workerWrong(matter, "ERR_WORKER_INIT_FAILED", threadText(wrong)); }
+        // What went wrong before lib/ could tell the parent of it is only said.
+        if (!told && code != 0 && !wrong.isNull() && matter.wrong.length == 0) { commandSays([threadText(wrong), "\n".bytes()][..]); }
         clean = matter.exitCode == 0 && matter.wrong.length == 0;
     }
     if (runs) {

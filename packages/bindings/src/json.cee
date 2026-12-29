@@ -1,0 +1,173 @@
+import napi;
+
+// A reader of JSON text, for the files that are read before there is an engine to read them.
+
+enum Json {
+    Null,
+    Flag(bool),
+    /// As it was written.
+    Number(Vector<u8>),
+    Text(Vector<u8>),
+    List(Vector<Json>),
+    Table(Vector<JsonField>),
+}
+
+struct JsonField { name: Vector<u8>; value: Json; }
+
+/// How far lists and tables may be in each other.
+const JSON_DEPTH: usize = 512;
+
+struct JsonReader<region s> {
+    text: Slice<s, u8>;
+    at: usize;
+
+    fn next(borrow this) -> u8 => if (this.at < this.text.length) this.text[this.at] else 0;
+
+    fn space(borrow mut this) { while (this.next() == 32 || this.next() == 9 || this.next() == 10 || this.next() == 13) { this.at += 1; } }
+
+    /// Whether the text goes on with this, which it is then past.
+    fn takes(borrow mut this, what: StringView) -> bool {
+        if (!this.text[this.at..this.text.length].startsWith(what.bytes())) { return false; }
+        this.at += what.length;
+        return true;
+    }
+
+    fn value(borrow mut this, depth: usize) -> Result<Json?, Failure> {
+        this.space();
+        if (this.takes("null")) { return Ok(Some(Json.Null)); }
+        if (this.takes("true")) { return Ok(Some(Json.Flag(true))); }
+        if (this.takes("false")) { return Ok(Some(Json.Flag(false))); }
+        let first = this.next();
+        if (first == 34) { return Ok(match (this.string()?) { Some(text) => Some(Json.Text(text)), null => null }); }
+        if (first == 45 || (first >= 48 && first <= 57)) { return this.number(); }
+        if (depth == 0) { return Ok(null); }
+        if (this.takes("[")) { return this.list(depth - 1); }
+        if (this.takes("{")) { return this.table(depth - 1); }
+        return Ok(null);
+    }
+
+    fn list(borrow mut this, depth: usize) -> Result<Json?, Failure> {
+        var items = Vector<Json>.create();
+        this.space();
+        if (this.takes("]")) { return Ok(Some(Json.List(items))); }
+        while (true) {
+            items.push(this.value(depth)? ?? { return Ok(null); })?;
+            this.space();
+            if (this.takes("]")) { return Ok(Some(Json.List(items))); }
+            if (!this.takes(",")) { return Ok(null); }
+        }
+        return Ok(null);
+    }
+
+    fn table(borrow mut this, depth: usize) -> Result<Json?, Failure> {
+        var fields = Vector<JsonField>.create();
+        this.space();
+        if (this.takes("}")) { return Ok(Some(Json.Table(fields))); }
+        while (true) {
+            this.space();
+            let name = this.string()? ?? { return Ok(null); };
+            this.space();
+            if (!this.takes(":")) { return Ok(null); }
+            let value = this.value(depth)? ?? { return Ok(null); };
+            fields.push(JsonField { name: name, value: value })?;
+            this.space();
+            if (this.takes("}")) { return Ok(Some(Json.Table(fields))); }
+            if (!this.takes(",")) { return Ok(null); }
+        }
+        return Ok(null);
+    }
+
+    fn digits(borrow mut this) -> bool {
+        let from = this.at;
+        while (this.next() >= 48 && this.next() <= 57) { this.at += 1; }
+        return this.at > from;
+    }
+
+    fn number(borrow mut this) -> Result<Json?, Failure> {
+        let from = this.at;
+        let _ = this.takes("-");
+        if (!this.takes("0") && !this.digits()) { return Ok(null); }
+        if (this.takes(".") && !this.digits()) { return Ok(null); }
+        if (this.takes("e") || this.takes("E")) {
+            if (!this.takes("+")) { let _ = this.takes("-"); }
+            if (!this.digits()) { return Ok(null); }
+        }
+        return Ok(Some(Json.Number(bytesFrom(this.text[from..this.at])?)));
+    }
+
+    /// The four digits of a \u.
+    fn unit(borrow mut this) -> u32? {
+        var unit: u32 = 0;
+        for (_ in 0..4) {
+            let digit = this.next();
+            let small = digit | 32;
+            if (digit >= 48 && digit <= 57) { unit = unit * 16 + (digit - 48) as u32; }
+            else if (small >= 97 && small <= 102) { unit = unit * 16 + (small - 87) as u32; }
+            else { return null; }
+            this.at += 1;
+        }
+        return Some(unit);
+    }
+
+    /// A string; null when what is next is none.
+    fn string(borrow mut this) -> Result<Vector<u8>?, Failure> {
+        if (!this.takes("\"")) { return Ok(null); }
+        var out = Vector<u8>.create();
+        while (this.at < this.text.length) {
+            let byte = this.next();
+            this.at += 1;
+            if (byte == 34) { return Ok(if (StringView.fromUtf8(out.view()) is Some(_)) Some(out) else null); }
+            if (byte < 32) { return Ok(null); }
+            if (byte != 92) {
+                out.push(byte)?;
+                continue;
+            }
+            let what = this.next();
+            this.at += 1;
+            if (what == 34 || what == 92 || what == 47) { out.push(what)?; }
+            else if (what == 98) { out.push(8)?; }
+            else if (what == 102) { out.push(12)?; }
+            else if (what == 110) { out.push(10)?; }
+            else if (what == 114) { out.push(13)?; }
+            else if (what == 116) { out.push(9)?; }
+            else if (what == 117) {
+                var code = this.unit() ?? { return Ok(null); };
+                if (code >= 0xd800 && code < 0xdc00) {
+                    if (!this.takes("\\u")) { return Ok(null); }
+                    let low = this.unit() ?? { return Ok(null); };
+                    if (low < 0xdc00 || low > 0xdfff) { return Ok(null); }
+                    code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00);
+                } else if (code >= 0xdc00 && code <= 0xdfff) { return Ok(null); }
+                jsonCode(mut out, code)?;
+            } else { return Ok(null); }
+        }
+        return Ok(null);
+    }
+}
+
+/// A code point as UTF-8.
+fn jsonCode(out: borrow mut Vector<u8>, code: u32) -> Result<void, Failure> {
+    if (code < 0x80) {
+        out.push(truncate<u8>(code))?;
+        return Ok();
+    }
+    if (code < 0x800) { out.push(truncate<u8>(0xc0 | (code >> 6)))?; }
+    else {
+        if (code < 0x10000) { out.push(truncate<u8>(0xe0 | (code >> 12)))?; }
+        else {
+            out.push(truncate<u8>(0xf0 | (code >> 18)))?;
+            out.push(truncate<u8>(0x80 | ((code >> 12) & 63)))?;
+        }
+        out.push(truncate<u8>(0x80 | ((code >> 6) & 63)))?;
+    }
+    out.push(truncate<u8>(0x80 | (code & 63)))?;
+    return Ok();
+}
+
+/// What the text says; null when it is no JSON.
+fn jsonRead(text: Slice<u8>) -> Result<Json?, Failure> {
+    var reader = JsonReader { text: if (text.startsWith("\u{feff}".bytes())) text[3..text.length] else text, at: 0 };
+    let value = reader.value(JSON_DEPTH)?;
+    reader.space();
+    return Ok(if (reader.at == reader.text.length) value else null);
+}

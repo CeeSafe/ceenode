@@ -36,17 +36,16 @@ static ROOTS_THREAD: AtomicU64 = AtomicU64.constant(0);
 /// A variable of the process's environment; null when there is none, or it is not to be believed.
 fn processSaid(name: Slice<u8>) -> Vector<u8>? {
     if (secure()) { return null; }
+    traceProcess(name[0..name.length - 1]);
     return processGet(name);
 }
 
-/// The process begins: how it was started, which nothing changes after. `system` is 1 for --use-system-ca, 0 for
-/// --no-use-system-ca, and -1 when NODE_USE_SYSTEM_CA has the say.
+/// The process begins: how it was started, which nothing changes after. `system` is for --use-system-ca.
 /// Safety: Edge.js's C++ calls this once, before any thread but this one.
 @export("EdgeCeeRootsStart")
-unsafe fn rootsStart(openssl: bool, system: i32) {
+unsafe fn rootsStart(openssl: bool, system: bool) {
     ROOTS_OPENSSL.store(openssl);
-    let asked = processSaid("NODE_USE_SYSTEM_CA\0".bytes());
-    ROOTS_WITH_SYSTEM.store(system == 1 || (system < 0 && (match (borrow asked) { Some(text) => bytesAre(text.view(), "1"), null => false })));
+    ROOTS_WITH_SYSTEM.store(system);
     let _ = ROOTS_EXTRA_FILE.getOrInit(() => {
         var file = processSaid("NODE_EXTRA_CA_CERTS\0".bytes()) ?? Vector<u8>.create();
         if (file.length != 0 && file.push(0) is Err(_)) { file.clear(); }

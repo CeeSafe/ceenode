@@ -1,0 +1,304 @@
+import napi;
+
+// Node's permission model (src/permission): with --permission, an env may read and write only the files, and use only the
+// features, that the --allow options name. Whatever is about to do so asks `permit` first, which throws Node's
+// ERR_ACCESS_DENIED; Edge.js's C++ asks EdgeCeePermit.
+
+const SCOPE_FS: usize = 0;
+const SCOPE_READ: usize = 1;
+const SCOPE_WRITE: usize = 2;
+const SCOPE_CHILD: usize = 3;
+const SCOPE_WASI: usize = 4;
+const SCOPE_WORKER: usize = 5;
+const SCOPE_INSPECTOR: usize = 6;
+const SCOPE_ADDON: usize = 7;
+
+/// Of each scope, what process.permission.has() calls it, what an error does, and the option that gives it.
+const SCOPES: [StringView<static>; 24] = [
+    "fs", "FileSystem", "",
+    "fs.read", "FileSystemRead", "--allow-fs-read",
+    "fs.write", "FileSystemWrite", "--allow-fs-write",
+    "child", "ChildProcess", "--allow-child-process",
+    "wasi", "WASI", "--allow-wasi",
+    "worker", "WorkerThreads", "--allow-worker",
+    "inspector", "Inspector", "--allow-inspector",
+    "addon", "Addon", "--allow-addons",
+];
+
+/// An env has been limited: before, everything is allowed everywhere, and nobody has to look.
+static LIMITED: AtomicBool = AtomicBool.constant(false);
+
+/// What an env may do.
+struct Allowance {
+    limited: bool;
+    /// By scope; of the files, whether every one is.
+    all: [bool; 8];
+    read: PathTree;
+    write: PathTree;
+}
+
+/// The paths that are allowed: a tree in which a node's children go on where its own part of a path ends. A path that
+/// ends in * allows each that begins with what is before it.
+struct PathTree { nodes: Vector<PathNode>; }
+
+struct PathNode {
+    part: Vector<u8>;
+    children: Vector<usize>;
+    /// Whatever follows is allowed too.
+    open: bool;
+    /// A path ends here, though others go on.
+    ends: bool;
+}
+
+impl PathTree {
+    fn create() -> Result<PathTree, Failure> {
+        var nodes = Vector<PathNode>.create();
+        nodes.push(PathNode { part: Vector<u8>.create(), children: Vector<usize>.create(), open: false, ends: false })?;
+        return Ok(PathTree { nodes: nodes });
+    }
+
+    fn isEmpty(borrow this) -> bool => this.nodes[0].children.length == 0;
+
+    /// The child of the node whose part begins with this byte.
+    fn childBy(borrow this, node: usize, byte: u8) -> usize? {
+        let children = borrow this.nodes[node].children;
+        for (i in 0..children.length) { if (this.nodes[children[i]].part[0] == byte) { return Some(children[i]); } }
+        return null;
+    }
+
+    /// The node that ends `path` below `from`, made when there is none.
+    fn grown(borrow mut this, from: usize, path: Slice<u8>) -> Result<usize, Failure> {
+        var node = from;
+        var rest = path;
+        while (rest.length != 0) {
+            let child = this.childBy(node, rest[0]) ?? {
+                this.nodes.push(PathNode { part: bytesFrom(rest)?, children: Vector<usize>.create(), open: false, ends: false })?;
+                let made = this.nodes.length - 1;
+                this.nodes[node].children.push(made)?;
+                return Ok(made);
+            };
+            var shared: usize = 0;
+            {
+                let part = this.nodes[child].part.view();
+                while (shared < part.length && shared < rest.length && part[shared] == rest[shared]) { shared += 1; }
+            }
+            if (shared == this.nodes[child].part.length) {
+                if (this.nodes[child].children.length == 0) { this.nodes[child].ends = true; }
+                node = child;
+            } else {
+                // What they share becomes a node between the two.
+                let own = bytesFrom(this.nodes[child].part.view()[shared..this.nodes[child].part.length])?;
+                this.nodes[child].part = own;
+                var children = Vector<usize>.create();
+                children.push(child)?;
+                this.nodes.push(PathNode { part: bytesFrom(rest[0..shared])?, children: children, open: false, ends: false })?;
+                let between = this.nodes.length - 1;
+                for (i in 0..this.nodes[node].children.length) { if (this.nodes[node].children[i] == child) { this.nodes[node].children[i] = between; } }
+                node = between;
+            }
+            rest = rest[shared..rest.length];
+        }
+        this.nodes[node].ends = true;
+        return Ok(node);
+    }
+
+    fn insert(borrow mut this, path: Slice<u8>) -> Result<void, Failure> {
+        for (i in 0..path.length) {
+            let star = path[i] == 42u8;
+            if (!star && i + 1 != path.length) { continue; }
+            let node = this.grown(0, path[0..i + 1])?;
+            // What comes after a * says nothing more.
+            if (star) { this.nodes[node].open = true; }
+            break;
+        }
+        return Ok();
+    }
+
+    fn has(borrow this, path: Slice<u8>) -> bool {
+        var node: usize = 0;
+        var matched: usize = 0;
+        while (true) {
+            if (matched == path.length && (this.nodes[node].children.length == 0 || this.nodes[node].ends)) { return true; }
+            node = this.following(node, path, matched) ?? { return false; };
+            matched += this.nodes[node].part.length;
+            // /folder/* is for the folder too.
+            if (this.nodes[node].open && path.length + 2 >= matched) { return true; }
+        }
+        return false;
+    }
+
+    /// The child that the path goes on to from its byte `from`.
+    fn following(borrow this, node: usize, path: Slice<u8>, from: usize) -> usize? {
+        if (from >= path.length) { return null; }
+        if (this.nodes[node].children.length > 1) {
+            if (this.childBy(node, 42) is Some(any)) { return Some(any); }
+        }
+        let child = this.childBy(node, path[from]) ?? { return null; };
+        let part = this.nodes[child].part.view();
+        for (i in 0..part.length) {
+            if (part[i] == 42u8) { break; }
+            let at = from + i;
+            if (at >= path.length && part[i] == 47u8) { continue; }
+            if (at >= path.length || path[at] != part[i]) { return null; }
+        }
+        return Some(child);
+    }
+}
+
+/// What the options allow, which are changed as Node changes them when they limit something: the script that is run, and
+/// what is loaded before it, may be read.
+fn allowanceOf(set: borrow mut OptionSet, script: Vector<u8>) -> Result<Allowance, Failure> {
+    var allows = Allowance { limited: set.on("--permission"), all: [false; 8], read: PathTree.create()?, write: PathTree.create()? };
+    if (!allows.limited) { return Ok(allows); }
+    LIMITED.store(true);
+    allows.all[SCOPE_CHILD] = set.on("--allow-child-process");
+    allows.all[SCOPE_WASI] = set.on("--allow-wasi");
+    allows.all[SCOPE_WORKER] = set.on("--allow-worker");
+    allows.all[SCOPE_INSPECTOR] = set.on("--allow-inspector");
+    allows.all[SCOPE_ADDON] = set.on("--allow-addons");
+    if (!allows.all[SCOPE_ADDON]) { set.setOn("--addons", false); }
+    if (!set.on("[has_eval_string]") && !set.on("--interactive")) {
+        var more = Vector<Vector<u8>>.create();
+        let loaded = borrow set.of("--require").list;
+        for (i in 0..loaded.length) { more.push(bytesFrom(loaded[i].view())?)?; }
+        if (script.view() != "inspect".bytes()) { more.push(script)?; }
+        for (i in 0..more.length) { set.values[optionPlace("--allow-fs-read")].list.push(bytesFrom(more[i].view())?)?; }
+    }
+    allows.all[SCOPE_READ] = pathsAllowed(mut allows.read, set.of("--allow-fs-read"))?;
+    allows.all[SCOPE_WRITE] = pathsAllowed(mut allows.write, set.of("--allow-fs-write"))?;
+    allows.all[SCOPE_FS] = allows.all[SCOPE_READ] && allows.all[SCOPE_WRITE];
+    return Ok(allows);
+}
+
+/// Puts the paths of an option in the tree; the answer is whether everything is allowed.
+fn pathsAllowed(tree: borrow mut PathTree, given: borrow OptionValue) -> Result<bool, Failure> {
+    for (i in 0..given.list.length) {
+        if (given.list[i].view() == "*".bytes()) { return Ok(true); }
+        var path = pathResolved(given.list[i].view())?;
+        if (fsKind(zeroEnded(path.view())?.view()) == 1) {
+            if (path[path.length - 1] != 47u8) { path.push(47)?; }
+            path.push(42)?;
+        }
+        if (tree.isEmpty() || !tree.has(path.view())) { tree.insert(path.view())?; }
+    }
+    return Ok(false);
+}
+
+/// path.resolve(path).
+fn pathResolved(path: Slice<u8>) -> Result<Vector<u8>, Failure> {
+    var whole = Vector<u8>.create();
+    if (path.length == 0 || path[0] != 47u8) {
+        if (workingDirectory(mut whole)? != 0) { whole.clear(); }
+        whole.push(47)?;
+    }
+    whole.extend(path)?;
+    var out = Vector<u8>.create();
+    var parts = whole.view().split("/".bytes());
+    while (parts.next() is Some(part)) {
+        if (part.length == 0 || part == ".".bytes()) { continue; }
+        if (part == "..".bytes()) {
+            out.truncate(out.view().lastIndexOf("/".bytes()) ?? 0);
+            continue;
+        }
+        out.push(47)?;
+        out.extend(part)?;
+    }
+    if (out.length == 0) { out.push(47)?; }
+    return Ok(out);
+}
+
+/// Whether the env may; `resource` is empty for no one in particular.
+fn permitted(env: Env, scope: usize, resource: Slice<u8>) -> Result<bool, Failure> {
+    if (!LIMITED.load()) { return Ok(true); }
+    let allows = borrow envOptions(env)?.allows;
+    if (!allows.limited || allows.all[scope]) { return Ok(true); }
+    if (resource.length == 0 || (scope != SCOPE_READ && scope != SCOPE_WRITE)) { return Ok(false); }
+    let tree = if (scope == SCOPE_READ) borrow allows.read else borrow allows.write;
+    if (tree.isEmpty()) { return Ok(false); }
+    return Ok(tree.has(pathResolved(resource)?.view()));
+}
+
+/// Whether --permission is on for the env.
+fn isLimited(env: Env) -> Result<bool, Failure> => Ok(LIMITED.load() && envOptions(env)?.allows.limited);
+
+/// Node's error for what the env may not do.
+fn accessDenied<region s>(env: Env<s>, scope: usize, resource: Slice<u8>) -> Result<Value<s>, Failure> {
+    var message = String.create();
+    message.append("Access to this API has been restricted. ")?;
+    let option = SCOPES[3 * scope + 2];
+    if (option.length != 0) {
+        message.append("Use ")?;
+        message.append(option)?;
+        message.append(" to manage permissions.")?;
+    }
+    let error = env.error(message.view())?;
+    error.set(c"code", env.string("ERR_ACCESS_DENIED")?)?;
+    error.set(c"permission", env.string(SCOPES[3 * scope + 1])?)?;
+    error.set(c"resource", env.decoded(resource)?)?;
+    return Ok(error);
+}
+
+/// Throws that error if the env may not.
+fn permit(env: Env, scope: usize, resource: Slice<u8>) -> Result<void, Failure> {
+    if (permitted(env, scope, resource)?) { return Ok(); }
+    return Err(env.throw_(accessDenied(env, scope, resource)?));
+}
+
+/// has(scope[, reference]).
+fn permissionHas(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = call.argument(0);
+    if (given.kind()? != Kind.String) { return Err(badCall(env, "The \"scope\" argument must be of type string")); }
+    let name = given.utf8()?;
+    var scope = SCOPES.length;
+    for (i in 0..SCOPES.length / 3) { if (SCOPES[3 * i].bytes() == name.view()) { scope = i; } }
+    if (scope == SCOPES.length) { return env.boolean(false); }
+    let reference = call.argument(1);
+    if (reference.kind()? == Kind.Undefined) { return env.boolean(permitted(env, scope, "".bytes())?); }
+    let resource = reference.toStringValue()?.utf8()?;
+    return env.boolean(resource.length != 0 && permitted(env, scope, resource.view())?);
+}
+
+struct PermissionMethods {}
+
+impl Methods for PermissionMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"has", call: permissionHas },
+        _ => null,
+    };
+}
+
+fn permissionBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<PermissionMethods>()?;
+    binding.freeze()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitPermission")
+unsafe fn installPermission(env: *mut napi_env__) -> *mut napi_value__ =>
+    enter(env as *mut void, permissionBinding) as *mut napi_value__;
+
+/// What EdgeCeePermit asks.
+struct PermitAsking { scope: usize; resource: *u8; length: usize; throws: bool; may: bool; }
+
+/// Whether the env may, for Edge.js's C++, with the scope as it is numbered here: if not, and `throws`, the error
+/// has been thrown.
+/// Safety: `enterWith`'s, and `resource` is `length` bytes that live for the call.
+@export("EdgeCeePermit")
+unsafe fn permitFor(env: *mut napi_env__, scope: usize, resource: *u8, length: usize, throws: bool) -> bool {
+    if (!LIMITED.load()) { return true; }
+    var asking = PermitAsking { scope: scope, resource: resource, length: length, throws: throws, may: false };
+    let _ = enterWith(env as *mut void, borrow mut asking as *mut PermitAsking as *mut void, permitAsked);
+    return asking.may;
+}
+
+/// Safety: `data` is permitFor's.
+fn permitAsked(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asking = unsafe { Ptr.toBorrowMut(data as *mut PermitAsking) };
+    let resource = if (asking.length == 0) "".bytes() else unsafe { Slice.fromRaw(asking.resource, asking.length) };
+    asking.may = permitted(env, asking.scope, resource)?;
+    if (!asking.may && asking.throws) { return Err(env.throw_(accessDenied(env, asking.scope, resource)?)); }
+    return env.undefined();
+}

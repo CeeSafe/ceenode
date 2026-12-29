@@ -66,7 +66,7 @@ for (const [label, ...given] of [
 
 // Each option that there is: in a worker's arguments, and in its NODE_OPTIONS.
 {
-  const table = require('fs').readFileSync(require('path').join(__dirname, '../src/worker_options_table.cee'), 'utf8');
+  const table = require('fs').readFileSync(require('path').join(__dirname, '../src/options_table.cee'), 'utf8');
   const names = [...table.matchAll(/"([^"\\]*)/g)].map((found) => found[1]);
   for (const name of [...new Set(names)].filter((text) => /^-|^\[/.test(text)).sort()) {
     for (const word of [name, `${name}=1`, name.replace(/^--/, '--no-')]) {

@@ -247,7 +247,7 @@ impl<K: DhOwner> Methods for DhGetters<K> {
 fn dhClass<K: Class + DhOwner>(binding: Value) -> Result<void, Failure> {
     let env = binding.env();
     binding.set(K.name(), classOf<K>(env)?)?;
-    let object = env.global()?.get(c"Object")?;
+    let object = env.builtins()?;
     let model = env.object()?;
     model.getters<DhGetters<K>>(false)?;
     let how = object.get(c"getOwnPropertyDescriptor")?.call(object, [model, env.string("verifyError")?][..])?;
