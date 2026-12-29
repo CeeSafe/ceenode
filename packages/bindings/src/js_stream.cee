@@ -192,47 +192,66 @@ fn jsEmitEof(call: Call) -> Result<Value, Failure> {
     return env.undefined();
 }
 
-// The stream base's methods, for a stream in JavaScript.
+// The stream base's methods, for a stream in JavaScript, and for a heap snapshot.
 
-fn jsReadStart(call: Call) -> Result<Value, Failure> => call.env().int32(streamReadBegin(jsStreamIn(call)?));
+/// The stream with no handle that the call is on; V8's TypeError for any other receiver.
+/// Safety: as streamOfClass.
+fn baseStreamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> {
+    let own = Native.of<StreamOwner>(call.receiver())?;
+    return streamOfClass(call, if (unsafe { Ptr.toBorrow(own.state as *LibuvStream) }.kind == STREAM_SNAPSHOT) STREAM_SNAPSHOT else STREAM_JS);
+}
 
-fn jsReadStop(call: Call) -> Result<Value, Failure> => call.env().int32(streamReadEnd(jsStreamIn(call)?));
+/// readStart(): a snapshot gives all that it has within this call.
+/// Safety: the env is the call's own.
+fn jsReadStart(call: Call) -> Result<Value, Failure> {
+    let own = baseStreamIn(call)?;
+    if (own.kind == STREAM_SNAPSHOT && streamUnusable(call.env(), own)? is Some(answer)) { return Ok(answer); }
+    let error = streamReadBegin(own);
+    if (own.kind == STREAM_SNAPSHOT && unsafe { own.host.unwinding() }) { return Err(Failure.Pending); }
+    return call.env().int32(error);
+}
 
-fn jsShutdown(call: Call) -> Result<Value, Failure> => streamShutdownOf(call, jsStreamIn(call)?);
+fn jsReadStop(call: Call) -> Result<Value, Failure> {
+    let own = baseStreamIn(call)?;
+    if (own.kind == STREAM_SNAPSHOT && streamUnusable(call.env(), own)? is Some(answer)) { return Ok(answer); }
+    return call.env().int32(streamReadEnd(own));
+}
 
-fn jsUseUserBuffer(call: Call) -> Result<Value, Failure> => streamUseUserBufferOf(call, jsStreamIn(call)?);
+fn jsShutdown(call: Call) -> Result<Value, Failure> => streamShutdownOf(call, baseStreamIn(call)?);
 
-fn jsWritev(call: Call) -> Result<Value, Failure> => streamWritevOf(call, jsStreamIn(call)?);
+fn jsUseUserBuffer(call: Call) -> Result<Value, Failure> => streamUseUserBufferOf(call, baseStreamIn(call)?);
 
-fn jsWriteBuffer(call: Call) -> Result<Value, Failure> => streamWriteBufferOf(call, jsStreamIn(call)?);
+fn jsWritev(call: Call) -> Result<Value, Failure> => streamWritevOf(call, baseStreamIn(call)?);
 
-fn jsWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, jsStreamIn(call)?, BUF_ASCII);
+fn jsWriteBuffer(call: Call) -> Result<Value, Failure> => streamWriteBufferOf(call, baseStreamIn(call)?);
 
-fn jsWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, jsStreamIn(call)?, BUF_UTF8);
+fn jsWriteAscii(call: Call) -> Result<Value, Failure> => streamWriteString(call, baseStreamIn(call)?, BUF_ASCII);
 
-fn jsWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, jsStreamIn(call)?, BUF_UCS2);
+fn jsWriteUtf8(call: Call) -> Result<Value, Failure> => streamWriteString(call, baseStreamIn(call)?, BUF_UTF8);
 
-fn jsWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, jsStreamIn(call)?, BUF_LATIN1);
+fn jsWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, baseStreamIn(call)?, BUF_UCS2);
+
+fn jsWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, baseStreamIn(call)?, BUF_LATIN1);
 
 /// fd: there is none.
 fn jsFd(call: Call) -> Result<Value, Failure> {
-    let _ = jsStreamIn(call)?;
+    let _ = baseStreamIn(call)?;
     return call.env().int32(-1);
 }
 
-fn jsExternal(call: Call) -> Result<Value, Failure> => streamExternalOf(call, jsStreamIn(call)?);
+fn jsExternal(call: Call) -> Result<Value, Failure> => streamExternalOf(call, baseStreamIn(call)?);
 
-fn jsBytesRead(call: Call) -> Result<Value, Failure> => call.env().number(jsStreamIn(call)?.bytesRead.get());
+fn jsBytesRead(call: Call) -> Result<Value, Failure> => call.env().number(baseStreamIn(call)?.bytesRead.get());
 
-fn jsBytesWritten(call: Call) -> Result<Value, Failure> => call.env().number(jsStreamIn(call)?.bytesWritten.get());
+fn jsBytesWritten(call: Call) -> Result<Value, Failure> => call.env().number(baseStreamIn(call)?.bytesWritten.get());
 
 fn jsGetOnRead(call: Call) -> Result<Value, Failure> {
-    let _ = jsStreamIn(call)?;
+    let _ = baseStreamIn(call)?;
     return streamOnRead(call);
 }
 
 fn jsSetOnRead(call: Call) -> Result<Value, Failure> {
-    let _ = jsStreamIn(call)?;
+    let _ = baseStreamIn(call)?;
     return streamOnReadPut(call);
 }
 
@@ -294,20 +313,26 @@ impl Methods for JsStreamGetters {
     };
 }
 
+/// Puts the stream base's accessors and methods on a prototype.
+fn streamBaseMethods(prototype: Value) -> Result<void, Failure> {
+    for (getter in 0..4) { prototype.accessor<JsStreamGetters>(getter, null, false, false)?; }
+    var index: usize = 4;
+    while (JsStreamMethods.method(index) is Some(method)) {
+        let _ = prototype.methodAs<JsStreamMethods>(index, method.name)?;
+        index += 1;
+    }
+    prototype.set(c"isStreamBase", prototype.env().boolean(true)?)?;
+    return prototype.accessor<JsStreamGetters>(4, Some(5), false, false);
+}
+
 /// The binding, with JSStream.prototype as Node's template makes it, over AsyncWrap.prototype.
 fn jsStream(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
     let class_ = classOf<JsStreamClass>(env)?;
     let prototype = class_.get(c"prototype")?;
     let _ = prototype.remove(c"constructor")?;
-    var index: usize = 0;
-    while (JsStreamMethods.method(index) is Some(method)) {
-        if (index == 4) { for (getter in 0..4) { prototype.accessor<JsStreamGetters>(getter, null, false, false)?; } }
-        let _ = prototype.methodAs<JsStreamMethods>(index, method.name)?;
-        index += 1;
-    }
-    prototype.set(c"isStreamBase", env.boolean(true)?)?;
-    prototype.accessor<JsStreamGetters>(4, Some(5), false, false)?;
+    for (index in 0..4) { let _ = prototype.methodAs<JsStreamMethods>(index, (JsStreamMethods.method(index) ?? { break; }).name)?; }
+    streamBaseMethods(prototype)?;
     prototype.define(c"constructor", class_, true, false, true)?;
     requestInherit(env, class_)?;
     binding.set(c"JSStream", class_)?;

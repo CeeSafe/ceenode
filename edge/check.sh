@@ -48,6 +48,7 @@ same FileHandle "$N" file-handle-dump.js
 same tls_wrap "$N" tls-dump.js
 same http2 "$N" http2-dump.js
 same messaging "$N" messaging-dump.js
+same worker "$N" worker-dump.js
 same "crypto's digests and random bytes" "$N" crypto-hash-dump.js fips
 same "crypto's keys" "$N" crypto-keys-dump.js
 same "crypto's ciphers" "$N" crypto-cipher-dump.js
@@ -105,6 +106,7 @@ misuse file-handle-misuse.js
 misuse tls-misuse.js
 misuse http2-misuse.js
 misuse messaging-misuse.js
+misuse worker-misuse.js
 misuse crypto-hash-misuse.js
 misuse crypto-keys-misuse.js
 misuse crypto-cipher-misuse.js
@@ -152,10 +154,11 @@ misuse stream-under-misuse.js
 # zlib, streams, workers, QUIC and the permission model), with the large slice of pummel and the web-platform tests
 # (below).
 # The messaging binding's are those of MessagePort and structured clone (above), workers', BroadcastChannel's, those of the
-# web streams that are transferred and of process.env, which a message can carry. Of the workers', six fail on both builds:
-# test-worker-cli-options, -execargv and -node-options for the options that Edge.js does not have,
-# -eval-typescript, as it has no TypeScript, and, outside messaging, -error-stack-getter-throws and
-# -stack-overflow-stack-size.
+# web streams that are transferred and of process.env, which a message can carry.
+# The worker binding's are workers' again, with those of reports. Of them test-worker-error-stack-getter-throws fails on both
+# builds, for how Edge.js's C++ calls Error.prepareStackTrace; and test-worker-stack-overflow-stack-size
+# compares how deep two workers get, which V8's compilers change as they go when the machine is busy (worker-dump.js has
+# stack sizes too).
 # The buffer binding's are Buffer's, atob()'s and btoa()'s, and the string encodings', with the large buffers of pummel
 # and test-crypto-cipheriv-decipheriv, whose update() of 2 GiB is refused.
 # test-buffer-constructor-node-modules-paths
@@ -245,7 +248,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-repl-underscore$|test-util-inspect$' \
   | grep -vE 'test-trace-events-api$|test-zlib-unused-weak$' \
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
-  | grep -vE 'test-worker-(cli-options|execargv|node-options|error-stack-getter-throws|stack-overflow-stack-size|eval-typescript)$' \
+  | grep -vE 'test-worker-(error-stack-getter-throws|stack-overflow-stack-size)$' \
   | grep -vE 'test-module-(version|print-timing)$' \
   | grep -vE 'test-process-(finalization|load-env-file|execve-permission-fail|versions)$|test-dotenv-(node-options|edge-cases)$' \
   | grep -vE 'pseudo-tty/test-(fatal-error|start-trace-sigint|trace-sigint)$|test-stdin-pause-resume$|test-stdio-pipe-redirect$' \

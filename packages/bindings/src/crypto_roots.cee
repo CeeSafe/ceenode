@@ -36,7 +36,7 @@ static ROOTS_THREAD: AtomicU64 = AtomicU64.constant(0);
 /// A variable of the process's environment; null when there is none, or it is not to be believed.
 fn processSaid(name: Slice<u8>) -> Vector<u8>? {
     if (secure()) { return null; }
-    return match (processGet(name)) { Ok(given) => given, Err(_) => null };
+    return processGet(name);
 }
 
 /// The process begins: how it was started, which nothing changes after. `system` is 1 for --use-system-ca, 0 for

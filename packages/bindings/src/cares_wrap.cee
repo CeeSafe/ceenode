@@ -329,7 +329,7 @@ fn queryDue(host: Host, data: *mut void, live: bool) {
 /// A ChannelWrap's c-ares channel and its libuv side: a box whose address c-ares (as the socket callback's data) and
 /// libuv (through the timer's and the polls' boxes) keep. Its holders are the ChannelWrap and each query on it; the last
 /// to let go frees it.
-struct Channel {
+struct AresChannel {
     host: Host;
     loop_: *mut uv_loop_s;
     queue: *mut Immediates;
@@ -357,19 +357,19 @@ struct Channel {
 /// The timer, a box that its close callback frees.
 struct AresTimer {
     uv: uv_timer_s;
-    channel: *mut Channel;
+    channel: *mut AresChannel;
 }
 
 /// One of c-ares's sockets, polled: a box that its close callback frees.
 struct AresTask {
     uv: uv_poll_s;
-    channel: *mut Channel;
+    channel: *mut AresChannel;
     socket: i32;
 }
 
 /// What the ChannelWrap object owns.
 struct ChannelHandle {
-    channel: *mut Channel;
+    channel: *mut AresChannel;
     context: AsyncContext;
 
     /// The object is gone.
@@ -377,26 +377,26 @@ struct ChannelHandle {
 }
 
 /// Safety: the channel is live while it has a holder, and the caller is one, or c-ares or libuv calling back for it.
-fn channelOf<region h>(raw: *mut Channel) -> borrow(h) Channel => unsafe { Ptr.toBorrow(raw as *Channel) };
+fn channelOf<region h>(raw: *mut AresChannel) -> borrow(h) AresChannel => unsafe { Ptr.toBorrow(raw as *AresChannel) };
 
 /// A holder lets go: the last frees the channel. One that the env's teardown did not destroy is destroyed now, with no
 /// query on it, so that c-ares calls back to none.
-/// Safety: `raw` is a Channel box with a holder, this one; once none is left, nothing else uses it.
-fn channelRelease(raw: *mut Channel) {
+/// Safety: `raw` is a AresChannel box with a holder, this one; once none is left, nothing else uses it.
+fn channelRelease(raw: *mut AresChannel) {
     let channel = channelOf(raw);
     channel.holders.set(channel.holders.get() - 1);
     if (channel.holders.get() != 0) { return; }
     if (!channel.teardown.get()) { unsafe { channel.host.removeCleanup(channelTornDown, raw as *mut void); } }
     channelShutdown(raw);
-    let freed: Box<Channel> = unsafe { Box.fromRaw(raw) };
+    let freed: Box<AresChannel> = unsafe { Box.fromRaw(raw) };
 }
 
 /// The env is being torn down: the channel is destroyed while the env is live, its queries answered EDESTRUCTION into
 /// the queue, which drops them without JavaScript.
-/// Safety: `data` is the Channel that added this hook, which channelRelease removes before freeing it.
+/// Safety: `data` is the AresChannel that added this hook, which channelRelease removes before freeing it.
 @callback
 fn channelTornDown(data: *mut void) {
-    let raw = data as *mut Channel;
+    let raw = data as *mut AresChannel;
     channelOf(raw).teardown.set(true);
     channelShutdown(raw);
 }
@@ -405,7 +405,7 @@ fn channelTornDown(data: *mut void) {
 /// gives back the library, and closes the timer and any poll left.
 /// Safety: the channel is live; c-ares calls back during ares_destroy only, with this channel, while no borrow of the
 /// tasks is held.
-fn channelShutdown(raw: *mut Channel) {
+fn channelShutdown(raw: *mut AresChannel) {
     let channel = channelOf(raw);
     let ares = channel.ares.get();
     channel.ares.set(0 as *mut ares_channeldata);
@@ -425,7 +425,7 @@ fn channelShutdown(raw: *mut Channel) {
 /// Node's Setup: the c-ares channel, with Node's options, and the library held first; the c-ares status.
 /// Safety: c-ares copies the options; the socket callback's data is the channel, live until channelShutdown destroys
 /// what is made here.
-fn channelSetup(raw: *mut Channel) -> i32 {
+fn channelSetup(raw: *mut AresChannel) -> i32 {
     let channel = channelOf(raw);
     var options: ares_options;
     options.flags = ARES_FLAG_NOCHECKRESP;
@@ -468,7 +468,7 @@ fn channelSetup(raw: *mut Channel) -> i32 {
 /// Node's EnsureServers: a channel that fell back to 127.0.0.1, with no server of its own, whose last query was
 /// refused, is made again, so that it reads the system's servers again; the c-ares status of making it.
 /// Safety: c-ares gives a list of its own, freed here, whose address is where SERVER_ADDRESS_AT says.
-fn ensureServers(raw: *mut Channel) -> i32 {
+fn ensureServers(raw: *mut AresChannel) -> i32 {
     let channel = channelOf(raw);
     if (channel.lastOk.get() || !channel.serversDefault.get()) { return aresOk(); }
     let ares = channel.ares.get();
@@ -496,7 +496,7 @@ fn ensureServers(raw: *mut Channel) -> i32 {
 /// Safety: c-ares calls this with the channel's own data while it is live, on the env's thread.
 @callback
 fn aresSocketState(data: *mut void, socket: i32, readable: i32, writable: i32) {
-    let raw = data as *mut Channel;
+    let raw = data as *mut AresChannel;
     let channel = channelOf(raw);
     var found: usize? = null;
     {
@@ -575,7 +575,7 @@ fn aresTaskClosed(handle: *mut uv_handle_s) {
 
 /// Node's StartTimer: every second, or the channel's timeout when that is shorter, c-ares looks at its timeouts.
 /// Safety: the timer's box is libuv's from uv_timer_init until its close callback; its data is set before it starts.
-fn aresStartTimer(raw: *mut Channel) {
+fn aresStartTimer(raw: *mut AresChannel) {
     let channel = channelOf(raw);
     var timer = channel.timer.get();
     if (timer.isNull()) {
@@ -609,7 +609,7 @@ fn aresTimedOut(handle: *mut uv_timer_s) {
 
 /// Node's CloseTimer.
 /// Safety: the timer is open and closed once, here; its close callback frees it.
-fn aresCloseTimer(channel: borrow Channel) {
+fn aresCloseTimer(channel: borrow AresChannel) {
     let timer = channel.timer.get();
     if (timer.isNull()) { return; }
     channel.timer.set(0 as *mut AresTimer);
@@ -629,7 +629,7 @@ fn aresTimerClosed(handle: *mut uv_handle_s) {
 /// answer is given. It holds the channel, the ChannelWrap and the request object until then, as Node's QueryWrap.
 struct Query {
     kind: QueryKind;
-    channel: *mut Channel;
+    channel: *mut AresChannel;
     channelObject: Reference;
     object: Reference;
     context: AsyncContext;
@@ -1396,7 +1396,7 @@ fn recordType(kind: QueryKind) -> ares_dns_rec_type_t => match (kind) {
 
 /// Node's ReverseTraits::Send: getHostByAddr for an IPv4 or IPv6 address; UV_EINVAL for a name that is neither.
 /// Safety: libuv writes 4 or 16 bytes; c-ares copies the address. The name ends in a zero byte.
-fn sendReverse(raw: *mut Channel, query: *mut Query, name: Slice<u8>) -> i32 {
+fn sendReverse(raw: *mut AresChannel, query: *mut Query, name: Slice<u8>) -> i32 {
     var address = [0u8; 16];
     let text = name.ptr as *CChar;
     let place = borrow mut address[0] as *mut u8 as *mut void;
@@ -1614,7 +1614,7 @@ impl Class for ChannelClass {
 
     /// new ChannelWrap(timeout, tries, maxTimeout): an async resource from now (DNSCHANNEL), with its c-ares channel;
     /// c-ares's error code as the message of an Error when it cannot make one.
-    /// Safety: the Channel box is the ChannelWrap's, its one holder, from Native.attach; until then it is freed here.
+    /// Safety: the AresChannel box is the ChannelWrap's, its one holder, from Native.attach; until then it is freed here.
     fn construct(call: Call) -> Result<void, Failure> {
         let env = call.env();
         if (call.count() != 3) { return Err(env.throwTypeError("ERR_MISSING_ARGS", "ChannelWrap takes three arguments")); }
@@ -1626,7 +1626,7 @@ impl Class for ChannelClass {
         let context = AsyncContext.of(call.receiver(), "DNSCHANNEL")?;
         let host = env.host();
         let queue = immediatesFor(env)?;
-        let raw = Box.intoRaw(Box.create(Channel {
+        let raw = Box.intoRaw(Box.create(AresChannel {
             host: host,
             loop_: host.eventLoop()? as *mut uv_loop_s,
             queue: queue,
@@ -1646,12 +1646,12 @@ impl Class for ChannelClass {
         let status = channelSetup(raw);
         if (status != aresOk()) {
             channelShutdown(raw);
-            let freed: Box<Channel> = unsafe { Box.fromRaw(raw) };
+            let freed: Box<AresChannel> = unsafe { Box.fromRaw(raw) };
             return Err(env.throw_(env.error(aresCode(status))?));
         }
         if (unsafe { host.addCleanup(channelTornDown, raw as *mut void) } is Err(e)) {
             channelShutdown(raw);
-            let freed: Box<Channel> = unsafe { Box.fromRaw(raw) };
+            let freed: Box<AresChannel> = unsafe { Box.fromRaw(raw) };
             return Err(e);
         }
         Native.attach(call.receiver(), ChannelHandle { channel: raw, context: context })?;

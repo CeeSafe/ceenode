@@ -565,6 +565,21 @@ public struct Value<region s> {
         return Ok(out);
     }
 
+    /// An array of the names of this object's own enumerable properties, with those that are indices as numbers.
+    /// Safety: as kind; N-API writes one handle.
+    public fn ownNames(this) -> Result<Value<s>, Failure> {
+        var raw = 0 as *mut napi_value__;
+        let status = unsafe { napi_get_all_property_names(
+            this.scope.env,
+            this.raw,
+            napi_key_own_only,
+            truncate<napi_key_filter>(napi_key_enumerable as u32 | napi_key_skip_symbols as u32),
+            napi_key_keep_numbers,
+            borrow mut raw as *mut *mut napi_value__,
+        ) };
+        return this.env().made(status, raw);
+    }
+
     /// `Object.freeze`.
     /// Safety: as kind.
     public fn freeze(this) -> Result<void, Failure> => check(unsafe { napi_object_freeze(this.scope.env, this.raw) });

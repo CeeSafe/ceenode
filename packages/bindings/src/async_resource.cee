@@ -1,7 +1,8 @@
 import napi;
 
 // The async resource of an object that is no stream's: a request of the file system's, a watcher of a file's stats, a
-// MessagePort, an HTTP/2 session, its ping, or its settings, a job of the crypto binding. AsyncWrap's methods (libuv_stream.cee) find it by the object.
+// MessagePort, an HTTP/2 session, its ping, or its settings, a job of the crypto binding, a worker,
+// or what one is asked for. AsyncWrap's methods (libuv_stream.cee) find it by the object.
 
 /// async_wrap's Providers numbers of the file system's.
 const PROVIDER_FSREQCALLBACK: i32 = 8;
@@ -73,6 +74,12 @@ fn asyncResourceType(provider: i32) -> StringView<static> => match (provider) {
     PROVIDER_RANDOMPRIMEREQUEST => "RANDOMPRIMEREQUEST",
     PROVIDER_SCRYPTREQUEST => "SCRYPTREQUEST",
     PROVIDER_SIGNREQUEST => "SIGNREQUEST",
+    PROVIDER_WORKER => "WORKER",
+    PROVIDER_WORKERCPUPROFILE => "WORKERCPUPROFILE",
+    PROVIDER_WORKERCPUUSAGE => "WORKERCPUUSAGE",
+    PROVIDER_WORKERHEAPPROFILE => "WORKERHEAPPROFILE",
+    PROVIDER_WORKERHEAPSNAPSHOT => "WORKERHEAPSNAPSHOT",
+    PROVIDER_WORKERHEAPSTATISTICS => "WORKERHEAPSTATISTICS",
     _ => "HTTP2SETTINGS",
 };
 
@@ -94,5 +101,7 @@ fn asyncResourceOf<region s>(value: Value<s>) -> Result<(borrow(s) AsyncResource
     if (Native.find<H2Owner>(value)? is Some(owner)) { return Ok(Some(borrow h2In(owner).async_)); }
     if (Native.find<H2Waiting>(value)? is Some(waiting)) { return Ok(Some(borrow waiting.async_)); }
     if (Native.find<CryptoJob>(value)? is Some(job)) { return Ok(Some(borrow job.async_)); }
+    if (Native.find<WorkerOwner>(value)? is Some(owner)) { return Ok(if (owner.worker.isNull()) null else Some(borrow workerBox(owner.worker).async_)); }
+    if (Native.find<WorkerTaker>(value)? is Some(taker)) { return Ok(Some(borrow taker.async_)); }
     return Ok(null);
 }

@@ -1,0 +1,931 @@
+import napi;
+
+// internalBinding('worker'): Worker, which starts and stops a thread with an env of its own, and what a thread is told
+// of itself, as Node's node_worker.cc. The thread is worker_thread.cee; here is what its parent does: it makes the
+// worker's object, asks the worker for things, and hears, on its own loop, what came of them and that the worker ended.
+//
+// Each env that starts workers has a yard: the workers that run, and one handle on its loop, by which their threads wake
+// it. The handle keeps the loop alive while a worker runs that is not unref'd. When the env goes, or its process exits,
+// its workers are stopped and waited for first, without JavaScript.
+// Where Node stops the process on misuse (limits, flags, options or ids of the wrong kinds), this throws.
+
+extern "C" {
+    fn EdgeCeeThreadAbout(env: *mut void, about: *mut i32);
+    /// Gives `each` every argument that the thread was started with, until one is not taken.
+    fn EdgeCeeExecArgv(to: *mut void, each: extern "C" fn(*mut void, *CChar, usize) -> bool);
+    /// The environment that the env has, or null for the process's.
+    fn EdgeCeeVariablesOf(env: *mut void) -> *mut void;
+    fn EdgeCeeVariablesNew() -> *mut void;
+    fn EdgeCeeVariablesCopy(variables: *void) -> *mut void;
+    fn EdgeCeeVariablesSet(variables: *mut void, name: *u8, nameLength: usize, value: *u8, valueLength: usize);
+    /// Gives `found` the variable's value, if there is one.
+    fn EdgeCeeVariablesGet(variables: *void, name: *CChar, to: *mut void, found: extern "C" fn(*mut void, *CChar, usize) -> bool);
+}
+
+/// async_wrap's Providers numbers.
+const PROVIDER_HEAPSNAPSHOT: i32 = 12;
+const PROVIDER_WORKER: i32 = 46;
+const PROVIDER_WORKERCPUPROFILE: i32 = 47;
+const PROVIDER_WORKERCPUUSAGE: i32 = 48;
+const PROVIDER_WORKERHEAPPROFILE: i32 = 49;
+const PROVIDER_WORKERHEAPSNAPSHOT: i32 = 50;
+const PROVIDER_WORKERHEAPSTATISTICS: i32 = 51;
+
+/// Where a worker is: made; its thread runs; it has ended and its object is told; and over, when Node has deleted its
+/// wrap and every method does nothing.
+const WORKER_MADE: u8 = 0;
+const WORKER_RUNS: u8 = 1;
+const WORKER_ENDS: u8 = 2;
+const WORKER_OVER: u8 = 3;
+
+/// A worker's stack when nothing is said of it.
+const STACK_DEFAULT: usize = 4194304;
+
+/// The last thread id given; the main thread's is 0.
+static WORKER_IDS: AtomicU32 = AtomicU32.constant(0);
+
+// The yard.
+
+/// What came of something that the worker in the box at `worker` was asked.
+struct WorkerNews { worker: usize; done: WorkerDone; }
+
+/// A box of its own, freed once its handle has closed at the env's teardown, when no worker is left.
+struct WorkerYard {
+    uv: uv_async_s;
+    /// The handle in the box, set once the box has its address.
+    handle: Cell<*mut uv_async_s>;
+    host: Host;
+    /// The boxes of the workers whose threads run.
+    running: RefCell<Vector<usize>>;
+    /// How many of them keep the loop alive.
+    refs: Cell<u32>;
+    /// Its workers were stopped for good.
+    over: Cell<bool>;
+    /// What the workers' threads have said, oldest first.
+    news: Mutex<Vector<WorkerNews>>;
+}
+
+static WORKER_YARDS: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
+
+/// Safety: a yard is live until its handle has closed, which only its env's teardown asks for, after its last worker.
+fn yardBox<region h>(raw: *mut WorkerYard) -> borrow(h) WorkerYard => unsafe { Ptr.toBorrow(raw as *WorkerYard) };
+
+/// The env's yard; null when it has none.
+fn yardOf(env: u64) -> *mut WorkerYard {
+    var guard = WORKER_YARDS.lock();
+    let list = guard.data();
+    for (i in 0..list.length) { if (list[i].env == env) { return list[i].state as *mut WorkerYard; } }
+    return 0 as *mut WorkerYard;
+}
+
+/// The env's yard, made the first time.
+/// Safety: libuv has the handle from its init until its close callback, which frees the box.
+fn yardFor(env: Env) -> Result<*mut WorkerYard, Failure> {
+    let found = yardOf(env.id());
+    if (!found.isNull()) { return Ok(found); }
+    let host = env.host();
+    let loop_ = host.eventLoop()? as *mut uv_loop_s;
+    let raw = Box.intoRaw(Box.create(WorkerYard {
+        handle: Cell.create(0 as *mut uv_async_s),
+        host: host,
+        running: RefCell<Vector<usize>>.create(Vector<usize>.create()),
+        refs: Cell<u32>.create(0),
+        over: Cell.create(false),
+        news: Mutex<Vector<WorkerNews>>.create(Vector<WorkerNews>.create())?,
+    })?);
+    let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_async_s };
+    let made = unsafe { uv_async_init(loop_, uv, yardHears) };
+    if (made != 0) {
+        let freed: Box<WorkerYard> = unsafe { Box.fromRaw(raw) };
+        return Err(env.throw_(uvException(env, made, "uv_async_init", null, null)?));
+    }
+    unsafe {
+        uv_handle_set_data(uv as *mut uv_handle_s, raw as *mut void);
+        uv_unref(uv as *mut uv_handle_s);
+    }
+    yardBox(raw).handle.set(uv);
+    if (unsafe { host.addCleanup(yardTornDown, raw as *mut void) } is Err(failure)) {
+        unsafe { uv_close(uv as *mut uv_handle_s, yardClosed); }
+        return Err(failure);
+    }
+    var guard = WORKER_YARDS.lock();
+    if (guard.data().push(Registered { env: env.id(), state: raw as usize }) is Err(e)) {
+        unsafe {
+            host.removeCleanup(yardTornDown, raw as *mut void);
+            uv_close(uv as *mut uv_handle_s, yardClosed);
+        }
+        return Err(Failure.OutOfMemory(e));
+    }
+    return Ok(raw);
+}
+
+/// Wakes the yard's loop, from a worker's thread.
+/// Safety: the handle is open while a worker's thread runs.
+fn yardWoken(raw: *mut WorkerYard) { let _ = unsafe { uv_async_send(yardBox(raw).handle.get()) }; }
+
+/// Tells the yard, from a worker's thread.
+fn yardTold(raw: *mut WorkerYard, news: WorkerNews) {
+    if (yardBox(raw).news.lock().data().push(news) is Err(_)) {}
+    yardWoken(raw);
+}
+
+/// Counts one more, or one fewer, worker that keeps the loop alive.
+/// Safety: the handle is open: the worker's thread has yet to be joined, or has just been.
+fn yardRefs(yard: borrow WorkerYard, more: bool) {
+    let before = yard.refs.get();
+    yard.refs.set(if (more) before + 1 else before - 1);
+    let handle = yard.handle.get() as *mut uv_handle_s;
+    if (more && before == 0) { unsafe { uv_ref(handle); } }
+    if (!more && before == 1) { unsafe { uv_unref(handle); } }
+}
+
+/// What the workers have said, and then those that ended; and after all of it, as after Node's native immediates, the tick
+/// queue and the microtasks.
+/// Safety: libuv calls this on the env's thread with the yard's handle, whose data is the yard. A worker's box is live
+/// until its end is told, which is after all that it said.
+@callback
+fn yardHears(uv: *mut uv_async_s) {
+    let yard = yardBox(unsafe { uv_handle_get_data(uv as *uv_handle_s) } as *mut WorkerYard);
+    var ended = Vector<usize>.create();
+    {
+        var guard = yard.running.read();
+        for (raw in guard.data().view()) { if (workerBox(raw as *mut Worker).ended.load()) { let _ = ended.push(raw); } }
+    }
+    var told = false;
+    while (!yard.over.get()) {
+        let news = yardNext(yard) ?? { break; };
+        told = true;
+        unsafe { yard.host.enter(borrow TakerTold { worker: workerBox(news.worker as *mut Worker), done: news.done }); }
+    }
+    for (raw in ended.view()) { if (!yard.over.get()) { workerJoined(yard, raw as *mut Worker, true); } }
+    if ((told || ended.length != 0) && !yard.over.get()) { unsafe { yard.host.enter(borrow ImmediateTicks {}); } }
+}
+
+fn yardNext(yard: borrow WorkerYard) -> WorkerNews? {
+    var guard = yard.news.lock();
+    let news = guard.data();
+    if (news.length == 0) { return null; }
+    return Some(news.remove(0));
+}
+
+/// Safety: `data` is the yard that added this hook, whose workers were stopped before any hook ran; it is found no more.
+@callback
+fn yardTornDown(data: *mut void) {
+    {
+        var guard = WORKER_YARDS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].state == data as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let raw = data as *mut WorkerYard;
+    yardEmptied(raw);
+    unsafe { uv_close(yardBox(raw).handle.get() as *mut uv_handle_s, yardClosed); }
+}
+
+/// Safety: libuv calls this once, last, with the handle whose data is the yard.
+@callback
+fn yardClosed(uv: *mut uv_handle_s) {
+    let freed: Box<WorkerYard> = unsafe { Box.fromRaw(uv_handle_get_data(uv as *uv_handle_s) as *mut WorkerYard) };
+}
+
+fn yardLast(yard: borrow WorkerYard) -> usize? {
+    var guard = yard.running.read();
+    let running = guard.data();
+    return if (running.length == 0) null else Some(running[running.length - 1]);
+}
+
+/// Stops the yard's workers and waits for each, without JavaScript.
+fn yardEmptied(raw: *mut WorkerYard) {
+    let yard = yardBox(raw);
+    yard.over.set(true);
+    while (true) {
+        let next = yardLast(yard) ?? { break; };
+        workerExit(workerBox(next as *mut Worker), 1, "", "".bytes());
+        workerJoined(yard, next as *mut Worker, false);
+    }
+    yard.news.lock().data().clear();
+}
+
+/// Stops the env's workers for good, for Edge.js: its env ends, or its process exits.
+/// Safety: Edge.js calls this on the env's thread.
+@export("EdgeCeeWorkersStop")
+unsafe fn workersStop(env: *mut napi_env__) {
+    let raw = yardOf(env as usize as u64);
+    if (!raw.isNull()) { yardEmptied(raw); }
+}
+
+/// The reports of the env's workers, for its own: all are asked, and then each is waited for.
+/// Safety: as workersStop; `each` copies what it is given.
+@export("EdgeCeeWorkersReport")
+unsafe fn workersReport(env: *mut napi_env__, to: *mut void, each: extern "C" fn(*mut void, i32, *u8, usize, *u8, usize)) {
+    let raw = yardOf(env as usize as u64);
+    if (raw.isNull()) { return; }
+    var asked = Vector<ReportAsked>.create();
+    {
+        var guard = yardBox(raw).running.read();
+        for (worker in guard.data().view()) {
+            let Ok(answers) = Channel<Vector<u8>>.create(1) else { return; };
+            let task = WorkerTask { id: 0, kind: ASK_REPORT, detail: 0, report: Some(ReportAnswer { to: answers.clone() }) };
+            if (workerAsk(worker as *mut Worker, task) && asked.push(ReportAsked { worker: worker, answers: answers }) is Err(_)) { return; }
+        }
+    }
+    for (i in 0..asked.length) {
+        let text = asked[i].answers.recv() ?? { continue; };
+        let worker = workerBox(asked[i].worker as *mut Worker);
+        each(to, worker.threadId, worker.name.view().ptr, worker.name.length, text.view().ptr, text.length);
+    }
+}
+
+struct ReportAsked { worker: usize; answers: Channel<Vector<u8>>; }
+
+// The object.
+
+/// What a Worker's object owns; null when its options were refused.
+struct WorkerOwner {
+    worker: *mut Worker;
+
+    /// Safety: the object is held while the thread runs, which was joined before the object was let go of.
+    drop { if (!this.worker.isNull()) { let freed: Box<Worker> = unsafe { Box.fromRaw(this.worker) }; } }
+}
+
+/// The worker that the call is on, while Node's has its wrap; null after, and when there never was one.
+fn workerIn<region s>(call: Call<s>) -> Result<(borrow(s) Worker)?, Failure> {
+    let owner = Native.of<WorkerOwner>(call.receiver())?;
+    if (owner.worker.isNull()) { return Ok(null); }
+    let worker: borrow Worker = workerBox(owner.worker);
+    return Ok(if (worker.phase.get() == WORKER_OVER) null else Some(worker));
+}
+
+struct WorkerClass {}
+
+impl Class for WorkerClass {
+    fn name() -> CStr<static> => c"Worker";
+
+    /// new Worker(url, env, execArgv, limits, trackUnmanagedFds, isInternal, name). `env` is null for a copy of this
+    /// env's variables, an object of others, or else this env's own are shared. Options that a worker cannot have are
+    /// told as the object's invalidExecArgv or invalidNodeOptions, and then it is no worker.
+    /// Safety: the box is the object's from when it is attached.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let object = call.receiver();
+        let _ = workerText(call.argument(0))?;
+        let name = workerText(call.argument(6))?;
+        let limits = workerLimits(call.argument(3))?;
+        let flag = call.argument(4);
+        if (flag.kind()? != Kind.Boolean) { return Err(streamMisuse(env, "The \"trackUnmanagedFds\" argument must be a boolean")); }
+        var about: [i32; 5] = [0; 5];
+        unsafe { EdgeCeeThreadAbout(env.raw(), borrow mut about[0] as *mut i32); }
+
+        let variables = workerVariables(env, call.argument(1))?;
+        let arguments = workerArguments(call, variables.raw)? ?? { return Native.attach(object, WorkerOwner { worker: 0 as *mut Worker }); };
+        let yard = yardFor(env)?;
+        let (here, there) = PortHold.pair()?;
+        let raw = Box.intoRaw(Box.create(Worker {
+            threadId: truncate<i32>(WORKER_IDS.fetchAdd(1) + 1),
+            name: name,
+            arguments: arguments,
+            isInternal: streamTrue(call.argument(5))?,
+            tracksFds: flag.asBool()? || about[3] != 0,
+            variables: variables,
+            matter: Mutex<WorkerMatter>.create(WorkerMatter {
+                env: 0,
+                loop_: 0,
+                stopped: true,
+                told: false,
+                exitCode: 0,
+                wrong: Vector<u8>.create(),
+                reason: Vector<u8>.create(),
+                limits: limits,
+                port: Some(there),
+                tasks: Vector<WorkerTask>.create(),
+            })?,
+            loopStart: AtomicU64.create(0),
+            ended: AtomicBool.create(false),
+            yard: yard,
+            async_: AsyncResource.of(PROVIDER_WORKER),
+            phase: Cell.create(WORKER_MADE),
+            refed: Cell.create(true),
+            stackSize: Cell<usize>.create(STACK_DEFAULT),
+            tid: Cell<CULong>.create(0),
+            object: RefCell<Reference?>.create(null),
+            takers: RefCell<Vector<Taking>>.create(Vector<Taking>.create()),
+            asked: Cell<u64>.create(0),
+            cpuProfiles: RefCell<Vector<WorkerProfile>>.create(Vector<WorkerProfile>.create()),
+            lastProfile: Cell<u32>.create(0),
+            heapProfile: Cell.create(0 as *mut void),
+        })?);
+        Native.attach(object, WorkerOwner { worker: raw })?;
+        let worker = workerBox(raw);
+        asyncResourceBegin(borrow worker.async_, object)?;
+        object.set(c"messagePort", workerPort(env, here)?)?;
+        object.set(c"threadId", env.int32(worker.threadId)?)?;
+        return object.set(c"threadName", env.decoded(worker.name.view())?);
+    }
+}
+
+/// A MessagePort of the env's main context, with this end of a channel.
+fn workerPort<region s>(env: Env<s>, hold: PortHold) -> Result<Value<s>, Failure> {
+    let realm = mainRealm(env)?;
+    let inside = realmInside(env, realm)?;
+    return portMade(env, realm, Some(hold));
+}
+
+/// The text of an argument that may be left out; empty too when it has none, whatever it throws.
+fn workerText(value: Value) -> Result<Vector<u8>, Failure> {
+    let kind = value.kind()?;
+    if (kind == Kind.Undefined || kind == Kind.Null) { return Ok(Vector<u8>.create()); }
+    match (value.toStringValue()) {
+        Ok(text) => { return text.utf8(); }
+        Err(_) => {}
+    }
+    value.env().clearPending()?;
+    return Ok(Vector<u8>.create());
+}
+
+/// Safety: the array's memory is live, and aligned for its numbers, until JavaScript runs, by when they are copied.
+fn workerLimits(value: Value) -> Result<[f64; 4], Failure> {
+    var limits: [f64; 4] = [0.0; 4];
+    let length = value.float64ArrayLength()? ?? 0;
+    let bytes = (if (length == WORKER_LIMITS) unsafe { value.contents()? } else null) ?? {
+        return Err(streamMisuse(value.env(), "The \"resourceLimits\" argument must be a Float64Array of four numbers"));
+    };
+    for (i in 0..WORKER_LIMITS) { limits[i] = unsafe { (bytes.ptr as *f64).add(i).read() }; }
+    return Ok(limits);
+}
+
+/// The environment of a new worker.
+/// Safety: the store is this value's from here, and each text is live for the call that copies it.
+fn workerVariables(env: Env, given: Value) -> Result<Variables, Failure> {
+    let kind = given.kind()?;
+    let own = Variables { raw: unsafe { EdgeCeeVariablesOf(env.raw()) } };
+    if (kind != Kind.Null && kind != Kind.Object && kind != Kind.Function) { return Ok(own); }
+    let made = Variables { raw: unsafe { if (kind == Kind.Null) EdgeCeeVariablesCopy(own.raw) else EdgeCeeVariablesNew() } };
+    if (made.raw.isNull()) { return Err(env.throwError("ERR_OPERATION_FAILED", "Failed to copy environment variables")); }
+    if (kind == Kind.Null) { return Ok(made); }
+    let names = given.ownNames()?;
+    for (i in 0..names.length()?) {
+        let key = names.at(i)?;
+        if (key.kind()? != Kind.String) { continue; }
+        let value = given.property(key)?.toStringValue()?.utf8()?;
+        let name = key.utf8()?;
+        unsafe { EdgeCeeVariablesSet(made.raw, name.view().ptr, name.length, value.view().ptr, value.length); }
+    }
+    return Ok(made);
+}
+
+/// The value of an environment's NODE_OPTIONS.
+/// Safety: the text outlives the call, which copies the value there.
+fn workerNodeOptions(variables: *mut void) -> Vector<u8>? {
+    var found = FoundText { text: Vector<u8>.create(), found: false };
+    unsafe { EdgeCeeVariablesGet(variables, c"NODE_OPTIONS".ptr(), borrow mut found as *mut FoundText as *mut void, textFound); }
+    return if (found.found) Some(found.text) else null;
+}
+
+/// Where EdgeCeeVariablesGet's caller has a value put.
+struct FoundText { text: Vector<u8>; found: bool; }
+
+/// Safety: `to` is a FoundText of the caller's, and `length` bytes are at `text`.
+@callback
+fn textFound(to: *mut void, text: *CChar, length: usize) -> bool {
+    let out = unsafe { Ptr.toBorrowMut(to as *mut FoundText) };
+    out.found = true;
+    return out.text.extend(unsafe { Slice.fromRaw(text as *u8, length) }) is Ok(_);
+}
+
+/// The command-line arguments of a new worker, each with a zero byte after it: those given, or else this thread's, but
+/// for those that are for a process. Null when some are refused, which the object has then been told.
+/// Safety: the env is the call's, and the environment's share is this function's own.
+fn workerArguments(call: Call, variables: *mut void) -> Result<Vector<Vector<u8>>?, Failure> {
+    let env = call.env();
+    let given = call.argument(2);
+    let ofEnv = call.argument(1).isObject() || call.argument(1).kind()? == Kind.Function;
+    let listed = given.isArray()?;
+    if (!ofEnv && !listed) { return Ok(Some(workerInherited(true)?)); }
+
+    var seen = Vector<OptionSeen>.create();
+    if (workerNodeOptions(variables) is Some(options)) {
+        var errors = Vector<Vector<u8>>.create();
+        let words = optionsOfVariable(options.view(), borrow mut errors)?;
+        let own = Variables { raw: unsafe { EdgeCeeVariablesOf(env.raw()) } };
+        let same = match (workerNodeOptions(own.raw)) { Some(parents) => parents.view() == options.view(), null => false };
+        let read = if (errors.length == 0) optionsRead(borrow mut seen, words, true, same)? else OptionsRead { used: Vector<Vector<u8>>.create(), unknown: Vector<Vector<u8>>.create(), errors: errors };
+        if (read.errors.length != 0 && ofEnv) {
+            call.receiver().set(c"invalidNodeOptions", workerRefused(env, read.errors)?)?;
+            return Ok(null);
+        }
+    }
+    let read = optionsRead(borrow mut seen, if (listed) workerListed(given)? else workerInherited(false)?, false, false)?;
+    if (read.errors.length != 0 || (listed && read.unknown.length != 0)) {
+        call.receiver().set(c"invalidExecArgv", workerRefused(env, if (read.errors.length != 0) read.errors else read.unknown)?)?;
+        return Ok(null);
+    }
+    var arguments = read.used;
+    for (i in 0..arguments.length) { arguments[i].push(0)?; }
+    return Ok(Some(arguments));
+}
+
+fn workerListed(array: Value) -> Result<Vector<Vector<u8>>, Failure> {
+    var words = Vector<Vector<u8>>.create();
+    for (i in 0..array.length()?) { words.push(array.at(i)?.toStringValue()?.utf8()?)?; }
+    return Ok(words);
+}
+
+/// This thread's own arguments.
+/// Safety: the list outlives the call, which copies each there.
+fn workerInherited(zeroed: bool) -> Result<Vector<Vector<u8>>, Failure> {
+    var words = Vector<Vector<u8>>.create();
+    unsafe { EdgeCeeExecArgv(borrow mut words as *mut Vector<Vector<u8>> as *mut void, wordTaken); }
+    if (zeroed) { for (i in 0..words.length) { words[i].push(0)?; } }
+    return Ok(words);
+}
+
+/// Safety: `to` is a list of the caller's, and `length` bytes are at `text`.
+@callback
+fn wordTaken(to: *mut void, text: *CChar, length: usize) -> bool {
+    let Ok(word) = bytesFrom(unsafe { Slice.fromRaw(text as *u8, length) }) else { return false; };
+    return unsafe { Ptr.toBorrowMut(to as *mut Vector<Vector<u8>>) }.push(word) is Ok(_);
+}
+
+fn workerRefused<region s>(env: Env<s>, words: Vector<Vector<u8>>) -> Result<Value<s>, Failure> {
+    let array = env.array(words.length)?;
+    for (i in 0..words.length) { array.setAt(truncate<u32>(i), env.decoded(words[i].view())?)?; }
+    return Ok(array);
+}
+
+// The thread, from its parent.
+
+/// startThread(): once.
+/// Safety: the box outlives the thread: its object is held until the thread is joined.
+fn workerStart(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let worker = workerIn(call)? ?? { return env.undefined(); };
+    if (worker.phase.get() != WORKER_MADE) { return Err(env.throwError("ERR_INVALID_STATE", "The worker was started already")); }
+    let yard = yardBox(worker.yard);
+    let raw = Native.of<WorkerOwner>(call.receiver())?.worker;
+    let held = Reference.of(call.receiver())?;
+    yard.running.write().data().push(raw as usize)?;
+    {
+        var guard = worker.matter.lock();
+        let matter = guard.data();
+        matter.stopped = false;
+        let asked = matter.limits[3] * MEGABYTE;
+        if (matter.limits[3] > 0.0) { worker.stackSize.set(if (asked < round<f64>(STACK_ROOM)) STACK_ROOM else (checkedTruncate<usize>(asked) ?? 0x7fffffffffffffff)); }
+        if (!(matter.limits[3] > 0.0) || worker.stackSize.get() == STACK_ROOM) { matter.limits[3] = round<f64>(worker.stackSize.get()) / MEGABYTE; }
+    }
+    var options: uv_thread_options_s;
+    options.flags = UV_THREAD_HAS_STACK_SIZE as u32;
+    options.stack_size = worker.stackSize.get();
+    var tid: CULong = 0;
+    let error = unsafe { uv_thread_create_ex(borrow mut tid as *mut CULong, borrow options as *uv_thread_options_s, workerThread, raw as *mut void) };
+    if (error != 0) {
+        {
+            var guard = worker.matter.lock();
+            guard.data().stopped = true;
+        }
+        let _ = yard.running.write().data().pop();
+        return Err(env.throwError("ERR_WORKER_INIT_FAILED", uvErrorName(error)));
+    }
+    worker.tid.set(tid);
+    let _ = worker.object.replace(Some(held));
+    worker.phase.set(WORKER_RUNS);
+    if (worker.refed.get()) { yardRefs(yard, true); }
+    return env.undefined();
+}
+
+/// Safety: libuv's names are constants; the one it makes for an error that it does not know is never freed.
+fn uvErrorName(error: i32) -> StringView<static> => match (StringView.fromUtf8(threadText(unsafe { uv_err_name(error) }))) {
+    Some(name) => name,
+    null => "UNKNOWN",
+};
+
+/// Waits for the worker's thread and takes the worker off the yard's list; `tells` runs the object's onexit(code, error,
+/// reason), whose messagePort is undefined by then. The object is let go of, and is no worker any more.
+/// Safety: the worker's thread runs or has ended, and is joined here, once; its box is its object's, which is held until
+/// the end of this.
+fn workerJoined(yard: borrow WorkerYard, raw: *mut Worker, tells: bool) {
+    let worker = workerBox(raw);
+    {
+        var guard = yard.running.write();
+        let running = guard.data();
+        for (i in 0..running.length) {
+            if (running[i] == raw as usize) {
+                let _ = running.remove(i);
+                break;
+            }
+        }
+    }
+    if (worker.refed.get()) { yardRefs(yard, false); }
+    var tid = worker.tid.get();
+    let _ = unsafe { uv_thread_join(borrow mut tid as *mut CULong) };
+    worker.phase.set(WORKER_ENDS);
+    if (tells) { unsafe { yard.host.enter(borrow WorkerExit { worker: worker }); } }
+    worker.phase.set(WORKER_OVER);
+    let takers = worker.takers.replace(Vector<Taking>.create());
+    for (i in 0..takers.length) { takerOf(borrow takers[i]).async_.end(); }
+    worker.async_.end();
+    let held = worker.object.replace(null);
+}
+
+struct WorkerExit<region h> { worker: borrow(h) Worker; }
+
+impl<region h> Entry for WorkerExit<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let object = (match (this.worker.object.read().data()) {
+            Some(held) => Some(held.value(env)?),
+            null => null,
+        }) ?? { return Ok(); };
+        let context = this.worker.async_.held() ?? { return Ok(); };
+        object.set(c"messagePort", env.undefined()?)?;
+        let onexit = object.get(c"onexit")?;
+        if (onexit.kind()? != Kind.Function) { return Ok(); }
+        let end = workerHow(this.worker)?;
+        let wrong = if (end.wrong.length == 0) env.null_()? else env.latin1(end.wrong.view())?;
+        let reason = if (end.reason.length == 0) env.null_()? else env.latin1(end.reason.view())?;
+        return workerTells(onexit, context, object, [env.int32(end.code)?, wrong, reason][..]);
+    }
+}
+
+/// Calls back to JavaScript in the async context; what waits for its end waits for that of all that the workers said.
+/// Safety: Edge.js's close of a callback scope without the task queues takes the env and the scope.
+fn workerTells(function: Value, context: StreamContext, object: Value, arguments: Slice<Value>) -> Result<void, Failure> {
+    let _ = function.callIn(context.context(), object, arguments, Some(EdgeCloseCallbackScopeSkipTaskQueues), Thrown.Reported)?;
+    return Ok();
+}
+
+struct WorkerHow { code: i32; wrong: Vector<u8>; reason: Vector<u8>; }
+
+fn workerHow(worker: borrow Worker) -> Result<WorkerHow, Failure> {
+    var guard = worker.matter.lock();
+    let matter = guard.data();
+    return Ok(WorkerHow { code: matter.exitCode, wrong: bytesFrom(matter.wrong.view())?, reason: bytesFrom(matter.reason.view())? });
+}
+
+/// stopThread(): the worker ends as soon as it can, with 1.
+fn workerStop(call: Call) -> Result<Value, Failure> {
+    if (workerIn(call)? is Some(worker)) { workerExit(worker, 1, "", "".bytes()); }
+    return call.env().undefined();
+}
+
+fn workerHasRef(call: Call) -> Result<Value, Failure> => match (workerIn(call)?) {
+    Some(worker) => call.env().boolean(worker.refed.get()),
+    null => call.env().undefined(),
+};
+
+/// ref() and unref(), of a worker whose thread runs.
+fn workerRefed(call: Call, refed: bool) -> Result<Value, Failure> {
+    if (workerIn(call)? is Some(worker)) {
+        if (worker.phase.get() == WORKER_RUNS && worker.refed.get() != refed) {
+            worker.refed.set(refed);
+            yardRefs(yardBox(worker.yard), refed);
+        }
+    }
+    return call.env().undefined();
+}
+
+fn workerRef(call: Call) -> Result<Value, Failure> => workerRefed(call, true);
+
+fn workerUnref(call: Call) -> Result<Value, Failure> => workerRefed(call, false);
+
+fn workerGetLimits(call: Call) -> Result<Value, Failure> => match (workerIn(call)?) {
+    Some(worker) => workerLimitsOf(call.env(), worker),
+    null => call.env().undefined(),
+};
+
+fn workerLimitsOf<region s>(env: Env<s>, worker: borrow Worker) -> Result<Value<s>, Failure> {
+    let limits = worker.matter.lock().data().limits;
+    let array = env.typedArray(Typed.Float64, env.arrayBuffer(WORKER_LIMITS * 8)?, 0, WORKER_LIMITS)?;
+    for (i in 0..WORKER_LIMITS) { let _ = array.setFloat64(i, limits[i])?; }
+    return Ok(array);
+}
+
+/// loopIdleTime(): the milliseconds that the worker's loop has waited; -1 when it has none.
+/// Safety: the loop is there while the lock is held and the env is set.
+fn workerIdleTime(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let worker = workerIn(call)? ?? { return env.undefined(); };
+    var time = -1.0;
+    {
+        var guard = worker.matter.lock();
+        let matter = guard.data();
+        if (matter.env != 0) { time = round<f64>(unsafe { uv_metrics_idle_time(matter.loop_ as *mut uv_loop_s) }) / 1000000.0; }
+    }
+    return env.number(time);
+}
+
+/// loopStartTime(): when the worker's loop started, on performance.now()'s clock from the machine's start, in
+/// milliseconds; -1 when it does not run.
+fn workerStartTime(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let worker = workerIn(call)? ?? { return env.undefined(); };
+    let runs = worker.matter.lock().data().env != 0;
+    let start = worker.loopStart.load();
+    return env.number(if (runs && start != 0) round<f64>(start) / 1000000.0 else -1.0);
+}
+
+// What the worker is asked for: each gives an object whose ondone hears, or undefined when the worker does not run.
+
+/// An object that waits, held until it is told.
+struct Taking { id: u64; object: Reference; taker: *mut WorkerTaker; }
+
+/// What a taker's object owns.
+struct WorkerTaker { async_: AsyncResource; }
+
+/// Safety: the object, which has the taker, is held as long as this.
+fn takerOf<region t>(taking: borrow(t) Taking) -> borrow(t) WorkerTaker => unsafe { Ptr.toBorrow(taking.taker as *WorkerTaker) };
+
+/// The classes of the takers, which JavaScript has no name for, but only the objects.
+struct CpuUsageTaker {}
+
+impl Methods for CpuUsageTaker { fn method(index: usize) -> Method<static>? => null; }
+
+impl Class for CpuUsageTaker {
+    fn name() -> CStr<static> => c"WorkerCpuUsageTaker";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+struct HeapStatisticsTaker {}
+
+impl Methods for HeapStatisticsTaker { fn method(index: usize) -> Method<static>? => null; }
+
+impl Class for HeapStatisticsTaker {
+    fn name() -> CStr<static> => c"WorkerHeapStatisticsTaker";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+struct CpuProfileTaker {}
+
+impl Methods for CpuProfileTaker { fn method(index: usize) -> Method<static>? => null; }
+
+impl Class for CpuProfileTaker {
+    fn name() -> CStr<static> => c"WorkerCpuProfileTaker";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+struct HeapProfileTaker {}
+
+impl Methods for HeapProfileTaker { fn method(index: usize) -> Method<static>? => null; }
+
+impl Class for HeapProfileTaker {
+    fn name() -> CStr<static> => c"WorkerHeapProfileTaker";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+struct HeapSnapshotTaker {}
+
+impl Methods for HeapSnapshotTaker { fn method(index: usize) -> Method<static>? => null; }
+
+impl Class for HeapSnapshotTaker {
+    fn name() -> CStr<static> => c"WorkerHeapSnapshotTaker";
+
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// A new taker of the class, which is made once for the env and kept.
+fn takerMade<region s, C: Class + Any>(env: Env<s>) -> Result<Value<s>, Failure> {
+    if (kept<C>(env)? is Some(known)) { return known.construct([]); }
+    let class_ = classOf<C>(env)?;
+    requestInherit(env, class_)?;
+    keep<C>(class_)?;
+    return class_.construct([]);
+}
+
+fn takerProvider(kind: u8) -> i32 => match (kind) {
+    ASK_CPU_USAGE => PROVIDER_WORKERCPUUSAGE,
+    ASK_HEAP_STATISTICS => PROVIDER_WORKERHEAPSTATISTICS,
+    ASK_CPU_START | ASK_CPU_STOP => PROVIDER_WORKERCPUPROFILE,
+    ASK_HEAP_START | ASK_HEAP_STOP => PROVIDER_WORKERHEAPPROFILE,
+    _ => PROVIDER_WORKERHEAPSNAPSHOT,
+};
+
+/// Safety: the default trigger, the worker's meanwhile, is put back before the caller goes on.
+fn workerAsked(call: Call, kind: u8, detail: u32) -> Result<Value, Failure> {
+    let env = call.env();
+    let worker = workerIn(call)? ?? { return env.undefined(); };
+    if (worker.phase.get() != WORKER_RUNS) { return env.undefined(); }
+    let object = match (kind) {
+        ASK_CPU_USAGE => takerMade<CpuUsageTaker>(env)?,
+        ASK_HEAP_STATISTICS => takerMade<HeapStatisticsTaker>(env)?,
+        ASK_CPU_START | ASK_CPU_STOP => takerMade<CpuProfileTaker>(env)?,
+        ASK_HEAP_START | ASK_HEAP_STOP => takerMade<HeapProfileTaker>(env)?,
+        _ => takerMade<HeapSnapshotTaker>(env)?,
+    };
+    Native.attach(object, WorkerTaker { async_: AsyncResource.of(takerProvider(kind)) })?;
+    let taker = Native.of<WorkerTaker>(object)?;
+    let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), worker.async_.id.get()) };
+    let begun = asyncResourceBegin(borrow taker.async_, object);
+    let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+    begun?;
+    let id = worker.asked.get();
+    worker.asked.set(id + 1);
+    worker.takers.write().data().push(Taking { id: id, object: Reference.of(object)?, taker: taker as *WorkerTaker as *mut WorkerTaker })?;
+    if (workerAsk(worker as *Worker as *mut Worker, WorkerTask { id: id, kind: kind, detail: detail, report: null })) { return Ok(object); }
+    if (takerTaken(worker, id) is Some(taking)) { takerOf(borrow taking).async_.end(); }
+    return env.undefined();
+}
+
+fn takerTaken(worker: borrow Worker, id: u64) -> Taking? {
+    var guard = worker.takers.write();
+    let takers = guard.data();
+    for (i in 0..takers.length) { if (takers[i].id == id) { return Some(takers.remove(i)); } }
+    return null;
+}
+
+/// Tells a taker what came of its task: ondone(…), in its async context, which then ends.
+struct TakerTold<region h> { worker: borrow(h) Worker; done: WorkerDone; }
+
+impl<region h> Entry for TakerTold<h> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let taking = takerTaken(this.worker, this.done.id) ?? { return Ok(); };
+        let told = takerTold(env, borrow taking, borrow this.done);
+        takerOf(borrow taking).async_.end();
+        return told;
+    }
+}
+
+/// Safety: as workerAsked.
+fn takerTold(env: Env, taking: borrow Taking, done: borrow WorkerDone) -> Result<void, Failure> {
+    let object = taking.object.value(env)?;
+    let context = takerOf(taking).async_.held() ?? { return Ok(); };
+    let none = env.null_()?;
+    var first = none;
+    var second: Value? = null;
+    if (done.kind == ASK_HEAP_STATISTICS) {
+        first = heapNumbers(env, done)?;
+    } else if (done.kind == ASK_SNAPSHOT) {
+        let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), takerOf(taking).async_.id.get()) };
+        let made = if (done.failed == 0) snapshotStream(env, bytesFrom(done.text.view())?) else env.undefined();
+        let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+        first = made?;
+    } else if (done.failed != 0) {
+        first = takerFailed(env, done)?;
+        if (done.kind != ASK_HEAP_START) { second = Some(env.undefined()?); }
+    } else if (done.kind == ASK_CPU_USAGE) {
+        let usage = env.nullObject()?;
+        usage.set(c"user", env.number(done.numbers[0])?)?;
+        usage.set(c"system", env.number(done.numbers[1])?)?;
+        second = Some(usage);
+    } else if (done.kind == ASK_CPU_START) {
+        second = Some(env.number(done.numbers[0])?);
+    } else if (done.kind == ASK_CPU_STOP || done.kind == ASK_HEAP_STOP) {
+        second = Some(env.decoded(done.text.view())?);
+    }
+    let ondone = object.get(c"ondone")?;
+    if (ondone.kind()? != Kind.Function) { return Ok(); }
+    return match (second) {
+        Some(value) => workerTells(ondone, context, object, [first, value][..]),
+        null => workerTells(ondone, context, object, [first][..]),
+    };
+}
+
+/// The error of a task that failed.
+fn takerFailed<region s>(env: Env<s>, done: borrow WorkerDone) -> Result<Value<s>, Failure> {
+    if (done.kind == ASK_CPU_USAGE) { return uvException(env, done.failed, "uv_getrusage_thread", null, null); }
+    let error = env.error(match (done.kind) {
+        ASK_CPU_START => if (done.failed == 1) "There are too many CPU profiles" else "CPU profile start failed",
+        ASK_CPU_STOP => if (done.failed == 1) "CPU profile not started" else "CPU profile stop failed",
+        ASK_HEAP_START => "heap profiler have been started",
+        _ => "heap profile not started",
+    })?;
+    error.set(c"code", env.string(match (done.kind) {
+        ASK_CPU_START => "ERR_CPU_PROFILE_TOO_MANY",
+        ASK_CPU_STOP => "ERR_CPU_PROFILE_NOT_STARTED",
+        ASK_HEAP_START => "ERR_HEAP_PROFILE_HAVE_BEEN_STARTED",
+        _ => "ERR_HEAP_PROFILE_NOT_STARTED",
+    })?)?;
+    return Ok(error);
+}
+
+fn heapNumbers<region s>(env: Env<s>, done: borrow WorkerDone) -> Result<Value<s>, Failure> {
+    let object = env.nullObject()?;
+    for (i in 0..HEAP_NUMBERS) {
+        object.set(match (i) {
+            0 => c"total_heap_size",
+            1 => c"total_heap_size_executable",
+            2 => c"total_physical_size",
+            3 => c"total_available_size",
+            4 => c"used_heap_size",
+            5 => c"heap_size_limit",
+            6 => c"malloced_memory",
+            7 => c"peak_malloced_memory",
+            8 => c"does_zap_garbage",
+            9 => c"number_of_native_contexts",
+            10 => c"number_of_detached_contexts",
+            11 => c"total_global_handles_size",
+            12 => c"used_global_handles_size",
+            _ => c"external_memory",
+        }, if (i == 8) env.boolean(done.numbers[i] != 0.0)? else env.number(done.numbers[i])?)?;
+    }
+    return Ok(object);
+}
+
+/// takeHeapSnapshot(options): two flags in a Uint8Array, for what is internal and for numbers' values.
+/// Safety: the flags are read before any JavaScript runs.
+fn workerSnapshot(call: Call) -> Result<Value, Failure> {
+    if (workerIn(call)? is null) { return call.env().undefined(); }
+    let options = call.argument(0);
+    let bytes = (if (options.isUint8Array()?) unsafe { options.contents()? } else null) ?? {
+        return Err(streamMisuse(call.env(), "The \"options\" argument must be a Uint8Array"));
+    };
+    if (bytes.length < 2) { return Err(streamMisuse(call.env(), "The \"options\" argument must have two flags")); }
+    let detail: u32 = (if (bytes[0] != 0) 1 else 0) + (if (bytes[1] != 0) 2 else 0);
+    return workerAsked(call, ASK_SNAPSHOT, detail);
+}
+
+fn workerHeapStatistics(call: Call) -> Result<Value, Failure> => workerAsked(call, ASK_HEAP_STATISTICS, 0);
+
+fn workerCpuUsage(call: Call) -> Result<Value, Failure> => workerAsked(call, ASK_CPU_USAGE, 0);
+
+fn workerCpuStart(call: Call) -> Result<Value, Failure> => workerAsked(call, ASK_CPU_START, 0);
+
+fn workerCpuStop(call: Call) -> Result<Value, Failure> {
+    if (workerIn(call)? is null) { return call.env().undefined(); }
+    let id = call.argument(0);
+    if (!uint32Valued(id)?) { return Err(streamMisuse(call.env(), "The \"id\" argument must be an unsigned 32-bit integer")); }
+    return workerAsked(call, ASK_CPU_STOP, id.asUint32()?);
+}
+
+fn workerHeapStart(call: Call) -> Result<Value, Failure> => workerAsked(call, ASK_HEAP_START, 0);
+
+fn workerHeapStop(call: Call) -> Result<Value, Failure> => workerAsked(call, ASK_HEAP_STOP, 0);
+
+impl Methods for WorkerClass {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"startThread", call: workerStart },
+        1 => Method { name: c"stopThread", call: workerStop },
+        2 => Method { name: c"hasRef", call: workerHasRef },
+        3 => Method { name: c"ref", call: workerRef },
+        4 => Method { name: c"unref", call: workerUnref },
+        5 => Method { name: c"getResourceLimits", call: workerGetLimits },
+        6 => Method { name: c"takeHeapSnapshot", call: workerSnapshot },
+        7 => Method { name: c"loopIdleTime", call: workerIdleTime },
+        8 => Method { name: c"loopStartTime", call: workerStartTime },
+        9 => Method { name: c"getHeapStatistics", call: workerHeapStatistics },
+        10 => Method { name: c"cpuUsage", call: workerCpuUsage },
+        11 => Method { name: c"startCpuProfile", call: workerCpuStart },
+        12 => Method { name: c"stopCpuProfile", call: workerCpuStop },
+        13 => Method { name: c"startHeapProfile", call: workerHeapStart },
+        14 => Method { name: c"stopHeapProfile", call: workerHeapStop },
+        _ => null,
+    };
+}
+
+// The binding.
+
+/// A worker's own port, once it is made.
+struct EnvPortKey {}
+
+/// getEnvMessagePort(): the worker's end of the channel to its parent, made the first time; undefined on the main thread.
+fn envMessagePort(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (kept<EnvPortKey>(env)? is Some(port)) { return Ok(port); }
+    let worker = workerOfEnv(env.id()) ?? { return env.undefined(); };
+    let hold = worker.matter.lock().data().port.take() ?? { return env.undefined(); };
+    let port = workerPort(env, hold)?;
+    keep<EnvPortKey>(port)?;
+    return Ok(port);
+}
+
+struct WorkerFunctions {}
+
+impl Methods for WorkerFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"getEnvMessagePort", call: envMessagePort },
+        _ => null,
+    };
+}
+
+/// Safety: Edge.js writes five numbers.
+fn workerBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let class_ = classOf<WorkerClass>(env)?;
+    requestInherit(env, class_)?;
+    binding.set(c"Worker", class_)?;
+    binding.methods<WorkerFunctions>()?;
+    var about: [i32; 5] = [0; 5];
+    unsafe { EdgeCeeThreadAbout(env.raw(), borrow mut about[0] as *mut i32); }
+    let worker = workerOfEnv(env.id());
+    binding.set(c"threadId", env.int32(about[4])?)?;
+    binding.set(c"threadName", match (worker) { Some(own) => env.decoded(own.name.view())?, null => env.string("")? })?;
+    binding.set(c"isMainThread", env.boolean(about[0] != 0)?)?;
+    binding.set(c"isInternalThread", env.boolean(about[1] != 0)?)?;
+    binding.set(c"ownsProcessState", env.boolean(about[2] != 0)?)?;
+    if (worker is Some(own)) { binding.set(c"resourceLimits", workerLimitsOf(env, own)?)?; }
+    binding.define(c"kMaxYoungGenerationSizeMb", env.int32(LIMIT_YOUNG)?, false, true, false)?;
+    binding.define(c"kMaxOldGenerationSizeMb", env.int32(LIMIT_OLD)?, false, true, false)?;
+    binding.define(c"kCodeRangeSizeMb", env.int32(LIMIT_CODE)?, false, true, false)?;
+    binding.define(c"kStackSizeMb", env.int32(LIMIT_STACK)?, false, true, false)?;
+    binding.define(c"kTotalResourceLimitCount", env.uint32(truncate<u32>(WORKER_LIMITS))?, false, true, false)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitWorker")
+unsafe fn installWorker(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, workerBinding) as *mut napi_value__;

@@ -60,6 +60,7 @@ const STREAM_JS: i32 = 6;
 const STREAM_FILE: i32 = 7;
 const STREAM_TLS: i32 = 8;
 const STREAM_HTTP2: i32 = 9;
+const STREAM_SNAPSHOT: i32 = 10;
 
 /// EdgeCeeStreamPart's.
 const PART_LISTENERS: i32 = 0;
@@ -166,6 +167,8 @@ struct LibuvStream {
     tls: Cell<*mut TlsState>;
     /// What a stream of an HTTP/2 session has; null for any other kind.
     http2: Cell<*mut H2StreamState>;
+    /// The text of a heap snapshot, until it is read; null for any other kind.
+    snapshot: RefCell<Vector<u8>?>;
 
     /// Safety: the stream is the one this was made with, which nothing uses after its state.
     drop {
@@ -185,7 +188,7 @@ struct StreamOwner {
         let own = unsafe { Ptr.toBorrow(this.state as *LibuvStream) };
         unsafe { EdgeCeeStreamForgot(own.stream); }
         let phase = own.phase.get();
-        if (own.kind == STREAM_JS || own.kind == STREAM_TLS || own.kind == STREAM_HTTP2) {
+        if (own.kind == STREAM_JS || own.kind == STREAM_TLS || own.kind == STREAM_HTTP2 || own.kind == STREAM_SNAPSHOT) {
             if (own.kind == STREAM_TLS) { tlsDropped(own); }
             // No handle to wait for: whoever listens still hears of the end, but not when the env goes with all of them.
             own.phase.set(STREAM_GONE);
@@ -270,6 +273,7 @@ fn streamType(kind: i32) -> StringView {
     if (kind == STREAM_FILE) { return "FILEHANDLE"; }
     if (kind == STREAM_TLS) { return "TLSWRAP"; }
     if (kind == STREAM_HTTP2) { return "HTTP2STREAM"; }
+    if (kind == STREAM_SNAPSHOT) { return "HEAPSNAPSHOT"; }
     return "PIPEWRAP";
 }
 
@@ -282,6 +286,7 @@ fn streamProviderOf(kind: i32) -> i32 {
     if (kind == STREAM_FILE) { return PROVIDER_FILEHANDLE; }
     if (kind == STREAM_TLS) { return PROVIDER_TLSWRAP; }
     if (kind == STREAM_HTTP2) { return PROVIDER_HTTP2STREAM; }
+    if (kind == STREAM_SNAPSHOT) { return PROVIDER_HEAPSNAPSHOT; }
     return PROVIDER_PIPEWRAP;
 }
 
@@ -327,6 +332,7 @@ fn streamNew<region s>(env: Env<s>, object: Value<s>, kind: i32) -> Result<borro
         file: FileState.none(),
         tls: Cell.create(0 as *mut TlsState),
         http2: Cell.create(0 as *mut H2StreamState),
+        snapshot: RefCell<Vector<u8>?>.create(null),
     })?);
     unsafe { streamListenersBegin(env.raw(), stream, raw as *mut void); }
     Native.attach(object, StreamOwner { state: raw })?;
@@ -617,7 +623,7 @@ fn streamFd(call: Call) -> Result<Value, Failure> {
 fn streamDescriptor(own: borrow LibuvStream) -> i32 {
     if (own.kind == STREAM_TLS && !tlsAlive(own)) { return UV_EINVAL as i32; }
     let at = tlsBottom(own) ?? { return UV_EINVAL as i32; };
-    if (at.kind == STREAM_JS || at.kind == STREAM_HTTP2) { return -1; }
+    if (at.kind == STREAM_JS || at.kind == STREAM_HTTP2 || at.kind == STREAM_SNAPSHOT) { return -1; }
     if (at.kind == STREAM_FILE) { return at.file.fd.get(); }
     if (!streamAlive(at)) { return UV_EINVAL as i32; }
     var fd: i32 = -1;

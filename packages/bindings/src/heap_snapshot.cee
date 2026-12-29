@@ -1,0 +1,71 @@
+import napi;
+
+// A heap snapshot as a stream, Node's HeapSnapshotStream: it gives all of its JSON as soon as it is asked to read, in the
+// caller's time, and then its end; after that it is a stream that has closed. It is a stream as a TCP socket is one
+// (libuv_stream.cee), of a kind with no handle, that cannot be written to: where Node stops the process then, this throws.
+
+/// The size of the pieces that V8 gives a snapshot in.
+const SNAPSHOT_PIECE: usize = 65536;
+
+struct HeapSnapshotClass {}
+
+impl Methods for HeapSnapshotClass {
+    fn method(index: usize) -> Method<static>? => null;
+}
+
+impl Class for HeapSnapshotClass {
+    fn name() -> CStr<static> => c"HeapSnapshotStream";
+
+    /// Only snapshotStream gives one its text; any other is a stream that has closed.
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
+}
+
+/// A stream of the text.
+fn snapshotStream<region s>(env: Env<s>, text: Vector<u8>) -> Result<Value<s>, Failure> {
+    let class_ = match (kept<HeapSnapshotClass>(env)?) {
+        Some(known) => known,
+        null => snapshotClass(env)?,
+    };
+    let object = class_.construct([])?;
+    let own = streamNew(env, object, STREAM_SNAPSHOT)?;
+    let _ = own.snapshot.replace(Some(text));
+    own.phase.set(STREAM_OPEN);
+    streamResource(env, own, object)?;
+    return Ok(object);
+}
+
+fn snapshotClass<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let class_ = classOf<HeapSnapshotClass>(env)?;
+    let prototype = class_.get(c"prototype")?;
+    let _ = prototype.remove(c"constructor")?;
+    streamBaseMethods(prototype)?;
+    prototype.define(c"constructor", class_, true, false, true)?;
+    requestInherit(env, class_)?;
+    keep<HeapSnapshotClass>(class_)?;
+    return Ok(class_);
+}
+
+/// Gives the listeners all of it, and the end.
+/// Safety: the room is of `room.len` bytes, a listener's, and the text is this call's own. What a listener's JavaScript
+/// throws stops it, and is the caller's.
+fn snapshotReadAsk(own: borrow LibuvStream) -> i32 {
+    let text = own.snapshot.replace(null) ?? { return 0; };
+    var at: usize = 0;
+    while (at < text.length) {
+        let left = least(text.length - at, SNAPSHOT_PIECE - at % SNAPSHOT_PIECE);
+        let room = streamAsk(own, SNAPSHOT_PIECE);
+        if (room.base.isNull() || room.len == 0) {
+            streamHand(own, UV_ENOBUFS as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+            break;
+        }
+        let count = least(left, room.len);
+        unsafe { let _ = memmove(room.base as *mut void, text.view().ptr.add(at) as *void, count); }
+        own.bytesRead.set(own.bytesRead.get() + round<f64>(count));
+        streamHand(own, truncate<isize>(count), room);
+        if (unsafe { own.host.unwinding() }) { break; }
+        at += count;
+    }
+    if (!unsafe { own.host.unwinding() }) { streamHand(own, UV_EOF as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 }); }
+    if (own.phase.get() == STREAM_OPEN) { own.phase.set(STREAM_CLOSED); }
+    return 0;
+}

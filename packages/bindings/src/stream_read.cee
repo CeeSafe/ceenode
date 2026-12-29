@@ -82,6 +82,7 @@ fn streamReadBegin(own: borrow LibuvStream) -> i32 {
     if (own.kind == STREAM_FILE) { return fileReadAsk(own); }
     if (own.kind == STREAM_TLS) { return tlsReadAsk(own, true); }
     if (own.kind == STREAM_HTTP2) { return h2ReadAsk(own, true); }
+    if (own.kind == STREAM_SNAPSHOT) { return snapshotReadAsk(own); }
     let error = unsafe { uv_read_start(streamHandle(own), streamRoom, streamArrived) };
     if (error == 0 || error == UV_EALREADY as i32) { own.reading.set(true); }
     return error;
@@ -92,7 +93,7 @@ fn streamReadEnd(own: borrow LibuvStream) -> i32 {
     own.started.set(false);
     own.reading.set(false);
     if (own.kind == STREAM_JS) { return jsReadAsk(own, false); }
-    if (own.kind == STREAM_FILE) { return 0; }
+    if (own.kind == STREAM_FILE || own.kind == STREAM_SNAPSHOT) { return 0; }
     if (own.kind == STREAM_TLS) { return tlsReadAsk(own, false); }
     if (own.kind == STREAM_HTTP2) { return h2ReadAsk(own, false); }
     return unsafe { uv_read_stop(streamHandle(own)) };

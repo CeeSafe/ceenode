@@ -120,6 +120,7 @@ fn streamWriteTo<region s>(
     if (own.kind == STREAM_JS) { return jsWriteOut(env, own, handle, request, bufs, total); }
     if (own.kind == STREAM_FILE) { return fileWriteOut(env, own, request, total); }
     if (own.kind == STREAM_TLS) { return tlsWriteOut(env, own, request, bufs, total); }
+    if (own.kind == STREAM_SNAPSHOT) { return Err(streamMisuse(env, "A heap snapshot cannot be written to")); }
     if (own.kind == STREAM_HTTP2) { return h2WriteOut(env, own, handle, request, bufs, kept, owned, total); }
     if (!shortcut) { streamWrote(own, total); }
     var first: usize = 0;
@@ -307,6 +308,7 @@ fn streamShutdownOf<region s>(call: Call<s>, own: borrow LibuvStream) -> Result<
 /// the request.
 fn streamShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, handle: Value<s>, request: Value<s>) -> Result<i32, Failure> {
     if (own.kind == STREAM_HTTP2) { return h2ShutdownOut(env, own); }
+    if (own.kind == STREAM_SNAPSHOT) { return Err(streamMisuse(env, "A heap snapshot cannot be written to")); }
     let req = streamIdleRequest(env, request)?;
     if (own.kind == STREAM_FILE) { return fileShutdownOut(env, own, handle, request, req); }
     streamReqStart(request, req, PROVIDER_SHUTDOWNWRAP, own.asyncId.get())?;

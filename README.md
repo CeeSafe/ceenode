@@ -43,6 +43,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `tls_wrap` (`tls`, and so `https` and `http2` over it: handshakes, sessions and tickets, ALPN, SNI, OCSP, pre-shared keys, client certificates, what `getPeerCertificate()`, `getCipher()` and the like say, and TLS over any stream, TLS among them) | `edge_tls_wrap.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `http2` (`http2`: sessions and streams of clients and servers over any stream, headers, trailers, server push, flow control, padding, priorities, pings, settings, ALTSVC, ORIGIN and GOAWAY, and its entries in `perf_hooks`) | `binding_http2.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `messaging` (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `structuredClone()`, and what is sent to a worker and from one: ports, files, blobs, block lists, socket addresses, histograms, keys and certificates among them) | `binding_messaging.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `worker` (`new Worker()`: its thread, limits, arguments and environment, `terminate()`, and what it is asked for: `cpuUsage()`, `getHeapStatistics()`, `getHeapSnapshot()`, `startCpuProfile()`, `startHeapProfile()`, and its part of a report) | `binding_worker.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
@@ -66,10 +67,12 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 `test-fs-realpath-pipe` and `async-hooks/test-statwatcher`), eight of messaging's (`test-messageport-hasref`,
 `test-structuredClone-domexception` and `-global`, `test-worker-message-port-jstransferable-nested-untransferable` and
 `-transfer-native`, `test-blob-file-backed`, `test-perf-hooks-histogram` and `test-whatwg-webstreams-transfer`), and
-others that the patch's changes to the runtime mend: 254 fail in the last run, and a few more or fewer as races are lost
+others that the patch's changes to the runtime mend: 249 fail in the last run, and a few more or fewer as races are lost
 or won. Two of them pass on the C++ build: `test-vm-cross-context`, which there loses what it throws at `'exit'`, and
-`test-process-finalization`, which fails here at times. The tests that differ from run
-to run are races that the C++ build has as well: `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
+`test-process-finalization`, whose object V8's scavenger takes when it runs just before the worker's exit, on either
+build, where that of Node's older V8 leaves it. `test-worker-stack-overflow-stack-size`, which crashes on the C++ build,
+fails here on a busy machine, as V8 compiles its function later in one worker than in another. The others that differ
+from run to run are races that the C++ build has as well: `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
 `test-worker-fshandles-*`, `test-tls-connect-abort-controller`,
 `sequential/test-watch-mode`, `test-run-watch-*` and `es-module/test-wasm-memory-out-of-bound` (when the out-of-memory
 fixtures below fill the cap),
@@ -489,6 +492,20 @@ Known gaps:
   provider has no serializer here, so nothing can be sent with it. Where Node stops the process on misuse (arguments
   of the wrong kinds, a port used at the wrong time) it throws or does nothing. Objects of the `serdes` binding, which
   the V8 provider makes, are cloned as empty ones, where Node refuses them.
+- `worker` follows Node's node_worker.cc. A worker's thread is CeeSafe's from its start to its end; making an env,
+  running Node's bootstrap in it and taking it down are Edge.js's, behind a small C++ file (`edge/worker_env.cc`, which
+  the patch adds). What two threads share is under one lock: the worker's env, only while others may stop it or
+  interrupt it, how it ends, and what it is asked for. An answer comes to the parent's loop by one handle, which keeps
+  the loop alive while a worker runs that is not unref'd. When the parent ends, its workers are stopped and waited for
+  first. A worker's `execArgv` and `NODE_OPTIONS` are read by Node's rules, from a table of Node's options that
+  `gen-worker-options.py` writes by asking Node, so what Node refuses is refused with its words; an option that Edge.js
+  does not have is taken, and does nothing. A worker's environment is a store of its own that its own workers can share,
+  where the C++ gave these the process's. A heap snapshot is a stream like any other. Where Node stops the process on
+  misuse (limits, flags or ids of the wrong kinds, a snapshot that is written to) it throws. The patch has a worker's
+  `stackSizeMb` count, which it did not, and has the process's environment changed under a lock, as Node's is, and never
+  freed while it may be read: threads that shared it could crash. The engine is another version of V8 than Node's, which
+  gives a heap twice Node's room on a machine of 8 to 15 GB when nothing is said of it, half as much of it young, and
+  has more in a snapshot.
 - `crypto` follows Node's crypto_hash.cc, crypto_hmac.cc, crypto_random.cc, crypto_timing.cc, crypto_util.cc,
   crypto_keys.cc, crypto_keygen.cc and those of each kind of key, crypto_cipher.cc, crypto_aes.cc,
   crypto_chacha20_poly1305.cc, crypto_sig.cc, crypto_dh.cc, crypto_ec.cc, crypto_hkdf.cc, crypto_pbkdf2.cc,

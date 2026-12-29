@@ -242,6 +242,7 @@ unsafe fn performanceMark(env: *mut napi_env__, milestone: u32, ns: u64) {
         Err(_) => { return; }
     };
     if (index == LOOP_START && state.marks.get()[LOOP_START] != -1.0) { return; }
+    if (index == LOOP_START) { workerLoopStarted(env as usize as u64, ns); }
     host.enter(borrow Marking { state: state, index: index, value: toF64(ns) });
 }
 

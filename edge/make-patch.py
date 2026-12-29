@@ -848,6 +848,7 @@ struct CeeSafeStream {
 constexpr int32_t kCeeSafeStreamInJs = 6;
 constexpr int32_t kCeeSafeStreamFile = 7;
 constexpr int32_t kCeeSafeStreamHttp2 = 9;
+constexpr int32_t kCeeSafeStreamSnapshot = 10;
 
 CeeSafeStream* CeeSafeStreamOf(void* stream) {
   return static_cast<CeeSafeStream*>(stream);
@@ -927,7 +928,7 @@ uv_stream_t* CeeSafeStreamSendHandle(napi_env env, napi_value value) {
 // handle in, and its list of listeners is CeeSafe's to make. The base is set up here
 // and not by EdgeStreamBaseInit, which takes an async id: the handle's async resource is CeeSafe's.
 extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
-  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamHttp2) return nullptr;
+  if (env == nullptr || kind < 0 || kind > kCeeSafeStreamSnapshot) return nullptr;
   auto* stream = new (std::nothrow) CeeSafeStream();
   if (stream == nullptr) return nullptr;
   std::memset(&stream->uv, 0, sizeof(stream->uv));
@@ -940,7 +941,7 @@ extern "C" void* EdgeCeeStreamNew(napi_env env, int32_t kind) {
       : kind == 4 ? kEdgeProviderTcpWrap
       : kind == 5 ? kEdgeProviderTcpServerWrap
       : kind == kCeeSafeStreamInJs ? kEdgeProviderJsStream
-      : kind == kCeeSafeStreamFile || kind == kCeeSafeStreamHttp2 ? kEdgeProviderNone
+      : kind == kCeeSafeStreamFile || kind >= kCeeSafeStreamHttp2 ? kEdgeProviderNone
       : kind > kCeeSafeStreamFile ? kEdgeProviderTlsWrap
       : kEdgeProviderPipeWrap;
   return stream;
@@ -1211,57 +1212,6 @@ extern "C" napi_value EdgeCeeEnvironmentObject(napi_env env, const EdgeCeeEnviro
 
 napi_value CreateProcessEnvObject(napi_env env) {
   if (napi_value object = EdgeCeeEnvironmentObject(env, &kProcessEnvironment)) return object;
-""")
-# messaging: the C++ of workers has the channel to a worker through three C functions of CeeSafe's; a worker's end is a box
-# that is CeeSafe's, taken out by the one port that is made of it.
-(root / "src/internal_binding/binding_messaging.h").write_text("""#ifndef EDGE_INTERNAL_BINDING_BINDING_MESSAGING_H_
-#define EDGE_INTERNAL_BINDING_BINDING_MESSAGING_H_
-
-#include <memory>
-#include <utility>
-
-#include "node_api.h"
-
-// CeeSafe's: the two ends of a new channel; a port of the env's with one, which it takes; and one's end, on any thread.
-extern "C" bool EdgeCeePortPair(void** first, void** second);
-extern "C" napi_value EdgeCeePortForData(napi_env env, void* data);
-extern "C" void EdgeCeePortDataFree(void* data);
-extern "C" void EdgeCeePortClose(napi_env env, napi_value value);
-
-namespace internal_binding {
-
-struct EdgeMessagePortData {
-  explicit EdgeMessagePortData(void* end_in) : end(end_in) {}
-  EdgeMessagePortData(const EdgeMessagePortData&) = delete;
-  EdgeMessagePortData& operator=(const EdgeMessagePortData&) = delete;
-  ~EdgeMessagePortData() {
-    if (end != nullptr) EdgeCeePortDataFree(end);
-  }
-
-  void* end;
-};
-using EdgeMessagePortDataPtr = std::shared_ptr<EdgeMessagePortData>;
-
-inline napi_value EdgeCreateMessagePortForData(napi_env env, const EdgeMessagePortDataPtr& data) {
-  void* end = data != nullptr ? std::exchange(data->end, nullptr) : nullptr;
-  return end != nullptr ? EdgeCeePortForData(env, end) : nullptr;
-}
-
-inline void EdgeCloseMessagePortForValue(napi_env env, napi_value value) { EdgeCeePortClose(env, value); }
-
-}  // namespace internal_binding
-
-#endif  // EDGE_INTERNAL_BINDING_BINDING_MESSAGING_H_
-""", encoding="utf8")
-sub("src/internal_binding/binding_worker.cc", """  EdgeMessagePortDataPtr first = EdgeCreateMessagePortData();
-  EdgeMessagePortDataPtr second = EdgeCreateMessagePortData();
-  EdgeEntangleMessagePortData(first, second);
-  napi_value parent = EdgeCreateMessagePortForData(env, first);
-""", """  void* first = nullptr;
-  void* other = nullptr;
-  if (!EdgeCeePortPair(&first, &other)) return nullptr;
-  auto second = std::make_shared<EdgeMessagePortData>(other);
-  napi_value parent = EdgeCeePortForData(env, first);
 """)
 sub("src/internal_binding/binding_initializers.h", "napi_value InitMessaging(napi_env env);\n",
     'extern "C" napi_value InitMessaging(napi_env env);  // or CeeSafe\'s\n')
@@ -1848,6 +1798,272 @@ sub("src/edge_util.cc", """    if (napi_create_string_utf8(env, value.c_str(), v
     }
 """)
 
+# worker: what CeeSafe asks of Edge.js for a worker's env, and what Edge.js asks of CeeSafe about workers. A worker's
+# environment is a store that several workers can share, as Node's KVStore; one with none has the process's. Its order is
+# that of Node's, an unordered map.
+sub("src/internal_binding/binding_initializers.h", "napi_value InitWorker(napi_env env);\n",
+    'extern "C" napi_value InitWorker(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_environment.h", """struct EdgeEnvironmentConfig {
+""", """struct EdgeEnvironmentVariables {
+  std::mutex mutex;
+  std::unordered_map<std::string, std::string> values;
+};
+
+struct EdgeEnvironmentConfig {
+""")
+sub("src/edge_environment.h", """  std::map<std::string, std::string> env_vars;
+  internal_binding::EdgeMessagePortDataPtr env_message_port_data;
+""", """  std::shared_ptr<EdgeEnvironmentVariables> env_vars;
+""")
+sub("src/edge_environment.h", '#include "internal_binding/binding_messaging.h"\n', "")
+sub("src/edge_environment.h", "#include <map>\n#include <mutex>\n", "#include <map>\n#include <memory>\n#include <mutex>\n")
+sub("src/edge_environment.h", """  std::map<std::string, std::string> snapshot_env_vars() const;
+""", """  std::map<std::string, std::string> snapshot_env_vars() const;
+  std::vector<std::string> env_var_names() const;
+  std::shared_ptr<EdgeEnvironmentVariables> env_vars() const;
+""")
+sub("src/edge_environment.h", "  internal_binding::EdgeMessagePortDataPtr env_message_port_data() const;\n", "")
+sub("src/edge_environment.cc", """  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = config_.env_vars.find(key);
+  if (it == config_.env_vars.end()) return false;
+  *value = it->second;
+  return true;
+}
+
+std::map<std::string, std::string> Environment::snapshot_env_vars() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_.env_vars;
+}
+""", """  const auto vars = env_vars();
+  if (vars == nullptr) return false;
+  std::lock_guard<std::mutex> lock(vars->mutex);
+  auto it = vars->values.find(key);
+  if (it == vars->values.end()) return false;
+  *value = it->second;
+  return true;
+}
+
+std::map<std::string, std::string> Environment::snapshot_env_vars() const {
+  const auto vars = env_vars();
+  if (vars == nullptr) return {};
+  std::lock_guard<std::mutex> lock(vars->mutex);
+  return {vars->values.begin(), vars->values.end()};
+}
+
+std::shared_ptr<EdgeEnvironmentVariables> Environment::env_vars() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_.env_vars;
+}
+
+std::vector<std::string> Environment::env_var_names() const {
+  std::vector<std::string> names;
+  const auto vars = env_vars();
+  if (vars == nullptr) return names;
+  std::lock_guard<std::mutex> lock(vars->mutex);
+  names.reserve(vars->values.size());
+  for (const auto& [name, value] : vars->values) names.push_back(name);
+  return names;
+}
+""")
+sub("src/edge_environment.cc", """  if (key.empty()) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.env_vars[key] = value;
+""", """  const auto vars = env_vars();
+  if (key.empty() || vars == nullptr) return;
+  std::lock_guard<std::mutex> lock(vars->mutex);
+  vars->values[key] = value;
+""")
+sub("src/edge_environment.cc", """  if (key.empty()) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.env_vars.erase(key);
+""", """  const auto vars = env_vars();
+  if (key.empty() || vars == nullptr) return;
+  std::lock_guard<std::mutex> lock(vars->mutex);
+  vars->values.erase(key);
+""")
+sub("src/edge_environment.cc", """internal_binding::EdgeMessagePortDataPtr Environment::env_message_port_data() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_.env_message_port_data;
+}
+
+""", "")
+sub("src/edge_worker_env.h", "std::map<std::string, std::string> EdgeWorkerEnvSnapshotEnvVars(napi_env env);\n",
+    "std::map<std::string, std::string> EdgeWorkerEnvSnapshotEnvVars(napi_env env);\n"
+    "std::vector<std::string> EdgeWorkerEnvVarNames(napi_env env);\n")
+sub("src/edge_worker_env.h", "internal_binding::EdgeMessagePortDataPtr EdgeWorkerEnvGetEnvMessagePortData(napi_env env);\n", "")
+sub("src/edge_worker_env.cc", """std::map<std::string, std::string> EdgeWorkerEnvSnapshotEnvVars(napi_env env) {
+  if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr) {
+    return environment->snapshot_env_vars();
+""", """std::vector<std::string> EdgeWorkerEnvVarNames(napi_env env) {
+  if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr) {
+    return environment->env_var_names();
+  }
+  return {};
+}
+
+std::map<std::string, std::string> EdgeWorkerEnvSnapshotEnvVars(napi_env env) {
+  if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr) {
+    return environment->snapshot_env_vars();
+""")
+sub("src/edge_worker_env.cc", """internal_binding::EdgeMessagePortDataPtr EdgeWorkerEnvGetEnvMessagePortData(napi_env env) {
+  if (auto* environment = EdgeEnvironmentGet(env); environment != nullptr) {
+    return environment->env_message_port_data();
+  }
+  return {};
+}
+""", "")
+sub("src/edge_process.cc", """  const std::map<std::string, std::string> entries = EdgeWorkerEnvSnapshotEnvVars(env);
+  std::vector<std::string> keys;
+  keys.reserve(entries.size());
+  for (const auto& [key, value] : entries) {
+    (void)value;
+    keys.push_back(key);
+  }
+  return keys;
+""", """  return EdgeWorkerEnvVarNames(env);
+""")
+sub("src/edge_runtime.h", "void EdgeSetExecArgv(const std::vector<std::string>& exec_argv);\n",
+    "void EdgeSetExecArgv(const std::vector<std::string>& exec_argv);\n"
+    "const std::vector<std::string>& EdgeExecArgv();  // the thread's own, whatever process.execArgv has become\n")
+sub("src/edge_runtime.cc", """void EdgeSetExecArgv(const std::vector<std::string>& exec_argv) {
+  g_edge_cli_exec_argv = exec_argv;
+}
+""", """void EdgeSetExecArgv(const std::vector<std::string>& exec_argv) {
+  g_edge_cli_exec_argv = exec_argv;
+}
+
+const std::vector<std::string>& EdgeExecArgv() { return g_edge_exec_argv; }
+""")
+(root / "src/internal_binding/edge_worker_ceesafe.cc").write_text(
+    (pathlib.Path(__file__).parent / "worker_env.cc").read_text(encoding="utf8"), encoding="utf8")
+
+# The process's environment is changed under a lock, as Node's is, for the threads that share it, and in a way that
+# leaves those who read it without the lock, as C libraries and V8 do with getenv(), something to read: C's own
+# setenv() frees the array that they may be in.
+(root / "src/edge_process_environment.h").write_text("""#ifndef EDGE_PROCESS_ENVIRONMENT_H_
+#define EDGE_PROCESS_ENVIRONMENT_H_
+
+#include <mutex>
+#include <string>
+
+std::mutex& EdgeEnvironmentMutex();
+// setenv() and unsetenv(), with the lock held: 0, or -1 with errno.
+int EdgeSetenv(const std::string& key, const std::string& value);
+int EdgeUnsetenv(const std::string& key);
+
+#endif  // EDGE_PROCESS_ENVIRONMENT_H_
+""")
+sub("src/edge_process.cc", '#include "edge_process.h"\n', '#include "edge_process.h"\n#include "edge_process_environment.h"\n\n#include <unordered_set>\n')
+sub("src/edge_process.cc", "napi_status EdgeInstallProcessObject(napi_env env,", """std::mutex& EdgeEnvironmentMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+#if !defined(_WIN32)
+namespace {
+
+bool IsEnvironmentEntryOf(const char* entry, const std::string& key) {
+  return std::strncmp(entry, key.data(), key.size()) == 0 && entry[key.size()] == '=';
+}
+
+}  // namespace
+
+int EdgeSetenv(const std::string& key, const std::string& value) {
+  // Neither the entries nor an array that was outgrown are ever freed. An entry that was there before is used again, and
+  // each array is twice the last.
+  static auto* entries = new std::unordered_set<std::string>();
+  static char** array = nullptr;
+  static size_t room = 0;
+  const std::string name(key.c_str());
+  if (name.empty() || name.find('=') != std::string::npos) {
+    errno = EINVAL;
+    return -1;
+  }
+  char* entry = const_cast<char*>(entries->insert(name + "=" + value.c_str()).first->c_str());
+  size_t count = 0;
+  for (; environ != nullptr && environ[count] != nullptr; ++count) {
+    if (IsEnvironmentEntryOf(environ[count], name)) {
+      __atomic_store_n(&environ[count], entry, __ATOMIC_RELEASE);
+      return 0;
+    }
+  }
+  if (environ != array || count + 2 > room) {
+    const size_t more = (count + 2) * 2;
+    char** larger = static_cast<char**>(std::calloc(more, sizeof(char*)));
+    if (larger == nullptr) return -1;
+    for (size_t i = 0; i < count; ++i) larger[i] = environ[i];
+    larger[count] = entry;
+    array = larger;
+    room = more;
+    __atomic_store_n(&environ, larger, __ATOMIC_RELEASE);
+    return 0;
+  }
+  environ[count + 1] = nullptr;
+  __atomic_store_n(&environ[count], entry, __ATOMIC_RELEASE);
+  return 0;
+}
+
+int EdgeUnsetenv(const std::string& key) {
+  const std::string name(key.c_str());
+  if (name.empty() || name.find('=') != std::string::npos) {
+    errno = EINVAL;
+    return -1;
+  }
+  for (char** at = environ; at != nullptr && *at != nullptr;) {
+    if (!IsEnvironmentEntryOf(*at, name)) {
+      ++at;
+      continue;
+    }
+    for (char** next = at; *next != nullptr; ++next) __atomic_store_n(next, next[1], __ATOMIC_RELEASE);
+  }
+  return 0;
+}
+#endif
+
+napi_status EdgeInstallProcessObject(napi_env env,""")
+lock = "  std::lock_guard<std::mutex> lock(EdgeEnvironmentMutex());\n"
+for name in ("std::optional<std::string> GetSharedProcessEnvironmentValue(const std::string& key) {\n  if (key.empty()) return std::nullopt;\n",
+             "std::vector<std::string> ListSharedProcessEnvironmentKeys() {\n  std::vector<std::string> out;\n",
+             "void ProcessEnvSetVariable(const std::string& key, const std::string& value) {\n  if (key.empty()) return;\n",
+             "void ProcessEnvUnsetVariable(const std::string& key) {\n  if (key.empty()) return;\n",
+             "void WriteReportEnvironmentVariables(SimpleJsonWriter& writer) {\n"):
+    sub("src/edge_process.cc", name, name + lock)
+sub("src/edge_process.cc", "\n  setenv(key.c_str(), value.c_str(), 1);\n", "\n  EdgeSetenv(key, value);\n")
+sub("src/edge_process.cc", "\n  unsetenv(key.c_str());\n", "\n  EdgeUnsetenv(key);\n")
+sub("src/edge_process.cc", "rc = (setenv(key.c_str(), value.c_str(), 1) == 0)", "rc = (EdgeSetenv(key, value) == 0)")
+sub("src/edge_process.cc", "rc = (unsetenv(key.c_str()) == 0)", "rc = (EdgeUnsetenv(key) == 0)")
+for change in ('_putenv_s(key.c_str(), value.c_str())', '_putenv_s(key.c_str(), "")'):
+    sub("src/edge_process.cc", "      if (ProcessEnvUsesSharedStore(env)) {\n#if defined(_WIN32)\n        rc = (" + change,
+        "      if (ProcessEnvUsesSharedStore(env)) {\n        std::lock_guard<std::mutex> lock(EdgeEnvironmentMutex());\n"
+        "#if defined(_WIN32)\n        rc = (" + change)
+sub("src/edge_process.cc", """  if (e == nullptr) return;
+  for (; *e != nullptr; ++e) {
+    const char* entry = *e;
+    const char* sep = std::strchr(entry, '=');
+    if (sep == nullptr) continue;
+    const std::string key(entry, static_cast<size_t>(sep - entry));
+    const std::string value(sep + 1);
+""", """  std::vector<std::pair<std::string, std::string>> entries;
+  for (; e != nullptr && *e != nullptr; ++e) {
+    const char* sep = std::strchr(*e, '=');
+    if (sep != nullptr) entries.emplace_back(std::string(*e, static_cast<size_t>(sep - *e)), sep + 1);
+  }
+  lock.unlock();
+  for (const auto& [key, value] : entries) {
+""")
+name = "void CopyProcessEnvironmentToObject(napi_env env, napi_value env_obj) {\n"
+sub("src/edge_process.cc", name, name + "  std::unique_lock<std::mutex> lock(EdgeEnvironmentMutex());\n")
+# A worker that is stopped as it starts says nothing of it.
+sub("src/edge_module_loader.cc", "environment != nullptr && environment->exiting()) {\n    return false;\n  }\n\n  std::fprintf(stderr, \"Failed",
+    "environment != nullptr && (environment->exiting() || EdgeWorkerEnvStopRequested(env))) {\n    return false;\n  }\n\n  std::fprintf(stderr, \"Failed")
+
+# --expose-gc is the engine's, and so the whole process's: every worker has gc(), whatever its own arguments are.
+sub("src/edge_runtime.cc", """  return ExecArgvHasFlag("--expose-gc") || ExecArgvHasFlag("--expose_gc");
+""", """  static std::atomic<bool> exposed{false};
+  if (ExecArgvHasFlag("--expose-gc") || ExecArgvHasFlag("--expose_gc")) exposed = true;
+  return exposed;
+""")
+
 # What N-API lacks for CeeSafe's bindings, for each engine: beside the providers in napi/, which is another repository, and
 # not in src/, where nothing may know the engine.
 (root / "ceesafe").mkdir(exist_ok=True)
@@ -1926,6 +2142,21 @@ extern "C" bool EdgeCeeLazyProperty(napi_value target, napi_value key, bool enum
 extern "C" void EdgeCeeEngineFlags(const char* flags, size_t length) {
   v8::V8::SetFlagsFromString(flags, length);
 }
+
+// Where the thread's stack ends for JavaScript. V8 has forgotten what it was told as the isolate was made.
+extern "C" void EdgeCeeStackLimit(void* limit) {
+  v8::Isolate::GetCurrent()->SetStackLimit(reinterpret_cast<uintptr_t>(limit));
+}
+
+// V8's limits for a machine with so much memory: the young and the old generation, and the code range.
+extern "C" void EdgeCeeHeapDefaults(uint64_t total_memory, uint64_t constrained_memory, uint64_t* limits) {
+  v8::ResourceConstraints constraints;
+  const uint64_t memory = constrained_memory > 0 && constrained_memory < total_memory ? constrained_memory : total_memory;
+  if (memory > 0) constraints.ConfigureDefaults(memory, 0);
+  limits[0] = constraints.max_young_generation_size_in_bytes();
+  limits[1] = constraints.max_old_generation_size_in_bytes();
+  limits[2] = constraints.code_range_size_in_bytes();
+}
 """, encoding="utf8")
 (root / "ceesafe/napi_message_v8.cc").write_text(
     (pathlib.Path(__file__).parent / "napi_message_v8.cc").read_text(encoding="utf8"), encoding="utf8")
@@ -1943,6 +2174,8 @@ extern "C" void EdgeCeeMemoryRelease(void*) {}
 extern "C" napi_value EdgeCeeMemoryBuffer(napi_env, void*, size_t, void (*)(void*, size_t, void*)) { return nullptr; }
 extern "C" bool EdgeCeeLazyProperty(napi_value, napi_value, bool, void*) { return false; }
 extern "C" void EdgeCeeEngineFlags(const char*, size_t) {}
+extern "C" void EdgeCeeHeapDefaults(uint64_t, uint64_t, uint64_t*) {}
+extern "C" void EdgeCeeStackLimit(void*) {}
 
 extern "C" void EdgeCeeMessageLookAt(napi_env env, napi_value value, uint64_t, uint32_t* look) {
   for (int i = 0; i < 6; ++i) look[i] = 0;
@@ -2020,8 +2253,10 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_stream_pipe.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_worker.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
   )
+  list(APPEND EDGE_INTERNAL_BINDING_SOURCES "${EDGE_ROOT}/src/internal_binding/edge_worker_ceesafe.cc")
 endif()
 ''', encoding="utf8")
 sub("CMakeLists.txt", '''  target_link_libraries(edge_runtime PUBLIC napi_quickjs)
