@@ -8,7 +8,7 @@ import napi;
 // when it is done, so that JavaScript may detach or shrink that buffer meanwhile. Where Node stops the
 // process on misuse (an argument of the wrong kind, a range outside its buffer, a flush it does not know, a handle used
 // before init, after close or while a write runs, a parameter Node CHECKs) this throws.
-// Not here: AsyncWrap's methods (getAsyncId, asyncReset, getProviderType), V8's fast path for crc32, and
+// Not here: V8's fast path for crc32, and
 // --trace-sync-io, which Edge.js does not have.
 
 @header("zlib.h")
@@ -257,7 +257,7 @@ struct Stream {
     callback: RefCell<Reference?>;
     /// The object, held while a write runs on the pool, as Node's Ref.
     wrapper: RefCell<Reference?>;
-    context: RefCell<AsyncContext?>;
+    async_: AsyncResource;
     /// The object was dropped while a write ran: its end frees this.
     orphan: Cell<bool>;
     /// 1 from when a write is queued until the pool is done with it, which the env's teardown waits for.
@@ -282,6 +282,9 @@ struct ZlibHandle {
         releaseStream(this.stream);
     }
 }
+
+/// Safety: a stream lives while its object or a write on the pool holds it, and the caller has one of them.
+fn streamAt<region s>(raw: *mut Stream) -> borrow(s) Stream => unsafe { Ptr.toBorrow(raw as *Stream) };
 
 /// Frees the libraries' state and the box, telling the engine its memory is gone.
 /// Safety: no write runs on the pool, and nothing else holds the box; its cleanup hook is taken back first.
@@ -309,7 +312,7 @@ fn streamTornDown(data: *mut void) {
     let _ = stream.callback.replace(null);
     let _ = stream.wrapper.replace(null);
     let _ = stream.target.replace(null);
-    let _ = stream.context.replace(null);
+    stream.async_.end();
     if (!stream.writing.get()) { return; }
     let work = unsafe { borrow mut Ptr.toBorrowMut(data as *mut Stream).work as *mut uv_work_s };
     if (unsafe { uv_cancel(work as *mut uv_req_s) } == 0) { stream.onPool.store(0); }
@@ -848,11 +851,7 @@ fn emitError(env: Env, stream: borrow Stream, raw: *mut Stream, object: Value, f
     let onerror = object.get(c"onerror")?;
     if (onerror.kind()? == Kind.Function) {
         let arguments = [env.latin1(found.message.view())?, env.int32(found.errno)?, env.latin1(found.code.view())?];
-        let context = stream.context.read();
-        match (context.data()) {
-            Some(async_) => { onerror.makeCallback(async_, object, arguments[..])?; }
-            null => {}
-        }
+        if (stream.async_.held() is Some(context)) { onerror.makeCallback(context.context(), object, arguments[..])?; }
     }
     stream.writing.set(false);
     if (stream.pendingClose.get()) { closeStream(stream, raw); }
@@ -956,11 +955,7 @@ impl<region h> Entry for WriteDone<h> {
         });
         match (callback) {
             Some(function) => {
-                let context = stream.context.read();
-                match (context.data()) {
-                    Some(async_) => { function.makeCallback(async_, object, [])?; }
-                    null => {}
-                }
+                if (stream.async_.held() is Some(context)) { function.makeCallback(context.context(), object, [])?; }
             }
             null => {}
         }
@@ -1372,7 +1367,7 @@ fn construct(call: Call, family: Family, mode: i32) -> Result<void, Failure> {
         writeResult: RefCell<Reference?>.create(null),
         callback: RefCell<Reference?>.create(null),
         wrapper: RefCell<Reference?>.create(null),
-        context: RefCell<AsyncContext?>.create(null),
+        async_: AsyncResource.of(PROVIDER_ZLIB),
         orphan: Cell.create(false),
         onPool: AtomicU32.create(0),
         teardown: Cell.create(false),
@@ -1395,7 +1390,7 @@ fn construct(call: Call, family: Family, mode: i32) -> Result<void, Failure> {
     }
     Native.attach(call.receiver(), ZlibHandle { stream: raw })?;
     let stream = unsafe { Ptr.toBorrow(raw as *Stream) };
-    let _ = stream.context.replace(Some(AsyncContext.of(call.receiver(), "ZLIB")?));
+    asyncResourceBegin(borrow stream.async_, call.receiver())?;
     return Ok();
 }
 
@@ -1507,14 +1502,22 @@ impl Methods for Crc32Holder {
     };
 }
 
+/// A class of the binding's, over AsyncWrap.prototype.
+fn zlibClass<C: Class>(binding: Value, name: CStr) -> Result<void, Failure> {
+    let env = binding.env();
+    let class_ = classOf<C>(env)?;
+    requestInherit(env, class_)?;
+    return binding.set(name, class_);
+}
+
 /// Safety: zlibVersion gives a static C string.
 fn zlibBinding(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
-    binding.set(c"Zlib", classOf<ZlibClass>(env)?)?;
-    binding.set(c"BrotliEncoder", classOf<BrotliEncoderClass>(env)?)?;
-    binding.set(c"BrotliDecoder", classOf<BrotliDecoderClass>(env)?)?;
-    binding.set(c"ZstdCompress", classOf<ZstdCompressClass>(env)?)?;
-    binding.set(c"ZstdDecompress", classOf<ZstdDecompressClass>(env)?)?;
+    zlibClass<ZlibClass>(binding, c"Zlib")?;
+    zlibClass<BrotliEncoderClass>(binding, c"BrotliEncoder")?;
+    zlibClass<BrotliDecoderClass>(binding, c"BrotliDecoder")?;
+    zlibClass<ZstdCompressClass>(binding, c"ZstdCompress")?;
+    zlibClass<ZstdDecompressClass>(binding, c"ZstdDecompress")?;
     let holder = env.object()?;
     holder.methods<Crc32Holder>()?;
     binding.set(c"crc32", holder.get(c"")?)?;

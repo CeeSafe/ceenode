@@ -7,8 +7,7 @@ import napi;
 // Where Node stops the process, or works on freed memory, on misuse (too few arguments, a request that is not an
 // FSReqCallback, a bufferSize that is not a number, a handle read or closed after its close, or while a request on it
 // runs), this throws.
-// Not here: AsyncWrap's methods under DirHandle.prototype (getAsyncId, asyncReset, getProviderType); a promise for
-// kUsePromises, which lib/ never asks of this binding; and the permission model's read check and trace events, which
+// Not here: a promise for kUsePromises, which lib/ never asks of this binding; and the permission model's read check and trace events, which
 // Edge.js has no model for.
 
 @header("uv.h", "stdint.h")
@@ -56,28 +55,31 @@ struct Dir {
 
 /// What the JavaScript object owns.
 struct DirHandle {
-    dir: *mut Dir;
-    context: AsyncContext;
+    /// Null for an object that `new DirHandle()` made.
+    dir: Cell<*mut Dir>;
+    async_: AsyncResource;
 
     /// The object is gone, at garbage collection or with the env. One still open is closed now; outside the env's
     /// teardown, a warning follows, or the close's error, as in Node. While a request on it runs, that request's end
     /// closes it, quietly.
     /// Safety: the Dir is live until it is freed here or by the request that `orphan` hands it to.
     drop {
-        let dir = unsafe { Ptr.toBorrow(this.dir as *Dir) };
+        let raw = this.dir.get();
+        if (raw.isNull()) { return; }
+        let dir = unsafe { Ptr.toBorrow(raw as *Dir) };
         if (dir.busy.get()) {
             dir.orphan.set(true);
         } else {
             let open = !dir.dir.get().isNull();
             let error = closeNow(dir);
             if (open && !dir.teardown.get()) { notice(dir.host, dir.loop_, error, -1); }
-            freeDir(this.dir);
+            freeDir(raw);
         }
     }
 }
 
 /// Safety: the DirHandle keeps its Dir until it is dropped, and is borrowed for as long.
-fn dirIn<region s>(handle: borrow(s) DirHandle) -> borrow(s) Dir => unsafe { Ptr.toBorrow(handle.dir as *Dir) };
+fn dirIn<region s>(handle: borrow(s) DirHandle) -> borrow(s) Dir => unsafe { Ptr.toBorrow(handle.dir.get() as *Dir) };
 
 /// What a trace calls what is done with a directory.
 fn dirTraceName(op: DirOp) -> StringView<static> => match (op) {
@@ -304,8 +306,8 @@ fn makeHandle<region s>(env: Env<s>, raw: *mut UvDir) -> Result<Value<s>, Failur
     return set;
 }
 
-/// The rest of makeHandle: the loop, the hook, the object and its state. Once the object owns the state, a failure
-/// leaves the Dir to the state's drop, which `orphan` marks.
+/// The rest of makeHandle: the loop, the hook, the object and its state. With a failure
+/// the Dir is the caller's again.
 /// Safety: as makeHandle.
 fn handleOn<region s>(env: Env<s>, dir: borrow Dir, dirRaw: *mut Dir) -> Result<Value<s>, Failure> {
     let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
@@ -318,14 +320,13 @@ fn handleOn<region s>(env: Env<s>, dir: borrow Dir, dirRaw: *mut Dir) -> Result<
         null => { return Err(env.throwError("ERR_INVALID_STATE", "the fs_dir binding is not set up")); }
     };
     let object = class_.construct([])?;
-    let context = AsyncContext.of(object, "DIRHANDLE")?;
-    // From here the state's drop owns the Dir, even when attach refuses it.
-    dir.orphan.set(true);
-    dir.busy.set(true);
-    let attached = Native.attach(object, DirHandle { dir: dirRaw, context: context });
-    dir.busy.set(false);
-    dir.orphan.set(false);
-    attached?;
+    let handle = Native.of<DirHandle>(object)?;
+    handle.dir.set(dirRaw);
+    if (asyncResourceBegin(borrow handle.async_, object) is Err(failure)) {
+        handle.dir.set(0 as *mut Dir);
+        return Err(failure);
+    }
+    handle.async_.gone.set(false);
     return Ok(object);
 }
 
@@ -645,7 +646,10 @@ fn openNow<region s>(env: Env<s>, path: Vector<u8>, named: bool) -> Result<Value
 
 /// The DirHandle a method is called on; null for an object `new DirHandle()` made, which has none, as Node's methods
 /// do nothing then.
-fn dirHandleOf<region s>(call: Call<s>) -> Result<(borrow(s) DirHandle)?, Failure> => Native.find<DirHandle>(call.receiver());
+fn dirHandleOf<region s>(call: Call<s>) -> Result<(borrow(s) DirHandle)?, Failure> {
+    let handle = Native.find<DirHandle>(call.receiver())? ?? { return Ok(null); };
+    return Ok(if (handle.dir.get().isNull()) null else Some(handle));
+}
 
 /// A Dir that a read or a close can use: open, its close not on its way, and no read of it running.
 fn usable(env: Env, dir: borrow Dir) -> Result<void, Failure> {
@@ -672,7 +676,7 @@ fn readDir(call: Call) -> Result<Value, Failure> {
     let reqv = call.argument(2);
     if (reqv.kind()? != Kind.Undefined) {
         let fsRequest = fsRequestOf(env, reqv)?;
-        return dispatch(env, reqv, fsRequest, DirOp.Read, encoding, Some(call.receiver()), handle.dir, Vector<u8>.create());
+        return dispatch(env, reqv, fsRequest, DirOp.Read, encoding, Some(call.receiver()), handle.dir.get(), Vector<u8>.create());
     }
     var fs: uv_fs_s;
     dirTraceNow("B", DirOp.Read);
@@ -698,7 +702,7 @@ fn closeDir(call: Call) -> Result<Value, Failure> {
     let reqv = call.argument(0);
     if (reqv.kind()? != Kind.Undefined) {
         let fsRequest = fsRequestOf(env, reqv)?;
-        return dispatch(env, reqv, fsRequest, DirOp.Close, UTF8, Some(call.receiver()), handle.dir, Vector<u8>.create());
+        return dispatch(env, reqv, fsRequest, DirOp.Close, UTF8, Some(call.receiver()), handle.dir.get(), Vector<u8>.create());
     }
     let error = closeNow(dir);
     if (error < 0) { return Err(env.throw_(uvException(env, error, "closedir", null, null)?)); }
@@ -719,7 +723,11 @@ impl Methods for DirHandleClass {
 impl Class for DirHandleClass {
     fn name() -> CStr<static> => c"DirHandle";
 
-    fn construct(call: Call) -> Result<void, Failure> => Ok();
+    fn construct(call: Call) -> Result<void, Failure> {
+        let async_ = AsyncResource.of(PROVIDER_DIRHANDLE);
+        async_.end();
+        return Native.attach(call.receiver(), DirHandle { dir: Cell.create(0 as *mut Dir), async_: async_ });
+    }
 }
 
 /// The binding's functions, in Node's order.
@@ -737,6 +745,7 @@ fn fsDir(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
     binding.methods<FsDirFunctions>()?;
     let class_ = classOf<DirHandleClass>(env)?;
+    requestInherit(env, class_)?;
     binding.set(c"DirHandle", class_)?;
     keepEnvArray(env.host(), env.id(), DIR_HANDLE_CLASS, class_)?;
     return Ok(binding);

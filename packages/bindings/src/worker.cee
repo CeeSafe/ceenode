@@ -730,9 +730,9 @@ fn workerAsked(call: Call, kind: u8, detail: u32) -> Result<Value, Failure> {
     };
     Native.attach(object, WorkerTaker { async_: AsyncResource.of(takerProvider(kind)) })?;
     let taker = Native.of<WorkerTaker>(object)?;
-    let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), worker.async_.id.get()) };
+    let before = asyncTriggerSwapped(unsafe { env.raw() }, worker.async_.id.get());
     let begun = asyncResourceBegin(borrow taker.async_, object);
-    let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+    let _ = asyncTriggerSwapped(unsafe { env.raw() }, before);
     begun?;
     let id = worker.asked.get();
     worker.asked.set(id + 1);
@@ -771,9 +771,9 @@ fn takerTold(env: Env, taking: borrow Taking, done: borrow WorkerDone) -> Result
     if (done.kind == ASK_HEAP_STATISTICS) {
         first = heapNumbers(env, done)?;
     } else if (done.kind == ASK_SNAPSHOT) {
-        let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), takerOf(taking).async_.id.get()) };
+        let before = asyncTriggerSwapped(unsafe { env.raw() }, takerOf(taking).async_.id.get());
         let made = if (done.failed == 0) snapshotStream(env, Snapshot.Text(bytesFrom(done.text.view())?)) else env.undefined();
-        let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+        let _ = asyncTriggerSwapped(unsafe { env.raw() }, before);
         first = made?;
     } else if (done.failed != 0) {
         first = takerFailed(env, done)?;
@@ -889,12 +889,17 @@ impl Methods for WorkerClass {
 struct EnvPortKey {}
 
 /// getEnvMessagePort(): the worker's end of the channel to its parent, made the first time; undefined on the main thread.
+/// Safety: the env is the call's.
 fn envMessagePort(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     if (kept<EnvPortKey>(env)? is Some(port)) { return Ok(port); }
     let worker = workerOfEnv(env.id()) ?? { return env.undefined(); };
     let hold = worker.matter.lock().data().port.take() ?? { return env.undefined(); };
-    let port = workerPort(env, hold)?;
+    // Node's is there before any script: nothing triggered it.
+    let before = asyncTriggerSwapped(unsafe { env.raw() }, 0.0);
+    let made = workerPort(env, hold);
+    let _ = asyncTriggerSwapped(unsafe { env.raw() }, before);
+    let port = made?;
     keep<EnvPortKey>(port)?;
     return Ok(port);
 }

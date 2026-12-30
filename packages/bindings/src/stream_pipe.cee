@@ -113,10 +113,8 @@ fn pipeObject<region s>(env: Env<s>, pipe: borrow StreamPipe) -> Result<Value<s>
 };
 
 /// Begins an async resource for the pipe, which is `resource` to async_hooks, and ends the one it had.
-/// Safety: the context is live when its id is read.
 fn pipeResource(pipe: borrow StreamPipe, resource: Value) -> Result<void, Failure> {
-    let context = AsyncContext.of(resource, "STREAMPIPE")?;
-    pipe.asyncId.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+    let context = asyncMade(resource, "STREAMPIPE", borrow pipe.asyncId)?;
     let _ = pipe.context.replace(Some(StreamContext.of(context)?));
     return Ok();
 }

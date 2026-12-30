@@ -33,7 +33,6 @@ extern "C" {
     /// A napi_async_context's async id; and the default trigger id, swapped for another and back, as Node's
     /// DefaultTriggerAsyncIdScope does: C functions that the patch adds.
     fn EdgeNapiAsyncContextId(context: *mut void) -> f64;
-    fn EdgeAsyncWrapSwapDefaultTriggerAsyncId(env: *mut void, id: f64) -> f64;
 }
 
 @header("netinet/in.h", "sys/socket.h", "stddef.h")
@@ -482,9 +481,9 @@ fn dispatchSend<region s>(
     let state = Native.find<SendState>(request)? ?? {
         return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"req\" argument must be a SendWrap"));
     };
-    let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), udp.asyncId.get()) };
-    let made = AsyncContext.of(request, "UDPSENDWRAP");
-    let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+    let before = asyncTriggerSwapped(unsafe { env.raw() }, udp.asyncId.get());
+    let made = asyncMade(request, "UDPSENDWRAP", borrow state.current);
+    let _ = asyncTriggerSwapped(unsafe { env.raw() }, before);
     let context = made?;
     let id = unsafe { EdgeNapiAsyncContextId(context.pointer()) };
     let raw = Box.intoRaw(Box.create(Flight {
@@ -507,10 +506,10 @@ fn dispatchSend<region s>(
     let error = unsafe { uv_udp_send(uv, udp.handle.get(), borrow flight.buf as *UvBuf as *uv_buf_t, 1, addr, udpSent) };
     if (error != 0) {
         let freed: Box<Flight> = unsafe { Box.fromRaw(raw) };
+        state.current.set(-1.0);
         return env.int32(error);
     }
     flight.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), c"SendWrap".ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
-    state.current.set(id);
     return env.int32(0);
 }
 
@@ -904,8 +903,7 @@ fn asyncReset(call: Call) -> Result<Value, Failure> {
     // The object keeps the resource under Node's symbol for it, as every handle's.
     streamResourceKept(env, call.receiver(), resource)?;
     let old = udp.context.take();
-    let fresh = AsyncContext.of(resource, "UDPWRAP")?;
-    udp.asyncId.set(unsafe { EdgeNapiAsyncContextId(fresh.pointer()) });
+    let fresh = asyncMade(resource, "UDPWRAP", borrow udp.asyncId)?;
     let _ = udp.context.replace(Some(fresh));
     let _ = old;
     return env.undefined();
@@ -960,8 +958,7 @@ impl Class for UdpClass {
         Native.attach(object, UdpHandle { handle: raw })?;
         unsafe { host.addCleanup(udpTornDown, raw as *mut void)?; }
         udp.hooked.set(true);
-        let context = AsyncContext.of(object, "UDPWRAP")?;
-        udp.asyncId.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+        let context = asyncMade(object, "UDPWRAP", borrow udp.asyncId)?;
         let _ = udp.context.replace(Some(context));
         let _ = udp.wrapper.replace(Some(Reference.of(object)?));
         udp.token.set(unsafe {

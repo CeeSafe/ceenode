@@ -1241,8 +1241,14 @@ fn fatalEnded(engine: *mut void, place: *CChar, message: Slice<u8>, detail: Slic
 }
 
 /// Ends the process as Node's ABORT does: with the native stack and the JavaScript's.
-/// Safety: backtrace() writes at most `frames.length` addresses; bytesTaken's; abort() takes nothing and does not return.
+/// Safety: abort() takes nothing and does not return.
 fn abortShown() {
+    stacksShown();
+    unsafe { abort(); }
+}
+
+/// Safety: backtrace() writes at most `frames.length` addresses; bytesTaken's.
+fn stacksShown() {
     var frames = [0 as *mut void; 256];
     let count = truncate<usize>(unsafe { backtrace(borrow mut frames[0] as *mut *mut void, 256) });
     commandSays(["----- Native stack trace -----\n\n".bytes()][..]);
@@ -1254,5 +1260,4 @@ fn abortShown() {
         commandSays([upToZero(line[..]), name.view(), "\n".bytes()][..]);
     }
     if (!HEAP_FULL.load()) { unsafe { EdgeCeeSayFrames(); } }
-    unsafe { abort(); }
 }

@@ -63,6 +63,9 @@ same "diagnostic reports" "$N" report-dump.js
 same "trace events" "$N" trace-dump.js
 same "V8 and its heap" "$N" v8-dump.js
 same "serializers" "$N" serdes-dump.js
+same "async_hooks and its stores" "$N" async-wrap-dump.js
+same "the objects that are async resources" "$N" async-owners-dump.js
+same types "$N" types-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -126,6 +129,7 @@ misuse permission-misuse.js
 misuse report-misuse.js
 misuse trace-misuse.js
 misuse v8-misuse.js
+misuse async-wrap-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
@@ -146,12 +150,11 @@ misuse stream-under-misuse.js
 # process_wrap binding's are child_process's (above), cluster's, which forks its workers, and those of kill() and of
 # the handles a child holds. The zlib binding's are zlib's (with the constants binding's, above), those of the web
 # streams that compress and of its async resource, and its web-platform test (below); on both builds
-# pummel/test-heapdump-zlib needs a heap snapshot,
-# and sequential/test-async-wrap-getasyncid AsyncWrap's methods.
+# pummel/test-heapdump-zlib needs a heap snapshot.
 # The icu binding's are the encoding tests (above, with the web-platform test, below), those of buffer.transcode and
 # Intl (with the config binding's, above), and those of what measures text in columns: console.table, readline, the
 # REPL, util.format and util.inspect's; test-repl-underscore fails on both builds, for an error thrown in setImmediate that
-# the REPL does not print, and test-util-inspect on both too, for a type check of Edge.js's C++ types binding.
+# the REPL does not print, and test-util-inspect on the C++ build, for a type check of its types binding.
 # The http_parser binding's are http's and https's (not http2's, which has a parser of its own), with the async hooks
 # of the parser; three fail on both builds, waiting to see an object collected:
 # the two test-http(s)-server-connections-checking-leak see it only on a later turn of the loop than Node's, after
@@ -160,8 +163,7 @@ misuse stream-under-misuse.js
 # workers), with the async hooks of its requests; the four test-snapshot-dns ones, which fail on both builds and on Node
 # too in this container, are not among them.
 # The udp_wrap binding's are dgram's, cluster's over dgram, those that pass a UDP socket to a child, the async hooks
-# of its handles and requests, and AsyncLocalStorage's store in its callbacks; sequential/test-async-wrap-getasyncid
-# fails on both builds, at bindings before this one.
+# of its handles and requests, and AsyncLocalStorage's store in its callbacks.
 # The blob binding's are Blob's, File's, fs.openAsBlob()'s, blob URLs' and the others that make or read blobs (of URL,
 # zlib, streams, workers, QUIC and the permission model), with the large slice of pummel and the web-platform tests
 # (below).
@@ -210,6 +212,9 @@ misuse stream-under-misuse.js
 # The crypto binding's are all of crypto's and Web Crypto's, with the async hooks of its jobs and the web-platform tests
 # (below), and test-util-types, which has a secure context's _external. async-hooks/test-crypto-pbkdf2, test-crypto-x509
 # and test-util-types fail on the C++ build.
+# The async_wrap and types bindings' are all of test/async-hooks, those of async_hooks, AsyncLocalStorage, promises'
+# hooks, domains and microtasks in the two folders, and test-util-*. Some twenty fail on the C++ build. Two fail on both:
+# test-promise-swallowed-event and test-promises-unhandled-symbol-rejections, for what Edge.js's C++ tells of rejections.
 # The options and permission bindings' are those of the command line, NODE_OPTIONS, files of variables and of options, the
 # compile cache and --permission, which the C++ build ignores. Of them test-process-env-allowed-flags-are-documented and
 # test-cli-node-print-help want a build without an inspector to refuse --cpu-prof, --inspect and their kin, which are
@@ -263,13 +268,16 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(crypto|webcrypto|openssl-ca-options|util-types)[-.].*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-crypto.*)\.js$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(permission|cli-|options-binding|disable-proto|compile-cache|trace-env|preload|v8-flag|no-addons|repl-cli|force-repl|eval-disallow|node-run|max-old-space|pending-deprecation|set-http-max|tls-cli).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/async-hooks | sed -nE 's/^(test-.*)\.(js|mjs)$/async-hooks\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(async-|asynclocal|domain|.*microtask|promise|util-|v8-promise|.*async-(local|context|hooks|wrap)).*)\.(js|mjs)$/parallel\/\1/p'
   echo es-module/test-cjs-legacyMainResolve-permission
   ls test/report | grep -v oomerror | sed -nE 's/^(test-.*)\.js$/report\/\1/p'
   ls test/module-hooks | sed -nE 's/^(test-.*permission.*)\.mjs$/module-hooks\/\1/p'
   } | grep -vE 'test-performance-gc$|test-process-env-allowed-flags-are-documented$|test-cli-node-print-help$' \
   | grep -vE 'test-permission-(allow-wasi-cli|wasi)$|test-force-repl$|test-max-old-space-size-percentage$' \
-  | grep -vE 'test-repl-underscore$|test-util-inspect$' \
+  | grep -vE 'test-repl-underscore$' \
   | grep -vE 'test-zlib-unused-weak$' \
+  | grep -vE 'test-promise-swallowed-event$|test-promises-unhandled-symbol-rejections$' \
   | grep -vE 'test-icu-data-dir$|test-intl-v8BreakIterator$' \
   | grep -vE 'test-worker-(error-stack-getter-throws|stack-overflow-stack-size)$' \
   | grep -vE 'test-module-(version|print-timing)$' \
@@ -279,7 +287,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
-{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-|child-process|zlib|https?-|dgram|buffer|tls|http2|crypto).*)\.js$/sequential\/\1/p'
+{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-|child-process|zlib|https?-|dgram|buffer|tls|http2|crypto|async-|without-async).*)\.m?js$/sequential\/\1/p'
   ls test/pummel | sed -nE 's/^(test-(fs-|blob|buffer|string-decoder).*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
 # The encoding, URL, compression, URLPattern, Blob, File and Web Crypto web-platform tests run each file in a vm context in a

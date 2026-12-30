@@ -1,0 +1,87 @@
+import napi;
+
+// internalBinding('types'), as Node's node_types.cc: what V8 knows of a value by its kind, whatever its prototype or its
+// Symbol.toStringTag say. util.types and most of lib/'s checks of their arguments stand on it. A function that generates
+// asynchronously is an async function too.
+
+extern "C" {
+    /// Whether the value is of the kind with the number, in the order below.
+    fn EdgeCeeKind(value: *mut void, kind: u32) -> bool;
+}
+
+/// Safety: the argument is a handle of the call's, and V8 looks at it without running JavaScript.
+fn typeSaid<region s>(call: Call<s>, kind: u32) -> Result<Value<s>, Failure> =>
+    call.env().boolean(unsafe { EdgeCeeKind(call.argument(0).handle(), kind) });
+
+fn isArgumentsObject(call: Call) -> Result<Value, Failure> => typeSaid(call, 0);
+fn isArrayBuffer(call: Call) -> Result<Value, Failure> => typeSaid(call, 1);
+fn isAsyncFunction(call: Call) -> Result<Value, Failure> => typeSaid(call, 2);
+fn isBigIntObject(call: Call) -> Result<Value, Failure> => typeSaid(call, 3);
+fn isBooleanObject(call: Call) -> Result<Value, Failure> => typeSaid(call, 4);
+fn isDataView(call: Call) -> Result<Value, Failure> => typeSaid(call, 5);
+fn isDate(call: Call) -> Result<Value, Failure> => typeSaid(call, 6);
+fn isExternal(call: Call) -> Result<Value, Failure> => typeSaid(call, 7);
+fn isGeneratorFunction(call: Call) -> Result<Value, Failure> => typeSaid(call, 8);
+fn isGeneratorObject(call: Call) -> Result<Value, Failure> => typeSaid(call, 9);
+fn isMap(call: Call) -> Result<Value, Failure> => typeSaid(call, 10);
+fn isMapIterator(call: Call) -> Result<Value, Failure> => typeSaid(call, 11);
+fn isModuleNamespaceObject(call: Call) -> Result<Value, Failure> => typeSaid(call, 12);
+fn isNativeError(call: Call) -> Result<Value, Failure> => typeSaid(call, 13);
+fn isNumberObject(call: Call) -> Result<Value, Failure> => typeSaid(call, 14);
+fn isPromise(call: Call) -> Result<Value, Failure> => typeSaid(call, 15);
+fn isProxy(call: Call) -> Result<Value, Failure> => typeSaid(call, 16);
+fn isRegExp(call: Call) -> Result<Value, Failure> => typeSaid(call, 17);
+fn isSet(call: Call) -> Result<Value, Failure> => typeSaid(call, 18);
+fn isSetIterator(call: Call) -> Result<Value, Failure> => typeSaid(call, 19);
+fn isSharedArrayBuffer(call: Call) -> Result<Value, Failure> => typeSaid(call, 20);
+fn isStringObject(call: Call) -> Result<Value, Failure> => typeSaid(call, 21);
+fn isSymbolObject(call: Call) -> Result<Value, Failure> => typeSaid(call, 22);
+fn isWeakMap(call: Call) -> Result<Value, Failure> => typeSaid(call, 23);
+fn isWeakSet(call: Call) -> Result<Value, Failure> => typeSaid(call, 24);
+fn isAnyArrayBuffer(call: Call) -> Result<Value, Failure> => typeSaid(call, 25);
+fn isBoxedPrimitive(call: Call) -> Result<Value, Failure> => typeSaid(call, 26);
+
+struct Types {}
+
+impl Methods for Types {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"isArgumentsObject", call: isArgumentsObject },
+        1 => Method { name: c"isArrayBuffer", call: isArrayBuffer },
+        2 => Method { name: c"isAsyncFunction", call: isAsyncFunction },
+        3 => Method { name: c"isBigIntObject", call: isBigIntObject },
+        4 => Method { name: c"isBooleanObject", call: isBooleanObject },
+        5 => Method { name: c"isDataView", call: isDataView },
+        6 => Method { name: c"isDate", call: isDate },
+        7 => Method { name: c"isExternal", call: isExternal },
+        8 => Method { name: c"isGeneratorFunction", call: isGeneratorFunction },
+        9 => Method { name: c"isGeneratorObject", call: isGeneratorObject },
+        10 => Method { name: c"isMap", call: isMap },
+        11 => Method { name: c"isMapIterator", call: isMapIterator },
+        12 => Method { name: c"isModuleNamespaceObject", call: isModuleNamespaceObject },
+        13 => Method { name: c"isNativeError", call: isNativeError },
+        14 => Method { name: c"isNumberObject", call: isNumberObject },
+        15 => Method { name: c"isPromise", call: isPromise },
+        16 => Method { name: c"isProxy", call: isProxy },
+        17 => Method { name: c"isRegExp", call: isRegExp },
+        18 => Method { name: c"isSet", call: isSet },
+        19 => Method { name: c"isSetIterator", call: isSetIterator },
+        20 => Method { name: c"isSharedArrayBuffer", call: isSharedArrayBuffer },
+        21 => Method { name: c"isStringObject", call: isStringObject },
+        22 => Method { name: c"isSymbolObject", call: isSymbolObject },
+        23 => Method { name: c"isWeakMap", call: isWeakMap },
+        24 => Method { name: c"isWeakSet", call: isWeakSet },
+        25 => Method { name: c"isAnyArrayBuffer", call: isAnyArrayBuffer },
+        26 => Method { name: c"isBoxedPrimitive", call: isBoxedPrimitive },
+        _ => null,
+    };
+}
+
+fn typesBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<Types>()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; Edge.js calls this once for each env.
+@export("InitTypes")
+unsafe fn installTypes(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, typesBinding) as *mut napi_value__;

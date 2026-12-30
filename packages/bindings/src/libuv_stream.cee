@@ -46,7 +46,6 @@ extern "C" {
     /// The env is being torn down: no JavaScript runs any more.
     fn EdgeCeeEnvCleanupStarted(env: *mut void) -> bool;
     /// The async id that the next async resource takes.
-    fn EdgeAsyncWrapUpcomingAsyncId(env: *mut void) -> f64;
 }
 
 /// The kinds of stream, as EdgeCeeStreamNew takes them.
@@ -84,7 +83,7 @@ const PROVIDER_PIPEWRAP: i32 = 25;
 const PROVIDER_TCPSERVERWRAP: i32 = 40;
 const PROVIDER_TCPWRAP: i32 = 41;
 const PROVIDER_TTYWRAP: i32 = 42;
-const PROVIDER_TLSWRAP: i32 = 55;
+const PROVIDER_TLSWRAP: i32 = 67;
 
 /// An async resource that a callback which runs in it holds too, so that one that asyncReset or the close replaces
 /// meanwhile ends when the callback has: each holder has one of these, and the last to go ends the resource.
@@ -498,7 +497,7 @@ fn streamOwnerIn(env: Env, data: *mut void) -> Result<Value, Failure> {
 fn streamResource<region s>(env: Env<s>, own: borrow LibuvStream, resource: Value<s>) -> Result<void, Failure> {
     let count = own.resources.get();
     let before = own.asyncId.get();
-    own.asyncId.set(unsafe { EdgeAsyncWrapUpcomingAsyncId(own.env) });
+    own.asyncId.set(asyncUpcoming(own.env));
     let begun = AsyncContext.of(resource, streamType(own.kind));
     let later = own.resources.get() != count;
     let context = match (begun) {
@@ -750,7 +749,7 @@ fn streamProvider(call: Call) -> Result<Value, Failure> {
     }
     if (Native.find<StreamReq>(call.receiver())? is Some(req)) { return env.int32(req.provider.get()); }
     if (Native.find<PipeOwner>(call.receiver())? is Some(_)) { return env.int32(PROVIDER_STREAMPIPE); }
-    if (asyncResourceOf(call.receiver())? is Some(async_)) { return env.int32(if (async_.gone.get()) 0 else async_.provider); }
+    if (asyncResourceOf(call.receiver())? is Some(async_)) { return env.int32(if (async_.gone.get()) 0 else async_.provider.get()); }
     let state = Native.of<ConnectState>(call.receiver())?;
     return env.int32(if (state.current.get() < 0.0) 0 else state.provider);
 }
@@ -774,6 +773,7 @@ fn streamAsyncReset(call: Call) -> Result<Value, Failure> {
     }
     if (resourceOwn is Some(async_)) {
         if (async_.gone.get()) { return env.undefined(); }
+        if (async_.provider.get() == 0) { return Err(streamMisuse(env, "The parser must be initialized")); }
         streamResourceKept(env, call.receiver(), resource)?;
         asyncResourceBegin(async_, resource)?;
         return env.undefined();
@@ -978,9 +978,9 @@ impl<region h> Entry for Arrival<h> {
         var client = env.undefined()?;
         if (this.status == 0) {
             let class_ = connectionClass(env, own.kind)? ?? { return Ok(); };
-            let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), own.asyncId.get()) };
+            let before = asyncTriggerSwapped(unsafe { env.raw() }, own.asyncId.get());
             let constructed = class_.construct([env.int32(0)?][..]);
-            let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+            let _ = asyncTriggerSwapped(unsafe { env.raw() }, before);
             let made = constructed?;
             let accepted = streamFound(made)? ?? { return Ok(); };
             if (streamState(accepted) != STREAM_OPEN) { return Ok(); }
@@ -1064,9 +1064,9 @@ fn streamConnect<region s, S: Start>(
     let pipe = own.kind >= STREAM_PIPE && own.kind <= STREAM_PIPE_IPC;
     if (pipe && own.listening.get()) { return env.int32(UV_EINVAL as i32); }
     if (pipe && own.connecting.get()) { return env.int32(UV_EALREADY as i32); }
-    let before = if (triggered) unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), own.asyncId.get()) } else 0.0;
-    let made = AsyncContext.of(request, name);
-    if (triggered) { let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) }; }
+    let before = if (triggered) asyncTriggerSwapped(unsafe { env.raw() }, own.asyncId.get()) else 0.0;
+    let made = asyncMade(request, name, borrow state.current);
+    if (triggered) { let _ = asyncTriggerSwapped(unsafe { env.raw() }, before); }
     let context = made?;
     let id = unsafe { EdgeNapiAsyncContextId(context.pointer()) };
     let raw = Box.intoRaw(Box.create(Connecting {
@@ -1084,12 +1084,12 @@ fn streamConnect<region s, S: Start>(
     let error = start.start(uv);
     if (error != 0) {
         let freed: Box<Connecting> = unsafe { Box.fromRaw(raw) };
+        state.current.set(-1.0);
         return env.int32(error);
     }
     start.told(raw as usize as u64);
     own.connecting.set(true);
     connecting.token.set(unsafe { EdgeRegisterActiveRequest(env.raw(), request.handle(), listed.ptr(), 0 as *mut void, 0 as *mut void, 0 as *mut void) });
-    state.current.set(id);
     return env.int32(0);
 }
 

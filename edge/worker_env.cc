@@ -10,6 +10,7 @@
 
 #include <uv.h>
 
+#include "edge_async_wrap.h"
 #include "edge_env_loop.h"
 #include "edge_environment.h"
 #include "edge_environment_runtime.h"
@@ -311,3 +312,25 @@ extern "C" void EdgeCeeVariablesEach(void* to, void (*each)(void* to, const char
 extern "C" void EdgeCeeWorkersStop(napi_env env);
 
 void EdgeWorkerStopAllForEnv(napi_env env) { EdgeCeeWorkersStop(env); }
+
+// The env that a thread asked async_wrap.cee for last, and its state there.
+struct EdgeCeeAsyncPlaceOf {
+  void* env;
+  void* state;
+};
+
+extern "C" EdgeCeeAsyncPlaceOf* EdgeCeeAsyncPlace() {
+  static thread_local EdgeCeeAsyncPlaceOf place{};
+  return &place;
+}
+
+// What edge_stream_base.cc asks of async_wrap for streams of its own, of which there are none: CeeSafe's have their async
+// resource there.
+extern "C" int64_t EdgeAsyncWrapExecutionAsyncId(napi_env env) { return EdgeAsyncWrapCurrentExecutionAsyncId(env); }
+
+extern "C" void EdgeAsyncWrapEmitInit(napi_env, int64_t, int32_t, int64_t, napi_value) {}
+
+extern "C" napi_status EdgeAsyncWrapMakeCallback(napi_env env, int64_t, napi_value, napi_value recv, napi_value callback,
+                                                 size_t argc, napi_value* argv, napi_value* result, int flags) {
+  return EdgeMakeCallbackWithFlags(env, recv, callback, argc, argv, result, flags);
+}

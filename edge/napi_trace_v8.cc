@@ -416,7 +416,8 @@ extern "C" void EdgeCeeTracePoolEach(void* to, void (*each)(void* to, int32_t th
   }
 }
 
-// `trace` or `isTraceCategoryEnabled`, V8's own functions for JavaScript.
+// One of the functions that V8 has for the embedder's JavaScript: `trace`, `isTraceCategoryEnabled`, and those of the
+// data that goes along with a promise's reactions.
 extern "C" napi_value EdgeCeeTraceFunction(napi_env env, const char* name) {
   v8::Isolate* isolate = env->isolate;
   v8::Local<v8::Context> context = isolate->GetCurrentContext();

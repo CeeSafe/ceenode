@@ -10,8 +10,7 @@ import napi;
 // - The entries of HTTP/2's sessions and streams come from http2_stream.cee, through hasObserver and emitEntry.
 // - V8 says when it collects garbage, by an extension of the provider's (edge/napi_heap_v8.cc), while an observer asks for
 //   'gc' entries.
-// Not here: a histogram posted to a worker, which Edge.js's C++ messaging binding cannot clone; and the event-loop
-// histogram's AsyncWrap methods (getAsyncId, asyncReset, getProviderType). Where Node stops the process on a wrong
+// Not here: a histogram posted to a worker, which Edge.js's C++ messaging binding cannot clone. Where Node stops the process on a wrong
 // argument (a CHECK), this throws.
 
 const TIME_ORIGIN_TIMESTAMP: usize = 0;
@@ -671,7 +670,7 @@ struct Ticker {
     /// The object, held from close() to the close callback, as Node's HandleWrap holds itself while it closes.
     wrapper: RefCell<Reference?>;
     onclose: RefCell<Reference?>;
-    context: RefCell<AsyncContext?>;
+    async_: AsyncResource;
 }
 
 /// What an event-loop histogram object owns. Nothing else keeps the object: dropped while open, it closes the timer,
@@ -716,6 +715,7 @@ fn tickerClosed(uv: *mut uv_handle_s) {
     ticker.phase.set(Phase.Closed);
     if (!ticker.teardown.get()) { unsafe { ticker.host.removeCleanup(tickerTornDown, raw as *mut void); } }
     unsafe { ticker.host.enter(borrow TickerClosing { ticker: ticker }); }
+    if (!ticker.teardown.get()) { ticker.async_.end(); }
     ticker.phase.set(Phase.Gone);
     if (ticker.orphan.get()) { let freed: Box<Ticker> = unsafe { Box.fromRaw(raw) }; }
 }
@@ -727,12 +727,11 @@ impl<region h> Entry for TickerClosing<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         let onclose = this.ticker.onclose.take();
         let wrapper = this.ticker.wrapper.take();
-        let context = this.ticker.context.take();
         if (this.ticker.teardown.get()) { return Ok(); }
         let function = onclose ?? { return Ok(); };
         let object = wrapper ?? { return Ok(); };
-        let async_ = context ?? { return Ok(); };
-        function.value(env)?.makeCallback(borrow async_, object.value(env)?, [])?;
+        let context = this.ticker.async_.held() ?? { return Ok(); };
+        function.value(env)?.makeCallback(context.context(), object.value(env)?, [])?;
         return Ok();
     }
 }
@@ -742,6 +741,7 @@ impl<region h> Entry for TickerClosing<h> {
 fn tickerTornDown(data: *mut void) {
     let ticker = unsafe { Ptr.toBorrow(data as *Ticker) };
     ticker.teardown.set(true);
+    ticker.async_.end();
     if (ticker.phase.get() == Phase.Open) {
         closeTicker(ticker, unsafe { borrow mut Ptr.toBorrowMut(data as *mut Ticker).uv as *mut uv_timer_s });
     }
@@ -895,12 +895,12 @@ impl Class for Interval {
             teardown: Cell.create(false),
             wrapper: RefCell<Reference?>.create(null),
             onclose: RefCell<Reference?>.create(null),
-            context: RefCell<AsyncContext?>.create(null),
+            async_: AsyncResource.of(PROVIDER_ELDHISTOGRAM),
         })?);
         let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_timer_s };
         Native.attach(call.receiver(), Interval { handle: raw, uv: uv })?;
         let ticker = unsafe { Ptr.toBorrow(raw as *Ticker) };
-        let _ = ticker.context.replace(Some(AsyncContext.of(call.receiver(), "ELDHISTOGRAM")?));
+        asyncResourceBegin(borrow ticker.async_, call.receiver())?;
         let hooked = unsafe { host.addCleanup(tickerTornDown, raw as *mut void) };
         hooked?;
         let error = unsafe { uv_timer_init(loop_, uv) };
@@ -1177,9 +1177,7 @@ fn performance(env: Env) -> Result<Value, Failure> {
 
     // The event-loop histogram's class, with HandleWrap's prototype under its own, as Node's template inherits it.
     let interval = classOf<Interval>(env)?;
-    let handleWrap = classOf<HandleWrap>(env)?;
-    let setPrototypeOf = env.builtins()?.get(c"setPrototypeOf")?;
-    let _ = setPrototypeOf.call(env.undefined()?, [interval.get(c"prototype")?, handleWrap.get(c"prototype")?][..])?;
+    handleInherit(env, interval, classOf<HandleWrap>(env)?)?;
     let _ = state.intervalClass.replace(Some(Reference.of(interval)?));
     let _ = state.mapSet.replace(Some(Reference.of(env.builtins()?.get(c"mapSet")?)?));
 

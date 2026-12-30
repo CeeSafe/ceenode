@@ -51,6 +51,8 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `v8` and `internal_only_v8` (`v8`'s heap statistics, those of the C++ heap, `setFlagsFromString()`, `startCpuProfile()`, `GCProfiler`, `queryObjects()`, `setHeapSnapshotNearHeapLimit()` and `--heapsnapshot-near-heap-limit`) | `binding_v8.cc` and `binding_internal_only_v8.cc`, mostly stubs | Node 24.13.1: the same output, where the C++ differs |
 | `heap_utils` (`v8.writeHeapSnapshot()`, `v8.getHeapSnapshot()`, `--heapsnapshot-signal`) | the stubs in `binding_heap_utils.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `serdes` (`v8.serialize()`, `v8.deserialize()`, `v8.Serializer`, `v8.Deserializer`) | `binding_serdes.cc` and the V8 provider's | Node 24.13.1: the same output |
+| `async_wrap` and `async_context_frame` (`async_hooks`: `createHook()`, `AsyncResource`, `AsyncLocalStorage`, `executionAsyncId()` and its kin; `v8.promiseHooks`; and the async id, the hooks and the store of every callback of the runtime's) | `edge_async_wrap.cc`, `binding_async_wrap.cc`, `binding_async_context_frame.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `types` (`util.types`, and `lib/`'s checks of what it is given) | the binding in `edge_util.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
@@ -77,12 +79,19 @@ of TextDecoder's (`test-whatwg-encoding-custom-textdecoder`, `-textdecoder-fatal
 forty of the options' and the permission model's (`test-permission-*`, `test-cli-permission-*`, `test-cli-node-options`,
 `test-cli-eval`, `test-dotenv-*`, `test-trace-env*`, `test-disable-proto-*` and others), all of the trace events'
 (`test-trace-events-*`, with `test-module-print-timing`), most of the reports' (`test-error-reporting` and
-`report/test-report-fatalerror-oomerror-*`), and
-others that the patch's changes to the runtime mend: 155 fail in the last run, and a few more or fewer as races are lost
-or won. Four of them pass on the C++ build: `test-vm-cross-context`, which there loses what it throws at `'exit'`;
+`report/test-report-fatalerror-oomerror-*`), those of the heap's tools (`test-v8-collect-gc-profile*`,
+`test-v8-cpu-profile`, `test-v8-query-objects`, `test-v8-version-tag`, `test-cppheap-stats`, `test-performance-gc`,
+`test-heapsnapshot-near-heap-limit-*`, `sequential/test-heapdump*` and four more of heap snapshots), those of
+`async_wrap`'s (`test-promise-hook-*`, six of `async-hooks/`, `test-async-hooks-recursive-stack-runInAsyncScope`,
+`test-domain-async-id-map-leak`, `test-queue-microtask-uncaught-asynchooks`, `sequential/test-async-wrap-getasyncid` and
+`sequential/test-without-async-context-frame`), `test-util-inspect`, and
+others that the patch's changes to the runtime mend: 125 fail in the last run, three of which
+(`test-async-hooks-stack-overflow*`) pass since, and a few more or fewer as races are lost
+or won. Five of them pass on the C++ build: `test-vm-cross-context`, which there loses what it throws at `'exit'`;
 `test-process-env-allowed-flags-are-documented`, as the inspector's options are taken here though Edge.js has no
 inspector; `es-module/test-vm-synthetic-module-leak`, which asks for a heap of 16 MB and has it only here, where Edge.js's
-`vm` needs a little more; and, in some runs, `test-process-finalization`, whose object V8's scavenger takes when it runs just before the worker's exit, on either
+`vm` needs a little more; `es-module/test-vm-source-text-module-leak`, which counts the modules that are left with
+`v8.queryObjects()`, and that finds none on the C++ build; and, in some runs, `test-process-finalization`, whose object V8's scavenger takes when it runs just before the worker's exit, on either
 build, where that of Node's older V8 leaves it. `test-worker-stack-overflow-stack-size`, which crashes on the C++ build,
 fails here on a busy machine, as V8 compiles its function later in one worker than in another. The others that differ
 from run to run are races that the C++ build has as well: `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
@@ -107,11 +116,9 @@ Known gaps:
   binding's creation. The milestones come from the runtime: the patch has Edge.js's `main()`, its V8 start, each env's
   attach and its event loop call `EdgePerformanceMark`, which the C++ binding ignores. The time origin is the process's
   start as Edge.js's first static sees it, so `nodeStart` is the time to `main()`. The `gc` entries come from
-  V8's own word of each collection (`v8`, below). The event-loop histogram has HandleWrap's methods but not AsyncWrap's (`getAsyncId`,
-  `asyncReset`, `getProviderType`).
+  V8's own word of each collection (`v8`, below).
 - `fs_event_wrap` has Node's prototypes (`FSEvent.prototype` with `start` and `initialized`, under HandleWrap's) and
-  is an async resource from `new`, as in Node; AsyncWrap's methods are missing, so `sequential/test-async-wrap-getasyncid`
-  fails, as on the C++ build. Where Node stops the process (a second `start`, too few arguments, a path that is neither
+  is an async resource from `new`, as in Node. Where Node stops the process (a second `start`, too few arguments, a path that is neither
   a string nor a Buffer, `initialized` after the close callback) it throws or returns undefined, and a `start` on a
   closing handle returns `UV_EINVAL`, where Node's reuses the handle and libuv aborts. A ref'd watcher is missing from
   `process._getActiveHandles()`, as with `signal_wrap`.
@@ -154,7 +161,7 @@ Known gaps:
   `null`. A handle dropped open is closed on garbage collection with Node's warning. Its requests are the `fs`
   binding's `FSReqCallback`s. Where Node stops the process or works on freed memory (too few
   arguments, a request that is not an `FSReqCallback`, a `bufferSize` that is not a number, a read or close after the
-  close or while a request on the handle runs) it throws. Not here: AsyncWrap's methods under `DirHandle.prototype` and
+  close or while a request on the handle runs) it throws. Not here:
   a promise for `kUsePromises` (lib/ never asks this binding for one).
 - `process_wrap` makes a Process an async resource from `new` (`PROCESSWRAP`), with HandleWrap's prototype (close,
   hasRef, ref, unref) under its own (spawn, kill), and runs `onexit` and the close callback in it, as Node does.
@@ -166,9 +173,8 @@ Known gaps:
   before a spawn returns ESRCH. Two changes outside the binding go with it, as every CeeSafe handle's async context
   needs them: the patch gives `napi_async_init` Node's trigger id (the default trigger while one is set, else the
   execution id) where Edge.js's took the execution id alone, and runs the main script at execution id 1, as Node's
-  StartExecution does, where Edge.js's ran it at 0, so that `executionAsyncId()` there is 1. As for any N-API async resource, Edge.js puts
-  the async ids on the object as symbols, and its queue of destroy hooks runs a turn sooner than Node's. Not here:
-  AsyncWrap's methods, and the list `process._getActiveHandles()` reads.
+  StartExecution does, where Edge.js's ran it at 0, so that `executionAsyncId()` there is 1. Not here:
+  the list `process._getActiveHandles()` reads.
 - `zlib` follows Node's node_zlib.cc over the same zlib, Brotli and Zstandard that Edge.js builds. A handle is an
   async resource from `new` (`ZLIB`), and Node's prototype order, errors (`onerror(message, errno, code)`), lazy start of
   zlib, gzip-member and dictionary handling are all kept. The libraries' memory is reported to the engine, as Node's
@@ -180,7 +186,7 @@ Known gaps:
   throws. An env torn down while a write runs waits for the write to leave the pool, as Node's cleanup waits for its
   requests: Edge.js's C++ did not, and its build crashes when a Worker is terminated while Brotli compresses. zstd's
   pledged size is set through a small C++ function in the patch, as its `unsigned long long` has no CeeSafe type. Not
-  here: AsyncWrap's methods, V8's fast path for `crc32` (the function is still named `""`, as Node's is), and
+  here: V8's fast path for `crc32` (the function is still named `""`, as Node's is), and
   `--trace-sync-io`, which Edge.js does not have.
 - `icu` follows Node's node_i18n.cc over Edge.js's ICU. `getConverter` gives an instance of Node's `Converter` class,
   kept for each env as Node keeps its template, whose ICU converter is closed when it is collected; a fatal converter
@@ -204,8 +210,8 @@ Known gaps:
   `abort/test-http-parser-consume` expects. The patch also has Node's `kSkipTaskQueues` for a callback scope, and a
   change to Edge.js's `napi_fatal_exception`: an `uncaughtException` listener that calls `process.exit()` exited
   with 7 there, as if it had thrown, and now exits as asked, as in Node; three of Node's http tests pass with it.
-  Two async-hooks tests of the parser that the C++ build fails pass. Not here: AsyncWrap's methods on the
-  prototype (`getAsyncId`, `asyncReset`, `getProviderType`), which N-API cannot give.
+  Two async-hooks tests of the parser that the C++ build fails pass. The parser keeps
+  the object that `initialize()` was given as its resource, which nothing else may keep.
 - `url_pattern` is a port of ada's URLPattern, which Node's is glue over: its tokenizer, its parsers of patterns and
   of constructor strings, its canonicalizers and its matching, with URLs parsed by ada through its C API and the name
   tables generated from Node's ada (`gen-id-tables.py`). The regular expressions are JavaScript's, as Node's provider
@@ -225,7 +231,7 @@ Known gaps:
   `GETNAMEINFOREQWRAP`), with names made ASCII by ada's IDNA and addresses in the order asked for, and
   `process.getActiveResourcesInfo()` lists them until their `oncomplete` is done, as Node lists its requests; Edge.js's
   C++ listed queries there as well, and made no async resource of a channel. Where Node stops the process on misuse
-  (arguments of the wrong kinds, counts or values) it throws. Not here: AsyncWrap's methods under the prototypes.
+  (arguments of the wrong kinds, counts or values) it throws.
 - `udp_wrap` follows Node's udp_wrap.cc and handle_wrap.cc: a `UDP` is a libuv handle and an async resource
   (`UDPWRAP`) from `new` to its close, held until then as Node holds a handle, under `HandleWrap`'s and `AsyncWrap`'s
   prototypes, as in Node (`getAsyncId`, `asyncReset` and `getProviderType` among them, through two small C functions
@@ -550,6 +556,22 @@ Known gaps:
   the version in a serialized value's first bytes and the parts of a snapshot differ. Not here: Node's graph of its own
   native objects, so that a snapshot has none of their names, and `buildEmbedderGraph()` gives an empty array. Where
   Node stops the process on misuse it throws.
+- `async_wrap` and `async_context_frame` follow Node's async_wrap.cc, env.cc and async_context_frame.cc. The arrays that
+  lib/ reads and writes, the stack of ids and the queue of those to be told of as destroyed are CeeSafe's, and N-API's
+  async contexts, on which all these bindings' callbacks run, go through them. What N-API has no call for is in a small
+  C++ file (`edge/napi_async_v8.cc`, which the patch adds): microtasks of the runtime's, word of an object from the very
+  collection that takes it, so that `destroy` comes no later than in Node, and the errors that nobody catches in a
+  microtask, a promise hook or a `FinalizationRegistry`'s callback, which now reach `'uncaughtException'`. A stack of ids
+  that does not match ends the process with Node's words. Every object of these bindings that is an async resource
+  (handles, requests, parsers, compressors, directories, DNS channels) has AsyncWrap's `getAsyncId()`, `asyncReset()` and
+  `getProviderType()`, and has its new id before the `init` hook hears of it. V8's own promise hooks in JavaScript are
+  not in Edge.js's V8, so that a hook costs a call through C++, and hooks nest less deep before the stack is full; the
+  error for that is, as in Node, for the code that made the promise to catch when no room is left to tell of it. An
+  error that nobody caught in a microtask is printed without its line of source, and one in a promise hook with that of
+  what made the promise. V8 15 no longer compiles asm.js, so that it has no warning of it to give.
+- `types` asks V8 for the kind of a value, as Node's node_types.cc does, where the C++ called the prototypes' methods to
+  see whether they threw: an async generator is an async function, a prototype that was changed changes nothing, and
+  `isRegExp()` of an object takes 0.1 µs, not 10.
 - `crypto` follows Node's crypto_hash.cc, crypto_hmac.cc, crypto_random.cc, crypto_timing.cc, crypto_util.cc,
   crypto_keys.cc, crypto_keygen.cc and those of each kind of key, crypto_cipher.cc, crypto_aes.cc,
   crypto_chacha20_poly1305.cc, crypto_sig.cc, crypto_dh.cc, crypto_ec.cc, crypto_hkdf.cc, crypto_pbkdf2.cc,

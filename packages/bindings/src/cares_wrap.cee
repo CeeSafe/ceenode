@@ -9,7 +9,6 @@ import napi;
 // requests (GETADDRINFOREQWRAP, GETNAMEINFOREQWRAP), which process.getActiveResourcesInfo() lists until their oncomplete
 // is done, as Node lists its ReqWraps; a query is not listed, as in Node.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
-// Not here: AsyncWrap's methods under the prototypes (getAsyncId, asyncReset, getProviderType), and trace events.
 
 extern "C" {
     /// Edge.js's list of active requests, which process.getActiveResourcesInfo() reads, with C names in the patch: the
@@ -370,7 +369,7 @@ struct AresTask {
 /// What the ChannelWrap object owns.
 struct ChannelHandle {
     channel: *mut AresChannel;
-    context: AsyncContext;
+    async_: AsyncResource;
 
     /// The object is gone.
     drop { channelRelease(this.channel); }
@@ -633,6 +632,8 @@ struct Query {
     channelObject: Reference;
     object: Reference;
     context: AsyncContext;
+    /// The context's async id.
+    id: f64;
     status: Cell<i32>;
     /// The answer, as c-ares writes it again, for the parsers.
     answer: RefCell<Vector<u8>>;
@@ -703,6 +704,16 @@ struct QueryAnswer<region h> { query: borrow(h) Query; }
 
 impl<region h> Entry for QueryAnswer<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let request = this.query.object.value(env)?;
+        let told = this.tell(env);
+        let over = requestOver(request, this.query.id);
+        told?;
+        return over;
+    }
+}
+
+impl<region h> QueryAnswer<h> {
+    fn tell<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         let query = this.query;
         let status = query.status.get();
         if (status != aresOk()) { return queryFailed(env, query, status); }
@@ -1356,12 +1367,15 @@ fn sendQuery(call: Call, kind: QueryKind) -> Result<Value, Failure> {
     }
     let raw = handle.channel;
     let channel = channelOf(raw);
+    let context = requestMade(req, "QUERYWRAP")?;
+    let id = asyncContextId(borrow context);
     let boxed = Box.create(Query {
         kind: kind,
         channel: raw,
         channelObject: Reference.of(call.receiver())?,
         object: Reference.of(req)?,
-        context: AsyncContext.of(req, "QUERYWRAP")?,
+        context: context,
+        id: id,
         status: Cell<i32>.create(0),
         answer: RefCell<Vector<u8>>.create(Vector<u8>.create()),
         names: RefCell<Vector<Vector<u8>>>.create(Vector<Vector<u8>>.create()),
@@ -1376,6 +1390,7 @@ fn sendQuery(call: Call, kind: QueryKind) -> Result<Value, Failure> {
         Ok(text) => text,
         Err(failure) => {
             let freed: Box<Query> = unsafe { Box.fromRaw(query) };
+            let _ = requestOver(req, id);
             return Err(failure);
         }
     };
@@ -1386,6 +1401,7 @@ fn sendQuery(call: Call, kind: QueryKind) -> Result<Value, Failure> {
         if (made_ != aresOk() || ares.isNull()) {
             channel.active.set(channel.active.get() - 1);
             let freed: Box<Query> = unsafe { Box.fromRaw(query) };
+            requestOver(req, id)?;
             let code = if (made_ != aresOk()) made_ else aresStatus(ARES_ENOTINITIALIZED);
             return Err(env.throw_(env.error(aresCode(code))?));
         }
@@ -1398,6 +1414,7 @@ fn sendQuery(call: Call, kind: QueryKind) -> Result<Value, Failure> {
     if (error != 0) {
         channel.active.set(channel.active.get() - 1);
         let freed: Box<Query> = unsafe { Box.fromRaw(query) };
+        requestOver(req, id)?;
     }
     return env.int32(error);
 }
@@ -1652,7 +1669,6 @@ impl Class for ChannelClass {
                 return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "ChannelWrap's arguments must be int32s"));
             }
         }
-        let context = AsyncContext.of(call.receiver(), "DNSCHANNEL")?;
         let host = env.host();
         let queue = immediatesFor(env)?;
         let raw = Box.intoRaw(Box.create(AresChannel {
@@ -1683,8 +1699,8 @@ impl Class for ChannelClass {
             let freed: Box<AresChannel> = unsafe { Box.fromRaw(raw) };
             return Err(e);
         }
-        Native.attach(call.receiver(), ChannelHandle { channel: raw, context: context })?;
-        return Ok();
+        Native.attach(call.receiver(), ChannelHandle { channel: raw, async_: AsyncResource.of(PROVIDER_DNSCHANNEL) })?;
+        return asyncResourceBegin(borrow Native.of<ChannelHandle>(call.receiver())?.async_, call.receiver());
     }
 }
 
@@ -1715,15 +1731,22 @@ struct NameLookup {
 struct LookupHeld {
     object: RefCell<Reference?>;
     context: RefCell<AsyncContext?>;
+    /// The context's async id.
+    id: f64;
     token: Cell<*mut void>;
 }
 
 impl LookupHeld {
-    fn of(req: Value, name: StringView) -> Result<LookupHeld, Failure> => Ok(LookupHeld {
-        object: RefCell<Reference?>.create(Some(Reference.of(req)?)),
-        context: RefCell<AsyncContext?>.create(Some(AsyncContext.of(req, name)?)),
-        token: Cell.create(0 as *mut void),
-    });
+    fn of(req: Value, name: StringView) -> Result<LookupHeld, Failure> {
+        let context = requestMade(req, name)?;
+        let id = asyncContextId(borrow context);
+        return Ok(LookupHeld {
+            object: RefCell<Reference?>.create(Some(Reference.of(req)?)),
+            context: RefCell<AsyncContext?>.create(Some(context)),
+            id: id,
+            token: Cell.create(0 as *mut void),
+        });
+    }
 
     /// Safety: `env` is the lookup's, live; the token is given back once.
     fn letGo(borrow this, env: *mut void) {
@@ -1734,12 +1757,19 @@ impl LookupHeld {
         let _ = this.context.replace(null);
     }
 
-    /// oncomplete(...values), in the lookup's async resource.
+    /// oncomplete(...values), in the lookup's async resource, and the object has no request then.
     fn tell<region s>(borrow this, env: Env<s>, values: Slice<Value<s>>) -> Result<void, Failure> {
         let object = (match (this.object.read().data()) {
             Some(kept) => Some(kept.value(env)?),
             null => null,
         }) ?? { return Ok(); };
+        let told = this.complete(object, values);
+        let over = requestOver(object, this.id);
+        told?;
+        return over;
+    }
+
+    fn complete<region s>(borrow this, object: Value<s>, values: Slice<Value<s>>) -> Result<void, Failure> {
         let oncomplete = object.get(c"oncomplete")?;
         if (oncomplete.kind()? != Kind.Function) { return Ok(); }
         let context = this.context.read();
@@ -1801,6 +1831,7 @@ fn getaddrinfo(call: Call) -> Result<Value, Failure> {
     let error = unsafe { uv_getaddrinfo(loop_, uv, addressesFound, ascii.view().ptr as *CChar, 0 as *CChar, borrow hints as *addrinfo) };
     if (error != 0) {
         let freed: Box<AddressLookup> = unsafe { Box.fromRaw(raw) };
+        requestOver(req, freed.held.id)?;
         return env.int32(error);
     }
     let lookup = unsafe { Ptr.toBorrow(raw as *AddressLookup) };
@@ -1917,6 +1948,7 @@ fn getnameinfo(call: Call) -> Result<Value, Failure> {
     if (unsafe { uv_ip4_addr(spelled, port, storage as *mut sockaddr_in) } != 0 &&
         unsafe { uv_ip6_addr(spelled, port, storage as *mut sockaddr_in6) } != 0) {
         let freed: Box<NameLookup> = unsafe { Box.fromRaw(raw) };
+        requestOver(req, freed.held.id)?;
         return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The \"ip\" argument must be an IP address"));
     }
     let uv = borrow mut lookup.uv as *mut uv_getnameinfo_s;
@@ -1927,6 +1959,7 @@ fn getnameinfo(call: Call) -> Result<Value, Failure> {
     let error = unsafe { uv_getnameinfo(loop_, uv, namesFound, storage as *sockaddr, NI_NAMEREQD) };
     if (error != 0) {
         let freed: Box<NameLookup> = unsafe { Box.fromRaw(raw) };
+        requestOver(req, freed.held.id)?;
         return env.int32(error);
     }
     let made = unsafe { Ptr.toBorrow(raw as *NameLookup) };
@@ -2032,8 +2065,8 @@ impl Methods for CaresMethods {
     };
 }
 
-/// GetAddrInfoReqWrap, GetNameInfoReqWrap and QueryReqWrap: Node's lazily made templates, whose `new` makes a plain
-/// object; getaddrinfo, getnameinfo and the queries give it its native side.
+/// GetAddrInfoReqWrap, GetNameInfoReqWrap and QueryReqWrap: Node's lazily made templates, whose objects have a request
+/// from getaddrinfo, getnameinfo or a query until its oncomplete has run.
 struct GetAddrInfoReqClass {}
 struct GetNameInfoReqClass {}
 struct QueryReqClass {}
@@ -2044,17 +2077,28 @@ impl Methods for QueryReqClass { fn method(index: usize) -> Method<static>? => n
 
 impl Class for GetAddrInfoReqClass {
     fn name() -> CStr<static> => c"GetAddrInfoReqWrap";
-    fn construct(call: Call) -> Result<void, Failure> => Ok();
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), ConnectState { current: Cell.create(-1.0), provider: PROVIDER_GETADDRINFOREQWRAP });
 }
 
 impl Class for GetNameInfoReqClass {
     fn name() -> CStr<static> => c"GetNameInfoReqWrap";
-    fn construct(call: Call) -> Result<void, Failure> => Ok();
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), ConnectState { current: Cell.create(-1.0), provider: PROVIDER_GETNAMEINFOREQWRAP });
 }
 
 impl Class for QueryReqClass {
     fn name() -> CStr<static> => c"QueryReqWrap";
-    fn construct(call: Call) -> Result<void, Failure> => Ok();
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), ConnectState { current: Cell.create(-1.0), provider: PROVIDER_QUERYWRAP });
+}
+
+/// A class of the binding's, over AsyncWrap.prototype.
+fn caresClass<C: Class>(binding: Value, name: CStr) -> Result<void, Failure> {
+    let env = binding.env();
+    let class_ = classOf<C>(env)?;
+    requestInherit(env, class_)?;
+    return binding.set(name, class_);
 }
 
 /// A constant as NODE_DEFINE_CONSTANT defines it: enumerable, neither writable nor configurable.
@@ -2073,10 +2117,10 @@ fn caresWrap(env: Env) -> Result<Value, Failure> {
     caresConstant(binding, c"DNS_ORDER_VERBATIM", 0)?;
     caresConstant(binding, c"DNS_ORDER_IPV4_FIRST", 1)?;
     caresConstant(binding, c"DNS_ORDER_IPV6_FIRST", 2)?;
-    binding.set(c"GetAddrInfoReqWrap", classOf<GetAddrInfoReqClass>(env)?)?;
-    binding.set(c"GetNameInfoReqWrap", classOf<GetNameInfoReqClass>(env)?)?;
-    binding.set(c"QueryReqWrap", classOf<QueryReqClass>(env)?)?;
-    binding.set(c"ChannelWrap", classOf<ChannelClass>(env)?)?;
+    caresClass<GetAddrInfoReqClass>(binding, c"GetAddrInfoReqWrap")?;
+    caresClass<GetNameInfoReqClass>(binding, c"GetNameInfoReqWrap")?;
+    caresClass<QueryReqClass>(binding, c"QueryReqWrap")?;
+    caresClass<ChannelClass>(binding, c"ChannelWrap")?;
     return Ok(binding);
 }
 

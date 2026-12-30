@@ -276,9 +276,9 @@ async function hooks() {
     assert.deepStrictEqual(heard, [true, true, true]);
     assert.strictEqual(h.getAsyncId(), inits[1]);
     const before = h.getAsyncId();
+    nested.enable();
     h.asyncReset(h);
     assert(h.getAsyncId() > before);
-    nested.enable();
     for (let i = 0; i < 3; i++) await tick();
     assert(destroyed.includes(inits[0]) && destroyed.includes(inits[1]), 'the two that ended');
     assert(!destroyed.includes(h.getAsyncId()));

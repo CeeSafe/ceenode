@@ -54,12 +54,17 @@ fn streamReqStart(object: Value, req: borrow StreamReq, provider: i32, trigger: 
     streamReqEnd(req);
     let name = if (provider == PROVIDER_SHUTDOWNWRAP) "SHUTDOWNWRAP" else "WRITEWRAP";
     let held = Reference.of(object)?;
-    let before = if (trigger > 0.0) unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), trigger) } else 0.0;
-    let made = AsyncContext.of(object, name);
-    if (trigger > 0.0) { let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) }; }
-    let context = made?;
-    req.id.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+    let before = if (trigger > 0.0) asyncTriggerSwapped(unsafe { env.raw() }, trigger) else 0.0;
     req.provider.set(provider);
+    let made = asyncMade(object, name, borrow req.id);
+    if (trigger > 0.0) { let _ = asyncTriggerSwapped(unsafe { env.raw() }, before); }
+    let context = match (made) {
+        Ok(context) => context,
+        Err(failure) => {
+            req.provider.set(0);
+            return Err(failure);
+        }
+    };
     let _ = req.context.replace(Some(context));
     let _ = req.held.replace(Some(held));
     return Ok();

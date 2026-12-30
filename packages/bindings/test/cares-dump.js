@@ -40,7 +40,7 @@ function show(v) {
   return String(v);
 }
 
-// The binding's shape. AsyncWrap's methods, under the prototypes, are not here.
+// The binding's shape. AsyncWrap's methods, under the prototypes, are in async-owners-dump.js.
 out('keys', keys(b));
 for (const C of [GetAddrInfoReqWrap, GetNameInfoReqWrap, QueryReqWrap, ChannelWrap]) out(C.name, keys(C.prototype));
 out('instance', keys(new QueryReqWrap()), Object.getPrototypeOf(new GetAddrInfoReqWrap()) === GetAddrInfoReqWrap.prototype);

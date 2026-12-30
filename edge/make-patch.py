@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Edits an Edge.js checkout so that EDGE_CEESAFE_BINDINGS links CeeSafe's bindings. Run once to make the patch."""
-import pathlib, sys
+import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 def sub(name, old, new):
     p = root / name; s = p.read_text(encoding="utf8")
@@ -166,7 +166,8 @@ sub("src/edge_runtime.cc", """    status = napi_run_script(env, script, &result)
   entry_callback_scope.Close();
 """, """    status = napi_run_script(env, script, &result);
   }
-  if (EdgeAsyncWrapCurrentExecutionAsyncId(env) == 1) (void)EdgeAsyncWrapPopContext(env, 1);
+  // What an uncaught exception left on the stack of ids is for lib/ to empty, below.
+  if (status == napi_ok) (void)EdgeAsyncWrapPopContext(env, 1);
   entry_callback_scope.Close();
 """)
 sub("src/edge_async_wrap.h", "int64_t EdgeAsyncWrapCurrentExecutionAsyncId(napi_env env);\n",
@@ -249,7 +250,7 @@ void EdgeWorkerEnvRemoveUnmanagedFd(napi_env env, int fd);
 """, """extern "C" void EdgeWorkerEnvAddUnmanagedFd(napi_env env, int fd);
 extern "C" void EdgeWorkerEnvRemoveUnmanagedFd(napi_env env, int fd);
 """)
-for name in ("InitHeapUtils", "InitInternalOnlyV8", "InitSerdes", "InitV8"):
+for name in ("InitAsyncContextFrame", "InitAsyncWrap", "InitHeapUtils", "InitInternalOnlyV8", "InitSerdes", "InitV8"):
     sub("src/internal_binding/binding_initializers.h", f"napi_value {name}(napi_env env);\n",
         f'extern "C" napi_value {name}(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitPerformance(napi_env env);\n",
@@ -477,13 +478,29 @@ sub("src/node_api.cc", """  if (!EdgeTriggerUncaughtException(env, err, false, /
 # napi_open_callback_scope runs with no store). Edge.js's kept the caller's.
 sub("src/edge_async_wrap.h", "void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);\n",
     "void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id);\n"
-    "napi_value EdgeAsyncWrapEnterContextFrame(napi_env env, int64_t async_id);\n"
+    "void* EdgeAsyncWrapHoldFrame(napi_env env);\n"
+    "void EdgeAsyncWrapLetFrameGo(napi_env env, void* frame);\n"
+    "napi_value EdgeAsyncWrapEnterContextFrame(napi_env env, void* frame);\n"
     "void EdgeAsyncWrapRestoreContextFrame(napi_env env, napi_value prior);\n")
 sub("src/edge_async_wrap.cc", """void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id) {
-""", """// Makes the frame stored at the init of async_id the current one, and gives the one it replaces.
-napi_value EdgeAsyncWrapEnterContextFrame(napi_env env, int64_t async_id) {
+""", """// The frame that is current, for a resource that begins; EdgeAsyncWrapLetFrameGo gives it back. Null for none.
+void* EdgeAsyncWrapHoldFrame(napi_env env) {
+  napi_value frame = GetCurrentAsyncContextFrame(env);
+  napi_ref ref = nullptr;
+  if (frame == nullptr || napi_create_reference(env, frame, 1, &ref) != napi_ok) return nullptr;
+  return ref;
+}
+
+void EdgeAsyncWrapLetFrameGo(napi_env env, void* frame) {
+  if (frame != nullptr) (void)napi_delete_reference(env, static_cast<napi_ref>(frame));
+}
+
+// Makes a resource's frame the current one, and gives the one it replaces.
+napi_value EdgeAsyncWrapEnterContextFrame(napi_env env, void* frame) {
   napi_value prior = GetCurrentAsyncContextFrame(env);
-  SetCurrentAsyncContextFrame(env, GetStoredAsyncContextFrame(env, async_id));
+  napi_value value = nullptr;
+  if (frame != nullptr) (void)napi_get_reference_value(env, static_cast<napi_ref>(frame), &value);
+  SetCurrentAsyncContextFrame(env, value);
   return prior;
 }
 
@@ -493,6 +510,25 @@ void EdgeAsyncWrapRestoreContextFrame(napi_env env, napi_value prior) {
 
 void EdgeAsyncWrapQueueDestroyId(napi_env env, int64_t async_id) {
 """)
+sub("src/node_api.cc", """  bool externally_managed_resource = false;
+  bool destroyed = false;
+};""", """  bool externally_managed_resource = false;
+  bool destroyed = false;
+  void* frame = nullptr;
+};""")
+sub("src/node_api.cc", "  async_context->externally_managed_resource = externally_managed_resource;\n",
+    "  async_context->externally_managed_resource = externally_managed_resource;\n"
+    "  async_context->frame = EdgeAsyncWrapHoldFrame(env);\n")
+sub("src/node_api.cc", """  ResetReference(env, &async_context->resource_ref);
+}
+""", """  ResetReference(env, &async_context->resource_ref);
+  EdgeAsyncWrapLetFrameGo(env, std::exchange(async_context->frame, nullptr));
+}
+""")
+for left in ("  if (status != napi_ok) {\n    delete async_context;\n    return status;\n  }\n\n  const uint32_t initial",
+             "  if (status != napi_ok) {\n    delete async_context;\n    return status;\n  }\n\n  EdgeAsyncWrapEmitInitString(env,"):
+    sub("src/node_api.cc", left, left.replace("    delete async_context;\n",
+        "    EdgeAsyncWrapLetFrameGo(env, async_context->frame);\n    delete async_context;\n"))
 sub("src/node_api.cc", """                           bool skip_task_queues = false) {""", """                           bool skip_task_queues = false,
                            bool restore_frame = false,
                            napi_value prior_frame = nullptr) {""")
@@ -508,7 +544,7 @@ sub("src/node_api.cc", """    const napi_status scope_status = EnterAsyncContext
     call_status =
         EdgeCallCallbackWithDomain(env, recv, func, argc, const_cast<napi_value*>(argv), result);
     const bool failed = (call_status != napi_ok) || HasPendingException(env);
-    ExitAsyncContextScope(env, async_context, failed);""", """    napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(env, async_context->async_id);
+    ExitAsyncContextScope(env, async_context, failed);""", """    napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(env, async_context->frame);
     const napi_status scope_status = EnterAsyncContextScope(env, async_context);
     if (scope_status != napi_ok) {
       EdgeAsyncWrapRestoreContextFrame(env, prior_frame);
@@ -537,7 +573,7 @@ sub("src/node_api.cc", """  scope->env = env;
     return status;
   }""", """  scope->env = env;
   scope->async_context = context;
-  napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(env, context->async_id);
+  napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(env, context->frame);
   const napi_status status = EnterAsyncContextScope(env, context);
   if (status != napi_ok) {
     EdgeAsyncWrapRestoreContextFrame(env, prior_frame);
@@ -561,7 +597,7 @@ sub("src/node_api.cc", """    const napi_status scope_status = EnterAsyncContext
     work->complete(work->env, napi_status_code, work->data);
     if (scope_entered) {
       ExitAsyncContextScope(work->env, work->async_context, HasPendingException(work->env));
-    }""", """    napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(work->env, work->async_context->async_id);
+    }""", """    napi_value prior_frame = EdgeAsyncWrapEnterContextFrame(work->env, work->async_context->frame);
     const napi_status scope_status = EnterAsyncContextScope(work->env, work->async_context);
     const bool scope_entered = (scope_status == napi_ok);
     if (!scope_entered) EdgeAsyncWrapRestoreContextFrame(work->env, prior_frame);
@@ -2116,7 +2152,7 @@ extern "C" void EdgeCeeHeapDefaults(uint64_t total_memory, uint64_t constrained_
   limits[2] = constraints.code_range_size_in_bytes();
 }
 """, encoding="utf8")
-for name in ("napi_message_v8.cc", "napi_report_v8.cc", "napi_trace_v8.cc", "napi_heap_v8.cc"):
+for name in ("napi_message_v8.cc", "napi_report_v8.cc", "napi_trace_v8.cc", "napi_heap_v8.cc", "napi_async_v8.cc"):
     (root / "ceesafe" / name).write_text((pathlib.Path(__file__).parent / name).read_text(encoding="utf8"), encoding="utf8")
 (root / "ceesafe/napi_memory.cc").write_text("""// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 #include "node_api.h"
@@ -2148,6 +2184,14 @@ extern "C" void EdgeCeeTracePoolEach(void*, void (*)(void*, int32_t)) {}
 extern "C" napi_value EdgeCeeTraceFunction(napi_env, const char*) { return nullptr; }
 extern "C" napi_value EdgeCeeTraceFlag(napi_env, const char*) { return nullptr; }
 extern "C" void EdgeCeePromiseRejections(napi_env) {}
+extern "C" void EdgeCeeMicrotask(napi_env, void (*)(void*), void*) {}
+extern "C" void* EdgeCeeFollowList() { return nullptr; }
+extern "C" bool EdgeCeeFollow(napi_env, napi_value, double, void*, void*) { return false; }
+extern "C" void EdgeCeeFollowNone(void*, void (*)(void*)) {}
+extern "C" void EdgeCeeHearEngine(napi_env) {}
+extern "C" void EdgeCeePromiseHooks(napi_env, bool) {}
+extern "C" bool EdgeCeeSaysFalse(napi_env, napi_value, const char*) { return false; }
+extern "C" bool EdgeCeeKind(napi_value, uint32_t) { return false; }
 extern "C" uint32_t EdgeCeeCodeTag() { return 0; }
 extern "C" bool EdgeCeeOneByte(napi_value) { return false; }
 extern "C" uint64_t EdgeCeeHashSeed(napi_env) { return 0; }
@@ -2232,6 +2276,7 @@ p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
 # The bindings that CeeSafe has: their C++ is left out of the build.
 if(EDGE_CEESAFE_BINDINGS)
   list(REMOVE_ITEM EDGE_NATIVE_BINDING_SOURCES
+    "${EDGE_ROOT}/src/edge_async_wrap.cc"
     "${EDGE_ROOT}/src/edge_os.cc"
     "${EDGE_ROOT}/src/edge_string_decoder.cc"
     "${EDGE_ROOT}/src/edge_signal_wrap.cc"
@@ -2254,6 +2299,8 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_fs.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
+    "${EDGE_ROOT}/src/internal_binding/binding_async_context_frame.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_async_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_blob.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_block_list.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_config.cc"
@@ -2295,7 +2342,7 @@ if(EDGE_CEESAFE_BINDINGS)
   endif()
   # Compiled as the provider is, for its engine's headers.
   if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
-    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc)
+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc)
     # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
     foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
       target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
@@ -3097,4 +3144,53 @@ sub("src/edge_runtime.cc", '#include "edge_ceesafe_trace.h"\n', """#include "edg
 #endif
   std::_Exit(code);
 }
+""")
+# async_wrap: its functions get C names, and what it asks of the runtime too. An exit that it makes is traced as others are.
+p = root / "src/edge_async_wrap.h"
+s = p.read_text(encoding="utf8")
+p.write_text(re.sub(r"^(?=(?:\w+\*?|const char\*) EdgeAsyncWrap\w+\()", 'extern "C" ', s, flags=re.M), encoding="utf8")
+p = root / "src/edge_runtime.cc"
+p.write_text(p.read_text(encoding="utf8") + """
+// For CeeSafe's async_wrap.
+extern "C" bool EdgeCeeAbortsOnUncaught() { return ShouldAbortOnUncaughtException(); }
+extern "C" void EdgeCeeExit(int32_t code) { ExitTraced(code); }
+extern "C" bool EdgeCeeStopping(napi_env env) {
+  return !EdgeEnvironmentCanCallIntoJs(env) || ShouldSuppressExceptionsForExit(env);
+}
+""", encoding="utf8")
+sub("src/edge_runtime.cc", """    handled_top_level_exception = true;
+  }
+
+  (void)DrainProcessTickCallback(env);
+""", """    handled_top_level_exception = true;
+  }
+  (void)EdgeAsyncWrapPopContext(env, 1);
+
+  (void)DrainProcessTickCallback(env);
+""")
+# types: CeeSafe's, which asks the engine for a value's kind. Edge.js's calls the prototypes' methods to see if they throw.
+sub("src/edge_util.cc", """  napi_value types = nullptr;
+  if (napi_create_object(env, &types) != napi_ok || types == nullptr) return false;
+
+  if (!DefineTypePredicate(env, types, "isExternal\"""", """#ifdef EDGE_CEESAFE_OPTIONS
+  napi_value types = InitTypes(env);
+  if (types == nullptr) return false;
+#else
+  napi_value types = nullptr;
+  if (napi_create_object(env, &types) != napi_ok || types == nullptr) return false;
+
+  if (!DefineTypePredicate(env, types, "isExternal\"""")
+sub("src/edge_util.cc", """      !DefineTypePredicate(env, types, "isBoxedPrimitive", TypeCheckKind::kBoxedPrimitive)) {
+    return false;
+  }
+""", """      !DefineTypePredicate(env, types, "isBoxedPrimitive", TypeCheckKind::kBoxedPrimitive)) {
+    return false;
+  }
+#endif
+""")
+sub("src/edge_util.cc", "struct TypesBindingState {\n", """#ifdef EDGE_CEESAFE_OPTIONS
+extern "C" napi_value InitTypes(napi_env env);
+#endif
+
+struct TypesBindingState {
 """)

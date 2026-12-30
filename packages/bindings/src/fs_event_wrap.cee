@@ -2,11 +2,11 @@ import napi;
 
 // `internalBinding('fs_event_wrap')`: FSEvent, the handle behind fs.watch() and fs.promises.watch(). It follows Node's
 // fs_event_wrap.cc and handle_wrap.cc, not Edge.js's C++. FSEvent.prototype has start and the `initialized` getter;
-// under it is a HandleWrap prototype with close, hasRef, ref and unref, as in Node. An FSEvent is an async resource from
+// under it is a HandleWrap prototype with close, hasRef, ref and unref, and AsyncWrap's under that, as in Node. An FSEvent is an async resource from
 // `new`, so async_hooks sees its init and its destroy, and onchange runs in it.
 // Where Node stops the process on misuse (start twice, or with fewer than four arguments, or a path that is neither a
 // string nor a Buffer), this throws, and a start on a closing handle returns UV_EINVAL, where Node's would reuse it.
-// Not here: AsyncWrap's methods (getAsyncId, asyncReset, getProviderType); the permission model's read check, which
+// Not here: the permission model's read check, which
 // Edge.js has no model for; the close callback as a property under the handle_onclose symbol, kept natively instead;
 // and Edge.js's list of active handles, which process._getActiveHandles() reads.
 
@@ -28,7 +28,7 @@ struct Watch {
     /// The object, held while the handle is open, so that it lives as long as libuv may call back to it.
     wrapper: RefCell<Reference?>;
     onclose: RefCell<Reference?>;
-    context: RefCell<AsyncContext?>;
+    async_: AsyncResource;
 }
 
 /// What the JavaScript object owns.
@@ -75,6 +75,7 @@ fn watchClosed(uv: *mut uv_handle_s) {
     watch.phase.set(Phase.Closed);
     if (!watch.teardown.get()) { unsafe { watch.host.removeCleanup(watchTornDown, raw as *mut void); } }
     unsafe { watch.host.enter(borrow WatchClosing { watch: watch }); }
+    if (!watch.teardown.get()) { watch.async_.end(); }
     watch.phase.set(Phase.Gone);
     if (watch.orphan.get()) { let freed: Box<Watch> = unsafe { Box.fromRaw(raw) }; }
 }
@@ -86,12 +87,11 @@ impl<region h> Entry for WatchClosing<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         let onclose = this.watch.onclose.take();
         let wrapper = this.watch.wrapper.take();
-        let context = this.watch.context.take();
         if (this.watch.orphan.get() || this.watch.teardown.get()) { return Ok(); }
         let function = onclose ?? { return Ok(); };
         let object = wrapper ?? { return Ok(); };
-        let async_ = context ?? { return Ok(); };
-        function.value(env)?.makeCallback(borrow async_, object.value(env)?, [])?;
+        let context = this.watch.async_.held() ?? { return Ok(); };
+        function.value(env)?.makeCallback(context.context(), object.value(env)?, [])?;
         return Ok();
     }
 }
@@ -102,6 +102,7 @@ impl<region h> Entry for WatchClosing<h> {
 fn watchTornDown(data: *mut void) {
     let watch = unsafe { Ptr.toBorrow(data as *Watch) };
     watch.teardown.set(true);
+    watch.async_.end();
     if (watch.phase.get() == Phase.Open) {
         closeWatch(watch, unsafe { borrow mut Ptr.toBorrowMut(data as *mut Watch).uv as *mut uv_fs_event_s });
     }
@@ -139,11 +140,8 @@ impl<region h> Entry for Change<h> {
             Some(bytes) => filenameOf(env, this.watch.encoding.get(), bytes)?,
         };
         let arguments = [env.int32(this.status)?, env.string(type_)?, filename];
-        let context = this.watch.context.read();
-        match (context.data()) {
-            Some(async_) => { onchange.makeCallback(async_, object, arguments[..])?; }
-            null => {}
-        }
+        let context = this.watch.async_.held() ?? { return Ok(); };
+        onchange.makeCallback(context.context(), object, arguments[..])?;
         return Ok();
     }
 }
@@ -202,12 +200,12 @@ impl Class for FSEvent {
             teardown: Cell.create(false),
             wrapper: RefCell<Reference?>.create(null),
             onclose: RefCell<Reference?>.create(null),
-            context: RefCell<AsyncContext?>.create(null),
+            async_: AsyncResource.of(PROVIDER_FSEVENTWRAP),
         })?);
         let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_fs_event_s };
         Native.attach(call.receiver(), FSEvent { handle: raw, uv: uv })?;
         let watch = unsafe { Ptr.toBorrow(raw as *Watch) };
-        let _ = watch.context.replace(Some(AsyncContext.of(call.receiver(), "FSEVENTWRAP")?));
+        asyncResourceBegin(borrow watch.async_, call.receiver())?;
         return Ok();
     }
 }
@@ -386,8 +384,7 @@ fn fsEventWrap(env: Env) -> Result<Value, Failure> {
     let _ = prototype.remove(c"constructor")?;
     let _ = object.get(c"defineProperty")?.call(object, [prototype, env.string("initialized")?, descriptor][..])?;
     prototype.define(c"constructor", constructor, true, false, true)?;
-    let handleWrap = classOf<EventHandleWrap>(env)?;
-    let _ = object.get(c"setPrototypeOf")?.call(object, [prototype, handleWrap.get(c"prototype")?][..])?;
+    handleInherit(env, class_, classOf<EventHandleWrap>(env)?)?;
     binding.set(c"FSEvent", class_)?;
     return Ok(binding);
 }

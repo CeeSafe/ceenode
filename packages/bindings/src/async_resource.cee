@@ -1,13 +1,27 @@
 import napi;
 
 // The async resource of an object that is no stream's: a request of the file system's, a watcher of a file's stats, a
-// MessagePort, an HTTP/2 session, its ping, or its settings, a job of the crypto binding, a worker,
-// or what one is asked for. AsyncWrap's methods (libuv_stream.cee) find it by the object.
+// MessagePort, an HTTP/2 session, its ping, or its settings, a job of the crypto binding, a worker, or what one is
+// asked for, a signal's, a child process's or a watched file's handle, the event loop's histogram, an HTTP parser, a
+// compressor, a directory, or a DNS channel. AsyncWrap's methods (libuv_stream.cee) find it by the object.
 
 /// async_wrap's Providers numbers of the file system's.
 const PROVIDER_FSREQCALLBACK: i32 = 8;
 const PROVIDER_FSREQPROMISE: i32 = 9;
 const PROVIDER_STATWATCHER: i32 = 37;
+/// And of what has a binding of its own.
+const PROVIDER_DIRHANDLE: i32 = 1;
+const PROVIDER_DNSCHANNEL: i32 = 2;
+const PROVIDER_ELDHISTOGRAM: i32 = 3;
+const PROVIDER_FSEVENTWRAP: i32 = 7;
+const PROVIDER_GETADDRINFOREQWRAP: i32 = 10;
+const PROVIDER_GETNAMEINFOREQWRAP: i32 = 11;
+const PROVIDER_HTTPINCOMINGMESSAGE: i32 = 17;
+const PROVIDER_HTTPCLIENTREQUEST: i32 = 18;
+const PROVIDER_PROCESSWRAP: i32 = 26;
+const PROVIDER_QUERYWRAP: i32 = 28;
+const PROVIDER_SIGNALWRAP: i32 = 36;
+const PROVIDER_ZLIB: i32 = 53;
 /// And of a MessagePort.
 const PROVIDER_MESSAGEPORT: i32 = 22;
 /// And of the crypto binding's jobs.
@@ -29,14 +43,17 @@ const PROVIDER_SIGNREQUEST: i32 = 66;
 struct AsyncResource {
     context: RefCell<StreamContext?>;
     id: Cell<f64>;
-    provider: i32;
+    /// 0 for an HTTP parser until its first initialize(), which says what it is.
+    provider: Cell<i32>;
+    /// How many it has had: a hook that hears of one may reset the object.
+    resources: Cell<u32>;
     /// The native side of its object has gone, as Node's deletes its wrap.
     gone: Cell<bool>;
 }
 
 impl AsyncResource {
     fn of(provider: i32) -> AsyncResource =>
-        AsyncResource { context: RefCell<StreamContext?>.create(null), id: Cell<f64>.create(-1.0), provider: provider, gone: Cell.create(false) };
+        AsyncResource { context: RefCell<StreamContext?>.create(null), id: Cell<f64>.create(-1.0), provider: Cell.create(provider), resources: Cell<u32>.create(0), gone: Cell.create(false) };
 
     /// Another holder of the context, for a callback that runs in it; null when there is none.
     fn held(borrow this) -> StreamContext? => match (this.context.read().data()) {
@@ -48,6 +65,11 @@ impl AsyncResource {
     /// from now.
     fn end(borrow this) {
         this.gone.set(true);
+        this.pause();
+    }
+
+    /// The resource is over, and its object lives on, for another to begin.
+    fn pause(borrow this) {
         this.id.set(-1.0);
         let _ = this.context.replace(null);
     }
@@ -80,14 +102,51 @@ fn asyncResourceType(provider: i32) -> StringView<static> => match (provider) {
     PROVIDER_WORKERHEAPPROFILE => "WORKERHEAPPROFILE",
     PROVIDER_WORKERHEAPSNAPSHOT => "WORKERHEAPSNAPSHOT",
     PROVIDER_WORKERHEAPSTATISTICS => "WORKERHEAPSTATISTICS",
+    PROVIDER_DIRHANDLE => "DIRHANDLE",
+    PROVIDER_DNSCHANNEL => "DNSCHANNEL",
+    PROVIDER_ELDHISTOGRAM => "ELDHISTOGRAM",
+    PROVIDER_FSEVENTWRAP => "FSEVENTWRAP",
+    PROVIDER_HTTPINCOMINGMESSAGE => "HTTPINCOMINGMESSAGE",
+    PROVIDER_HTTPCLIENTREQUEST => "HTTPCLIENTREQUEST",
+    PROVIDER_PROCESSWRAP => "PROCESSWRAP",
+    PROVIDER_SIGNALWRAP => "SIGNALWRAP",
+    PROVIDER_ZLIB => "ZLIB",
     _ => "HTTP2SETTINGS",
 };
 
-/// Begins the resource, which is `resource` to async_hooks, and ends the one that was.
-/// Safety: the context is live when its id is read.
+/// Makes an async resource of an object whose async id is `id`: it is the new one before the hooks are told, as Node's
+/// AsyncWrap has it, so a hook that asks the object hears it. As it was when none can be made.
+/// Safety: the env is the resource's, live in this call.
+fn asyncMade(resource: Value, name: StringView, id: borrow Cell<f64>) -> Result<AsyncContext, Failure> {
+    let before = id.get();
+    id.set(asyncUpcoming(unsafe { resource.env().raw() }));
+    match (AsyncContext.of(resource, name)) {
+        Ok(context) => {
+            id.set(asyncContextId(borrow context));
+            return Ok(context);
+        }
+        Err(failure) => {
+            id.set(before);
+            return Err(failure);
+        }
+    }
+}
+
+/// Begins the resource, which is `resource` to async_hooks, and ends the one that was. When a hook resets the object
+/// meanwhile, that resource is the object's and this one ends, as in Node.
+/// Safety: the env is the resource's, live in this call.
 fn asyncResourceBegin(async_: borrow AsyncResource, resource: Value) -> Result<void, Failure> {
-    let context = AsyncContext.of(resource, asyncResourceType(async_.provider))?;
-    async_.id.set(unsafe { EdgeNapiAsyncContextId(context.pointer()) });
+    let count = async_.resources.get();
+    let ours = Cell<f64>.create(async_.id.get());
+    async_.id.set(asyncUpcoming(unsafe { resource.env().raw() }));
+    let made = asyncMade(resource, asyncResourceType(async_.provider.get()), borrow ours);
+    if (async_.resources.get() != count) {
+        let _ = made?;
+        return Ok();
+    }
+    async_.id.set(ours.get());
+    let context = made?;
+    async_.resources.set(count + 1);
     let _ = async_.context.replace(Some(StreamContext.of(context)?));
     return Ok();
 }
@@ -103,5 +162,38 @@ fn asyncResourceOf<region s>(value: Value<s>) -> Result<(borrow(s) AsyncResource
     if (Native.find<CryptoJob>(value)? is Some(job)) { return Ok(Some(borrow job.async_)); }
     if (Native.find<WorkerOwner>(value)? is Some(owner)) { return Ok(if (owner.worker.isNull()) null else Some(borrow workerBox(owner.worker).async_)); }
     if (Native.find<WorkerTaker>(value)? is Some(taker)) { return Ok(Some(borrow taker.async_)); }
+    if (Native.find<ParserHandle>(value)? is Some(handle)) { return Ok(Some(borrow parserAt(handle.parser).async_)); }
+    if (Native.find<ZlibHandle>(value)? is Some(handle)) { return Ok(Some(borrow streamAt(handle.stream).async_)); }
+    if (Native.find<Signal>(value)? is Some(signal)) { return Ok(Some(borrow handleIn(signal).async_)); }
+    if (Native.find<ProcessHandle>(value)? is Some(process)) { return Ok(Some(borrow childIn(process).async_)); }
+    if (Native.find<FSEvent>(value)? is Some(event)) { return Ok(Some(borrow watchIn(event).async_)); }
+    if (Native.find<ChannelHandle>(value)? is Some(channel)) { return Ok(Some(borrow channel.async_)); }
+    if (Native.find<DirHandle>(value)? is Some(directory)) { return Ok(Some(borrow directory.async_)); }
+    if (Native.find<Interval>(value)? is Some(interval)) { return Ok(Some(borrow tickerIn(interval).async_)); }
     return Ok(null);
+}
+
+/// The async id of a context.
+/// Safety: the context is live.
+fn asyncContextId(context: borrow AsyncContext) -> f64 => unsafe { EdgeNapiAsyncContextId(context.pointer()) };
+
+/// The async resource of the object's request, which begins when the object is of a class that has one.
+fn requestMade(request: Value, name: StringView) -> Result<AsyncContext, Failure> =>
+    match (Native.find<ConnectState>(request)?) {
+        Some(state) => asyncMade(request, name, borrow state.current),
+        null => AsyncContext.of(request, name),
+    };
+
+/// The request is over, unless the object has another by now.
+fn requestOver(request: Value, id: f64) -> Result<void, Failure> {
+    if (Native.find<ConnectState>(request)? is Some(state)) { if (state.current.get() == id) { state.current.set(-1.0); } }
+    return Ok();
+}
+
+/// Puts a class's own HandleWrap's prototype under its prototype, and AsyncWrap's under that, as Node's templates.
+fn handleInherit(env: Env, class_: Value, handleWrap: Value) -> Result<void, Failure> {
+    requestInherit(env, handleWrap)?;
+    let object = env.builtins()?;
+    let _ = object.get(c"setPrototypeOf")?.call(object, [class_.get(c"prototype")?, handleWrap.get(c"prototype")?][..])?;
+    return Ok();
 }

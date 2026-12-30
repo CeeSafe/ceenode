@@ -193,9 +193,9 @@ fn fileClass<region s, K: Any>(env: Env<s>) -> Result<Value<s>, Failure> {
 /// The async resource of a read, which the file handle triggers.
 /// Safety: the env is live in this call; the default trigger is put back before anything else runs.
 fn fileReadContext(env: Env, own: borrow LibuvStream, resource: Value) -> Result<AsyncContext, Failure> {
-    let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), own.asyncId.get()) };
+    let before = asyncTriggerSwapped(unsafe { env.raw() }, own.asyncId.get());
     let made = AsyncContext.of(resource, "FSREQCALLBACK");
-    let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
+    let _ = asyncTriggerSwapped(unsafe { env.raw() }, before);
     return made;
 }
 
@@ -652,9 +652,8 @@ fn fileClose(call: Call) -> Result<Value, Failure> {
 
 /// Safety: the context is live when its id is read.
 fn fileCloseBegin<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, request: Value<s>, deferred: Deferred) -> Result<i32, Failure> {
-    let context = AsyncContext.of(request, "FILEHANDLECLOSEREQ")?;
+    let context = requestMade(request, "FILEHANDLECLOSEREQ")?;
     let id = unsafe { EdgeNapiAsyncContextId(context.pointer()) };
-    if (Native.find<ConnectState>(request)? is Some(state)) { state.current.set(id); }
     return fileCloseOut(env, own, object, request, Some(context), Some(deferred), id, c"CloseReq");
 }
 

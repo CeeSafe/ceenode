@@ -2,7 +2,7 @@
 // Prints what internalBinding('fs_event_wrap') does, for a diff between Node and Edge.js: the class, its prototypes
 // and its getter, misuse that Node survives, start()'s arguments, the events and their file names in each encoding,
 // errors, close, ref, async_hooks, and a worker that ends while it watches. Run with --expose-internals.
-// Left out, as this binding has none of it: AsyncWrap's prototype (getAsyncId and the rest), the binding object's
+// Left out: AsyncWrap's prototype (async-owners-dump.js has it), and, as this binding has none of it, the binding object's
 // prototype, and the class's own `arguments` and `caller`.
 const { internalBinding } = require('internal/test/binding');
 const fs = require('fs');

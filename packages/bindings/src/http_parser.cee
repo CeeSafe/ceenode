@@ -10,7 +10,6 @@ import napi;
 // inputs stay until the outermost execute ends, and a piece llhttp gives that is not within one of them is a parse
 // error (HPE_USER, "HPE_INVALID_SPAN"). close() marks the parser closed, and the rest of an execute under way, if it
 // is called in a callback, calls nothing.
-// Not here: AsyncWrap's methods on the prototype (getAsyncId, asyncReset, getProviderType), which N-API cannot give.
 
 @header("llhttp.h")
 extern "C" {
@@ -175,10 +174,8 @@ struct HttpParser {
     list: RefCell<Reference?>;
     /// The parser's object, which this does not keep alive: the object keeps this.
     self_: Reference;
-    /// Its async resource, boxed: one a callback is in goes to `retired` when it is replaced, until the callback ends.
-    context: Cell<*mut AsyncContext>;
-    retired: RefCell<Vector<*mut AsyncContext>>;
-    calling: Cell<u32>;
+    /// Its async resource, whose object is the one initialize() gives: a callback that is in it holds it.
+    async_: AsyncResource;
     /// The executes under way, nested when a callback executes the parser again, and their inputs: the copies of
     /// execute's, and where each input lies, the stream's too, until the outermost ends.
     depth: Cell<u32>;
@@ -224,14 +221,11 @@ fn outsideInput(raw: *mut HttpParser) -> i32 {
 struct ParserHandle {
     parser: *mut HttpParser;
 
-    /// The object is gone, so no call of its methods runs: the stream lets the parser go, and its async contexts end.
+    /// The object is gone, so no call of its methods runs: the stream lets the parser go, and its async resource ends.
     /// Safety: the box is this handle's alone; nothing runs in it, since a call into it holds the object.
     drop {
         let parser = unsafe { Ptr.toBorrow(this.parser as *HttpParser) };
         releaseConsumer(parser);
-        let current = parser.context.replace(0 as *mut AsyncContext);
-        if (!current.isNull()) { let ended: Box<AsyncContext> = unsafe { Box.fromRaw(current) }; }
-        endRetired(parser);
         let freed: Box<HttpParser> = unsafe { Box.fromRaw(this.parser) };
     }
 }
@@ -259,30 +253,6 @@ fn parserOf(call: Call) -> Result<(*mut HttpParser)?, Failure> {
 fn releaseConsumer(parser: borrow HttpParser) {
     let token = parser.consumer.replace(0 as *mut void);
     if (!token.isNull()) { unsafe { EdgeStreamUnconsume(token); } }
-}
-
-/// The contexts that were replaced while a callback was in them: they end now, with async_hooks' destroy.
-/// Safety: each was boxed by `initialize` and is here once.
-fn endRetired(parser: borrow HttpParser) {
-    var guard = parser.retired.write();
-    let retired = guard.data();
-    while (retired.length > 0) {
-        let raw = retired.remove(retired.length - 1);
-        let ended: Box<AsyncContext> = unsafe { Box.fromRaw(raw) };
-    }
-}
-
-/// Node's EmitDestroy: the context ends, now or once the callback it is in has.
-/// Safety: as endRetired.
-fn retireContext(parser: borrow HttpParser) -> Result<void, Failure> {
-    let current = parser.context.replace(0 as *mut AsyncContext);
-    if (current.isNull()) { return Ok(); }
-    if (parser.calling.get() > 0) {
-        parser.retired.write().data().push(current)?;
-        return Ok();
-    }
-    let ended: Box<AsyncContext> = unsafe { Box.fromRaw(current) };
-    return Ok();
 }
 
 /// Node's settings, set in the box: the callbacks Node has none for return 0, which llhttp takes as it takes none.
@@ -413,24 +383,19 @@ fn parserDispatch(raw: *mut HttpParser, kind: u32, at: *CChar, length: usize) ->
 /// Calls a callback of the parser, in its async context, as Node's InternalCallbackScope (`queues` false) or
 /// MakeCallback (true) does. Null when it threw: from the stream, the exception went to 'uncaughtException'; from
 /// JavaScript, it is kept, to be thrown at the end of the execute unless a later call returns first.
-/// Safety: the parser's context is boxed and lives while `calling` counts this call, since retireContext keeps it.
 fn callBack<region s>(parser: borrow HttpParser, env: Env<s>, callback: Value<s>, receiver: Value<s>, arguments: Slice<Value>, queues: bool) ->
     Result<Value<s>?, Failure> {
-    let context = parser.context.get();
-    parser.calling.set(parser.calling.get() + 1);
     var result: Result<Value<s>?, Failure> = Ok(null);
-    if (context.isNull()) {
+    if (parser.async_.held() is Some(context)) {
+        let thrown = if (parser.fromStream.get()) Thrown.Reported else Thrown.Pending;
+        let skip: (extern "C" fn(*mut void, *mut void) -> i32)? = if (queues) null else Some(EdgeCloseCallbackScopeSkipTaskQueues);
+        result = callback.callIn(context.context(), receiver, arguments, skip, thrown);
+    } else {
         result = match (callback.call(receiver, arguments)) {
             Ok(value) => Ok(Some(value)),
             Err(failure) => Err(failure),
         };
-    } else {
-        let thrown = if (parser.fromStream.get()) Thrown.Reported else Thrown.Pending;
-        let skip: (extern "C" fn(*mut void, *mut void) -> i32)? = if (queues) null else Some(EdgeCloseCallbackScopeSkipTaskQueues);
-        result = callback.callIn(unsafe { Ptr.toBorrow(context as *AsyncContext) }, receiver, arguments, skip, thrown);
     }
-    parser.calling.set(parser.calling.get() - 1);
-    if (parser.calling.get() == 0) { endRetired(parser); }
     match (result) {
         Ok(Some(value)) => {
             let _ = parser.thrown.replace(null);
@@ -999,9 +964,10 @@ fn parserInitialize(call: Call) -> Result<Value, Failure> {
     }
     let raw = parserOf(call)? ?? { return env.undefined(); };
     let parser = parserAt(raw);
-    retireContext(parser)?;
-    let context = AsyncContext.of(resource, if (type_ == 1) "HTTPINCOMINGMESSAGE" else "HTTPCLIENTREQUEST")?;
-    parser.context.set(Box.intoRaw(Box.create(context)?));
+    // The parser's object keeps the resource, which nothing else may.
+    streamResourceKept(env, call.receiver(), resource)?;
+    parser.async_.provider.set(if (type_ == 1) PROVIDER_HTTPINCOMINGMESSAGE else PROVIDER_HTTPCLIENTREQUEST);
+    asyncResourceBegin(borrow parser.async_, resource)?;
     initParser(raw, if (type_ == 1) HTTP_REQUEST else HTTP_RESPONSE, maxHeaderSize, lenient);
     if (list is Some(given)) {
         let _ = parser.list.replace(Some(Reference.of(given)?));
@@ -1019,7 +985,7 @@ fn parserClose(call: Call) -> Result<Value, Failure> {
     let parser = parserAt(raw);
     parser.closed.set(true);
     releaseConsumer(parser);
-    retireContext(parser)?;
+    parser.async_.end();
     let _ = parser.list.replace(null);
     return call.env().undefined();
 }
@@ -1027,7 +993,8 @@ fn parserClose(call: Call) -> Result<Value, Failure> {
 /// free(): async_hooks' destroy for the resource, as Node's EmitDestroy.
 fn parserFree(call: Call) -> Result<Value, Failure> {
     let raw = parserOf(call)? ?? { return call.env().undefined(); };
-    retireContext(parserAt(raw))?;
+    parserAt(raw).async_.pause();
+    streamResourceKept(call.env(), call.receiver(), call.receiver())?;
     return call.env().undefined();
 }
 
@@ -1087,9 +1054,7 @@ impl Class for HttpParserClass {
             lastMessageStart: Cell<u64>.create(0),
             list: RefCell<Reference?>.create(null),
             self_: Reference.weak(call.receiver())?,
-            context: Cell.create(0 as *mut AsyncContext),
-            retired: RefCell.create(Vector<*mut AsyncContext>.create()),
-            calling: Cell<u32>.create(0),
+            async_: AsyncResource.of(0),
             depth: Cell<u32>.create(0),
             inputs: RefCell.create(Vector<Vector<u8>>.create()),
             spans: RefCell.create(Vector<InputSpan>.create()),
@@ -1322,6 +1287,7 @@ fn namesOf<region s>(env: Env<s>, names: Slice<StringView>) -> Result<Value<s>, 
 fn httpParserBinding(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
     let parserClass = classOf<HttpParserClass>(env)?;
+    requestInherit(env, parserClass)?;
     parserClass.set(c"REQUEST", env.int32(1)?)?;
     parserClass.set(c"RESPONSE", env.int32(2)?)?;
     parserClass.set(c"kOnMessageBegin", env.uint32(ON_MESSAGE_BEGIN)?)?;

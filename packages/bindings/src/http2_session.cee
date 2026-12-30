@@ -901,7 +901,7 @@ fn h2Answered<region s>(env: Env<s>, session: (borrow H2Session)?, sent: borrow 
     let waiting = Native.of<H2Waiting>(object)?;
     let held = waiting.async_.held() ?? { return Ok(); };
     let took = hrtime() - sent.start;
-    let isPing = waiting.async_.provider == PROVIDER_HTTP2PING;
+    let isPing = waiting.async_.provider.get() == PROVIDER_HTTP2PING;
     let first = env.boolean(ack)?;
     let time = env.number(toF64(took) / 1000000.0)?;
     let last = match (payload) {

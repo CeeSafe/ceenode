@@ -1,0 +1,890 @@
+import napi;
+
+// internalBinding('async_wrap') and internalBinding('async_context_frame'), as Node's async_wrap.cc, async_context_frame.cc
+// and the AsyncHooks of its env.cc: the ids of what runs, on a stack that lib/ and this share by three arrays, the hooks
+// that lib/ has for each step, and the frame of AsyncLocalStorage's that a resource begins in. The runtime and N-API's
+// async contexts (src/node_api.cc), on which every resource of these bindings stands, come here by C functions.
+//
+// The hooks are lib/'s own functions, which catch what a program's throw. What they leave, a stack overflow or an env that
+// ends, is the caller's. Where Node stops the process on misuse (arguments of the wrong kinds, setupHooks() twice) this
+// throws; a stack of ids that does not match ends the process here too, with Node's words.
+
+extern "C" {
+    /// The env that this thread asked for last, and its state.
+    fn EdgeCeeAsyncPlace() -> *mut AsyncPlace;
+    /// Has `run(data)` called as a microtask of the env's.
+    fn EdgeCeeMicrotask(env: *mut void, run: extern "C" fn(*mut void), data: *mut void);
+    /// Has EdgeCeeAsyncCollected() called with the id and the bag in the collection that takes the object.
+    fn EdgeCeeFollow(env: *mut void, object: *mut void, id: f64, bag: *mut void, list: *mut void) -> bool;
+    /// A list of such objects, for the env; and its end.
+    fn EdgeCeeFollowList() -> *mut void;
+    fn EdgeCeeFollowNone(list: *mut void, drop_: extern "C" fn(*mut void));
+    /// Whether the object's property is false, without JavaScript, which may not run after a collection.
+    fn EdgeCeeSaysFalse(env: *mut void, object: *mut void, name: *CChar) -> bool;
+    /// From now on, what V8 has to say of errors that nobody caught, and its warnings, go to the process object.
+    fn EdgeCeeHearEngine(env: *mut void);
+    /// Whether process.exit(), or what stops a worker, is unwinding the stack.
+    fn EdgeCeeStopping(env: *mut void) -> bool;
+    fn EdgeCeeAbortsOnUncaught() -> bool;
+    /// Ends the process, and what is traced with it.
+    fn EdgeCeeExit(code: i32);
+    /// Has the hooks that the next one sets called so that what they throw goes to 'uncaughtException', when there are any.
+    fn EdgeCeePromiseHooks(env: *mut void, any: bool);
+    fn unofficial_napi_set_promise_hooks(env: *mut void, begin: *mut void, before: *mut void, after: *mut void, settled: *mut void) -> i32;
+    fn unofficial_napi_get_continuation_preserved_embedder_data(env: *mut void, value: *mut *mut void) -> i32;
+    fn unofficial_napi_set_continuation_preserved_embedder_data(env: *mut void, value: *mut void) -> i32;
+}
+
+/// async_hook_fields: how many hooks there are of each kind, and the length of the stack.
+const HOOK_INIT: usize = 0;
+const HOOK_BEFORE: usize = 1;
+const HOOK_AFTER: usize = 2;
+const HOOK_DESTROY: usize = 3;
+const HOOK_PROMISE_RESOLVE: usize = 4;
+const HOOK_CHECK: usize = 6;
+const ASYNC_STACK_LENGTH: usize = 7;
+const ASYNC_FIELDS: usize = 9;
+
+/// async_id_fields.
+const ASYNC_EXECUTION: usize = 0;
+const ASYNC_TRIGGER: usize = 1;
+const ASYNC_COUNTER: usize = 2;
+const ASYNC_DEFAULT_TRIGGER: usize = 3;
+const ASYNC_IDS: usize = 4;
+
+/// The pairs of ids that async_ids_stack has room for at first.
+const ASYNC_STACK_ROOM: usize = 16;
+/// No program is so many callbacks deep: a length like that is not one of lib/'s.
+const ASYNC_STACK_MOST: usize = 1 << 26;
+/// So many ids waiting for their destroy hook are told of in a microtask, before the loop turns.
+const DESTROYS_MANY: usize = 16384;
+
+/// EdgeCeeAsyncPlace's.
+@repr(C)
+struct AsyncPlace { env: *mut void; state: *mut void; }
+
+/// A native scope that is open, whose resource is a handle of its caller's; `index` is where on the stack its ids are, or
+/// ASYNC_NOWHERE once they are gone from it.
+struct AsyncScope { index: usize; resource: *mut void; }
+
+const ASYNC_NOWHERE: usize = 0xffffffffffffffff;
+
+/// An array that JavaScript has and this writes to: its memory stays while this is, whatever is done with the array.
+struct AsyncArray { array: Reference; held: HeldMemory?; }
+
+/// An env's.
+struct AsyncHooks {
+    host: Host;
+    env: *mut void;
+    /// The memory of the three arrays.
+    fields: *mut u32;
+    ids: *mut f64;
+    stack: Cell<*mut f64>;
+    room: Cell<usize>;
+    fieldsArray: AsyncArray;
+    idsArray: AsyncArray;
+    stackArray: RefCell<AsyncArray>;
+    /// lib/'s resources, by their places on the stack.
+    resources: Reference;
+    binding: RefCell<Reference?>;
+    /// lib/'s functions for each kind of hook, in the order of async_hook_fields.
+    hooks: RefCell<Vector<Reference>>;
+    /// The hooks of V8's promises, for getPromiseHooks().
+    promises: RefCell<Vector<Reference?>>;
+    trampoline: RefCell<Reference?>;
+    scopes: RefCell<Vector<AsyncScope>>;
+    /// Ids that have ended, for the destroy hook.
+    destroys: RefCell<Vector<f64>>;
+    queue: Cell<*mut Immediates>;
+    /// There are many of them, and no microtask yet.
+    many: Cell<bool>;
+    /// EdgeCeeFollow's.
+    followed: *mut void;
+    /// AsyncLocalStorage stands on frames, --async-context-frame.
+    frames: bool;
+}
+
+static ASYNC_HOOKS: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
+
+/// The env's state, if it has one.
+/// Safety: a registered address is an AsyncHooks' box, which only asyncHooksOver frees, from the env's teardown, on the
+/// env's thread: the one thread that looks the env up. This thread's place is cleared with it.
+fn asyncHooksOf<region a>(env: *mut void) -> (borrow(a) AsyncHooks)? {
+    let place = unsafe { Ptr.toBorrowMut(EdgeCeeAsyncPlace()) };
+    if (place.env != env || place.state.isNull()) {
+        var found: usize = 0;
+        {
+            var guard = ASYNC_HOOKS.lock();
+            let list = guard.data();
+            for (i in 0..list.length) { if (list[i].env == env as usize as u64) { found = list[i].state; } }
+        }
+        if (found == 0) { return null; }
+        place.env = env;
+        place.state = found as *mut void;
+    }
+    return Some(unsafe { Ptr.toBorrow(place.state as *AsyncHooks) });
+}
+
+/// The env's state, made the first time. An env that ends does not get one again.
+/// Safety: as asyncHooksOf; the box is registered once its hook is added, and freed where it is not. The arrays' memory is
+/// held by the state.
+fn asyncHooksFor<region s>(env: Env<s>) -> Result<borrow(s) AsyncHooks, Failure> {
+    let raw = unsafe { env.raw() };
+    if (asyncHooksOf(raw) is Some(state)) { return Ok(state); }
+    let fields = env.typedArray(Typed.Uint32, env.arrayBuffer(ASYNC_FIELDS * 4)?, 0, ASYNC_FIELDS)?;
+    let ids = env.typedArray(Typed.Float64, env.arrayBuffer(ASYNC_IDS * 8)?, 0, ASYNC_IDS)?;
+    let stack = env.typedArray(Typed.Float64, env.arrayBuffer(ASYNC_STACK_ROOM * 16)?, 0, ASYNC_STACK_ROOM * 2)?;
+    let state = AsyncHooks {
+        host: env.host(),
+        env: raw,
+        fields: unsafe { asyncMemory(fields)? } as *mut u32,
+        ids: unsafe { asyncMemory(ids)? } as *mut f64,
+        stack: Cell.create(unsafe { asyncMemory(stack)? } as *mut f64),
+        room: Cell.create(ASYNC_STACK_ROOM),
+        fieldsArray: asyncArray(fields)?,
+        idsArray: asyncArray(ids)?,
+        stackArray: RefCell.create(asyncArray(stack)?),
+        resources: Reference.of(env.array(0)?)?,
+        binding: RefCell<Reference?>.create(null),
+        hooks: RefCell.create(Vector<Reference>.create()),
+        promises: RefCell.create(Vector<Reference?>.create()),
+        trampoline: RefCell<Reference?>.create(null),
+        scopes: RefCell.create(Vector<AsyncScope>.create()),
+        destroys: RefCell.create(Vector<f64>.create()),
+        queue: Cell.create(0 as *mut Immediates),
+        many: Cell.create(false),
+        followed: unsafe { EdgeCeeFollowList() },
+        frames: optionOn(env, "--async-context-frame")?,
+    };
+    // Node checks the ids always, and the first id is that of what runs before the loop.
+    asyncFieldSet(borrow state, HOOK_CHECK, 1);
+    asyncIdSet(borrow state, ASYNC_COUNTER, 1.0);
+    asyncIdSet(borrow state, ASYNC_DEFAULT_TRIGGER, -1.0);
+    let box_ = Box.intoRaw(Box.create(state)?);
+    if (unsafe { env.host().addCleanup(asyncHooksOver, box_ as *mut void) } is Err(e)) {
+        let freed: Box<AsyncHooks> = unsafe { Box.fromRaw(box_) };
+        return Err(e);
+    }
+    var guard = ASYNC_HOOKS.lock();
+    if (guard.data().push(Registered { env: env.id(), state: box_ as usize }) is Err(e)) {
+        unsafe { env.host().removeCleanup(asyncHooksOver, box_ as *mut void); }
+        let freed: Box<AsyncHooks> = unsafe { Box.fromRaw(box_) };
+        return Err(Failure.OutOfMemory(e));
+    }
+    return Ok(unsafe { Ptr.toBorrow(box_ as *AsyncHooks) });
+}
+
+/// Safety: `data` is the box that asyncHooksFor registered and hooked. Nothing looks the env up from here on but to find
+/// that it has none.
+@callback
+fn asyncHooksOver(data: *mut void) {
+    {
+        var guard = ASYNC_HOOKS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].state == data as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let place = unsafe { Ptr.toBorrowMut(EdgeCeeAsyncPlace()) };
+    if (place.state == data) {
+        place.env = 0 as *mut void;
+        place.state = 0 as *mut void;
+    }
+    let freed: Box<AsyncHooks> = unsafe { Box.fromRaw(data as *mut AsyncHooks) };
+    unsafe { EdgeCeeFollowNone(freed.followed, asyncBagDropped); }
+}
+
+fn asyncArray(array: Value) -> Result<AsyncArray, Failure> => Ok(AsyncArray { array: Reference.of(array)?, held: memoryHeld(array.env(), array) });
+
+/// Where a new array's numbers are.
+/// Safety: the memory is the array's, which the caller holds for as long as it uses this.
+unsafe fn asyncMemory(array: Value) -> Result<*mut u8, Failure> {
+    let bytes = array.viewMemory()? ?? { return Err(array.env().throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); };
+    return Ok(bytes.ptr as *mut u8);
+}
+
+/// Safety: each index is one of the constants above, within the array, whose memory the state holds.
+fn asyncField(state: borrow AsyncHooks, index: usize) -> u32 => unsafe { state.fields.add(index).read() };
+/// Safety: as asyncField.
+fn asyncFieldSet(state: borrow AsyncHooks, index: usize, value: u32) { unsafe { state.fields.add(index).write(value); } }
+/// Safety: as asyncField.
+fn asyncId(state: borrow AsyncHooks, index: usize) -> f64 => unsafe { state.ids.add(index).read() };
+/// Safety: as asyncField.
+fn asyncIdSet(state: borrow AsyncHooks, index: usize, value: f64) { unsafe { state.ids.add(index).write(value); } }
+
+// The stack.
+
+/// Puts the ids that are current on the stack, and these in their place. `resource` is null for lib/'s, which has it itself.
+/// Safety: the place on the stack is within its room, which the state holds; it grows before.
+fn asyncPush(env: Env, state: borrow AsyncHooks, id: f64, trigger: f64, resource: *mut void) -> Result<void, Failure> {
+    let offset = asyncField(state, ASYNC_STACK_LENGTH) as usize;
+    if (offset >= state.room.get()) { asyncGrow(env, state, offset)?; }
+    if (!resource.isNull()) { state.scopes.write().data().push(AsyncScope { index: offset, resource: resource })?; }
+    unsafe {
+        state.stack.get().add(offset * 2).write(asyncId(state, ASYNC_EXECUTION));
+        state.stack.get().add(offset * 2 + 1).write(asyncId(state, ASYNC_TRIGGER));
+    }
+    asyncFieldSet(state, ASYNC_STACK_LENGTH, truncate<u32>(offset + 1));
+    asyncIdSet(state, ASYNC_EXECUTION, id);
+    asyncIdSet(state, ASYNC_TRIGGER, trigger);
+    return Ok();
+}
+
+/// Gives the stack three times its room, in an array that lib/ sees from now.
+/// Safety: both arrays' memory is held, the new one by the state before the old one goes.
+fn asyncGrow(env: Env, state: borrow AsyncHooks, offset: usize) -> Result<void, Failure> {
+    if (offset >= ASYNC_STACK_MOST) { asyncCorrupted(state, asyncId(state, ASYNC_EXECUTION)); }
+    let old = state.room.get();
+    var room = old * 3;
+    if (room <= offset) { room = offset + 1; }
+    let array = env.typedArray(Typed.Float64, env.arrayBuffer(room * 16)?, 0, room * 2)?;
+    let memory = unsafe { asyncMemory(array)? } as *mut f64;
+    let held = asyncArray(array)?;
+    unsafe { let _ = memmove(memory as *mut void, state.stack.get() as *void, old * 16); }
+    if (state.binding.read().data() is Some(binding)) { binding.value(env)?.set(c"async_ids_stack", array)?; }
+    state.stack.set(memory);
+    state.room.set(room);
+    let _ = state.stackArray.replace(held);
+    return Ok();
+}
+
+/// Takes the last ids off the stack, which are `id`'s; true when there are more.
+/// Safety: the place on the stack is within its room.
+fn asyncPop(state: borrow AsyncHooks, id: f64) -> bool {
+    let length = asyncField(state, ASYNC_STACK_LENGTH) as usize;
+    // An exception has emptied it, perhaps, below many callbacks.
+    if (length == 0) { return false; }
+    let offset = length - 1;
+    if ((asyncField(state, HOOK_CHECK) > 0 && asyncId(state, ASYNC_EXECUTION) != id) || offset >= state.room.get()) { asyncCorrupted(state, id); }
+    unsafe {
+        asyncIdSet(state, ASYNC_EXECUTION, state.stack.get().add(offset * 2).read());
+        asyncIdSet(state, ASYNC_TRIGGER, state.stack.get().add(offset * 2 + 1).read());
+    }
+    asyncFieldSet(state, ASYNC_STACK_LENGTH, truncate<u32>(offset));
+    asyncForget(state, offset);
+    return offset > 0;
+}
+
+/// The native resources from that place on are on the stack no more, though their scopes are still open.
+fn asyncForget(state: borrow AsyncHooks, offset: usize) {
+    var guard = state.scopes.write();
+    let scopes = guard.data();
+    for (i in 0..scopes.length) { if (scopes[i].index >= offset) { scopes[i].index = ASYNC_NOWHERE; } }
+}
+
+/// lib/'s resources above the stack go with it.
+fn asyncResourcesCut(env: Env, state: borrow AsyncHooks, offset: u32) -> Result<void, Failure> {
+    let resources = state.resources.value(env)?;
+    if (resources.length()? <= offset) { return Ok(); }
+    return resources.set(c"length", env.uint32(offset)?);
+}
+
+/// FailWithCorruptedAsyncStack: the process ends.
+/// Safety: snprintf writes within `line`; ending the process returns nothing.
+fn asyncCorrupted(state: borrow AsyncHooks, expected: f64) {
+    var line = [0u8; 900];
+    let _ = unsafe { snprintf(
+        borrow mut line[0] as *mut u8 as *mut CChar, line.length,
+        c"Error: async hook stack has become corrupted (actual: %.f, expected: %.f)\n".ptr(), asyncId(state, ASYNC_EXECUTION), expected,
+    ) };
+    commandSays([upToZero(line[..])][..]);
+    stacksShown();
+    unsafe {
+        if (!EdgeCeeAbortsOnUncaught()) { EdgeCeeExit(1); }
+        abort();
+    }
+}
+
+// The hooks.
+
+/// Calls lib/'s function for the kind of hook, when a program has one.
+/// Safety: the env is the call's.
+fn asyncTell(env: Env, state: borrow AsyncHooks, which: usize, id: f64) -> Result<void, Failure> {
+    if (asyncField(state, which) == 0 || !unsafe { EdgeEnvironmentCanCallIntoJs(state.env) }) { return Ok(); }
+    let hook = asyncHook(env, state, which)? ?? { return Ok(); };
+    let _ = hook.call(env.undefined()?, [env.number(id)?][..])?;
+    return Ok();
+}
+
+fn asyncHook<region s>(env: Env<s>, state: borrow AsyncHooks, which: usize) -> Result<Value<s>?, Failure> {
+    let guard = state.hooks.read();
+    let hooks = guard.data();
+    return if (which < hooks.length) Ok(Some(hooks[which].value(env)?)) else Ok(null);
+}
+
+/// Has the destroy hook told of an id that has ended, from the loop's check phase, which it does not keep the loop for;
+/// sooner when there are many.
+/// Safety: an immediate is live only while the env is, and so its state.
+fn asyncDestroy(state: borrow AsyncHooks, id: f64) {
+    if (asyncField(state, HOOK_DESTROY) == 0 || !unsafe { EdgeEnvironmentCanCallIntoJs(state.env) }) { return; }
+    asyncQueued(state);
+    asyncNoted(state, id);
+    asyncManyTold(state);
+}
+
+/// Notes the id, without a call of the engine's.
+fn asyncNoted(state: borrow AsyncHooks, id: f64) {
+    let waiting = state.destroys.read().data().length;
+    if (state.destroys.write().data().push(id) is Err(_)) { return; }
+    if (waiting == 0 && !state.queue.get().isNull()) { immediatesPut(state.queue.get(), state as *AsyncHooks as *mut void, asyncDestroysDue, false); }
+    if (waiting == DESTROYS_MANY) { state.many.set(true); }
+}
+
+/// Safety: the env is live, and this is its thread, in no collection. So in asyncQueued.
+fn asyncManyTold(state: borrow AsyncHooks) {
+    if (!state.many.replace(false)) { return; }
+    unsafe { EdgeCeeMicrotask(state.env, asyncDestroysNow, state.env); }
+}
+
+/// Safety: as asyncManyTold.
+fn asyncQueued(state: borrow AsyncHooks) {
+    if (state.queue.get().isNull()) { unsafe { state.host.enter(borrow AsyncQueued { state: state }); } }
+}
+
+struct AsyncQueued<region a> { state: borrow(a) AsyncHooks; }
+
+impl<region a> Entry for AsyncQueued<a> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        this.state.queue.set(immediatesFor(env)?);
+        return Ok();
+    }
+}
+
+/// Safety: `data` is asyncDestroy's state, which lives while the env does.
+fn asyncDestroysDue(host: Host, data: *mut void, live: bool) { if (live) { asyncDestroysTold(unsafe { Ptr.toBorrow(data as *AsyncHooks) }); } }
+
+/// The microtask of many: `env` may have ended meanwhile, and then has no state.
+@callback
+fn asyncDestroysNow(env: *mut void) { if (asyncHooksOf(env) is Some(state)) { asyncDestroysTold(state); } }
+
+/// An id that has ended.
+struct AsyncDestroyed<region a> { state: borrow(a) AsyncHooks; id: f64; told: Cell<bool>; }
+
+impl<region a> Entry for AsyncDestroyed<a> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        asyncTell(env, this.state, HOOK_DESTROY, this.id)?;
+        this.told.set(true);
+        return Ok();
+    }
+}
+
+/// Tells of all that have ended, those that end meanwhile too.
+/// Safety: this is the env's thread, and each hook has a handle scope of its own.
+fn asyncDestroysTold(state: borrow AsyncHooks) {
+    while (state.destroys.read().data().length != 0) {
+        let ended = state.destroys.replace(Vector<f64>.create());
+        for (id in ended) {
+            if (!unsafe { EdgeEnvironmentCanCallIntoJs(state.env) }) { return; }
+            let one = AsyncDestroyed { state: state, id: id, told: Cell.create(false) };
+            unsafe { state.host.enter(borrow one); }
+            if (!one.told.get()) { return; }
+        }
+    }
+}
+
+// The binding.
+
+fn asyncMisuse(env: Env, message: StringView) -> Failure => env.throwTypeError("ERR_INVALID_ARG_TYPE", message);
+
+/// setupHooks({ init, before, after, destroy, promise_resolve }), once.
+fn setupHooks(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = call.argument(0);
+    if (!given.isObject()) { return Err(asyncMisuse(env, "The \"hooks\" argument must be of type object")); }
+    let state = asyncHooksFor(env)?;
+    var hooks = Vector<Reference>.create();
+    let names = [c"init", c"before", c"after", c"destroy", c"promise_resolve"];
+    for (name in names) {
+        let hook = given.get(name)?;
+        if (hook.kind()? != Kind.Function) { return Err(asyncMisuse(env, "Each of the hooks must be of type function")); }
+        hooks.push(Reference.of(hook)?)?;
+    }
+    if (state.hooks.read().data().length != 0) { return Err(env.throwError("ERR_INVALID_STATE", "The hooks are set up already")); }
+    let _ = state.hooks.replace(hooks);
+    return env.undefined();
+}
+
+fn setCallbackTrampoline(call: Call) -> Result<Value, Failure> {
+    let given = call.argument(0);
+    let trampoline = if (given.kind()? == Kind.Function) Some(Reference.of(given)?) else null;
+    let _ = asyncHooksFor(call.env())?.trampoline.replace(trampoline);
+    return call.env().undefined();
+}
+
+/// pushAsyncContext(asyncId, triggerAsyncId): for lib/ when the array has no room, whose resource it has.
+fn pushAsyncContext(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let id = call.argument(0).toNumber()?;
+    let trigger = call.argument(1).toNumber()?;
+    let state = asyncHooksFor(env)?;
+    if (asyncField(state, HOOK_CHECK) > 0 && !(id >= -1.0 && trigger >= -1.0)) {
+        return Err(env.throwRangeError("ERR_INVALID_ASYNC_ID", "The ids must be -1 or more"));
+    }
+    asyncPush(env, state, id, trigger, 0 as *mut void)?;
+    return env.undefined();
+}
+
+/// popAsyncContext(asyncId)
+fn popAsyncContext(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let id = call.argument(0).toNumber()?;
+    let state = asyncHooksFor(env)?;
+    let more = asyncPop(state, id);
+    asyncResourcesCut(env, state, asyncField(state, ASYNC_STACK_LENGTH))?;
+    return env.boolean(more);
+}
+
+/// executionAsyncResource(index): of a native scope; undefined for lib/'s own.
+/// Safety: a scope on the list is open, further up the C stack, with its resource's handle.
+fn executionAsyncResource(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let index = h2Uint32(call.argument(0))? as usize;
+    let guard = asyncHooksFor(env)?.scopes.read();
+    let scopes = guard.data();
+    var i = scopes.length;
+    while (i > 0) {
+        i -= 1;
+        if (scopes[i].index == index) { return Ok(unsafe { env.adopt(scopes[i].resource) }); }
+    }
+    return env.undefined();
+}
+
+/// clearAsyncIdStack(): after an exception that nobody caught.
+fn clearAsyncIdStack(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = asyncHooksFor(env)?;
+    asyncResourcesCut(env, state, 0)?;
+    asyncEmptied(state);
+    return env.undefined();
+}
+
+fn asyncEmptied(state: borrow AsyncHooks) {
+    asyncForget(state, 0);
+    asyncIdSet(state, ASYNC_EXECUTION, 0.0);
+    asyncIdSet(state, ASYNC_TRIGGER, 0.0);
+    asyncFieldSet(state, ASYNC_STACK_LENGTH, 0);
+}
+
+fn queueDestroyAsyncId(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.argument(0).kind()? != Kind.Number) { return Err(asyncMisuse(env, "The \"asyncId\" argument must be of type number")); }
+    asyncDestroy(asyncHooksFor(env)?, call.argument(0).asNumber()?);
+    return env.undefined();
+}
+
+/// setPromiseHooks(init, before, after, settled): each a function or nothing.
+/// Safety: the four are handles of the call.
+fn setPromiseHooks(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = asyncHooksFor(env)?;
+    var kept_ = Vector<Reference?>.create();
+    var raw = [0 as *mut void; 4];
+    var any = false;
+    for (i in 0..4usize) {
+        let hook = call.argument(i);
+        let given = hook.kind()? == Kind.Function;
+        if (given) { any = true; }
+        raw[i] = unsafe { (if (given) hook else env.undefined()?).handle() };
+        kept_.push(if (given) Some(Reference.of(hook)?) else null)?;
+    }
+    let _ = state.promises.replace(kept_);
+    let _ = unsafe { unofficial_napi_set_promise_hooks(env.raw(), raw[0], raw[1], raw[2], raw[3]) };
+    unsafe { EdgeCeePromiseHooks(env.raw(), any); }
+    return env.undefined();
+}
+
+fn getPromiseHooks(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let hooks = env.array(4)?;
+    let guard = asyncHooksFor(env)?.promises.read();
+    let kept_ = guard.data();
+    for (i in 0..4usize) {
+        var hook = env.undefined()?;
+        if (i < kept_.length) { if (borrow kept_[i] is Some(known)) { hook = known.value(env)?; } }
+        hooks.setAt(truncate<u32>(i), hook)?;
+    }
+    return Ok(hooks);
+}
+
+/// An object of registerDestroyHook's has been collected, in whose collection this is called: the id ends, unless it has
+/// a bag, which only a live engine can look into. True when EdgeCeeAsyncCollectedAfter is to be called for it.
+/// Safety: what an engine calls on its thread; this notes the id, and calls neither JavaScript nor N-API.
+@export("EdgeCeeAsyncCollected")
+unsafe fn asyncCollected(env: *mut void, id: f64, bag: *mut void) -> bool {
+    if (!bag.isNull()) { return true; }
+    let state = asyncHooksOf(env) ?? { return false; };
+    if (asyncField(state, HOOK_DESTROY) == 0 || !EdgeEnvironmentCanCallIntoJs(env)) { return false; }
+    asyncNoted(state, id);
+    return state.many.get();
+}
+
+/// Safety: `bag` is the box of registerDestroyHook, given once. An env that has ended has its references no more, and the
+/// box is left.
+@export("EdgeCeeAsyncCollectedAfter")
+unsafe fn asyncCollectedAfter(env: *mut void, id: f64, bag: *mut void) {
+    let state = asyncHooksOf(env) ?? { return; };
+    if (!bag.isNull()) {
+        let known: Box<Reference> = Box.fromRaw(bag as *mut Reference);
+        if (!EdgeEnvironmentCanCallIntoJs(env)) { return; }
+        let gone = AsyncGone { bag: borrow known, ended: Cell.create(false) };
+        state.host.enter(borrow gone);
+        if (!gone.ended.get()) { return; }
+        if (asyncField(state, HOOK_DESTROY) != 0) { asyncNoted(state, id); }
+    }
+    asyncManyTold(state);
+}
+
+/// Safety: as asyncCollectedAfter's bag.
+@callback
+fn asyncBagDropped(bag: *mut void) { let freed: Box<Reference> = unsafe { Box.fromRaw(bag as *mut Reference) }; }
+
+/// Looks whether a bag says that the program has told of the end itself.
+struct AsyncGone<region a> { bag: borrow(a) Reference; ended: Cell<bool>; }
+
+impl<region a> Entry for AsyncGone<a> {
+    /// Safety: the bag is an object, in this call's scope.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let bag = this.bag.value(env)?;
+        this.ended.set(unsafe { EdgeCeeSaysFalse(env.raw(), bag.handle(), c"destroyed".ptr()) });
+        return Ok();
+    }
+}
+
+/// registerDestroyHook(object, asyncId[, { destroyed }])
+/// Safety: the bag's box is EdgeCeeFollow's from its success on.
+fn registerDestroyHook(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let target = call.argument(0);
+    if (!objectLike(target)?) { return Err(asyncMisuse(env, "The \"target\" argument must be of type object")); }
+    if (call.argument(1).kind()? != Kind.Number) { return Err(asyncMisuse(env, "The \"asyncId\" argument must be of type number")); }
+    var bag: Reference? = null;
+    if (call.count() > 2) {
+        if (!objectLike(call.argument(2))?) { return Err(asyncMisuse(env, "The \"destroyed\" argument must be of type object")); }
+        bag = Some(Reference.of(call.argument(2))?);
+    }
+    let state = asyncHooksFor(env)?;
+    asyncQueued(state);
+    let raw = match (bag) { Some(known) => Box.intoRaw(Box.create(known)?) as *mut void, null => 0 as *mut void };
+    if (!unsafe { EdgeCeeFollow(env.raw(), target.handle(), call.argument(1).asNumber()?, raw, state.followed) }) {
+        if (!raw.isNull()) { let freed: Box<Reference> = unsafe { Box.fromRaw(raw as *mut Reference) }; }
+        return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
+    }
+    asyncManyTold(state);
+    return env.undefined();
+}
+
+struct AsyncWrapFunctions {}
+
+impl Methods for AsyncWrapFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setupHooks", call: setupHooks },
+        1 => Method { name: c"setCallbackTrampoline", call: setCallbackTrampoline },
+        2 => Method { name: c"pushAsyncContext", call: pushAsyncContext },
+        3 => Method { name: c"popAsyncContext", call: popAsyncContext },
+        4 => Method { name: c"executionAsyncResource", call: executionAsyncResource },
+        5 => Method { name: c"clearAsyncIdStack", call: clearAsyncIdStack },
+        6 => Method { name: c"queueDestroyAsyncId", call: queueDestroyAsyncId },
+        7 => Method { name: c"setPromiseHooks", call: setPromiseHooks },
+        8 => Method { name: c"getPromiseHooks", call: getPromiseHooks },
+        9 => Method { name: c"registerDestroyHook", call: registerDestroyHook },
+        _ => null,
+    };
+}
+
+/// Safety: a provider's name is a C string. The engine speaks to a live env only.
+fn asyncWrapBinding(env: Env) -> Result<Value, Failure> {
+    let state = asyncHooksFor(env)?;
+    if (state.binding.read().data() is Some(made)) { return made.value(env); }
+    unsafe { EdgeCeeHearEngine(env.raw()); }
+    let binding = env.object()?;
+    binding.methods<AsyncWrapFunctions>()?;
+    binding.define(c"async_hook_fields", state.fieldsArray.array.value(env)?, false, true, false)?;
+    binding.define(c"async_id_fields", state.idsArray.array.value(env)?, false, true, false)?;
+    binding.define(c"execution_async_resources", state.resources.value(env)?, false, true, false)?;
+    binding.set(c"async_ids_stack", state.stackArray.read().data().array.value(env)?)?;
+    let constants = env.object()?;
+    let names = [
+        c"kInit", c"kBefore", c"kAfter", c"kDestroy", c"kPromiseResolve", c"kTotals", c"kCheck", c"kExecutionAsyncId", c"kTriggerAsyncId",
+        c"kAsyncIdCounter", c"kDefaultTriggerAsyncId", c"kUsesExecutionAsyncResource", c"kStackLength",
+    ];
+    let values = [0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 8, 7];
+    for (i in 0..names.length) { constant(env, constants, names[i], values[i], false)?; }
+    binding.define(c"constants", constants, false, true, false)?;
+    let providers = env.object()?;
+    var number: usize = 0;
+    while (true) {
+        let name = providerName(number);
+        if (name.isNull()) { break; }
+        if (unsafe { CStr.fromPtr(name) } is Some(known)) { constant(env, providers, known, truncate<i32>(number), false)?; }
+        number += 1;
+    }
+    binding.define(c"Providers", providers, false, true, false)?;
+    let _ = state.binding.replace(Some(Reference.of(binding)?));
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitAsyncWrap")
+unsafe fn installAsyncWrap(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, asyncWrapBinding) as *mut napi_value__;
+
+/// V8's own two functions.
+/// Safety: V8 gives a function of its own, or null.
+fn asyncContextFrame(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    for (name in [c"getContinuationPreservedEmbedderData", c"setContinuationPreservedEmbedderData"]) {
+        let function = unsafe { EdgeCeeTraceFunction(env.raw(), name.ptr()) };
+        if (!function.isNull()) { binding.set(name, unsafe { env.adopt(function) })?; }
+    }
+    return Ok(binding);
+}
+
+/// Safety: as installAsyncWrap.
+@export("InitAsyncContextFrame")
+unsafe fn installAsyncContextFrame(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, asyncContextFrame) as *mut napi_value__;
+
+// What the runtime and N-API's async contexts call. Each is on the env's thread, with a handle scope open.
+
+/// The env's state, made when JavaScript may run and there is none.
+/// Safety: as enterWith.
+unsafe fn asyncHooksAsked<region a>(env: *mut napi_env__) -> (borrow(a) AsyncHooks)? {
+    let raw = env as *mut void;
+    if (raw.isNull()) { return null; }
+    if (asyncHooksOf(raw) is Some(state)) { return Some(state); }
+    if (!EdgeEnvironmentCanCallIntoJs(raw)) { return null; }
+    let _ = enterWith(raw, 0 as *mut void, asyncHooksWanted);
+    return asyncHooksOf(raw);
+}
+
+fn asyncHooksWanted(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let _ = asyncHooksFor(env)?;
+    return env.undefined();
+}
+
+/// new_async_id(). -1 for an env that ends.
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapNextId")
+unsafe fn asyncNextId(env: *mut napi_env__) -> i64 {
+    let state = asyncHooksAsked(env) ?? { return -1; };
+    asyncIdSet(state, ASYNC_COUNTER, asyncId(state, ASYNC_COUNTER) + 1.0);
+    return checkedTruncate<i64>(asyncId(state, ASYNC_COUNTER)) ?? -1;
+}
+
+/// The async id that the next resource takes: a handle has its id before async_hooks is told of it, as Node's AsyncWrap,
+/// so what a hook asks of the handle is answered with it.
+fn asyncUpcoming(env: *mut void) -> f64 => match (asyncHooksOf(env)) { Some(state) => asyncId(state, ASYNC_COUNTER) + 1.0, null => -1.0 };
+
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapCurrentExecutionAsyncId")
+unsafe fn asyncExecutionId(env: *mut napi_env__) -> i64 {
+    let state = asyncHooksAsked(env) ?? { return 0; };
+    return checkedTruncate<i64>(asyncId(state, ASYNC_EXECUTION)) ?? 0;
+}
+
+/// get_default_trigger_async_id()
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapDefaultTriggerAsyncId")
+unsafe fn asyncDefaultTrigger(env: *mut napi_env__) -> i64 {
+    let state = asyncHooksAsked(env) ?? { return 0; };
+    let given = asyncId(state, ASYNC_DEFAULT_TRIGGER);
+    return checkedTruncate<i64>(if (given < 0.0) asyncId(state, ASYNC_EXECUTION) else given) ?? 0;
+}
+
+/// Sets the default trigger id and gives the one it replaces, which a second call puts back: Node's
+/// DefaultTriggerAsyncIdScope.
+fn asyncTriggerSwapped(env: *mut void, id: f64) -> f64 {
+    let state = asyncHooksOf(env) ?? { return -1.0; };
+    let before = asyncId(state, ASYNC_DEFAULT_TRIGGER);
+    asyncIdSet(state, ASYNC_DEFAULT_TRIGGER, id);
+    return before;
+}
+
+/// The arguments of the init hook.
+struct AsyncBegun { id: f64; type_: *CChar; trigger: f64; resource: *mut void; }
+
+/// EmitAsyncInit. What the hook leaves is pending.
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapEmitInitString")
+unsafe fn asyncBegins(env: *mut napi_env__, id: i64, type_: *CChar, trigger: i64, resource: *mut napi_value__) {
+    let state = asyncHooksAsked(env) ?? { return; };
+    if (asyncField(state, HOOK_INIT) == 0 || !EdgeEnvironmentCanCallIntoJs(state.env)) { return; }
+    var begun = AsyncBegun { id: round<f64>(id), type_: type_, trigger: round<f64>(trigger), resource: resource as *mut void };
+    let _ = enterWith(state.env, borrow mut begun as *mut AsyncBegun as *mut void, asyncInitTold);
+}
+
+/// Safety: `data` is asyncBegins's, whose handle and text are live for the call.
+fn asyncInitTold(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let begun = unsafe { Ptr.toBorrow(data as *AsyncBegun) };
+    let hook = asyncHook(env, asyncHooksFor(env)?, HOOK_INIT)? ?? { return env.undefined(); };
+    let resource = unsafe { env.adopt(begun.resource) };
+    let type_ = env.decoded(unsafe { threadText(begun.type_) })?;
+    return hook.call(resource, [env.number(begun.id)?, type_, env.number(begun.trigger)?, resource][..]);
+}
+
+/// A step of an async context's.
+struct AsyncStep { which: usize; id: f64; trigger: f64; resource: *mut void; }
+
+/// Safety: `data` is an AsyncStep of the caller's, whose handle is live until its scope is closed.
+fn asyncStepped(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let step = unsafe { Ptr.toBorrow(data as *AsyncStep) };
+    let state = asyncHooksFor(env)?;
+    if (step.which == ASYNC_STACK_LENGTH) {
+        let resource = if (step.resource.isNull()) unsafe { env.undefined()?.handle() } else step.resource;
+        if (asyncPush(env, state, step.id, step.trigger, resource) is Err(_)) { fatalError("AsyncHooks::push_async_context", "Allocation failed - process out of memory"); }
+    } else {
+        asyncTell(env, state, step.which, step.id)?;
+    }
+    return env.undefined();
+}
+
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapEmitBefore")
+unsafe fn asyncBefore(env: *mut napi_env__, id: i64) {
+    let state = asyncHooksAsked(env) ?? { return; };
+    if (asyncField(state, HOOK_BEFORE) == 0) { return; }
+    let step = AsyncStep { which: HOOK_BEFORE, id: round<f64>(id), trigger: 0.0, resource: 0 as *mut void };
+    let _ = enterWith(state.env, borrow step as *AsyncStep as *mut void, asyncStepped);
+}
+
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapEmitAfter")
+unsafe fn asyncAfter(env: *mut napi_env__, id: i64) {
+    let state = asyncHooksAsked(env) ?? { return; };
+    if (asyncField(state, HOOK_AFTER) == 0) { return; }
+    let step = AsyncStep { which: HOOK_AFTER, id: round<f64>(id), trigger: 0.0, resource: 0 as *mut void };
+    let _ = enterWith(state.env, borrow step as *AsyncStep as *mut void, asyncStepped);
+}
+
+/// push_async_context, for a native scope: its `resource` is a handle that lives until the pop.
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapPushContext")
+unsafe fn asyncOpened(env: *mut napi_env__, id: i64, trigger: i64, resource: *mut napi_value__) {
+    let state = asyncHooksAsked(env) ?? { return; };
+    let step = AsyncStep { which: ASYNC_STACK_LENGTH, id: round<f64>(id), trigger: round<f64>(trigger), resource: resource as *mut void };
+    let _ = enterWith(state.env, borrow step as *AsyncStep as *mut void, asyncStepped);
+}
+
+/// pop_async_context, of the native scope that was opened last.
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapPopContext")
+unsafe fn asyncClosed(env: *mut napi_env__, id: i64) -> bool {
+    let state = asyncHooksAsked(env) ?? { return false; };
+    if (EdgeCeeStopping(state.env)) {
+        // What stopped the env has left the contexts within this one as they were.
+        asyncEmptied(state);
+        let _ = state.scopes.write().data().pop();
+        return false;
+    }
+    let more = asyncPop(state, round<f64>(id));
+    let _ = state.scopes.write().data().pop();
+    if (!state.host.unwinding()) { state.host.enter(borrow AsyncCut { state: state }); }
+    return more;
+}
+
+struct AsyncCut<region a> { state: borrow(a) AsyncHooks; }
+
+impl<region a> Entry for AsyncCut<a> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => asyncResourcesCut(env, this.state, asyncField(this.state, ASYNC_STACK_LENGTH));
+}
+
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapQueueDestroyId")
+unsafe fn asyncEnded(env: *mut napi_env__, id: i64) {
+    if (id <= 0) { return; }
+    if (asyncHooksOf(env as *mut void) is Some(state)) { asyncDestroy(state, round<f64>(id)); }
+}
+
+/// Those that still wait are told of now, as Node does before 'beforeExit'.
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapDrainDestroyIds")
+unsafe fn asyncDrained(env: *mut napi_env__) {
+    if (asyncHooksOf(env as *mut void) is Some(state)) { asyncDestroysTold(state); }
+}
+
+/// AsyncReset, of a resource that says no more of itself than its id.
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapReset")
+unsafe fn asyncIdRenewed(env: *mut napi_env__, id: *mut i64) {
+    if (id.isNull()) { return; }
+    asyncEnded(env, id.read());
+    id.write(asyncNextId(env));
+}
+
+// AsyncLocalStorage's frames.
+
+/// The frame that is current, for a resource that begins, which gives it back by EdgeAsyncWrapLetFrameGo; null for none.
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapHoldFrame")
+unsafe fn asyncFrameHeld(env: *mut napi_env__) -> *mut void {
+    let state = asyncHooksAsked(env) ?? { return 0 as *mut void; };
+    if (!state.frames) { return 0 as *mut void; }
+    var frame = 0 as *mut void;
+    if (unofficial_napi_get_continuation_preserved_embedder_data(state.env, borrow mut frame as *mut *mut void) != 0 || frame.isNull()) { return 0 as *mut void; }
+    return inspect(state.env, frame, asyncFrameKept);
+}
+
+/// Safety: the box is the caller's from here.
+fn asyncFrameKept(frame: Value) -> Result<*mut void, Failure> {
+    if (frame.kind()? == Kind.Undefined) { return Ok(0 as *mut void); }
+    return Ok(Box.intoRaw(Box.create(Reference.of(frame)?)?) as *mut void);
+}
+
+/// Safety: `frame` is one of asyncFrameHeld's, given back once.
+@export("EdgeAsyncWrapLetFrameGo")
+unsafe fn asyncFrameGone(env: *mut napi_env__, frame: *mut void) {
+    if (!frame.isNull()) { let freed: Box<Reference> = Box.fromRaw(frame as *mut Reference); }
+}
+
+/// Makes a resource's frame the current one, and gives the one it replaces; null when there are no frames.
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapEnterContextFrame")
+unsafe fn asyncFrameEntered(env: *mut napi_env__, frame: *mut void) -> *mut napi_value__ {
+    let none = 0 as *mut napi_value__;
+    let state = asyncHooksAsked(env) ?? { return none; };
+    if (!state.frames) { return none; }
+    var prior = 0 as *mut void;
+    if (unofficial_napi_get_continuation_preserved_embedder_data(state.env, borrow mut prior as *mut *mut void) != 0) { return none; }
+    let _ = unofficial_napi_set_continuation_preserved_embedder_data(state.env, enterWith(state.env, frame, asyncFrameValue));
+    return prior as *mut napi_value__;
+}
+
+/// Safety: `data` is one of asyncFrameHeld's, not yet given back, or null for none.
+fn asyncFrameValue(env: Env, data: *mut void) -> Result<Value, Failure> =>
+    if (data.isNull()) env.undefined() else unsafe { Ptr.toBorrow(data as *Reference) }.value(env);
+
+/// Safety: as asyncHooksAsked.
+@export("EdgeAsyncWrapRestoreContextFrame")
+unsafe fn asyncFrameRestored(env: *mut napi_env__, prior: *mut napi_value__) {
+    if (asyncHooksOf(env as *mut void) is Some(state)) {
+        if (!state.frames) { return; }
+        let value = if (prior.isNull()) enterWith(state.env, 0 as *mut void, asyncFrameValue) else prior as *mut void;
+        let _ = unofficial_napi_set_continuation_preserved_embedder_data(state.env, value);
+    }
+}
+
+// What V8 has to say.
+
+struct EngineWarning { name: *mut void; line: i32; text: *mut void; }
+
+/// A warning of V8's: process.emitWarning('file:line text', 'V8').
+/// Safety: V8's listener (edge/napi_async_v8.cc) calls this with handles that live for the call, in a live env.
+@export("EdgeCeeEngineWarns")
+unsafe fn engineWarns(env: *mut napi_env__, name: *mut napi_value__, line: i32, text: *mut napi_value__) {
+    if (!EdgeEnvironmentCanCallIntoJs(env as *mut void)) { return; }
+    let warning = EngineWarning { name: name as *mut void, line: line, text: text as *mut void };
+    let _ = enterWith(env as *mut void, borrow warning as *EngineWarning as *mut void, engineWarned);
+}
+
+/// Safety: `data` is engineWarns's.
+fn engineWarned(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let warning = unsafe { Ptr.toBorrow(data as *EngineWarning) };
+    let name = unsafe { env.adopt(warning.name) }.toText()?;
+    let text = unsafe { env.adopt(warning.text) }.toText()?;
+    let said = $"{name}:{warning.line} {text}".toString()?;
+    let process = env.global()?.get(c"process")?;
+    let emit = process.get(c"emitWarning")?;
+    if (emit.kind()? != Kind.Function) { return env.undefined(); }
+    return emit.call(process, [env.decoded(said.bytes())?, env.string("V8")?][..]);
+}

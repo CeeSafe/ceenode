@@ -121,7 +121,11 @@ const message = Buffer.from('a message to sign');
   }
   attempt('Verify, malformed', () => { const s = new b.Verify(); s.init('sha256'); try { s.verify(keys.p256[0], ...none, Buffer.alloc(63), undefined, undefined, P1363); } catch (e) { out(...told(e)); } return s.verify(keys.p256[0], ...none, Buffer.alloc(64), undefined, undefined, P1363); });
   // Keys as they are given.
-  const locked = crypto.createPrivateKey(read('rsa_private_2048.pem')).export({ type: 'pkcs8', format: 'pem', cipher: 'aes-128-cbc', passphrase: 'p' });
+  const lock = () => crypto.createPrivateKey(read('rsa_private_2048.pem')).export({ type: 'pkcs8', format: 'pem', cipher: 'aes-128-cbc', passphrase: 'p' });
+  // The salt is random, and with one in some hundreds a wrong passphrase gives what looks like a key until it is read.
+  const refused = (key) => { try { crypto.createPrivateKey({ key, passphrase: 'q' }); } catch (e) { return e.code === 'ERR_OSSL_BAD_DECRYPT'; } return false; };
+  let locked = lock();
+  while (!refused(locked)) locked = lock();
   const pub = read('rsa_public_2048.pem'), priv = read('rsa_private_2048.pem');
   for (const [label, ...given] of [['private pem', priv, PEM, undefined, undefined], ['private pem, text', `${priv}`, PEM, undefined, undefined], ['locked', Buffer.from(locked), PEM, undefined, Buffer.from('p')], ['locked, wrong', Buffer.from(locked), PEM, undefined, Buffer.from('q')], ['locked, none', Buffer.from(locked), PEM, undefined, undefined],
     ['public pem', pub, PEM, undefined, undefined], ['nothing', Buffer.alloc(0), PEM, undefined, undefined], ['certificate', read('agent1-cert.pem'), PEM, undefined, undefined], ['der', crypto.createPrivateKey(priv).export({ type: 'pkcs8', format: 'der' }), DER, b.kKeyEncodingPKCS8, undefined], ['public der', crypto.createPublicKey(pub).export({ type: 'spki', format: 'der' }), DER, b.kKeyEncodingSPKI, undefined]]) {

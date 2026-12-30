@@ -4,7 +4,7 @@ import napi;
 // follows Node's signal_wrap.cc and handle_wrap.cc, not Edge.js's C++: a Signal is an async resource, so async_hooks sees
 // its init, before, after and destroy, and start() converts its argument as V8 does. Where Node stops the process on
 // misuse (start twice, or start or stop on a closing handle), this throws or returns UV_EINVAL.
-// Not here: getAsyncId; the close callback as a property under the handle_onclose symbol, which N-API cannot reach (it
+// Not here: the close callback as a property under the handle_onclose symbol, which N-API cannot reach (it
 // is kept natively); and Edge.js's list of active handles, so process._getActiveHandles() leaves out a ref'd Signal.
 // process.on unrefs every one it makes.
 
@@ -63,7 +63,7 @@ struct Slot {
     wrapper: RefCell<Reference?>;
     /// The function close() was given.
     onclose: RefCell<Reference?>;
-    context: RefCell<AsyncContext?>;
+    async_: AsyncResource;
 }
 
 /// What the JavaScript object owns.
@@ -108,6 +108,7 @@ fn closed(uv: *mut uv_handle_s) {
     handle.phase.set(Phase.Closed);
     if (!handle.teardown.get()) { unsafe { handle.host.removeCleanup(tornDown, raw as *mut void); } }
     unsafe { handle.host.enter(borrow Closing { handle: handle }); }
+    if (!handle.teardown.get()) { handle.async_.end(); }
     handle.phase.set(Phase.Gone);
     if (handle.orphan.get()) { let freed: Box<Slot> = unsafe { Box.fromRaw(raw) }; }
 }
@@ -119,12 +120,11 @@ impl<region h> Entry for Closing<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         let onclose = this.handle.onclose.take();
         let wrapper = this.handle.wrapper.take();
-        let context = this.handle.context.take();
         if (this.handle.orphan.get() || this.handle.teardown.get()) { return Ok(); }
         let function = onclose ?? { return Ok(); };
         let object = wrapper ?? { return Ok(); };
-        let async_ = context ?? { return Ok(); };
-        function.value(env)?.makeCallback(borrow async_, object.value(env)?, [])?;
+        let context = this.handle.async_.held() ?? { return Ok(); };
+        function.value(env)?.makeCallback(context.context(), object.value(env)?, [])?;
         return Ok();
     }
 }
@@ -135,6 +135,7 @@ impl<region h> Entry for Closing<h> {
 fn tornDown(data: *mut void) {
     let handle = unsafe { Ptr.toBorrow(data as *Slot) };
     handle.teardown.set(true);
+    handle.async_.end();
     if (handle.phase.get() == Phase.Open) {
         close(handle, unsafe { borrow mut Ptr.toBorrowMut(data as *mut Slot).uv as *mut uv_signal_s });
     }
@@ -161,11 +162,8 @@ impl<region h> Entry for Delivery<h> {
         let onsignal = object.get(c"onsignal")?;
         if (onsignal.kind()? != Kind.Function) { return Ok(); }
         let signum = env.int32(this.signum)?;
-        let context = this.handle.context.read();
-        match (context.data()) {
-            Some(async_) => { onsignal.makeCallback(async_, object, [signum][..])?; }
-            null => {}
-        }
+        let context = this.handle.async_.held() ?? { return Ok(); };
+        onsignal.makeCallback(context.context(), object, [signum][..])?;
         return Ok();
     }
 }
@@ -188,12 +186,12 @@ impl Class for Signal {
             teardown: Cell.create(false),
             wrapper: RefCell<Reference?>.create(null),
             onclose: RefCell<Reference?>.create(null),
-            context: RefCell<AsyncContext?>.create(null),
+            async_: AsyncResource.of(PROVIDER_SIGNALWRAP),
         })?);
         let uv = unsafe { borrow mut Ptr.toBorrowMut(raw).uv as *mut uv_signal_s };
         Native.attach(call.receiver(), Signal { handle: raw, uv: uv })?;
         let handle = unsafe { Ptr.toBorrow(raw as *Slot) };
-        let _ = handle.context.replace(Some(AsyncContext.of(call.receiver(), "SIGNALWRAP")?));
+        asyncResourceBegin(borrow handle.async_, call.receiver())?;
         let wrapper = Reference.of(call.receiver())?;
         let hooked = unsafe { host.addCleanup(tornDown, raw as *mut void) };
         hooked?;
@@ -213,12 +211,28 @@ impl Methods for Signal {
     fn method(index: usize) -> Method<static>? => match (index) {
         0 => Method { name: c"start", call: start },
         1 => Method { name: c"stop", call: stop },
-        2 => Method { name: c"close", call: closeCall },
-        3 => Method { name: c"ref", call: ref_ },
-        4 => Method { name: c"unref", call: unref },
-        5 => Method { name: c"hasRef", call: hasRef },
         _ => null,
     };
+}
+
+/// HandleWrap's prototype for Signal: close, hasRef, ref and unref.
+struct SignalHandleWrap {}
+
+impl Methods for SignalHandleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"close", call: closeCall },
+        1 => Method { name: c"hasRef", call: hasRef },
+        2 => Method { name: c"ref", call: ref_ },
+        3 => Method { name: c"unref", call: unref },
+        _ => null,
+    };
+}
+
+impl Class for SignalHandleWrap {
+    fn name() -> CStr<static> => c"HandleWrap";
+
+    /// Node's has no constructor of its own: `new` makes a plain object.
+    fn construct(call: Call) -> Result<void, Failure> => Ok();
 }
 
 /// The receiver's Signal; refused for any other object.
@@ -309,7 +323,9 @@ fn hasRef(call: Call) -> Result<Value, Failure> {
 
 fn signalWrap(env: Env) -> Result<Value, Failure> {
     let binding = env.object()?;
-    binding.set(c"Signal", defineClass<Signal>(env)?)?;
+    let class_ = classOf<Signal>(env)?;
+    handleInherit(env, class_, classOf<SignalHandleWrap>(env)?)?;
+    binding.set(c"Signal", class_)?;
     return Ok(binding);
 }
 
