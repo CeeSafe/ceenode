@@ -1,0 +1,396 @@
+import napi;
+
+// internalBinding('errors') and what becomes of an error that nobody caught, as Node's node_errors.cc: lib/'s
+// process._fatalException() is asked, and an error that it does not take ends the process, or the worker, once it is on
+// stderr: the line that threw it, its stack, and what the options ask for besides. The line is read from the engine as
+// the error arrives, before anything reads its stack.
+//
+// V8 is asked through Edge.js's engine extensions and edge/napi_errors_v8.cc. Where Node stops the process at an argument
+// that lib/ never passes, this throws.
+
+/// unofficial_napi_error_metadata: what the engine says of where an error came from. Null for what it does not know.
+@repr(C)
+struct ErrorPlace {
+    sourceLine: *mut void;
+    script: *mut void;
+    /// The file, the line, and what is wrong in it underlined, as it is printed.
+    shown: *mut void;
+    thrownAt: *mut void;
+    line: i32;
+    start: i32;
+    end: i32;
+}
+
+const PLACE_KEPT: i32 = 1;
+const PLACE_POSITIONS: i32 = 2;
+
+extern "C" {
+    fn unofficial_napi_get_error_metadata(env: *mut void, error: *mut void, mode: i32, place: *mut ErrorPlace) -> i32;
+    /// Has the engine keep where the error came from, for PLACE_KEPT.
+    fn unofficial_napi_preserve_error_source_message(env: *mut void, error: *mut void) -> i32;
+    fn unofficial_napi_configure_source_maps(env: *mut void, enabled: bool, source: *mut void) -> i32;
+    fn unofficial_napi_set_prepare_stack_trace_callback(env: *mut void, callback: *mut void) -> i32;
+    fn EdgeCeeDetailString(env: *mut void, value: *mut void) -> *mut void;
+    fn EdgeCeeWithinJs(env: *mut void) -> bool;
+    /// --abort-on-uncaught-exception, which is not for workers.
+    fn EdgeCeeEnvAborts(env: *mut void) -> bool;
+    /// Has the engine note the frames of every error.
+    fn EdgeCeeTraceErrors(env: *mut void);
+    /// process.exitCode, or 1 when there is none.
+    fn EdgeCeeUncaughtCode(env: *mut void) -> i32;
+    /// Ends the process, or stops the worker.
+    fn EdgeCeeUncaughtEnds(env: *mut void, code: i32);
+}
+
+/// Node's ExitCode: _fatalException is no function; it threw.
+const EXIT_FATAL_PATCHED: i32 = 6;
+const EXIT_FATAL_THREW: i32 = 7;
+
+/// What uncaught() gives besides an exit code: lib/ took the error, or another one waits, which the caller's caller gets.
+const UNCAUGHT_TAKEN: i32 = -1;
+const UNCAUGHT_PENDING: i32 = -2;
+
+/// A line with this in it is not shown.
+const LINE_UNWANTED: StringView = "node-do-not-add-exception-line";
+
+/// The key of an env's object with what lib/ has set: `before` and `after`, which make a stack more telling, `source`, which
+/// finds a line through a source map, `mapped`, whether it may, and `printed`, whether a line has been.
+struct ErrorsState {}
+
+fn errorsState<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    if (kept<ErrorsState>(env)? is Some(state)) { return Ok(state); }
+    let state = env.nullObject()?;
+    state.set(c"mapped", env.boolean(optionOn(env, "--enable-source-maps")?)?)?;
+    keep<ErrorsState>(state)?;
+    return Ok(state);
+}
+
+fn functionWanted<region s>(call: Call<s>, index: usize) -> Result<Value<s>, Failure> {
+    let value = call.argument(index);
+    if (value.kind()? != Kind.Function) { return Err(badCall(call.env(), "A function is wanted")); }
+    return Ok(value);
+}
+
+/// Safety: the engine keeps the function.
+fn setPrepareStackTraceCallback(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let _ = unsafe { unofficial_napi_set_prepare_stack_trace_callback(env.raw(), functionWanted(call, 0)?.handle()) };
+    return env.undefined();
+}
+
+fn setGetSourceMapErrorSource(call: Call) -> Result<Value, Failure> {
+    errorsState(call.env())?.set(c"source", functionWanted(call, 0)?)?;
+    return sourceMapsSet(call.env());
+}
+
+fn setSourceMapsEnabled(call: Call) -> Result<Value, Failure> {
+    if (call.argument(0).kind()? != Kind.Boolean) { return Err(badCall(call.env(), "A boolean is wanted")); }
+    errorsState(call.env())?.set(c"mapped", call.argument(0))?;
+    return sourceMapsSet(call.env());
+}
+
+/// Tells the engine what has been set.
+/// Safety: the engine keeps the function, or none.
+fn sourceMapsSet<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let state = errorsState(env)?;
+    let source = state.get(c"source")?;
+    let raw = if (source.kind()? == Kind.Function) unsafe { source.handle() } else 0 as *mut void;
+    let _ = unsafe { unofficial_napi_configure_source_maps(env.raw(), state.get(c"mapped")?.asBool()?, raw) };
+    return env.undefined();
+}
+
+/// For the source maps of code that a program makes from text, which the engine's provider does not tell of.
+fn setMaybeCacheGeneratedSourceMap(call: Call) -> Result<Value, Failure> {
+    let _ = functionWanted(call, 0)?;
+    return call.env().undefined();
+}
+
+fn setEnhanceStackForFatalException(call: Call) -> Result<Value, Failure> {
+    let before = functionWanted(call, 0)?;
+    let after = functionWanted(call, 1)?;
+    let state = errorsState(call.env())?;
+    state.set(c"before", before)?;
+    state.set(c"after", after)?;
+    return call.env().undefined();
+}
+
+/// The value as V8 names it in its own messages.
+/// Safety: the engine gives a string of the scope's, or null.
+fn noSideEffectsToString(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let text = unsafe { EdgeCeeDetailString(env.raw(), call.argument(0).handle()) };
+    return if (text.isNull()) env.undefined() else Ok(unsafe { env.adopt(text) });
+}
+
+/// Where an error came from, by its stack.
+/// Safety: the engine fills the place with handles of the scope's.
+fn getErrorSourcePositions(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let place = placeOf(env, call.argument(0), PLACE_POSITIONS) ?? { return env.undefined(); };
+    if (place.sourceLine.isNull()) { return env.undefined(); }
+    let info = env.nullObject()?;
+    info.set(c"sourceLine", unsafe { env.adopt(place.sourceLine) })?;
+    info.set(c"scriptResourceName", if (place.script.isNull()) env.undefined()? else unsafe { env.adopt(place.script) })?;
+    info.set(c"lineNumber", env.int32(place.line)?)?;
+    info.set(c"startColumn", env.int32(place.start)?)?;
+    return Ok(info);
+}
+
+/// Safety: as getErrorSourcePositions.
+fn placeOf(env: Env, error: Value, mode: i32) -> ErrorPlace? {
+    let none = 0 as *mut void;
+    var place = ErrorPlace { sourceLine: none, script: none, shown: none, thrownAt: none, line: 0, start: 0, end: 0 };
+    return if (unsafe { unofficial_napi_get_error_metadata(env.raw(), error.handle(), mode, borrow mut place as *mut ErrorPlace) } == 0) Some(place) else null;
+}
+
+/// The error is one that nobody caught: lib/ gives it to the program, or it is the end.
+/// Safety: ending the process does not return.
+fn triggerUncaughtException(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let error = call.argument(0);
+    let lines = linesOf(env, error, true)?;
+    if (unsafe { EdgeCeeEnvAborts(env.raw()) }) {
+        errorReported(env, error, borrow lines, true)?;
+        abortShown();
+    }
+    let code = uncaughtGiven(env, error, borrow lines, isTrueValue(call.argument(1))?)?;
+    if (code == UNCAUGHT_PENDING) { return Err(Failure.Pending); }
+    if (code >= 0) { unsafe { EdgeCeeUncaughtEnds(env.raw(), code); } }
+    return env.undefined();
+}
+
+/// What the engine says of where an error was thrown: the line as it is printed, and the frames.
+struct ErrorLines { shown: Vector<u8>; thrownAt: Vector<u8>; }
+
+/// Reads it. With `anew`, by the error alone, as V8's Exception::CreateMessage: otherwise by how it was thrown, which the
+/// engine kept as the exception was taken from it.
+/// Safety: as getErrorSourcePositions.
+fn linesOf(env: Env, error: Value, anew: bool) -> Result<ErrorLines, Failure> {
+    var lines = ErrorLines { shown: Vector<u8>.create(), thrownAt: Vector<u8>.create() };
+    var known = if (anew) null else placeOf(env, error, PLACE_KEPT);
+    if (known is null || (known is Some(empty) && empty.shown.isNull())) {
+        let _ = unsafe { unofficial_napi_preserve_error_source_message(env.raw(), error.handle()) };
+        known = placeOf(env, error, PLACE_KEPT);
+    }
+    let place = known ?? { return Ok(lines); };
+    if (place.shown.isNull()) {
+        // Thrown with no script around it.
+        lines.shown = bytesFrom("<anonymous_script>:0\n\n".bytes())?;
+    } else {
+        lines.shown = unsafe { env.adopt(place.shown) }.utf8()?;
+        if (lines.shown.view().contains(LINE_UNWANTED.bytes())) { lines.shown.clear(); }
+    }
+    if (!place.thrownAt.isNull()) { lines.thrownAt = unsafe { env.adopt(place.thrownAt) }.utf8()?; }
+    return Ok(lines);
+}
+
+/// Node's errors::TriggerUncaughtException. An exit code, for an error that has been reported and is the end of the env;
+/// or UNCAUGHT_TAKEN or UNCAUGHT_PENDING.
+/// Safety: the env is live, on its thread.
+fn uncaughtGiven(env: Env, error: Value, lines: borrow ErrorLines, fromPromise: bool) -> Result<i32, Failure> {
+    let raw = unsafe { env.raw() };
+    let process = env.global()?.get(c"process")?;
+    let fatal = if (isObjectOrFunction(process)?) process.get(c"_fatalException") else env.undefined();
+    if (fatal is Err(e)) { return thrownIsPending(e); }
+    let handler = fatal?;
+    if (handler.kind()? != Kind.Function) {
+        errorReported(env, error, lines, false)?;
+        return Ok(EXIT_FATAL_PATCHED);
+    }
+    if (!unsafe { EdgeEnvironmentCanCallIntoJs(raw) }) { return Ok(UNCAUGHT_TAKEN); }
+    let tooDeep = stackOverflowed(error)? && unsafe { EdgeCeeWithinJs(raw) };
+    return match (handler.call(process, [error, env.boolean(fromPromise)?][..])) {
+        Ok(taken) => {
+            if (taken.kind()? != Kind.Boolean || taken.asBool()?) { return Ok(UNCAUGHT_TAKEN); }
+            errorReported(env, error, lines, true)?;
+            return Ok(unsafe { EdgeCeeUncaughtCode(raw) });
+        }
+        Err(Failure.Pending) => {
+            // process.exit(), or the end of a worker, unwinds.
+            if (unsafe { EdgeCeeStopping(raw) }) { return Ok(UNCAUGHT_TAKEN); }
+            let thrown = env.takePending()?;
+            if (tooDeep && stackOverflowed(thrown)?) { return thrownIsPending(env.throw_(thrown)); }
+            errorReported(env, thrown, linesOf(env, thrown, false)?, true)?;
+            // A domain's handler, or another's function, threw.
+            if (unsafe { EdgeCeeEnvAborts(env.raw()) } && abortToggled(env)?) { unsafe { abort(); } }
+            return Ok(EXIT_FATAL_THREW);
+        }
+        Err(e) => Err(e),
+    };
+}
+
+fn thrownIsPending(failure: Failure) -> Result<i32, Failure> => match (failure) {
+    Failure.Pending => Ok(UNCAUGHT_PENDING),
+    other => Err(other),
+};
+
+/// V8's own RangeError for a stack that is too deep.
+/// Safety: the engine writes a handle of the scope's.
+fn stackOverflowed(error: Value) -> Result<bool, Failure> {
+    let env = error.env();
+    if (!error.isNativeError()?) { return Ok(false); }
+    var name = 0 as *mut void;
+    if (unsafe { unofficial_napi_get_constructor_name(env.raw(), error.handle(), borrow mut name as *mut *mut void) } != 0) { return Ok(false); }
+    if (!unsafe { env.adopt(name) }.isText("RangeError")?) { return Ok(false); }
+    let message = unthrown(env, error.get(c"message"))? ?? { return Ok(false); };
+    return Ok(message.kind()? == Kind.String && message.isText("Maximum call stack size exceeded")?);
+}
+
+/// Node's ReportFatalException: the error on stderr, and a report if one is wanted. `enhance` has lib/ make the stack more
+/// telling; the end is near in any case.
+/// Safety: the env is live, on its thread.
+fn errorReported(env: Env, error: Value, lines: borrow ErrorLines, enhance: bool) -> Result<void, Failure> {
+    let state = errorsState(env)?;
+    let isObject = isObjectOrFunction(error)?;
+    var arrow = Vector<u8>.create();
+    var decorated = false;
+    if (isObject) {
+        let symbols = privateSymbols(env)?;
+        decorated = isTrueValue(error.property(symbols.get(c"decorated_private_symbol")?)?)?;
+        let given = error.property(symbols.get(c"arrow_message_private_symbol")?)?;
+        if (given.kind()? == Kind.String) { arrow = given.utf8()?; }
+    }
+    // The engine gives any object that it takes for a binding its line; Node gives it only to an error.
+    if (!error.isNativeError()?) {
+        if (arrow.length == 0 || arrow.view() == lines.shown.view()) {
+            arrow.clear();
+            if (lines.shown.length != 0 && !isTrueValue(state.get(c"printed")?)?) {
+                state.set(c"printed", env.boolean(true)?)?;
+                commandSays(["\n".bytes(), lines.shown.view()][..]);
+            }
+        }
+    } else if (arrow.length == 0) { arrow = bytesFrom(lines.shown.view())?; }
+
+    var stack: Vector<u8>? = null;
+    if (isObject) {
+        if (enhance && unsafe { EdgeEnvironmentCanCallIntoJs(env.raw()) }) {
+            if (stackBy(state.get(c"before")?, error)? is Some(text)) { stack = Some(text); }
+            if (stackBy(state.get(c"after")?, error)? is Some(text)) { stack = Some(text); }
+        } else {
+            stack = stackText(env, unthrown(env, error.get(c"stack"))?)?;
+        }
+    }
+    let above: Slice<u8> = if (arrow.length == 0 || decorated) "".bytes() else arrow.view();
+    let between = if (above.length == 0) "".bytes() else "\n".bytes();
+    var event = Vector<u8>.create();
+    if (stack is Some(text) && text.length != 0) {
+        commandSays([above, between, text.view(), "\n".bytes()][..]);
+    } else {
+        var name: Vector<u8>? = null;
+        var message: Vector<u8>? = null;
+        if (isObject) {
+            message = stackText(env, unthrown(env, error.get(c"message"))?)?;
+            name = stackText(env, unthrown(env, error.get(c"name"))?)?;
+        }
+        if (name is Some(called) && message is Some(said)) {
+            event = bytesFrom(said.view())?;
+            commandSays([above, between, called.view(), ": ".bytes(), said.view(), "\n".bytes()][..]);
+        } else {
+            let text = unthrown(env, textOf(error))? ?? Vector<u8>.create();
+            commandSays([text.view(), "\n".bytes()][..]);
+        }
+        if (!optionOn(env, "--trace-uncaught")?) {
+            let program = programName()?;
+            commandSays(["(Use `".bytes(), program.view(), " --trace-uncaught ...` to show where the exception was thrown)\n".bytes()][..]);
+        }
+    }
+    if (reportFlag(env.id(), REPORT_ON_UNCAUGHT)) {
+        let said = if (event.length == 0) "Exception".bytes() else event.view();
+        let _ = unthrown(env, reportOf(env, said, "Exception".bytes(), Vector<u8>.create(), Some(error)))?;
+    }
+    if (optionOn(env, "--trace-uncaught")? && lines.thrownAt.length != 0) { commandSays([lines.thrownAt.view(), "\n".bytes()][..]); }
+    if (optionOn(env, "--extra-info-on-fatal-exception")?) {
+        var own = TracePairs.create();
+        own.taken(2)?;
+        commandSays(["\nNode.js v".bytes(), own.node.view(), "\n".bytes()][..]);
+    }
+    return Ok();
+}
+
+/// The program's own name, without its folder and its extension.
+fn programName() -> Result<Vector<u8>, Failure> {
+    var guard = COMMAND.lock();
+    let given = borrow guard.data().given;
+    let path = if (given.length == 0) "".bytes() else given[0].view();
+    var from: usize = 0;
+    for (i in 0..path.length) { if (path[i] == 47) { from = i + 1; } }
+    var to = path.length;
+    for (i in from + 1..path.length) { if (path[i] == 46) { to = i; } }
+    return bytesFrom(if (path.length == 0) "node".bytes() else path[from..to]);
+}
+
+fn textOf(value: Value) -> Result<Vector<u8>, Failure> => value.toStringValue()?.utf8();
+
+/// A value as text, empty for one that has none: null for undefined, or when there is no value.
+fn stackText(env: Env, value: Value?) -> Result<Vector<u8>?, Failure> {
+    let given = value ?? { return Ok(null); };
+    if (given.kind()? == Kind.Undefined) { return Ok(null); }
+    return Ok(Some(unthrown(env, textOf(given))? ?? Vector<u8>.create()));
+}
+
+/// The stack as one of lib/'s functions gives it; null when it threw, or there is none.
+fn stackBy(enhancer: Value, error: Value) -> Result<Vector<u8>?, Failure> {
+    let env = error.env();
+    if (enhancer.kind()? != Kind.Function) { return Ok(null); }
+    return stackText(env, unthrown(env, enhancer.call(env.undefined()?, [error][..]))?);
+}
+
+/// Edge.js's: `error`, taken from the engine, is one that nobody caught. An exit code when the env is to end with it, once it
+/// has been reported; -1 when lib/ took it; -2 when another exception waits.
+/// Safety: the env is live, on its thread, with a handle scope open and nothing pending; the error is a value of the env's.
+@export("EdgeCeeUncaught")
+unsafe fn uncaughtForHost(env: *mut napi_env__, error: *mut napi_value__) -> i32 {
+    // The code and 3, so that a null, no answer, is none of them.
+    let answer = inspect(env as *mut void, error as *mut void, uncaughtOfHost) as usize;
+    return if (answer == 0) 1 else truncate<i32>(answer) - 3;
+}
+
+/// Safety: as uncaughtForHost.
+fn uncaughtOfHost(error: Value) -> Result<*mut void, Failure> {
+    let env = error.env();
+    let lines = linesOf(env, error, false)?;
+    if (unsafe { EdgeCeeEnvAborts(env.raw()) } && abortToggled(env)?) {
+        errorReported(env, error, borrow lines, true)?;
+        unsafe { abort(); }
+    }
+    let code = uncaughtGiven(env, error, borrow lines, false)?;
+    return Ok(truncate<usize>(code as i64 + 3) as *mut void);
+}
+
+struct Errors {}
+
+impl Methods for Errors {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setPrepareStackTraceCallback", call: setPrepareStackTraceCallback },
+        1 => Method { name: c"setGetSourceMapErrorSource", call: setGetSourceMapErrorSource },
+        2 => Method { name: c"setSourceMapsEnabled", call: setSourceMapsEnabled },
+        3 => Method { name: c"setMaybeCacheGeneratedSourceMap", call: setMaybeCacheGeneratedSourceMap },
+        4 => Method { name: c"setEnhanceStackForFatalException", call: setEnhanceStackForFatalException },
+        5 => Method { name: c"noSideEffectsToString", call: noSideEffectsToString },
+        6 => Method { name: c"triggerUncaughtException", call: triggerUncaughtException },
+        7 => Method { name: c"getErrorSourcePositions", call: getErrorSourcePositions },
+        _ => null,
+    };
+}
+
+/// Safety: the env is live, on its thread.
+fn errorsBinding(env: Env) -> Result<Value, Failure> {
+    if (optionOn(env, "--trace-uncaught")?) { unsafe { EdgeCeeTraceErrors(env.raw()); } }
+    let binding = env.object()?;
+    binding.methods<Errors>()?;
+    let codes = env.object()?;
+    let names = [
+        c"kNoFailure", c"kGenericUserError", c"kInternalJSParseError", c"kInternalJSEvaluationFailure", c"kV8FatalError",
+        c"kInvalidFatalExceptionMonkeyPatching", c"kExceptionInFatalExceptionHandler", c"kInvalidCommandLineArgument",
+        c"kBootstrapFailure", c"kInvalidCommandLineArgument2", c"kUnsettledTopLevelAwait", c"kStartupSnapshotFailure", c"kAbort",
+    ];
+    let values = [0, 1, 3, 4, 5, 6, 7, 9, 10, 12, 13, 14, 134];
+    for (i in 0..names.length) { constant(env, codes, names[i], values[i], false)?; }
+    binding.setReadOnly(c"exitCodes", codes)?;
+    let _ = sourceMapsSet(env)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeGetOrCreateErrorsBinding")
+unsafe fn installErrors(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, errorsBinding) as *mut napi_value__;

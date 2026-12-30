@@ -47,9 +47,8 @@ if (process.argv[2] === undefined) {
     const r = spawnSync(process.execPath, [...flags, __filename, what], { encoding: 'utf8', cwd: dir, env, ...options });
     line(`# ${name}`);
     const err = plain(r.stderr).replace(/ ?\d+: 0x[^\n]*\n/g, '').replace(/\((node|edge):\d+\)/g, '(node:P)').replace(/<--- (Last|JS)[^]*?(?=FATAL)/, '').replace(/^\s*at .*(node:internal|file:).*\n/gm, '').replace(/Node\.js v.*/, 'Node.js vX')
-      // Each engine's own words, and what the errors binding has yet to say.
-      .replace(/^(\d+: ).*?(node:[^)\n]*)\)?$/gm, '$1$2').replace(/ERROR: .* Allocation failed/, 'ERROR: X Allocation failed').replace(/(Thrown at:\n)(    at .*\n)+/, '$1')
-      .replace(/^node:internal\/process\/promises:.*\n.*\n.*\n|^.*:\d+\n  reject\(\).*\n.*\n/m, '');
+      // Each engine's own words.
+      .replace(/^(\d+: ).*?(node:[^)\n]*)\)?$/gm, '$1$2').replace(/ERROR: .* Allocation failed/, 'ERROR: X Allocation failed');
     const out = plain(r.stdout).replace(/^\{\n[^]*?^\}$/gm, (text) => `REPORT ${form(text + '\n')} ${JSON.parse(text).header.filename}`);
     line(out + '--' + err.slice(0, 4000) + `-- ${r.status} ${r.signal}`);
     for (const d of ['', 'sub']) {

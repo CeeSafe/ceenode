@@ -54,6 +54,8 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `async_wrap` and `async_context_frame` (`async_hooks`: `createHook()`, `AsyncResource`, `AsyncLocalStorage`, `executionAsyncId()` and its kin; `v8.promiseHooks`; and the async id, the hooks and the store of every callback of the runtime's) | `edge_async_wrap.cc`, `binding_async_wrap.cc`, `binding_async_context_frame.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `timers` (`setTimeout()`, `setInterval()`, `setImmediate()`, and the event loop's own call of them) | `edge_timers_host.cc` and the timers of `edge_environment.cc` | Node 24.13.1: the same output |
 | `task_queue` (`process.nextTick()`, `queueMicrotask()`, `'unhandledRejection'` and its kin, and the end of every callback of the runtime's, where the two queues run) | `edge_task_queue.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `util` (`util.getCallSites()`, `util.parseEnv()`, what `util.inspect()` asks of promises, proxies, maps and class names, and what lib/ asks of the engine besides) | `edge_util.cc`, `binding_util.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `errors` (what becomes of an error that nobody caught: what is printed, asked of `lib/` and reported, and the exit code) | `edge_errors_binding.cc`, and what `edge_runtime.cc` had of the same | Node 24.13.1: the same output, where the C++ differs |
 | `types` (`util.types`, and `lib/`'s checks of what it is given) | the binding in `edge_util.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
@@ -87,7 +89,7 @@ forty of the options' and the permission model's (`test-permission-*`, `test-cli
 `async_wrap`'s (`test-promise-hook-*`, six of `async-hooks/`, `test-async-hooks-recursive-stack-runInAsyncScope`,
 `test-domain-async-id-map-leak`, `test-queue-microtask-uncaught-asynchooks`, `sequential/test-async-wrap-getasyncid` and
 `sequential/test-without-async-context-frame`), `test-util-inspect`, and
-others that the patch's changes to the runtime mend: 119 fail in the last run, and a few more or fewer as races are lost
+others that the patch's changes to the runtime mend: 112 fail in the last run, and a few more or fewer as races are lost
 or won. Five of them pass on the C++ build: `test-vm-cross-context`, which there loses what it throws at `'exit'`;
 `test-process-env-allowed-flags-are-documented`, as the inspector's options are taken here though Edge.js has no
 inspector; `es-module/test-vm-synthetic-module-leak`, which asks for a heap of 16 MB and has it only here, where Edge.js's
@@ -567,8 +569,8 @@ Known gaps:
   (handles, requests, parsers, compressors, directories, DNS channels) has AsyncWrap's `getAsyncId()`, `asyncReset()` and
   `getProviderType()`, and has its new id before the `init` hook hears of it. V8's own promise hooks in JavaScript are
   not in Edge.js's V8, so that a hook costs a call through C++, and hooks nest less deep before the stack is full; the
-  error for that is, as in Node, for the code that made the promise to catch when no room is left to tell of it. An
-  error in a promise hook is printed with the line of source of what made the promise. V8 15 no longer compiles asm.js, so that it has no warning of it to give.
+  error for that is, as in Node, for the code that made the promise to catch when no room is left to tell of it. V8 15 no longer
+  compiles asm.js, so that it has no warning of it to give.
 - `timers` and `task_queue` follow Node's timers.cc, node_task_queue.cc and the event loop's part of its env.cc. An env
   has one timer, one check handle and one idle handle of libuv's, made before anything else is on its loop, and the
   three arrays that lib/ shares; the native immediates of these bindings run in the same check phase, before
@@ -577,9 +579,22 @@ Known gaps:
   left wait for the next callback, and the microtasks for them. No tick runs after `process.exit()`, where Edge.js ran
   those that waited. A rejection is told of in the async context of its promise. An error of a callback, a microtask or a
   hook that ends the process is printed with its line of source, and so is one that an `'uncaughtException'` listener throws.
-  Not here: `'multipleResolves'`, as Edge.js's V8 is newer than Node's and no longer tells of a promise settled twice; and
-  a rejection's error is printed with the line of lib/ that reports it, not its own. Where Node stops the process on
-  misuse (an argument that is no function, a time that is no number) this throws.
+  Not here: `'multipleResolves'`, as Edge.js's V8 is newer than Node's and no longer tells of a promise settled twice.
+  Where Node stops the process on misuse (an argument that is no function, a time that is no number) this throws.
+- `errors` and `util` follow Node's node_errors.cc and node_util.cc, with a small C++ file for what N-API has no call for
+  (`edge/napi_errors_v8.cc`, which the patch adds). Edge.js had three versions of what to do with an error that nobody
+  caught, one for each way that it can come, with text of its own around them; this is Node's one. The line that threw
+  is read as the error arrives, before anything reads its stack, so that a rejection's is its own and not one of
+  `lib/`'s. What is thrown can be anything: a primitive, a frozen object, one whose `stack` throws, one from another
+  context. `--trace-uncaught`, `--no-extra-info-on-fatal-exception`, source maps, reports, domains and
+  workers have their say in Node's order, and so do a `process._fatalException` that a program has changed and an error
+  thrown while another is told of. A module's syntax error has Node's stack, without the first line of the
+  module above it. `util`'s functions have Node's names, none besides, and
+  look at a proxy without a call of its traps. The global object no longer has `internalBinding()`, which was there for
+  `-e`, stdin and workers, nor `getInternalBinding()` and `getLinkedBinding()`, which were always there; and the runtime's C++
+  does not look there for them, where a program could put its own. Not here: the source maps of code made with `eval()`,
+  of which the V8 provider does not tell; and the line of what `vm`'s code throws when that is no error
+  object, or `displayErrors` is false, which is that of the call. Where Node stops the process on misuse this throws.
 - `types` asks V8 for the kind of a value, as Node's node_types.cc does, where the C++ called the prototypes' methods to
   see whether they threw: an async generator is an async function, a prototype that was changed changes nothing, and
   `isRegExp()` of an object takes 0.1 µs, not 10.

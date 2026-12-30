@@ -956,3 +956,16 @@ fn bufferBinding(env: Env) -> Result<Value, Failure> {
 @export("EdgeInstallBufferBinding")
 unsafe fn installBuffer(env: *mut napi_env__) -> *mut napi_value__ =>
     enter(env as *mut void, bufferBinding) as *mut napi_value__;
+
+/// Makes `bytes`, a Uint8Array that Edge.js has made, a Buffer, once there is a Buffer.prototype.
+/// Safety: as getBufferPrototype; `bytes` is a live value of the env's, or null.
+@export("EdgeMakeBuffer")
+unsafe fn bufferMade(env: *mut napi_env__, bytes: *mut napi_value__) -> *mut napi_value__ {
+    if (!env.isNull() && !bytes.isNull()) { let _ = inspect(env as *mut void, bytes as *mut void, bytesAsBuffer); }
+    return bytes;
+}
+
+fn bytesAsBuffer(bytes: Value) -> Result<*mut void, Failure> {
+    if (kept<BufferPrototypeKey>(bytes.env())? is Some(prototype)) { bytes.setPrototype(prototype)?; }
+    return Ok(0 as *mut void);
+}

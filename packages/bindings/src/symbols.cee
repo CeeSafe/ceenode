@@ -5,10 +5,9 @@ import napi;
 // it starts, under their C++ names, as Node's IsolateData does; this binding hands them out.
 
 extern "C" {
-    /// Edge.js's per-isolate symbols, a null-prototype object, or null before the runtime has made them; the function
-    /// that makes them, and the one that keeps them: C names in the patch.
+    /// Edge.js's per-isolate symbols, a null-prototype object, or null before the runtime has them made (util.cee); and
+    /// the function that keeps them: C names in the patch.
     fn EdgeGetPerIsolateSymbols(env: *mut void) -> *mut void;
-    fn EdgeCreatePerIsolateSymbolsObject(env: *mut void) -> *mut void;
     fn EdgeSetPerIsolateSymbols(env: *mut void, symbols: *mut void);
 }
 
@@ -47,13 +46,11 @@ fn perIsolateSymbol(index: usize) -> Shared<static>? => match (index) {
 /// The runtime's symbols, made and kept now if it has none yet.
 /// Safety: Edge.js gives its object, live in the env, or null; the one made is kept by the runtime before it is used.
 fn perIsolate(env: Env) -> Result<Value, Failure> {
-    var raw = unsafe { EdgeGetPerIsolateSymbols(env.raw()) };
-    if (raw.isNull()) {
-        raw = unsafe { EdgeCreatePerIsolateSymbolsObject(env.raw()) };
-        if (raw.isNull()) { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "the runtime has no per-isolate symbols")); }
-        unsafe { EdgeSetPerIsolateSymbols(env.raw(), raw); }
-    }
-    return Ok(unsafe { env.adopt(raw) });
+    let raw = unsafe { EdgeGetPerIsolateSymbols(env.raw()) };
+    if (!raw.isNull()) { return Ok(unsafe { env.adopt(raw) }); }
+    let made = perIsolateObject(env)?;
+    unsafe { EdgeSetPerIsolateSymbols(env.raw(), made.handle()); }
+    return Ok(made);
 }
 
 /// The binding, as Node's symbols::Initialize makes it: each symbol set under its description.

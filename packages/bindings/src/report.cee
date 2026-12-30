@@ -1188,24 +1188,6 @@ unsafe fn installReport(env: *mut napi_env__) -> *mut napi_value__ => enter(env 
 
 // What Edge.js asks for.
 
-/// Whether what nobody catches in the env makes a report.
-/// Safety: the env's address is only compared.
-@export("EdgeCeeReportsUncaught")
-unsafe fn reportsUncaught(env: *mut napi_env__) -> bool => reportFlag(env as usize as u64, REPORT_ON_UNCAUGHT);
-
-/// Makes one of what nobody caught.
-/// Safety: `inspect`'s: the exception is a live value of the env's, on its thread, with nothing pending.
-@export("EdgeCeeReportUncaught")
-unsafe fn reportUncaught(env: *mut napi_env__, exception: *mut napi_value__) {
-    let _ = inspect(env as *mut void, exception as *mut void, uncaughtReported);
-}
-
-fn uncaughtReported(error: Value) -> Result<*mut void, Failure> {
-    let env = error.env();
-    let _ = unthrown(env, reportOf(env, "Exception".bytes(), "Exception".bytes(), Vector<u8>.create(), Some(error)))?;
-    return Ok(1 as usize as *mut void);
-}
-
 /// Node's OnFatalError: says what is wrong, makes a report if one is wanted, and ends the process.
 /// Safety: Edge.js calls this on the engine's thread, with C strings or null, and an env that lives, or null.
 @export("EdgeCeeFatalError")

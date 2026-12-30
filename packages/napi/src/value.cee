@@ -81,6 +81,26 @@ public struct Value<region s> {
         return Ok(view);
     }
 
+    /// Safety: as has; a Proxy's trap, which may throw, is JavaScript.
+    public fn setPrototype(this, prototype: Value) -> Result<void, Failure> =>
+        check(unsafe { node_api_set_prototype(this.scope.env, this.raw, prototype.raw) });
+
+    /// Whether this is an Error of the language's, of whatever realm, or of a class that extends one.
+    /// Safety: as kind; N-API writes one bool.
+    public fn isNativeError(this) -> Result<bool, Failure> {
+        var is_ = false;
+        check(unsafe { napi_is_error(this.scope.env, this.raw, borrow mut is_ as *mut bool) })?;
+        return Ok(is_);
+    }
+
+    /// What an external value points to, for its address: nothing here says what is there.
+    /// Safety: as kind; N-API writes one pointer, or refuses any other value.
+    public fn asExternal(this) -> Result<*mut void, Failure> {
+        var data = 0 as *mut void;
+        check(unsafe { napi_get_value_external(this.scope.env, this.raw, borrow mut data as *mut *mut void) })?;
+        return Ok(data);
+    }
+
     /// Whether this is a DataView.
     /// Safety: as kind.
     public fn isDataView(this) -> Result<bool, Failure> {
@@ -875,6 +895,7 @@ fn elementSize(type_: napi_typedarray_type) -> usize {
 extern "C" {
     /// Whether a value is a SharedArrayBuffer. Edge.js's N-API has it, which its headers declare only under
     /// NAPI_EXPERIMENTAL.
+    fn node_api_set_prototype(env: *mut napi_env__, object: *mut napi_value__, value: *mut napi_value__) -> napi_status;
     fn node_api_is_sharedarraybuffer(env: *mut napi_env__, value: *mut napi_value__, result: *mut bool) -> napi_status;
 }
 

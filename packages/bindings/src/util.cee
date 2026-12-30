@@ -1,0 +1,457 @@
+import napi;
+
+// internalBinding('util'), as Node's node_util.cc: what lib/ asks the engine about values and frames, the private symbols
+// that lib/ and the runtime share, and a few of the system's. V8 is asked through Edge.js's engine extensions and
+// edge/napi_errors_v8.cc. Where Node stops the process at an argument that lib/ never passes, this throws.
+
+extern "C" {
+    fn EdgeSetPrivateSymbols(env: *mut void, symbols: *mut void);
+    /// lib/'s require() for its own modules; null before there is one.
+    fn EdgeCeeRequireBuiltin(env: *mut void) -> *mut void;
+    fn EdgeCeeLazyProperty(env: *mut void, target: *mut void, key: *mut void, id: *mut void, enumerable: bool) -> bool;
+    fn EdgeCeeCallFrames(env: *mut void, count: i32) -> *mut void;
+    fn unofficial_napi_create_private_symbol(env: *mut void, description: *CChar, length: usize, symbol: *mut *mut void) -> i32;
+    fn unofficial_napi_get_promise_details(env: *mut void, promise: *mut void, state: *mut i32, result: *mut *mut void, has: *mut bool) -> i32;
+    fn unofficial_napi_get_proxy_details(env: *mut void, proxy: *mut void, target: *mut *mut void, handler: *mut *mut void) -> i32;
+    fn unofficial_napi_preview_entries(env: *mut void, value: *mut void, entries: *mut *mut void, pairs: *mut bool) -> i32;
+    fn unofficial_napi_arraybuffer_view_has_buffer(env: *mut void, view: *mut void, has: *mut bool) -> i32;
+    fn unofficial_napi_get_constructor_name(env: *mut void, value: *mut void, name: *mut *mut void) -> i32;
+    fn unofficial_napi_get_own_non_index_properties(env: *mut void, value: *mut void, filter: u32, names: *mut *mut void) -> i32;
+    fn node_api_create_sharedarraybuffer(env: *mut void, length: usize, data: *mut *mut void, buffer: *mut *mut void) -> i32;
+}
+
+/// What EdgeCeeCallFrames gives of a frame, in its order, and how much that is.
+const FRAME_FUNCTION: u32 = 0;
+const FRAME_SCRIPT_ID: u32 = 1;
+const FRAME_SCRIPT: u32 = 2;
+const FRAME_SOURCE: u32 = 3;
+const FRAME_LINE: u32 = 4;
+const FRAME_COLUMN: u32 = 5;
+const FRAME_PARTS: u32 = 6;
+
+/// The most frames that getCallSites() gives.
+const CALL_SITES: u32 = 200;
+/// The longest buffer that V8 has.
+const LONGEST_BUFFER: i64 = 9007199254740991;
+
+/// Node's PER_ISOLATE_PRIVATE_SYMBOL_PROPERTIES (env_properties.h), in order; null past the last.
+fn privateSymbol(index: usize) -> Shared<static>? => match (index) {
+    0 => Shared { name: c"arrow_message_private_symbol", description: c"node:arrowMessage" },
+    1 => Shared { name: c"contextify_context_private_symbol", description: c"node:contextify:context" },
+    2 => Shared { name: c"decorated_private_symbol", description: c"node:decorated" },
+    3 => Shared { name: c"transfer_mode_private_symbol", description: c"node:transfer_mode" },
+    4 => Shared { name: c"host_defined_option_symbol", description: c"node:host_defined_option_symbol" },
+    5 => Shared { name: c"js_transferable_wrapper_private_symbol", description: c"node:js_transferable_wrapper" },
+    6 => Shared { name: c"entry_point_module_private_symbol", description: c"node:entry_point_module" },
+    7 => Shared { name: c"entry_point_promise_private_symbol", description: c"node:entry_point_promise" },
+    8 => Shared { name: c"module_source_private_symbol", description: c"node:module_source" },
+    9 => Shared { name: c"module_export_names_private_symbol", description: c"node:module_export_names" },
+    10 => Shared { name: c"module_circular_visited_private_symbol", description: c"node:module_circular_visited" },
+    11 => Shared { name: c"module_export_private_symbol", description: c"node:module_export" },
+    12 => Shared { name: c"module_first_parent_private_symbol", description: c"node:module_first_parent" },
+    13 => Shared { name: c"module_last_parent_private_symbol", description: c"node:module_last_parent" },
+    14 => Shared { name: c"napi_type_tag", description: c"node:napi:type_tag" },
+    15 => Shared { name: c"napi_wrapper", description: c"node:napi:wrapper" },
+    16 => Shared { name: c"untransferable_object_private_symbol", description: c"node:untransferableObject" },
+    17 => Shared { name: c"exit_info_private_symbol", description: c"node:exit_info_private_symbol" },
+    18 => Shared { name: c"promise_trace_id", description: c"node:promise_trace_id" },
+    19 => Shared { name: c"source_map_data_private_symbol", description: c"node:source_map_data_private_symbol" },
+    _ => null,
+};
+
+/// The object of private symbols that the runtime and lib/ share, made and kept now if there is none yet.
+/// Safety: Edge.js gives its object, live in the env, or null, and keeps the one that is made.
+fn privateSymbols<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let raw = unsafe { EdgeGetPrivateSymbols(env.raw()) };
+    if (!raw.isNull()) { return Ok(unsafe { env.adopt(raw) }); }
+    let made = privateSymbolsMade(env)?;
+    unsafe { EdgeSetPrivateSymbols(env.raw(), made.handle()); }
+    return Ok(made);
+}
+
+/// Safety: the engine writes one handle, for a description it copies.
+fn privateSymbolsMade<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let object = env.object()?;
+    var index: usize = 0;
+    while (privateSymbol(index) is Some(entry)) {
+        var symbol = 0 as *mut void;
+        let status = unsafe { unofficial_napi_create_private_symbol(env.raw(), entry.description.ptr(), entry.description.length(), borrow mut symbol as *mut *mut void) };
+        object.set(entry.name, engineGave(env, status, symbol)?)?;
+        index += 1;
+    }
+    return Ok(object);
+}
+
+/// The value the engine wrote, unless `status` says that it threw, or refused.
+/// Safety: `raw` is a handle of the env's, or null.
+fn engineGave<region s>(env: Env<s>, status: i32, raw: *mut void) -> Result<Value<s>, Failure> {
+    if (status == 0 && !raw.isNull()) { return Ok(unsafe { env.adopt(raw) }); }
+    return Err(engineRefused(env, status));
+}
+
+/// What napi_pending_exception says of a call: an exception waits.
+const STATUS_PENDING: i32 = 10;
+
+fn engineRefused(env: Env, status: i32) -> Failure =>
+    if (status == STATUS_PENDING) Failure.Pending else env.throwError("ERR_INTERNAL_ASSERTION", "The engine refused");
+
+fn privateSymbolsOfHost(env: Env) -> Result<Value, Failure> => privateSymbolsMade(env);
+
+/// Safety: EdgeCreatePrivateSymbolsObject's caller, the runtime as it starts, has the env, on its thread.
+@export("EdgeCreatePrivateSymbolsObject")
+unsafe fn privateSymbolsForHost(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, privateSymbolsOfHost) as *mut napi_value__;
+
+/// The runtime's per-isolate symbols, under their C++ names.
+/// Safety: as privateSymbolsForHost.
+@export("EdgeCreatePerIsolateSymbolsObject")
+unsafe fn perIsolateForHost(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, perIsolateMade) as *mut napi_value__;
+
+fn perIsolateMade(env: Env) -> Result<Value, Failure> => perIsolateObject(env);
+
+fn perIsolateObject<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let object = env.nullObject()?;
+    var index: usize = 0;
+    while (perIsolateSymbol(index) is Some(entry)) {
+        object.set(entry.name, env.symbol(entry.description.view())?)?;
+        index += 1;
+    }
+    return Ok(object);
+}
+
+/// The names or symbols of an object's own properties that are no indices, as the filter wants them.
+/// Safety: as privateSymbolsMade; a Proxy's traps, which may throw, are JavaScript.
+fn getOwnNonIndexProperties(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let object = call.argument(0);
+    if (!isObjectOrFunction(object)? || call.argument(1).kind()? != Kind.Number) { return Err(badCall(env, "An object and a filter are wanted")); }
+    var names = 0 as *mut void;
+    let status = unsafe { unofficial_napi_get_own_non_index_properties(env.raw(), object.handle(), call.argument(1).asUint32()?, borrow mut names as *mut *mut void) };
+    return engineGave(env, status, names);
+}
+
+fn isObjectOrFunction(value: Value) -> Result<bool, Failure> {
+    let kind = value.kind()?;
+    return Ok(kind == Kind.Object || kind == Kind.Function || kind == Kind.External);
+}
+
+/// Safety: as privateSymbolsMade.
+fn getConstructorName(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!isObjectOrFunction(call.argument(0))?) { return Err(badCall(env, "An object is wanted")); }
+    var name = 0 as *mut void;
+    let status = unsafe { unofficial_napi_get_constructor_name(env.raw(), call.argument(0).handle(), borrow mut name as *mut *mut void) };
+    return engineGave(env, status, name);
+}
+
+/// The address that an external value stands for.
+fn getExternalValue(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.argument(0).kind()? != Kind.External) { return Err(badCall(env, "An external value is wanted")); }
+    return env.bigintUnsigned(call.argument(0).asExternal()? as usize as u64);
+}
+
+/// A promise's state, and what it came to once it has: undefined for no promise.
+/// Safety: as privateSymbolsMade.
+fn getPromiseDetails(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var state: i32 = 0;
+    var result = 0 as *mut void;
+    var has = false;
+    let status = unsafe { unofficial_napi_get_promise_details(
+        env.raw(), call.argument(0).handle(), borrow mut state as *mut i32, borrow mut result as *mut *mut void, borrow mut has as *mut bool) };
+    if (status != 0) { return env.undefined(); }
+    let details = env.array(if (has) 2 else 1)?;
+    details.setAt(0, env.int32(state)?)?;
+    if (has) { details.setAt(1, engineGave(env, 0, result)?)?; }
+    return Ok(details);
+}
+
+/// A proxy's target and handler, or the target alone when a second argument says so: undefined for no proxy.
+/// Safety: as privateSymbolsMade.
+fn getProxyDetails(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var target = 0 as *mut void;
+    var handler = 0 as *mut void;
+    let status = unsafe { unofficial_napi_get_proxy_details(
+        env.raw(), call.argument(0).handle(), borrow mut target as *mut *mut void, borrow mut handler as *mut *mut void) };
+    if (status != 0) { return env.undefined(); }
+    let of = engineGave(env, 0, target)?;
+    if (call.count() != 1 && !isTrueValue(call.argument(1))?) { return Ok(of); }
+    let details = env.array(2)?;
+    details.setAt(0, of)?;
+    details.setAt(1, engineGave(env, 0, handler)?)?;
+    return Ok(details);
+}
+
+/// The frames of the JavaScript that runs, and how many there are.
+/// Safety: the engine gives an array of its own, live in the scope.
+fn callFrames<region s>(env: Env<s>, count: i32) -> Result<Frames<s>, Failure> {
+    let parts = engineGave(env, 0, unsafe { EdgeCeeCallFrames(env.raw(), count) })?;
+    return Ok(Frames { parts: parts, count: parts.length()? / FRAME_PARTS });
+}
+
+struct Frames<region s> {
+    parts: Value<s>;
+    count: u32;
+
+    fn part(this, frame: u32, which: u32) -> Result<Value<s>, Failure> => this.parts.at(frame * FRAME_PARTS + which);
+}
+
+/// Where the function that called was called from: its line, column and file.
+fn getCallerLocation(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let frames = callFrames(env, 2)?;
+    // This function's caller is frame 0 and theirs 1.
+    if (frames.count != 2) { return env.undefined(); }
+    let file = frames.part(1, FRAME_SOURCE)?;
+    if (file.kind()? != Kind.String) { return env.undefined(); }
+    let place = env.array(3)?;
+    place.setAt(0, frames.part(1, FRAME_LINE)?)?;
+    place.setAt(1, frames.part(1, FRAME_COLUMN)?)?;
+    place.setAt(2, file)?;
+    return Ok(place);
+}
+
+/// The entries of a collection or its iterator, without JavaScript; with a second argument, also whether they are pairs.
+/// Safety: as privateSymbolsMade.
+fn previewEntries(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!isObjectOrFunction(call.argument(0))?) { return env.undefined(); }
+    var entries = 0 as *mut void;
+    var pairs = false;
+    let status = unsafe { unofficial_napi_preview_entries(
+        env.raw(), call.argument(0).handle(), borrow mut entries as *mut *mut void, borrow mut pairs as *mut bool) };
+    if (status != 0) { return env.undefined(); }
+    let found = engineGave(env, 0, entries)?;
+    if (call.count() == 1) { return Ok(found); }
+    let both = env.array(2)?;
+    both.setAt(0, found)?;
+    both.setAt(1, env.boolean(pairs)?)?;
+    return Ok(both);
+}
+
+/// The frames beneath the caller's, each an object.
+fn getCallSites(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let asked = if (call.argument(0).kind()? == Kind.Number) call.argument(0).asNumber()? else 0.0;
+    if (!(asked >= 1.0 && asked <= CALL_SITES as f64)) { return Err(badCall(env, "From 1 to 200 frames are wanted")); }
+    // Frame 0 is lib/'s own.
+    let frames = callFrames(env, truncate<i32>(asked) + 1)?;
+    let sites = env.array(if (frames.count == 0) 0 else frames.count as usize - 1)?;
+    for (i in 1..frames.count) {
+        let site = env.nullObject()?;
+        site.set(c"functionName", textOrEmpty(frames.part(i, FRAME_FUNCTION)?)?)?;
+        site.set(c"scriptId", frames.part(i, FRAME_SCRIPT_ID)?.toStringValue()?)?;
+        site.set(c"scriptName", textOrEmpty(frames.part(i, FRAME_SCRIPT)?)?)?;
+        site.set(c"lineNumber", frames.part(i, FRAME_LINE)?)?;
+        site.set(c"columnNumber", frames.part(i, FRAME_COLUMN)?)?;
+        site.set(c"column", frames.part(i, FRAME_COLUMN)?)?;
+        sites.setAt(i - 1, site)?;
+    }
+    return Ok(sites);
+}
+
+fn textOrEmpty<region s>(text: Value<s>) -> Result<Value<s>, Failure> => if (text.kind()? == Kind.String) Ok(text) else text.env().string("");
+
+/// Whether the innermost frame that is not lib/'s, of so many frames, is of a file beneath a node_modules.
+fn isInsideNodeModules(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var limit: i32 = 10;
+    if (call.argument(0).kind()? == Kind.Number) {
+        let asked = call.argument(0).asNumber()?;
+        if (asked == call.argument(0).asInt32()? as f64) { limit = call.argument(0).asInt32()?; }
+    }
+    let frames = callFrames(env, if (limit < 0) 0 else limit)?;
+    for (i in 0..frames.count) {
+        let script = frames.part(i, FRAME_SCRIPT)?;
+        if (script.kind()? != Kind.String) { continue; }
+        let name = script.utf8()?;
+        if (name.length == 0 || name.view().startsWith("node:".bytes())) { continue; }
+        return env.boolean(underModules(name.view()));
+    }
+    return env.boolean(false);
+}
+
+fn underModules(path: Slice<u8>) -> bool {
+    let name = "node_modules".bytes();
+    var at: usize = 0;
+    while (at + name.length + 2 <= path.length) {
+        let last = path[at + name.length + 1];
+        if ((path[at] == 47 || path[at] == 92) && (last == 47 || last == 92) && path[at + 1..at + 1 + name.length] == name) { return true; }
+        at += 1;
+    }
+    return false;
+}
+
+/// Gives `target` the properties that `keys` names, each with lib/'s module `id`'s value once it is asked for.
+/// Safety: the engine takes live handles; it keeps the id, a string, with the property.
+fn defineLazyProperties(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let target = call.argument(0);
+    let id = call.argument(1);
+    let keys = call.argument(2);
+    if (!isObjectOrFunction(target)? || id.kind()? != Kind.String || !keys.isArray()?) {
+        return Err(badCall(env, "An object, a module's id and an array of keys are wanted"));
+    }
+    if (call.count() > 3 && call.argument(3).kind()? != Kind.Boolean) { return Err(badCall(env, "enumerable must be a boolean")); }
+    let enumerable = call.count() <= 3 || isTrueValue(call.argument(3))?;
+    for (i in 0..keys.length()?) {
+        let key = keys.at(i)?;
+        if (key.kind()? != Kind.String) { return Err(badCall(env, "A key must be a string")); }
+        if (!unsafe { EdgeCeeLazyProperty(env.raw(), target.handle(), key.handle(), id.handle(), enumerable) }) { return Err(Failure.Pending); }
+    }
+    return env.undefined();
+}
+
+/// What a property of defineLazyProperties() is asked for with.
+struct LazyAsked { id: *mut void; name: *mut void; }
+
+/// Safety: the engine asks on the env's thread, with two live handles, which `lazyValue` uses within the call.
+@export("EdgeCeeLazyValue")
+unsafe fn lazyForEngine(env: *mut napi_env__, id: *mut napi_value__, name: *mut napi_value__) -> *mut napi_value__ {
+    var asked = LazyAsked { id: id as *mut void, name: name as *mut void };
+    return enterWith(env as *mut void, borrow mut asked as *mut LazyAsked as *mut void, lazyValue) as *mut napi_value__;
+}
+
+/// Safety: `data` is lazyForEngine's LazyAsked.
+fn lazyValue(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asked = unsafe { Ptr.toBorrow(data as *LazyAsked) };
+    let require_ = unsafe { EdgeCeeRequireBuiltin(env.raw()) };
+    if (require_.isNull()) { return Err(env.throwError("ERR_INVALID_STATE", "lib/ has no require() yet")); }
+    let module_ = unsafe { env.adopt(require_).call(env.null_()?, [env.adopt(asked.id)][..])? };
+    return module_.property(unsafe { env.adopt(asked.name) });
+}
+
+/// Safety: uv_sleep only waits.
+fn sleep(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let time = if (call.argument(0).kind()? == Kind.Number) call.argument(0).asNumber()? else -1.0;
+    if (time < 0.0 || time != call.argument(0).asUint32()? as f64) { return Err(badCall(env, "A number of milliseconds is wanted")); }
+    unsafe { uv_sleep(call.argument(0).asUint32()?); }
+    return env.undefined();
+}
+
+/// The variables of an .env file's text.
+fn parseEnv(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.argument(0).kind()? != Kind.String) { return Err(badCall(env, "A string is wanted")); }
+    let content = call.argument(0).utf8()?;
+    var store = Vector<EnvPair>.create();
+    parseDotenv(content.view(), mut store)?;
+    let order = keyOrder(store)?;
+    let object = env.object()?;
+    for (i in 0..order.length) {
+        let pair = borrow store[order[i]];
+        object.setProperty(env.decoded(pair.key.view())?, env.decoded(pair.value.view())?)?;
+    }
+    return Ok(object);
+}
+
+/// Safety: the engine writes one bool, and refuses what is no view.
+fn arrayBufferViewHasBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var has = false;
+    if (unsafe { unofficial_napi_arraybuffer_view_has_buffer(env.raw(), call.argument(0).handle(), borrow mut has as *mut bool) } != 0) {
+        return Err(badCall(env, "A view of an ArrayBuffer is wanted"));
+    }
+    return env.boolean(has);
+}
+
+/// Safety: as privateSymbolsMade; the memory is the buffer's own.
+fn constructSharedArrayBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let asked = call.argument(0).toNumber()?;
+    let length = if (asked == asked) saturatingTruncate<i64>(asked) else 0i64;
+    if (length < 0 || length > LONGEST_BUFFER) { return Err(env.throwPlainRangeError("Invalid array buffer length")); }
+    var data = 0 as *mut void;
+    var buffer = 0 as *mut void;
+    let status = unsafe { node_api_create_sharedarraybuffer(env.raw(), truncate<usize>(length), borrow mut data as *mut *mut void, borrow mut buffer as *mut *mut void) };
+    if (status != 0 || buffer.isNull()) {
+        if (status == STATUS_PENDING) { env.clearPending()?; }
+        return Err(env.throwPlainRangeError("Array buffer allocation failed"));
+    }
+    return engineGave(env, 0, buffer);
+}
+
+/// What a file descriptor is, as a place in lib/'s list.
+/// Safety: libuv asks the system about the number, whatever it is.
+fn guessHandleType(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let fd = call.argument(0).toInt32()?;
+    if (fd < 0) { return Err(badCall(env, "A file descriptor is wanted")); }
+    return env.int32(match (unsafe { uv_guess_handle(fd) }) {
+        UV_TCP => 0,
+        UV_TTY => 1,
+        UV_UDP => 2,
+        UV_FILE => 3,
+        UV_NAMED_PIPE => 4,
+        _ => 5,
+    });
+}
+
+struct Util {}
+
+impl Methods for Util {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"isInsideNodeModules", call: isInsideNodeModules },
+        1 => Method { name: c"defineLazyProperties", call: defineLazyProperties },
+        2 => Method { name: c"getPromiseDetails", call: getPromiseDetails },
+        3 => Method { name: c"getProxyDetails", call: getProxyDetails },
+        4 => Method { name: c"getCallerLocation", call: getCallerLocation },
+        5 => Method { name: c"previewEntries", call: previewEntries },
+        6 => Method { name: c"getOwnNonIndexProperties", call: getOwnNonIndexProperties },
+        7 => Method { name: c"getConstructorName", call: getConstructorName },
+        8 => Method { name: c"getExternalValue", call: getExternalValue },
+        9 => Method { name: c"getCallSites", call: getCallSites },
+        10 => Method { name: c"sleep", call: sleep },
+        11 => Method { name: c"parseEnv", call: parseEnv },
+        12 => Method { name: c"arrayBufferViewHasBuffer", call: arrayBufferViewHasBuffer },
+        13 => Method { name: c"constructSharedArrayBuffer", call: constructSharedArrayBuffer },
+        _ => null,
+    };
+}
+
+struct UtilLast {}
+
+impl Methods for UtilLast {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"guessHandleType", call: guessHandleType },
+        _ => null,
+    };
+}
+
+/// The key of the array whose element says whether an uncaught error may abort the process: lib/ clears it while a
+/// program's function, or a domain, takes such errors.
+struct AbortToggle {}
+
+/// Whether --abort-on-uncaught-exception may act now.
+fn abortToggled(env: Env) -> Result<bool, Failure> => Ok(match (kept<AbortToggle>(env)?) {
+    Some(toggle) => (toggle.getUint32(0)? ?? 1) != 0,
+    null => true,
+});
+
+fn utilBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.set(c"privateSymbols", privateSymbols(env)?)?;
+    let constants = env.object()?;
+    // V8's Promise::PromiseState, Environment::ExitInfoField, V8's PropertyFilter, and BaseObject::TransferMode.
+    let names = [
+        c"kPending", c"kFulfilled", c"kRejected", c"kExiting", c"kExitCode", c"kHasExitCode", c"ALL_PROPERTIES", c"ONLY_WRITABLE",
+        c"ONLY_ENUMERABLE", c"ONLY_CONFIGURABLE", c"SKIP_STRINGS", c"SKIP_SYMBOLS", c"kDisallowCloneAndTransfer", c"kTransferable",
+        c"kCloneable",
+    ];
+    let values = [0, 1, 2, 0, 1, 2, 0, 1, 2, 4, 8, 16, 0, 1, 2];
+    for (i in 0..names.length) { constants.set(names[i], env.int32(values[i])?)?; }
+    binding.set(c"constants", constants)?;
+    binding.methods<Util>()?;
+    let toggle = env.typedArray(Typed.Uint32, env.arrayBuffer(4)?, 0, 1)?;
+    let _ = toggle.setUint32(0, 1)?;
+    keep<AbortToggle>(toggle)?;
+    binding.set(c"shouldAbortOnUncaughtToggle", toggle)?;
+    binding.methods<UtilLast>()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitUtil")
+unsafe fn installUtil(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, utilBinding) as *mut napi_value__;
