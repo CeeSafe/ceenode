@@ -261,6 +261,8 @@ impl Methods for OptionsMethods {
 }
 
 fn optionsBinding(env: Env) -> Result<Value, Failure> {
+    // Every env has this binding as it begins, before a program runs.
+    heapWatchBegun(env)?;
     // Every env's bootstrap has this binding, long before a program runs.
     let _ = env.builtins()?;
     let binding = env.object()?;

@@ -1,0 +1,558 @@
+import napi;
+
+// internalBinding('v8') and internalBinding('internal_only_v8'), as Node's node_v8.cc and internal_only_v8.cc: what V8 says
+// of its heap, its flags, CPU profiles, a record of the garbage collections, and the objects that have a prototype. What
+// N-API has no call for is an extension of the V8 provider's (edge/napi_heap_v8.cc).
+// Where Node stops the process on misuse (arguments of the wrong kinds, GCProfiler() without new), this throws.
+
+extern "C" {
+    fn EdgeCeeCodeTag() -> u32;
+    fn EdgeCeeOneByte(value: *mut void) -> bool;
+    fn EdgeCeeHashSeed(env: *mut void) -> u64;
+    /// Four numbers of the code in the heap, in the order of heapCodeStatisticsBuffer.
+    fn EdgeCeeHeapCode(env: *mut void, numbers: *mut f64);
+    /// Calls the two within each garbage collection, with its type and its flags, until the watch is freed.
+    fn EdgeCeeGcWatchNew(
+        env: *mut void,
+        data: *mut void,
+        begins: extern "C" fn(*mut void, u32, u32),
+        ends: extern "C" fn(*mut void, u32, u32),
+    ) -> *mut void;
+    fn EdgeCeeGcWatchFree(watch: *mut void);
+    fn EdgeCeeCppHeap(env: *mut void, brief: bool, to: *mut void, number: extern "C" fn(*mut void, f64), text: extern "C" fn(*mut void, *CChar, usize)) -> bool;
+    fn EdgeCeeQueryObjects(env: *mut void, prototype: *mut void) -> *mut void;
+    fn EdgeCeeAbortOnUncaught(aborts: bool);
+}
+
+const HEAP_SPACE_NUMBERS: usize = 4;
+const HEAP_CODE_NUMBERS: usize = 4;
+
+/// What the binding's three arrays are kept by.
+struct HeapNumbersKey {}
+struct HeapSpaceNumbersKey {}
+struct HeapCodeNumbersKey {}
+
+/// Puts the numbers into the env's array.
+fn heapNumbersTo<region s, K: Any>(env: Env<s>, numbers: Slice<f64>) -> Result<Value<s>, Failure> {
+    if (kept<K>(env)? is Some(array)) {
+        for (i in 0..numbers.length) { let _ = array.setFloat64(i, numbers[i])?; }
+    }
+    return env.undefined();
+}
+
+/// Safety: V8 writes 14 numbers to a local, in the array's order.
+fn updateHeapStatisticsBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var numbers = [0.0; HEAP_NUMBERS];
+    let _ = unsafe { EdgeCeeHeapStatistics(env.raw(), borrow mut numbers[0] as *mut f64) };
+    return heapNumbersTo<HeapNumbersKey>(env, numbers[..]);
+}
+
+/// Safety: V8 writes four numbers to a local.
+fn updateHeapCodeStatisticsBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var numbers = [0.0; HEAP_CODE_NUMBERS];
+    unsafe { EdgeCeeHeapCode(env.raw(), borrow mut numbers[0] as *mut f64); }
+    return heapNumbersTo<HeapCodeNumbersKey>(env, numbers[..]);
+}
+
+/// updateHeapSpaceStatisticsBuffer(index): zeros for a space that there is not.
+/// Safety: V8 writes four numbers to a local.
+fn updateHeapSpaceStatisticsBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let index = call.argument(0);
+    if (!uint32Valued(index)?) { return Err(badCall(env, "The \"index\" argument must be an unsigned integer")); }
+    var space = [0u64; 4];
+    let _ = unsafe { EdgeCeeHeapSpace(env.raw(), index.asUint32()? as usize, borrow mut space[0] as *mut u64) };
+    let numbers = [round<f64>(space[0]), round<f64>(space[2]), round<f64>(space[3]), round<f64>(space[1])];
+    return heapNumbersTo<HeapSpaceNumbersKey>(env, numbers[..]);
+}
+
+/// Safety: V8 answers with a constant of its code.
+fn cachedDataVersionTag(call: Call) -> Result<Value, Failure> => call.env().uint32(unsafe { EdgeCeeCodeTag() });
+
+fn setHeapSnapshotNearHeapLimit(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let limit = call.argument(0);
+    if (!uint32Valued(limit)? || limit.asUint32()? == 0) { return Err(badCall(env, "The \"limit\" argument must be a positive integer")); }
+    heapWatch(env, limit.asUint32()?)?;
+    return env.undefined();
+}
+
+/// setFlagsFromString(flags). The runtime aborts for --abort-on-uncaught-exception, as it knows who handles an exception;
+/// V8 alone would abort for one that is handled too.
+/// Safety: V8 reads the flags in the call.
+fn setFlagsFromString(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = call.argument(0);
+    if (given.kind()? != Kind.String) { return Err(badCall(env, "The \"flags\" argument must be of type string")); }
+    let flags = zeroEnded(given.utf8()?.view())?;
+    var plain = bytesFrom(upToZero(flags.view()))?;
+    for (i in 2..(if (plain.length < 2) 2 else plain.length)) { if (plain[i] == 95) { plain[i] = 45; } }
+    let aborts = plain.view() == "--abort-on-uncaught-exception".bytes();
+    if (aborts || plain.view() == "--no-abort-on-uncaught-exception".bytes()) {
+        unsafe { EdgeCeeAbortOnUncaught(aborts); }
+    } else {
+        unsafe { EdgeCeeEngineFlags(flags.view().ptr as *CChar, flags.length - 1); }
+    }
+    return env.undefined();
+}
+
+/// Safety: the value is a string of this scope.
+fn isStringOneByteRepresentation(call: Call) -> Result<Value, Failure> {
+    let content = call.argument(0);
+    if (content.kind()? != Kind.String) { return Err(badCall(call.env(), "The \"content\" argument must be of type string")); }
+    return call.env().boolean(unsafe { EdgeCeeOneByte(content.handle()) });
+}
+
+/// Safety: the env is the call's.
+fn getHashSeed(call: Call) -> Result<Value, Failure> => call.env().bigintUnsigned(unsafe { EdgeCeeHashSeed(call.env().raw()) });
+
+// CPU profiles.
+
+/// The env's profiles that run, by the numbers that JavaScript has for them.
+struct CpuProfiles { running: RefCell<Vector<WorkerProfile>>; last: Cell<u32>; }
+
+fn cpuProfiles<region s>(env: Env<s>) -> Result<borrow(s) CpuProfiles, Failure> {
+    if (kept<CpuProfiles>(env)? is Some(object)) { return Native.of<CpuProfiles>(object); }
+    let object = env.object()?;
+    Native.attach(object, CpuProfiles { running: RefCell.create(Vector<WorkerProfile>.create()), last: Cell<u32>.create(0) })?;
+    keep<CpuProfiles>(object)?;
+    return Native.of<CpuProfiles>(object);
+}
+
+/// startCpuProfile(): its number; undefined when V8 cannot.
+/// Safety: a profile that still runs as the env ends is the provider's to stop.
+fn startCpuProfile(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = cpuProfiles(env)?;
+    own.running.write().data().reserve(1)?;
+    var profile = 0 as *mut void;
+    match (unsafe { EdgeCeeProfileStart(env.raw(), 0, borrow mut profile as *mut *mut void) }) {
+        0 => {}
+        1 => { return Err(env.throwError("ERR_CPU_PROFILE_TOO_MANY", "There are too many CPU profiles")); }
+        _ => { return env.undefined(); }
+    }
+    let id = own.last.get() + 1;
+    own.last.set(id);
+    own.running.write().data().push(WorkerProfile { id: id, profile: profile })?;
+    return env.uint32(id);
+}
+
+/// stopCpuProfile(id): the profile's JSON.
+/// Safety: the profile runs, and is off the list, so that it is stopped once.
+fn stopCpuProfile(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = call.argument(0);
+    if (!uint32Valued(given)?) { return Err(badCall(env, "The \"id\" argument must be an unsigned integer")); }
+    let id = given.asUint32()?;
+    var profile = 0 as *mut void;
+    {
+        var guard = cpuProfiles(env)?.running.write();
+        let running = guard.data();
+        for (i in 0..running.length) {
+            if (running[i].id == id) {
+                profile = running.swapRemove(i).profile;
+                break;
+            }
+        }
+    }
+    if (profile.isNull()) { return Err(env.throwError("ERR_CPU_PROFILE_NOT_STARTED", "CPU profile not started")); }
+    let json = unsafe { EdgeCeeProfileStop(env.raw(), profile) };
+    if (json.isNull()) { return env.undefined(); }
+    let bytes = unsafe { env.adopt(json).contents()? } ?? { return env.undefined(); };
+    return env.decoded(bytes[..]);
+}
+
+// The C++ heap.
+
+/// What EdgeCeeCppHeap says, in its order, and how much of it has been used.
+struct CppHeapSaid { numbers: Vector<f64>; texts: Vector<Vector<u8>>; whole: bool; number: usize; text: usize; }
+
+/// Safety: `to` is the CppHeapSaid of the call. So in both.
+@callback
+fn cppNumber(to: *mut void, value: f64) {
+    let said = unsafe { Ptr.toBorrowMut(to as *mut CppHeapSaid) };
+    if (said.numbers.push(value) is Err(_)) { said.whole = false; }
+}
+
+/// Safety: as cppNumber; the text is live for the call.
+@callback
+fn cppText(to: *mut void, text: *CChar, length: usize) {
+    let said = unsafe { Ptr.toBorrowMut(to as *mut CppHeapSaid) };
+    let copied = bytesFrom(if (length == 0) "".bytes() else unsafe { Slice.fromRaw(text as *u8, length) });
+    match (copied) {
+        Ok(bytes) => { if (said.texts.push(bytes) is Err(_)) { said.whole = false; } }
+        Err(_) => { said.whole = false; }
+    }
+}
+
+impl CppHeapSaid {
+    fn next(borrow mut this) -> f64 {
+        if (this.number == this.numbers.length) { return 0.0; }
+        this.number += 1;
+        return this.numbers[this.number - 1];
+    }
+
+    fn count(borrow mut this) -> u32 => castUint32(this.next());
+
+    /// The next number on the object, as the 32 bits that Node keeps of it.
+    fn onto(borrow mut this, object: Value, name: CStr) -> Result<void, Failure> => object.set(name, object.env().uint32(castUint32(this.next()))?);
+
+    fn sizes(borrow mut this, object: Value) -> Result<void, Failure> {
+        this.onto(object, c"committed_size_bytes")?;
+        this.onto(object, c"resident_size_bytes")?;
+        return this.onto(object, c"used_size_bytes");
+    }
+
+    fn words<region s>(borrow mut this, env: Env<s>) -> Result<Value<s>, Failure> {
+        if (this.text == this.texts.length) { return env.string(""); }
+        this.text += 1;
+        return env.decoded(this.texts[this.text - 1].view());
+    }
+
+    /// A list of numbers, after its length.
+    fn list(borrow mut this, object: Value, name: CStr) -> Result<void, Failure> {
+        let env = object.env();
+        let count = this.count();
+        let list = env.array(count as usize)?;
+        for (i in 0..count) { list.setAt(i, env.number(this.next())?)?; }
+        return object.set(name, list);
+    }
+
+    fn space<region s>(borrow mut this, env: Env<s>) -> Result<Value<s>, Failure> {
+        let space = env.nullObject()?;
+        space.set(c"name", this.words(env)?)?;
+        this.sizes(space)?;
+        let pages = this.count();
+        let pageList = env.array(pages as usize)?;
+        for (i in 0..pages) {
+            let page = env.nullObject()?;
+            this.sizes(page)?;
+            let objects = this.count();
+            let objectList = env.array(objects as usize)?;
+            for (j in 0..objects) {
+                let object = env.nullObject()?;
+                this.onto(object, c"allocated_bytes")?;
+                this.onto(object, c"object_count")?;
+                objectList.setAt(j, object)?;
+            }
+            page.set(c"object_statistics", objectList)?;
+            pageList.setAt(i, page)?;
+        }
+        space.set(c"page_stats", pageList)?;
+        let free_ = env.nullObject()?;
+        this.list(free_, c"bucket_size")?;
+        this.list(free_, c"free_count")?;
+        this.list(free_, c"free_size")?;
+        space.set(c"free_list_stats", free_)?;
+        return Ok(space);
+    }
+}
+
+/// getCppHeapStatistics(detail)
+/// Safety: V8 calls the two within the call, on this thread.
+fn getCppHeapStatistics(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (!int32Valued(call.argument(0))?) { return Err(badCall(env, "The \"type\" argument must be an integer")); }
+    let brief = call.argument(0).asInt32()? == 1;
+    var said = CppHeapSaid { numbers: Vector<f64>.create(), texts: Vector<Vector<u8>>.create(), whole: true, number: 0, text: 0 };
+    let known = unsafe { EdgeCeeCppHeap(env.raw(), brief, borrow mut said as *mut CppHeapSaid as *mut void, cppNumber, cppText) };
+    if (!known || !said.whole) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
+    let heap = env.nullObject()?;
+    said.sizes(heap)?;
+    let spaces = said.count();
+    let spaceList = env.array(spaces as usize)?;
+    for (i in 0..spaces) { spaceList.setAt(i, said.space(env)?)?; }
+    heap.set(c"space_statistics", spaceList)?;
+    let names = said.count();
+    let nameList = env.array(names as usize)?;
+    for (i in 0..names) { nameList.setAt(i, said.words(env)?)?; }
+    heap.set(c"type_names", nameList)?;
+    return Ok(heap);
+}
+
+// Garbage collections.
+
+const GC_MADE: u8 = 0;
+const GC_RUNS: u8 = 1;
+const GC_DONE: u8 = 2;
+
+/// A GCProfiler: it writes JSON of each collection from start() to stop(), once.
+struct GcProfiler {
+    env: *mut void;
+    phase: Cell<u8>;
+    out: RefCell<JsonWriter>;
+    watch: Cell<*mut void>;
+    /// The type of the collection that runs; 0 for none. One within another is not told of.
+    type_: Cell<u32>;
+    began: Cell<u64>;
+
+    /// Safety: the watch is this one's own, freed once, on the env's thread.
+    drop { if (!this.watch.get().isNull()) { unsafe { EdgeCeeGcWatchFree(this.watch.get()); } } }
+}
+
+impl Class for GcProfiler {
+    fn name() -> CStr<static> => c"GCProfiler";
+
+    /// Safety: the env outlives its objects' native sides.
+    fn construct(call: Call) -> Result<void, Failure> => Native.attach(call.receiver(), GcProfiler {
+        env: unsafe { call.env().raw() },
+        phase: Cell.create(GC_MADE),
+        out: RefCell.create(JsonWriter { out: Vector<u8>.create(), fd: 0 - 1, compact: false, indent: 0, follows: false }),
+        watch: Cell.create(0 as *mut void),
+        type_: Cell<u32>.create(0),
+        began: Cell<u64>.create(0),
+    });
+}
+
+/// The time of day in milliseconds; 0 when libuv cannot say.
+/// Safety: libuv fills a local.
+fn dayMillis() -> i64 {
+    var now: uv_timeval64_t;
+    if (unsafe { uv_gettimeofday(borrow mut now as *mut uv_timeval64_t) } != 0) { return 0; }
+    return now.tv_sec * 1000 + (now.tv_usec as i64) / 1000;
+}
+
+/// start(): once.
+/// Safety: V8 has the box's address until the watch is freed, which its drop does at the latest.
+fn gcStart(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = Native.of<GcProfiler>(call.receiver())?;
+    if (own.phase.get() != GC_MADE) { return env.undefined(); }
+    {
+        var guard = own.out.write();
+        let to = guard.data();
+        to.begin(123)?;
+        to.whole("version", 1)?;
+        to.signed("startTime", dayMillis())?;
+        to.beginAt("statistics".bytes(), 91)?;
+    }
+    let watch = unsafe { EdgeCeeGcWatchNew(own.env, own as *GcProfiler as *mut void, gcBegins, gcEnds) };
+    if (watch.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
+    own.watch.set(watch);
+    own.phase.set(GC_RUNS);
+    return env.undefined();
+}
+
+/// stop(): the JSON; undefined for a profiler that does not run.
+/// Safety: the watch is freed once.
+fn gcStop(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = Native.of<GcProfiler>(call.receiver())?;
+    if (own.phase.get() != GC_RUNS) { return env.undefined(); }
+    own.phase.set(GC_DONE);
+    unsafe { EdgeCeeGcWatchFree(own.watch.get()); }
+    own.watch.set(0 as *mut void);
+    var text = Vector<u8>.create();
+    {
+        var guard = own.out.write();
+        let to = guard.data();
+        to.end(93)?;
+        to.signed("endTime", dayMillis())?;
+        to.end(125)?;
+        text = bytesFrom(to.out.view())?;
+        to.out = Vector<u8>.create();
+    }
+    return env.decoded(text.view());
+}
+
+fn gcTypeName(type_: u32) -> StringView<static> => match (type_) {
+    1 => "Scavenge",
+    4 => "MarkSweepCompact",
+    8 => "IncrementalMarking",
+    16 => "ProcessWeakCallbacks",
+    _ => "Unknown",
+};
+
+/// Safety: `data` is the profiler that gcStart gave V8. Nothing here makes anything in the heap. So in both.
+@callback
+fn gcBegins(data: *mut void, type_: u32, _flags: u32) {
+    let own = unsafe { Ptr.toBorrow(data as *GcProfiler) };
+    if (own.type_.get() != 0) { return; }
+    let _ = gcBeganTo(own, type_);
+    own.type_.set(type_);
+    own.began.set(hrtime());
+}
+
+fn gcBeganTo(own: borrow GcProfiler, type_: u32) -> Result<void, Failure> {
+    var guard = own.out.write();
+    let to = guard.data();
+    to.begin(123)?;
+    to.text("gcType", gcTypeName(type_).bytes())?;
+    return gcHeapTo(to, "beforeGC", own.env);
+}
+
+/// Safety: as gcBegins.
+@callback
+fn gcEnds(data: *mut void, type_: u32, _flags: u32) {
+    let own = unsafe { Ptr.toBorrow(data as *GcProfiler) };
+    if (own.type_.get() != type_) { return; }
+    own.type_.set(0);
+    let _ = gcEndedTo(own, hrtime() - own.began.get());
+}
+
+fn gcEndedTo(own: borrow GcProfiler, took: u64) -> Result<void, Failure> {
+    var guard = own.out.write();
+    let to = guard.data();
+    to.real("cost", round<f64>(took) / 1000.0)?;
+    gcHeapTo(to, "afterGC", own.env)?;
+    return to.end(125);
+}
+
+/// The heap as V8 has it now.
+/// Safety: V8 writes 14 numbers, and four for a space, to locals; a space's name is V8's constant.
+fn gcHeapTo(to: borrow mut JsonWriter, name: StringView, env: *mut void) -> Result<void, Failure> {
+    var heap = [0u64; 14];
+    unsafe { EdgeCeeHeap(env, borrow mut heap[0] as *mut u64); }
+    to.beginAt(name.bytes(), 123)?;
+    to.beginAt("heapStatistics".bytes(), 123)?;
+    let names = [
+        "totalHeapSize", "totalHeapSizeExecutable", "totalPhysicalSize", "totalAvailableSize", "totalGlobalHandlesSize",
+        "usedGlobalHandlesSize", "usedHeapSize", "heapSizeLimit", "mallocedMemory", "externalMemory", "peakMallocedMemory",
+    ];
+    for (i in 0..names.length) { to.whole(names[i], heap[i])?; }
+    to.end(125)?;
+    to.beginAt("heapSpaceStatistics".bytes(), 91)?;
+    var index: usize = 0;
+    while (true) {
+        var space = [0u64; 4];
+        let called = unsafe { EdgeCeeHeapSpace(env, index, borrow mut space[0] as *mut u64) };
+        if (called.isNull()) { break; }
+        to.begin(123)?;
+        to.text("spaceName", threadText(called))?;
+        to.whole("spaceSize", space[0])?;
+        to.whole("spaceUsedSize", space[2])?;
+        to.whole("spaceAvailableSize", space[3])?;
+        to.whole("physicalSpaceSize", space[1])?;
+        to.end(125)?;
+        index += 1;
+    }
+    to.end(93)?;
+    return to.end(125);
+}
+
+impl Methods for GcProfiler {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"start", call: gcStart },
+        1 => Method { name: c"stop", call: gcStop },
+        _ => null,
+    };
+}
+
+// The bindings. The functions are in groups, for Node's order.
+
+struct V8First {}
+struct V8Spaces {}
+struct V8Last {}
+
+impl Methods for V8First {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"cachedDataVersionTag", call: cachedDataVersionTag },
+        1 => Method { name: c"setHeapSnapshotNearHeapLimit", call: setHeapSnapshotNearHeapLimit },
+        2 => Method { name: c"updateHeapStatisticsBuffer", call: updateHeapStatisticsBuffer },
+        3 => Method { name: c"updateHeapCodeStatisticsBuffer", call: updateHeapCodeStatisticsBuffer },
+        4 => Method { name: c"getCppHeapStatistics", call: getCppHeapStatistics },
+        _ => null,
+    };
+}
+
+impl Methods for V8Spaces {
+    fn method(index: usize) -> Method<static>? =>
+        if (index == 0) Method { name: c"updateHeapSpaceStatisticsBuffer", call: updateHeapSpaceStatisticsBuffer } else null;
+}
+
+impl Methods for V8Last {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setFlagsFromString", call: setFlagsFromString },
+        1 => Method { name: c"startCpuProfile", call: startCpuProfile },
+        2 => Method { name: c"stopCpuProfile", call: stopCpuProfile },
+        3 => Method { name: c"isStringOneByteRepresentation", call: isStringOneByteRepresentation },
+        4 => Method { name: c"getHashSeed", call: getHashSeed },
+        _ => null,
+    };
+}
+
+/// An array of so many numbers, on the binding and kept for the env.
+fn heapArray<K: Any>(binding: Value, name: CStr, count: usize) -> Result<void, Failure> {
+    let env = binding.env();
+    let array = env.typedArray(Typed.Float64, env.arrayBuffer(count * 8)?, 0, count)?;
+    keep<K>(array)?;
+    return binding.set(name, array);
+}
+
+/// Safety: V8 writes four numbers to a local, and a space's name is its constant.
+fn v8Binding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    heapArray<HeapNumbersKey>(binding, c"heapStatisticsBuffer", HEAP_NUMBERS)?;
+    heapArray<HeapCodeNumbersKey>(binding, c"heapCodeStatisticsBuffer", HEAP_CODE_NUMBERS)?;
+    heapArray<HeapSpaceNumbersKey>(binding, c"heapSpaceStatisticsBuffer", HEAP_SPACE_NUMBERS)?;
+    binding.methods<V8First>()?;
+    let spaces = env.array(0)?;
+    var count: u32 = 0;
+    while (true) {
+        var numbers = [0u64; 4];
+        let name = unsafe { EdgeCeeHeapSpace(env.raw(), count as usize, borrow mut numbers[0] as *mut u64) };
+        if (name.isNull()) { break; }
+        spaces.setAt(count, env.decoded(threadText(name))?)?;
+        count += 1;
+    }
+    binding.set(c"kHeapSpaces", spaces)?;
+    binding.methods<V8Spaces>()?;
+    heapIndexes(binding, [
+        c"kTotalHeapSizeIndex", c"kTotalHeapSizeExecutableIndex", c"kTotalPhysicalSizeIndex", c"kTotalAvailableSize",
+        c"kUsedHeapSizeIndex", c"kHeapSizeLimitIndex", c"kMallocedMemoryIndex", c"kPeakMallocedMemoryIndex",
+        c"kDoesZapGarbageIndex", c"kNumberOfNativeContextsIndex", c"kNumberOfDetachedContextsIndex",
+        c"kTotalGlobalHandlesSizeIndex", c"kUsedGlobalHandlesSizeIndex", c"kExternalMemoryIndex",
+    ][..])?;
+    heapIndexes(binding, [
+        c"kCodeAndMetadataSizeIndex", c"kBytecodeAndMetadataSizeIndex", c"kExternalScriptSourceSizeIndex",
+        c"kCPUProfilerMetaDataSizeIndex",
+    ][..])?;
+    heapIndexes(binding, [c"kSpaceSizeIndex", c"kSpaceUsedSizeIndex", c"kSpaceAvailableSizeIndex", c"kPhysicalSpaceSizeIndex"][..])?;
+    binding.methods<V8Last>()?;
+    // Node has this one as a fast call, which has no name.
+    binding.get(c"isStringOneByteRepresentation")?.define(c"name", env.string("")?, false, false, true)?;
+    binding.set(c"GCProfiler", classOf<GcProfiler>(env)?)?;
+    let detail = env.object()?;
+    constant(env, detail, c"DETAILED", 0, false)?;
+    constant(env, detail, c"BRIEF", 1, false)?;
+    binding.define(c"detailLevel", detail, false, true, true)?;
+    return Ok(binding);
+}
+
+/// The names, each with its number.
+fn heapIndexes(binding: Value, names: Slice<CStr>) -> Result<void, Failure> {
+    for (i in 0..names.length) { binding.set(names[i], binding.env().uint32(truncate<u32>(i))?)?; }
+    return Ok();
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env. So the next.
+@export("InitV8")
+unsafe fn installV8(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, v8Binding) as *mut napi_value__;
+
+/// queryObjects(prototype): the objects of this context that have it in their chain of prototypes.
+/// Safety: the handles are of this scope.
+fn queryObjects(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let prototype = call.argument(0);
+    let kind = prototype.kind()?;
+    if (kind != Kind.Object && kind != Kind.Function && kind != Kind.External) { return env.array(0); }
+    return Ok(unsafe { env.adopt(EdgeCeeQueryObjects(env.raw(), prototype.handle())) });
+}
+
+struct InternalOnlyV8 {}
+
+impl Methods for InternalOnlyV8 {
+    fn method(index: usize) -> Method<static>? => if (index == 0) Method { name: c"queryObjects", call: queryObjects } else null;
+}
+
+fn internalOnlyV8(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<InternalOnlyV8>()?;
+    return Ok(binding);
+}
+
+/// Safety: as installV8.
+@export("InitInternalOnlyV8")
+unsafe fn installInternalOnlyV8(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, internalOnlyV8) as *mut napi_value__;

@@ -1,11 +1,43 @@
 import napi;
 
-// A heap snapshot as a stream, Node's HeapSnapshotStream: it gives all of its JSON as soon as it is asked to read, in the
-// caller's time, and then its end; after that it is a stream that has closed. It is a stream as a TCP socket is one
-// (libuv_stream.cee), of a kind with no handle, that cannot be written to: where Node stops the process then, this throws.
+// Heap snapshots, as Node's heap_utils.cc: the binding heap_utils, which writes one to a file or gives it as a stream, and
+// the snapshot that is written when the heap is almost full (--heapsnapshot-near-heap-limit). V8 takes it and writes its
+// JSON, a piece at a time (edge/napi_heap_v8.cc).
+//
+// The stream is Node's HeapSnapshotStream: it gives all of the JSON as soon as it is asked to read, in the caller's time,
+// and then its end; after that it is a stream that has closed. It is a stream as a TCP socket is one (libuv_stream.cee),
+// of a kind with no handle, that cannot be written to: where Node stops the process then, this throws.
+// Not here: Node's own graph of its native objects, for which buildEmbedderGraph() gives an empty array.
+
+extern "C" {
+    fn EdgeCeeSnapshotTake(env: *mut void, internals: bool, numbers: bool) -> *void;
+    fn EdgeCeeSnapshotWrite(snapshot: *void, to: *mut void, piece: extern "C" fn(*mut void, *CChar, usize) -> bool) -> bool;
+    fn EdgeCeeSnapshotFree(snapshot: *void);
+    fn EdgeCeeHeapDefaults(totalMemory: u64, constrainedMemory: u64, limits: *mut u64);
+    fn EdgeCeeHeapFullWatch(env: *mut void, full: extern "C" fn(*mut void, usize, usize) -> usize, data: *mut void);
+    fn EdgeCeeHeapFullForget(env: *mut void, full: extern "C" fn(*mut void, usize, usize) -> usize);
+    fn EdgeCeeHeapLimitRestore(env: *mut void, share: f64);
+}
 
 /// The size of the pieces that V8 gives a snapshot in.
 const SNAPSHOT_PIECE: usize = 65536;
+
+/// A snapshot of V8's, of the env that it is used in.
+struct HeapSnapshot {
+    raw: *void;
+
+    /// Safety: the snapshot is this one's own, freed once, on the env's thread, while the env can still finalize.
+    drop { unsafe { EdgeCeeSnapshotFree(this.raw); } }
+}
+
+/// What a stream gives: a snapshot of this env, or the JSON of a worker's.
+enum Snapshot { Heap(HeapSnapshot), Text(Vector<u8>) }
+
+/// Safety: the env is live, on its thread, and out of any handle scope's reach nothing is made.
+fn snapshotTaken(env: *mut void, internals: bool, numbers: bool) -> HeapSnapshot? {
+    let raw = unsafe { EdgeCeeSnapshotTake(env, internals, numbers) };
+    return if (raw.isNull()) null else Some(HeapSnapshot { raw: raw });
+}
 
 struct HeapSnapshotClass {}
 
@@ -16,19 +48,19 @@ impl Methods for HeapSnapshotClass {
 impl Class for HeapSnapshotClass {
     fn name() -> CStr<static> => c"HeapSnapshotStream";
 
-    /// Only snapshotStream gives one its text; any other is a stream that has closed.
+    /// Only snapshotStream gives one a snapshot; any other is a stream that has closed.
     fn construct(call: Call) -> Result<void, Failure> => Ok();
 }
 
-/// A stream of the text.
-fn snapshotStream<region s>(env: Env<s>, text: Vector<u8>) -> Result<Value<s>, Failure> {
+/// A stream of the snapshot.
+fn snapshotStream<region s>(env: Env<s>, snapshot: Snapshot) -> Result<Value<s>, Failure> {
     let class_ = match (kept<HeapSnapshotClass>(env)?) {
         Some(known) => known,
         null => snapshotClass(env)?,
     };
     let object = class_.construct([])?;
     let own = streamNew(env, object, STREAM_SNAPSHOT)?;
-    let _ = own.snapshot.replace(Some(text));
+    let _ = own.snapshot.replace(Some(snapshot));
     own.phase.set(STREAM_OPEN);
     streamResource(env, own, object)?;
     return Ok(object);
@@ -46,26 +78,268 @@ fn snapshotClass<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
 }
 
 /// Gives the listeners all of it, and the end.
-/// Safety: the room is of `room.len` bytes, a listener's, and the text is this call's own. What a listener's JavaScript
-/// throws stops it, and is the caller's.
+/// Safety: the stream is the receiver's of the call that this is beneath. What a listener's JavaScript throws stops it, and
+/// is the caller's.
 fn snapshotReadAsk(own: borrow LibuvStream) -> i32 {
-    let text = own.snapshot.replace(null) ?? { return 0; };
-    var at: usize = 0;
-    while (at < text.length) {
-        let left = least(text.length - at, SNAPSHOT_PIECE - at % SNAPSHOT_PIECE);
-        let room = streamAsk(own, SNAPSHOT_PIECE);
-        if (room.base.isNull() || room.len == 0) {
-            streamHand(own, UV_ENOBUFS as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
-            break;
+    let snapshot = own.snapshot.replace(null) ?? { return 0; };
+    match (borrow snapshot) {
+        Snapshot.Heap(heap) => { let _ = unsafe { EdgeCeeSnapshotWrite(heap.raw, own as *LibuvStream as *mut void, snapshotGiven) }; }
+        Snapshot.Text(text) => {
+            var at: usize = 0;
+            while (at < text.length) {
+                let next = least(text.length, at + SNAPSHOT_PIECE);
+                if (!snapshotGive(own, text[at..next])) { break; }
+                at = next;
+            }
         }
-        let count = least(left, room.len);
-        unsafe { let _ = memmove(room.base as *mut void, text.view().ptr.add(at) as *void, count); }
-        own.bytesRead.set(own.bytesRead.get() + round<f64>(count));
-        streamHand(own, truncate<isize>(count), room);
-        if (unsafe { own.host.unwinding() }) { break; }
-        at += count;
     }
     if (!unsafe { own.host.unwinding() }) { streamHand(own, UV_EOF as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 }); }
     if (own.phase.get() == STREAM_OPEN) { own.phase.set(STREAM_CLOSED); }
     return 0;
+}
+
+/// Safety: `to` is snapshotReadAsk's stream, and the text V8's for the call.
+@callback
+fn snapshotGiven(to: *mut void, text: *CChar, length: usize) -> bool =>
+    snapshotGive(unsafe { Ptr.toBorrow(to as *LibuvStream) }, unsafe { Slice.fromRaw(text as *u8, length) });
+
+/// Gives the listeners a piece; false when no more is to be given.
+/// Safety: the room is of `room.len` bytes, a listener's, and the piece is live for the call.
+fn snapshotGive(own: borrow LibuvStream, piece: Slice<u8>) -> bool {
+    var at: usize = 0;
+    while (at < piece.length) {
+        let room = streamAsk(own, SNAPSHOT_PIECE);
+        if (room.base.isNull() || room.len == 0) {
+            streamHand(own, UV_ENOBUFS as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+            return false;
+        }
+        let count = least(piece.length - at, room.len);
+        unsafe { let _ = memmove(room.base as *mut void, piece.ptr.add(at) as *void, count); }
+        own.bytesRead.set(own.bytesRead.get() + round<f64>(count));
+        streamHand(own, truncate<isize>(count), room);
+        if (unsafe { own.host.unwinding() }) { return false; }
+        at += count;
+    }
+    return true;
+}
+
+// Files.
+
+struct SnapshotFile { fd: i32; error: i32; }
+
+/// Takes a snapshot and writes it to a file, WriteSnapshot: libuv's error, and what it is an error of.
+/// Safety: `fs` is a C local that libuv fills; the env is live, on its thread.
+fn snapshotWritten(env: *mut void, path: Slice<u8>, internals: bool, numbers: bool) -> Result<(i32, StringView<static>), Failure> {
+    let name = zeroEnded(path)?;
+    var fs: uv_fs_s;
+    // O_WRONLY | O_CREAT | O_TRUNC, for its owner alone.
+    let fd = unsafe { uv_fs_open(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, name.view().ptr as *CChar, 577, 384, 0 as extern "C" fn(*mut uv_fs_s)) };
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    if (fd < 0) { return Ok((fd, "open")); }
+    var file = SnapshotFile { fd: fd, error: UV_ENOMEM as i32 };
+    if (snapshotTaken(env, internals, numbers) is Some(snapshot)) {
+        file.error = 0;
+        let _ = unsafe { EdgeCeeSnapshotWrite(snapshot.raw, borrow mut file as *mut SnapshotFile as *mut void, snapshotFiled) };
+    }
+    let closed = unsafe { uv_fs_close(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, fd, 0 as extern "C" fn(*mut uv_fs_s)) };
+    unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+    if (file.error < 0) { return Ok((file.error, "write")); }
+    return Ok((closed, "close"));
+}
+
+/// Safety: `to` is snapshotWritten's file, and the text V8's for the call; libuv has written it by its return.
+@callback
+fn snapshotFiled(to: *mut void, text: *CChar, length: usize) -> bool {
+    let file = unsafe { Ptr.toBorrowMut(to as *mut SnapshotFile) };
+    var done: usize = 0;
+    while (done < length) {
+        var fs: uv_fs_s;
+        let piece = UvBuf { base: unsafe { (text as *mut u8).add(done) } as *mut CChar, len: length - done };
+        let wrote = unsafe { uv_fs_write(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, file.fd, borrow piece as *UvBuf as *uv_buf_t, 1, 0 - 1, 0 as extern "C" fn(*mut uv_fs_s)) };
+        unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
+        if (wrote < 0) {
+            file.error = wrote;
+            return false;
+        }
+        done += truncate<usize>(wrote);
+    }
+    return true;
+}
+
+/// The two flags of a call: for what is internal, and for numbers' values.
+/// Safety: the flags are read before any JavaScript runs.
+fn snapshotFlags(options: Value) -> Result<(bool, bool), Failure> {
+    let bytes = (if (options.isUint8Array()?) unsafe { options.contents()? } else null) ?? {
+        return Err(streamMisuse(options.env(), "The \"options\" argument must be a Uint8Array"));
+    };
+    if (bytes.length < 2) { return Err(streamMisuse(options.env(), "The \"options\" argument must have two flags")); }
+    return Ok((bytes[0] != 0, bytes[1] != 0));
+}
+
+/// triggerHeapSnapshot(path, options): the path, or for undefined the name of the file that is made in the working directory.
+/// Safety: the env is the call's.
+fn triggerHeapSnapshot(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let given = call.argument(0);
+    let (internals, numbers) = snapshotFlags(call.argument(1))?;
+    let unnamed = given.kind()? == Kind.Undefined;
+    let path = if (unnamed) diagnosticName(unsafe { env.raw() }, "Heap", ".heapsnapshot")? else bytesFrom(upToZero(fsPath(env, given)?.view()))?;
+    if (unnamed) {
+        var here = Vector<u8>.create();
+        let _ = workingDirectory(mut here)?;
+        permit(env, SCOPE_WRITE, here.view())?;
+    } else {
+        permit(env, SCOPE_WRITE, path.view())?;
+    }
+    let (error, syscall) = snapshotWritten(unsafe { env.raw() }, path.view(), internals, numbers)?;
+    if (error < 0) { return Err(env.throw_(uvException(env, error, syscall, null, Some(path.view()))?)); }
+    return if (unnamed) env.decoded(path.view()) else Ok(given);
+}
+
+/// createHeapSnapshotStream(options)
+/// Safety: as triggerHeapSnapshot.
+fn createHeapSnapshotStream(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let (internals, numbers) = snapshotFlags(call.argument(0))?;
+    let snapshot = snapshotTaken(unsafe { env.raw() }, internals, numbers) ?? {
+        return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
+    };
+    return snapshotStream(env, Snapshot.Heap(snapshot));
+}
+
+fn buildEmbedderGraph(call: Call) -> Result<Value, Failure> => call.env().array(0);
+
+struct HeapUtils {}
+
+impl Methods for HeapUtils {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"buildEmbedderGraph", call: buildEmbedderGraph },
+        1 => Method { name: c"triggerHeapSnapshot", call: triggerHeapSnapshot },
+        2 => Method { name: c"createHeapSnapshotStream", call: createHeapSnapshotStream },
+        _ => null,
+    };
+}
+
+fn heapUtils(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<HeapUtils>()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitHeapUtils")
+unsafe fn installHeapUtils(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, heapUtils) as *mut napi_value__;
+
+// A heap that is almost full.
+
+/// An env that writes snapshots then: a box that an object kept for the env owns.
+struct HeapWatch {
+    env: *mut void;
+    host: Host;
+    /// Where its files go; empty for the working directory.
+    directory: Vector<u8>;
+    /// The young generation's most, by which the limit is raised: a snapshot can move all of it to the old one.
+    young: usize;
+    limit: Cell<u32>;
+    taken: Cell<u32>;
+    watching: Cell<bool>;
+    /// A snapshot is being taken, which can fill the heap again.
+    inside: Cell<bool>;
+}
+
+/// Writes at most `limit` snapshots of the env's heap when it is almost full.
+/// Safety: V8 has the box's address until heapWatchEnd, which the env's teardown calls before the object goes: the hook is
+/// added after the one that lets kept objects go, and runs before it.
+fn heapWatch(env: Env, limit: u32) -> Result<void, Failure> {
+    var watched = kept<HeapWatch>(env)?;
+    if (watched is null) {
+        let object = env.object()?;
+        Native.attach(object, HeapWatch {
+            env: unsafe { env.raw() },
+            host: env.host(),
+            directory: bytesFrom(envOptions(env)?.now.text("--diagnostic-dir"))?,
+            young: youngMost(env),
+            limit: Cell.create(0u32),
+            taken: Cell.create(0u32),
+            watching: Cell.create(false),
+            inside: Cell.create(false),
+        })?;
+        keep<HeapWatch>(object)?;
+        watched = Some(object);
+    }
+    let watch = Native.of<HeapWatch>(watched ?? { return Ok(); })?;
+    if (!watch.watching.get()) {
+        unsafe { env.host().addCleanup(heapWatchTornDown, watch as *HeapWatch as *mut void)?; }
+        unsafe { EdgeCeeHeapFullWatch(watch.env, heapAlmostFull, watch as *HeapWatch as *mut void); }
+        watch.watching.set(true);
+    }
+    watch.limit.set(limit);
+    return Ok();
+}
+
+/// The most bytes that the env's young generation has: a worker's as it was made with, or V8's for this machine.
+/// Safety: V8 writes three numbers; libuv's functions take nothing.
+fn youngMost(env: Env) -> usize {
+    if (workerOfEnv(env.id()) is Some(worker)) {
+        let own = worker.matter.lock().data().limits[0] * MEGABYTE;
+        if (own > 0.0) { return checkedTruncate<usize>(own) ?? 0; }
+    }
+    var limits = [0u64; 3];
+    unsafe { EdgeCeeHeapDefaults(uv_get_total_memory(), uv_get_constrained_memory(), borrow mut limits[0] as *mut u64); }
+    return limits[0] as usize;
+}
+
+/// Safety: the hook has been added and V8 told, both once, and both are taken back here.
+fn heapWatchEnd(watch: borrow HeapWatch) {
+    if (!watch.watching.get()) { return; }
+    watch.watching.set(false);
+    unsafe {
+        EdgeCeeHeapFullForget(watch.env, heapAlmostFull);
+        watch.host.removeCleanup(heapWatchTornDown, watch as *HeapWatch as *mut void);
+    }
+}
+
+/// Safety: `data` is the box that heapWatch hooked, whose object lives.
+@callback
+fn heapWatchTornDown(data: *mut void) {
+    let watch = unsafe { Ptr.toBorrow(data as *HeapWatch) };
+    if (!watch.watching.get()) { return; }
+    watch.watching.set(false);
+    unsafe { EdgeCeeHeapFullForget(watch.env, heapAlmostFull); }
+}
+
+/// Environment::NearHeapLimitCallback: V8 asks for a higher limit, or its heap is full.
+/// Safety: as heapWatchTornDown. V8 calls this on the env's thread, where it lets a snapshot be taken.
+@callback
+fn heapAlmostFull(data: *mut void, limit: usize, _initial: usize) -> usize {
+    let watch = unsafe { Ptr.toBorrow(data as *HeapWatch) };
+    let raised = limit + watch.young;
+    if (watch.inside.get()) { return raised; }
+    if (watch.young as u64 > unsafe { uv_get_available_memory() }) {
+        heapWatchEnd(watch);
+        return raised;
+    }
+    watch.inside.set(true);
+    let _ = heapSaved(watch);
+    watch.taken.set(watch.taken.get() + 1);
+    if (watch.taken.get() == watch.limit.get()) { heapWatchEnd(watch); }
+    unsafe { EdgeCeeHeapLimitRestore(watch.env, 0.95); }
+    watch.inside.set(false);
+    return raised;
+}
+
+fn heapSaved(watch: borrow HeapWatch) -> Result<void, Failure> {
+    var path = bytesFrom(watch.directory.view())?;
+    if (path.length == 0) { let _ = workingDirectory(mut path)?; }
+    path.push(47)?;
+    path.extend(diagnosticName(watch.env, "Heap", ".heapsnapshot")?.view())?;
+    let (error, _) = snapshotWritten(watch.env, path.view(), true, true)?;
+    commandSays([(if (error < 0) "Failed to write snapshot to " else "Wrote snapshot to ").bytes(), path.view(), "\n".bytes()][..]);
+    return Ok();
+}
+
+/// --heapsnapshot-near-heap-limit, as the env begins.
+fn heapWatchBegun(env: Env) -> Result<void, Failure> {
+    let limit = optionNumber(env, "--heapsnapshot-near-heap-limit")?;
+    return if (limit > 0) heapWatch(env, truncate<u32>(limit)) else Ok();
 }

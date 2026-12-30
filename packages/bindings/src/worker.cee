@@ -320,6 +320,7 @@ impl Class for WorkerClass {
             cpuProfiles: RefCell<Vector<WorkerProfile>>.create(Vector<WorkerProfile>.create()),
             lastProfile: Cell<u32>.create(0),
             heapProfile: Cell.create(0 as *mut void),
+            heapFullAt: Cell<usize>.create(0),
         })?);
         Native.attach(object, WorkerOwner { worker: raw })?;
         let worker = workerBox(raw);
@@ -771,7 +772,7 @@ fn takerTold(env: Env, taking: borrow Taking, done: borrow WorkerDone) -> Result
         first = heapNumbers(env, done)?;
     } else if (done.kind == ASK_SNAPSHOT) {
         let before = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), takerOf(taking).async_.id.get()) };
-        let made = if (done.failed == 0) snapshotStream(env, bytesFrom(done.text.view())?) else env.undefined();
+        let made = if (done.failed == 0) snapshotStream(env, Snapshot.Text(bytesFrom(done.text.view())?)) else env.undefined();
         let _ = unsafe { EdgeAsyncWrapSwapDefaultTriggerAsyncId(env.raw(), before) };
         first = made?;
     } else if (done.failed != 0) {
@@ -837,15 +838,10 @@ fn heapNumbers<region s>(env: Env<s>, done: borrow WorkerDone) -> Result<Value<s
 }
 
 /// takeHeapSnapshot(options): two flags in a Uint8Array, for what is internal and for numbers' values.
-/// Safety: the flags are read before any JavaScript runs.
 fn workerSnapshot(call: Call) -> Result<Value, Failure> {
     if (workerIn(call)? is null) { return call.env().undefined(); }
-    let options = call.argument(0);
-    let bytes = (if (options.isUint8Array()?) unsafe { options.contents()? } else null) ?? {
-        return Err(streamMisuse(call.env(), "The \"options\" argument must be a Uint8Array"));
-    };
-    if (bytes.length < 2) { return Err(streamMisuse(call.env(), "The \"options\" argument must have two flags")); }
-    let detail: u32 = (if (bytes[0] != 0) 1 else 0) + (if (bytes[1] != 0) 2 else 0);
+    let (internals, numbers) = snapshotFlags(call.argument(0))?;
+    let detail: u32 = (if (internals) 1 else 0) + (if (numbers) 2 else 0);
     return workerAsked(call, ASK_SNAPSHOT, detail);
 }
 

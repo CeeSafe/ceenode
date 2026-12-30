@@ -61,6 +61,8 @@ same options "$N" options-dump.js
 same permission "$N" permission-dump.js
 same "diagnostic reports" "$N" report-dump.js
 same "trace events" "$N" trace-dump.js
+same "V8 and its heap" "$N" v8-dump.js
+same "serializers" "$N" serdes-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -123,6 +125,7 @@ misuse builtins-misuse.js
 misuse permission-misuse.js
 misuse report-misuse.js
 misuse trace-misuse.js
+misuse v8-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.

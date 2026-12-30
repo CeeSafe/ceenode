@@ -8,8 +8,9 @@ import napi;
 //   host marks nodeStart in main(), v8Start when V8 is up, environment when each env is attached and the loop's start
 //   and exit around its event loop, through EdgePerformanceMark. Milestones and observer counts share one buffer.
 // - The entries of HTTP/2's sessions and streams come from http2_stream.cee, through hasObserver and emitEntry.
-// Not here: garbage collection entries, since N-API has no GC callbacks (installGarbageCollectionTracking does
-// nothing); a histogram posted to a worker, which Edge.js's C++ messaging binding cannot clone; and the event-loop
+// - V8 says when it collects garbage, by an extension of the provider's (edge/napi_heap_v8.cc), while an observer asks for
+//   'gc' entries.
+// Not here: a histogram posted to a worker, which Edge.js's C++ messaging binding cannot clone; and the event-loop
 // histogram's AsyncWrap methods (getAsyncId, asyncReset, getProviderType). Where Node stops the process on a wrong
 // argument (a CHECK), this throws.
 
@@ -103,6 +104,12 @@ struct PerfState {
     histogramClass: RefCell<Reference?>;
     /// The histogram for the next Histogram that is made, one that a message brought.
     handed: RefCell<Arc<Mutex<Recording>>?>;
+    /// V8's watch of the garbage collections while an observer asks for them; the type of the one that runs, or 0, and
+    /// when it began; and where its entry waits.
+    gcWatch: Cell<*mut void>;
+    gcType: Cell<u32>;
+    gcBegan: Cell<u64>;
+    gcQueue: Cell<*mut Immediates>;
 }
 
 impl PerfState {
@@ -126,6 +133,10 @@ impl PerfState {
             intervalClass: RefCell<Reference?>.create(null),
             histogramClass: RefCell<Reference?>.create(null),
             handed: RefCell<Arc<Mutex<Recording>>?>.create(null),
+            gcWatch: Cell.create(0 as *mut void),
+            gcType: Cell<u32>.create(0),
+            gcBegan: Cell<u64>.create(0),
+            gcQueue: Cell.create(0 as *mut Immediates),
         };
     }
 }
@@ -948,10 +959,89 @@ fn setupObservers(call: Call) -> Result<Value, Failure> {
     return env.undefined();
 }
 
-/// GC entries need V8's GC callbacks, which N-API does not give: these do nothing.
-fn installGarbageCollectionTracking(call: Call) -> Result<Value, Failure> => call.env().undefined();
+// Garbage collections.
 
-fn removeGarbageCollectionTracking(call: Call) -> Result<Value, Failure> => call.env().undefined();
+/// installGarbageCollectionTracking(): each collection from now makes a 'gc' entry.
+/// Safety: V8 has the state's address until gcForget, which runs before the state and the queue go: its hook is added
+/// after theirs.
+fn installGarbageCollectionTracking(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = stateFor(env.host(), env.id())?;
+    if (!state.gcWatch.get().isNull()) { return env.undefined(); }
+    state.gcQueue.set(immediatesFor(env)?);
+    let data = state as *PerfState as *mut void;
+    unsafe { env.host().addCleanup(gcForget, data)?; }
+    state.gcType.set(0);
+    state.gcWatch.set(unsafe { EdgeCeeGcWatchNew(env.raw(), data, gcMarkBegin, gcMarkEnd) });
+    return env.undefined();
+}
+
+/// Safety: the hook is taken back with the watch.
+fn removeGarbageCollectionTracking(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let state = stateFor(env.host(), env.id())?;
+    if (state.gcWatch.get().isNull()) { return env.undefined(); }
+    let data = state as *PerfState as *mut void;
+    unsafe { env.host().removeCleanup(gcForget, data); }
+    gcForget(data);
+    return env.undefined();
+}
+
+/// Safety: `data` is the live state that V8 was given. So in the three.
+@callback
+fn gcForget(data: *mut void) {
+    let state = unsafe { Ptr.toBorrow(data as *PerfState) };
+    if (!state.gcWatch.get().isNull()) { unsafe { EdgeCeeGcWatchFree(state.gcWatch.get()); } }
+    state.gcWatch.set(0 as *mut void);
+    state.gcType.set(0);
+}
+
+/// Safety: as gcForget.
+@callback
+fn gcMarkBegin(data: *mut void, type_: u32, _flags: u32) {
+    let state = unsafe { Ptr.toBorrow(data as *PerfState) };
+    if (state.gcType.get() != 0) { return; }
+    state.gcBegan.set(hrtime());
+    state.gcType.set(type_);
+}
+
+/// Safety: as gcForget; nothing is made in the heap here: the entry waits for the loop, which it does not keep.
+@callback
+fn gcMarkEnd(data: *mut void, type_: u32, flags: u32) {
+    let state = unsafe { Ptr.toBorrow(data as *PerfState) };
+    if (state.gcType.get() != type_) { return; }
+    state.gcType.set(0);
+    let mark = GcMark { env: state.host, state: state as *PerfState, type_: type_, flags: flags, began: state.gcBegan.get(), ended: hrtime() };
+    let Ok(made) = Box.create(mark) else { return; };
+    immediatesPut(state.gcQueue.get(), Box.intoRaw(made) as *mut void, gcMarkTold, false);
+}
+
+/// A collection that is over.
+struct GcMark { env: Host; state: *PerfState; type_: u32; flags: u32; began: u64; ended: u64; }
+
+/// Safety: `data` is gcMarkEnd's box, given here once. A live call comes before the env's teardown, and so the state's.
+fn gcMarkTold(host: Host, data: *mut void, live: bool) {
+    let mark: Box<GcMark> = unsafe { Box.fromRaw(data as *mut GcMark) };
+    if (live) { unsafe { host.enter<GcMark>(borrow mark); } }
+}
+
+impl Entry for GcMark {
+    /// Safety: as gcMarkTold.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let details = env.object()?;
+        details.set(c"kind", env.uint32(this.type_)?)?;
+        details.set(c"flags", env.uint32(this.flags)?)?;
+        let emitting = Emitting {
+            state: unsafe { Ptr.toBorrow(this.state) },
+            name: "gc".bytes(),
+            entryType: "gc".bytes(),
+            startTime: toF64(this.began - ORIGIN.load()) / 1000000.0,
+            duration: toF64(this.ended) / 1000000.0 - toF64(this.began) / 1000000.0,
+            details: unsafe { details.handle() },
+        };
+        return emitting.run(env);
+    }
+}
 
 /// ToPerformanceEntryTypeEnum: an entry type's index, or null for one Node does not have.
 fn entryIndex(name: Slice<u8>) -> usize? {

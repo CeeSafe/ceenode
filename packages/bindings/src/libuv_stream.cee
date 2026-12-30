@@ -168,7 +168,7 @@ struct LibuvStream {
     /// What a stream of an HTTP/2 session has; null for any other kind.
     http2: Cell<*mut H2StreamState>;
     /// The text of a heap snapshot, until it is read; null for any other kind.
-    snapshot: RefCell<Vector<u8>?>;
+    snapshot: RefCell<Snapshot?>;
 
     /// Safety: the stream is the one this was made with, which nothing uses after its state.
     drop {
@@ -332,7 +332,7 @@ fn streamNew<region s>(env: Env<s>, object: Value<s>, kind: i32) -> Result<borro
         file: FileState.none(),
         tls: Cell.create(0 as *mut TlsState),
         http2: Cell.create(0 as *mut H2StreamState),
-        snapshot: RefCell<Vector<u8>?>.create(null),
+        snapshot: RefCell<Snapshot?>.create(null),
     })?);
     unsafe { streamListenersBegin(env.raw(), stream, raw as *mut void); }
     Native.attach(object, StreamOwner { state: raw })?;

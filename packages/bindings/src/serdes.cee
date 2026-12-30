@@ -1,0 +1,452 @@
+import napi;
+
+// internalBinding('serdes'): v8.Serializer and v8.Deserializer, as Node's node_serdes.cc. V8 writes and reads the values,
+// through an extension of the V8 provider's (edge/napi_heap_v8.cc); the object's own functions are asked, here, about what
+// V8 does not know: _writeHostObject, _readHostObject, _getSharedArrayBufferId and _getDataCloneError.
+// A deserializer reads the memory that it was given, not a copy, as Node's does, and holds it: what JavaScript could give
+// back to the system meanwhile, a resizable buffer's, is copied. Where Node stops the process (a _getDataCloneError that
+// is no function) this throws V8's own error.
+
+extern "C" {
+    /// What a serializer has goes with the object, in the collection that takes it; EdgeCeeSerializerFree lets go of the rest.
+    fn EdgeCeeSerializerNew(env: *mut void, object: *mut void, hooks: *SerdesHooks) -> *mut void;
+    fn EdgeCeeSerializerFree(own: *mut void);
+    fn EdgeCeeSerializerHeader(own: *mut void);
+    /// This and EdgeCeeDeserializerValue return SERDES_DONE and the others; `call` is given to the hooks.
+    fn EdgeCeeSerializerValue(env: *mut void, own: *mut void, call: *mut void, value: *mut void, wrote: *mut bool) -> i32;
+    fn EdgeCeeSerializerRelease(own: *mut void, size: *mut usize) -> *mut u8;
+    fn EdgeCeeSerializerTransfer(own: *mut void, id: u32, buffer: *mut void) -> bool;
+    fn EdgeCeeSerializerUint32(own: *mut void, value: u32);
+    fn EdgeCeeSerializerUint64(own: *mut void, value: u64);
+    fn EdgeCeeSerializerDouble(own: *mut void, value: f64);
+    fn EdgeCeeSerializerBytes(own: *mut void, data: *void, length: usize);
+    fn EdgeCeeSerializerViews(own: *mut void, asHostObjects: bool);
+
+    /// So for a deserializer, whose is the share that is held, once it is made; it copies the bytes when there is none.
+    fn EdgeCeeDeserializerNew(env: *mut void, object: *mut void, hooks: *SerdesHooks, held: *mut void, data: *u8, length: usize) -> *mut void;
+    fn EdgeCeeDeserializerFree(own: *mut void);
+    fn EdgeCeeDeserializerHeader(env: *mut void, own: *mut void, read: *mut bool) -> i32;
+    fn EdgeCeeDeserializerValue(env: *mut void, own: *mut void, call: *mut void, value: *mut *mut void) -> i32;
+    fn EdgeCeeDeserializerTransfer(own: *mut void, id: u32, buffer: *mut void) -> bool;
+    fn EdgeCeeDeserializerVersion(own: *mut void) -> u32;
+    fn EdgeCeeDeserializerUint32(own: *mut void, value: *mut u32) -> bool;
+    fn EdgeCeeDeserializerUint64(own: *mut void, value: *mut u64) -> bool;
+    fn EdgeCeeDeserializerDouble(own: *mut void, value: *mut f64) -> bool;
+    fn EdgeCeeDeserializerBytes(own: *mut void, length: usize, at: *mut usize) -> bool;
+}
+
+const SERDES_DONE: i32 = 0;
+/// An exception, or the env's termination, is pending; the third outcome is that V8 gave nothing and threw nothing.
+const SERDES_PENDING: i32 = 1;
+
+/// What a hook answers: it is done, it threw, or the object has no such function.
+const HOOK_DONE: i32 = 0;
+const HOOK_THREW: i32 = 1;
+const HOOK_NONE: i32 = 2;
+
+/// What V8 asks (EdgeCeeSerdesHooks in edge/napi_heap_v8.cc).
+@repr(C)
+struct SerdesHooks {
+    cloneError: extern "C" fn(*mut void, *mut void);
+    writeHost: extern "C" fn(*mut void, *mut void) -> i32;
+    sharedId: extern "C" fn(*mut void, *mut void, *mut u32) -> i32;
+    readHost: extern "C" fn(*mut void, *mut *mut void) -> i32;
+}
+
+fn serdesHooks() -> SerdesHooks =>
+    SerdesHooks { cloneError: serdesCloneError, writeHost: serdesWriteHost, sharedId: serdesSharedId, readHost: serdesReadHost };
+
+/// A writeValue() or readValue() that runs: the env, and the handle of the object that it is on.
+struct SerdesCall { env: *mut void; object: *mut void; }
+
+/// A question of V8's in it: what it is about, and what came of it.
+struct SerdesAsked { object: *mut void; value: *mut void; id: u32; answer: i32; }
+
+/// Safety: `call` is the SerdesCall of the call that V8 is beneath, on its stack, and `value` a handle of V8's for as long
+/// as this. So in the four hooks.
+fn serdesAsk(call: *mut void, value: *mut void, how: fn(Env, *mut void) -> Result<Value, Failure>) -> SerdesAsked {
+    let now = unsafe { Ptr.toBorrow(call as *SerdesCall) };
+    var asked = SerdesAsked { object: now.object, value: value, id: 0, answer: HOOK_THREW };
+    let _ = unsafe { enterWith(now.env, borrow mut asked as *mut SerdesAsked as *mut void, how) };
+    return asked;
+}
+
+/// Safety: as serdesAsk.
+@callback
+fn serdesCloneError(call: *mut void, message: *mut void) { let _ = serdesAsk(call, message, cloneErrorAsked); }
+
+/// Safety: as serdesAsk.
+@callback
+fn serdesWriteHost(call: *mut void, object: *mut void) -> i32 => serdesAsk(call, object, writeHostAsked).answer;
+
+/// Safety: as serdesAsk; `id` is V8's local.
+@callback
+fn serdesSharedId(call: *mut void, buffer: *mut void, id: *mut u32) -> i32 {
+    let asked = serdesAsk(call, buffer, sharedIdAsked);
+    unsafe { id.write(asked.id); }
+    return asked.answer;
+}
+
+/// Safety: as serdesAsk; `object` is V8's local, which gets a handle of the scope that V8 asks in.
+@callback
+fn serdesReadHost(call: *mut void, object: *mut *mut void) -> i32 {
+    let asked = serdesAsk(call, 0 as *mut void, readHostAsked);
+    unsafe { object.write(asked.value); }
+    return asked.answer;
+}
+
+/// Safety: `data` is serdesAsk's, whose handles are live meanwhile. So in the four.
+fn cloneErrorAsked(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asked = unsafe { Ptr.toBorrow(data as *SerdesAsked) };
+    let object = unsafe { env.adopt(asked.object) };
+    let message = unsafe { env.adopt(asked.value) };
+    let make = object.get(c"_getDataCloneError")?;
+    if (make.kind()? != Kind.Function) { return Err(env.throw_(env.errorWith(message)?)); }
+    return Err(env.throw_(make.call(object, [message][..])?));
+}
+
+/// Safety: as cloneErrorAsked.
+fn writeHostAsked(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asked = unsafe { Ptr.toBorrowMut(data as *mut SerdesAsked) };
+    let object = unsafe { env.adopt(asked.object) };
+    let write = object.get(c"_writeHostObject")?;
+    if (write.kind()? != Kind.Function) {
+        asked.answer = HOOK_NONE;
+        return env.undefined();
+    }
+    let _ = write.call(object, [unsafe { env.adopt(asked.value) }][..])?;
+    asked.answer = HOOK_DONE;
+    return env.undefined();
+}
+
+/// Safety: as cloneErrorAsked.
+fn sharedIdAsked(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asked = unsafe { Ptr.toBorrowMut(data as *mut SerdesAsked) };
+    let object = unsafe { env.adopt(asked.object) };
+    let give = object.get(c"_getSharedArrayBufferId")?;
+    if (give.kind()? != Kind.Function) {
+        asked.answer = HOOK_NONE;
+        return env.undefined();
+    }
+    asked.id = h2Uint32(give.call(object, [unsafe { env.adopt(asked.value) }][..])?)?;
+    asked.answer = HOOK_DONE;
+    return env.undefined();
+}
+
+/// Safety: as cloneErrorAsked; the handle it leaves is in the scope of V8's question, which this one's caller opened.
+fn readHostAsked(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let asked = unsafe { Ptr.toBorrowMut(data as *mut SerdesAsked) };
+    let object = unsafe { env.adopt(asked.object) };
+    let read = object.get(c"_readHostObject")?;
+    if (read.kind()? != Kind.Function) {
+        asked.answer = HOOK_NONE;
+        return env.undefined();
+    }
+    let made = read.call(object, [])?;
+    let kind = made.kind()?;
+    if (kind != Kind.Object && kind != Kind.Function && kind != Kind.External) {
+        return Err(env.throwPlainTypeError("readHostObject must return an object"));
+    }
+    asked.value = unsafe { made.handle() };
+    asked.answer = HOOK_DONE;
+    return Ok(made);
+}
+
+// Serializer.
+
+struct Serializer {
+    raw: *mut void;
+
+    /// Safety: V8's serializer is this one's own, and none of its calls runs: the object of one that does is alive.
+    drop { unsafe { EdgeCeeSerializerFree(this.raw); } }
+}
+
+impl Class for Serializer {
+    fn name() -> CStr<static> => c"Serializer";
+
+    fn uncalled() -> (StringView<static>, StringView<static>) =>
+        ("ERR_CONSTRUCT_CALL_REQUIRED", "Class constructor Serializer cannot be invoked without 'new'");
+
+    /// Safety: the hooks are copied in the call.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let hooks = serdesHooks();
+        let raw = unsafe { EdgeCeeSerializerNew(call.env().raw(), call.receiver().handle(), borrow hooks as *SerdesHooks) };
+        if (raw.isNull()) { return Err(call.env().throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
+        return Native.attach(call.receiver(), Serializer { raw: raw });
+    }
+}
+
+fn serializerIn(call: Call) -> Result<*mut void, Failure> => Ok(Native.of<Serializer>(call.receiver())?.raw);
+
+/// Safety: the serializer is the receiver's, live for the call. So in all of these.
+fn writeHeader(call: Call) -> Result<Value, Failure> {
+    unsafe { EdgeCeeSerializerHeader(serializerIn(call)?); }
+    return call.env().undefined();
+}
+
+/// writeValue(value): true, or undefined when V8 gives up without an exception.
+/// Safety: as writeHeader; the hooks run within the call, with the SerdesCall on its stack.
+fn writeValue(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = serializerIn(call)?;
+    let now = unsafe { SerdesCall { env: env.raw(), object: call.receiver().handle() } };
+    var wrote = false;
+    return match (unsafe { EdgeCeeSerializerValue(env.raw(), own, borrow now as *SerdesCall as *mut void, call.argument(0).handle(), borrow mut wrote as *mut bool) }) {
+        SERDES_DONE => env.boolean(wrote),
+        SERDES_PENDING => Err(Failure.Pending),
+        _ => env.undefined(),
+    };
+}
+
+/// releaseBuffer(): a Buffer over what was written, which the serializer then has no more.
+/// Safety: as writeHeader; the bytes are malloc's and the ArrayBuffer's from the call that makes it.
+fn releaseBuffer(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var size: usize = 0;
+    let data = unsafe { EdgeCeeSerializerRelease(serializerIn(call)?, borrow mut size as *mut usize) } as *mut void;
+    if (size == 0) {
+        unsafe { free(data); }
+        return env.buffer("".bytes());
+    }
+    let raw = unsafe { EdgeCeeMemoryBuffer(env.raw(), data, size, serdesFreed) };
+    if (raw.isNull()) {
+        unsafe { free(data); }
+        return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"));
+    }
+    let bytes = env.typedArray(Typed.Uint8, unsafe { env.adopt(raw) }, 0, size)?;
+    if (kept<BufferPrototypeKey>(env)? is Some(prototype)) {
+        let _ = env.builtins()?.get(c"setPrototypeOf")?.call(env.undefined()?, [bytes, prototype][..])?;
+    }
+    return Ok(bytes);
+}
+
+/// Safety: called once, when nothing has the memory any more; on any thread.
+@callback
+fn serdesFreed(data: *mut void, _size: usize, _none: *mut void) { unsafe { free(data); } }
+
+/// transferArrayBuffer(id, arrayBuffer)
+/// Safety: as writeHeader.
+fn serializerTransfer(call: Call) -> Result<Value, Failure> {
+    let own = serializerIn(call)?;
+    let id = h2Uint32(call.argument(0))?;
+    if (!unsafe { EdgeCeeSerializerTransfer(own, id, call.argument(1).handle()) }) {
+        return Err(badCall(call.env(), "arrayBuffer must be an ArrayBuffer"));
+    }
+    return call.env().undefined();
+}
+
+/// Safety: as writeHeader.
+fn writeUint32(call: Call) -> Result<Value, Failure> {
+    let own = serializerIn(call)?;
+    let value = h2Uint32(call.argument(0))?;
+    unsafe { EdgeCeeSerializerUint32(own, value); }
+    return call.env().undefined();
+}
+
+/// writeUint64(high, low)
+/// Safety: as writeHeader.
+fn writeUint64(call: Call) -> Result<Value, Failure> {
+    let own = serializerIn(call)?;
+    let high = h2Uint32(call.argument(0))?;
+    let low = h2Uint32(call.argument(1))?;
+    unsafe { EdgeCeeSerializerUint64(own, ((high as u64) << 32) | low as u64); }
+    return call.env().undefined();
+}
+
+/// Safety: as writeHeader.
+fn writeDouble(call: Call) -> Result<Value, Failure> {
+    let own = serializerIn(call)?;
+    let value = call.argument(0).toNumber()?;
+    unsafe { EdgeCeeSerializerDouble(own, value); }
+    return call.env().undefined();
+}
+
+/// Safety: as writeHeader; V8 copies the bytes, and runs no JavaScript.
+fn writeRawBytes(call: Call) -> Result<Value, Failure> {
+    let own = serializerIn(call)?;
+    let source = call.argument(0);
+    if (!source.isArrayBufferView()?) { return Err(badCall(call.env(), "source must be a TypedArray or a DataView")); }
+    let bytes = unsafe { viewBytes(source)? };
+    unsafe { EdgeCeeSerializerBytes(own, bytes.ptr as *void, bytes.length); }
+    return call.env().undefined();
+}
+
+/// Safety: as writeHeader.
+fn treatViewsAsHostObjects(call: Call) -> Result<Value, Failure> {
+    let own = serializerIn(call)?;
+    let on = call.argument(0).truthy()?;
+    unsafe { EdgeCeeSerializerViews(own, on); }
+    return call.env().undefined();
+}
+
+impl Methods for Serializer {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"writeHeader", call: writeHeader },
+        1 => Method { name: c"writeValue", call: writeValue },
+        2 => Method { name: c"releaseBuffer", call: releaseBuffer },
+        3 => Method { name: c"transferArrayBuffer", call: serializerTransfer },
+        4 => Method { name: c"writeUint32", call: writeUint32 },
+        5 => Method { name: c"writeUint64", call: writeUint64 },
+        6 => Method { name: c"writeDouble", call: writeDouble },
+        7 => Method { name: c"writeRawBytes", call: writeRawBytes },
+        8 => Method { name: c"_setTreatArrayBufferViewsAsHostObjects", call: treatViewsAsHostObjects },
+        _ => null,
+    };
+}
+
+// Deserializer.
+
+struct Deserializer {
+    raw: *mut void;
+
+    /// Safety: as Serializer's.
+    drop { unsafe { EdgeCeeDeserializerFree(this.raw); } }
+}
+
+impl Class for Deserializer {
+    fn name() -> CStr<static> => c"Deserializer";
+
+    fn uncalled() -> (StringView<static>, StringView<static>) =>
+        ("ERR_CONSTRUCT_CALL_REQUIRED", "Class constructor Deserializer cannot be invoked without 'new'");
+
+    /// Safety: the bytes are live now, and then held or copied; the share is given back here unless the deserializer has it;
+    /// the hooks are copied in the call.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let buffer = call.argument(0);
+        if (!buffer.isArrayBufferView()?) { return Err(badCall(env, "buffer must be a TypedArray or a DataView")); }
+        let bytes = unsafe { viewBytes(buffer)? };
+        var shrinks = false;
+        var held = unsafe { EdgeCeeMemoryHold(env.raw(), buffer.handle(), borrow mut shrinks as *mut bool) };
+        if (shrinks && !held.isNull()) {
+            unsafe { EdgeCeeMemoryRelease(held); }
+            held = 0 as *mut void;
+        }
+        let hooks = serdesHooks();
+        let raw = unsafe { EdgeCeeDeserializerNew(env.raw(), call.receiver().handle(), borrow hooks as *SerdesHooks, held, bytes.ptr as *u8, bytes.length) };
+        if (raw.isNull()) { return Err(env.throwError("ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory")); }
+        Native.attach(call.receiver(), Deserializer { raw: raw })?;
+        return call.receiver().set(c"buffer", buffer);
+    }
+}
+
+fn deserializerIn(call: Call) -> Result<*mut void, Failure> => Ok(Native.of<Deserializer>(call.receiver())?.raw);
+
+fn readFailed(env: Env, message: StringView) -> Failure => match (env.error(message)) {
+    Ok(error) => env.throw_(error),
+    Err(failure) => failure,
+};
+
+/// Safety: the deserializer is the receiver's, live for the call. So in all of these.
+fn readHeader(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var read = false;
+    return match (unsafe { EdgeCeeDeserializerHeader(env.raw(), deserializerIn(call)?, borrow mut read as *mut bool) }) {
+        SERDES_DONE => env.boolean(read),
+        SERDES_PENDING => Err(Failure.Pending),
+        _ => env.undefined(),
+    };
+}
+
+/// Safety: as readHeader, and as writeValue.
+fn readValue(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let own = deserializerIn(call)?;
+    let now = unsafe { SerdesCall { env: env.raw(), object: call.receiver().handle() } };
+    var value = 0 as *mut void;
+    return match (unsafe { EdgeCeeDeserializerValue(env.raw(), own, borrow now as *SerdesCall as *mut void, borrow mut value as *mut *mut void) }) {
+        SERDES_DONE => Ok(unsafe { env.adopt(value) }),
+        SERDES_PENDING => Err(Failure.Pending),
+        _ => env.undefined(),
+    };
+}
+
+/// Safety: as readHeader.
+fn getWireFormatVersion(call: Call) -> Result<Value, Failure> => call.env().uint32(unsafe { EdgeCeeDeserializerVersion(deserializerIn(call)?) });
+
+/// transferArrayBuffer(id, arrayBuffer), or a SharedArrayBuffer.
+/// Safety: as readHeader.
+fn deserializerTransfer(call: Call) -> Result<Value, Failure> {
+    let own = deserializerIn(call)?;
+    let id = h2Uint32(call.argument(0))?;
+    if (!unsafe { EdgeCeeDeserializerTransfer(own, id, call.argument(1).handle()) }) {
+        return Err(badCall(call.env(), "arrayBuffer must be an ArrayBuffer or SharedArrayBuffer"));
+    }
+    return call.env().undefined();
+}
+
+/// Safety: as readHeader.
+fn readUint32(call: Call) -> Result<Value, Failure> {
+    var value: u32 = 0;
+    if (!unsafe { EdgeCeeDeserializerUint32(deserializerIn(call)?, borrow mut value as *mut u32) }) {
+        return Err(readFailed(call.env(), "ReadUint32() failed"));
+    }
+    return call.env().uint32(value);
+}
+
+/// readUint64(): [high, low].
+/// Safety: as readHeader.
+fn readUint64(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    var value: u64 = 0;
+    if (!unsafe { EdgeCeeDeserializerUint64(deserializerIn(call)?, borrow mut value as *mut u64) }) {
+        return Err(readFailed(env, "ReadUint64() failed"));
+    }
+    let pair = env.array(2)?;
+    pair.setAt(0, env.uint32(truncate<u32>(value >> 32))?)?;
+    pair.setAt(1, env.uint32(truncate<u32>(value))?)?;
+    return Ok(pair);
+}
+
+/// Safety: as readHeader.
+fn readDouble(call: Call) -> Result<Value, Failure> {
+    var value = 0.0;
+    if (!unsafe { EdgeCeeDeserializerDouble(deserializerIn(call)?, borrow mut value as *mut f64) }) {
+        return Err(readFailed(call.env(), "ReadDouble() failed"));
+    }
+    return call.env().number(value);
+}
+
+/// _readRawBytes(length): where the bytes begin in the buffer.
+/// Safety: as readHeader.
+fn readRawBytes(call: Call) -> Result<Value, Failure> {
+    let own = deserializerIn(call)?;
+    let asked = call.argument(0).toNumber()?;
+    var length: usize = 0;
+    if (asked == asked && (asked >= 1.0 || asked <= -1.0)) { length = checkedTruncate<usize>(asked) ?? 0xffffffffffffffff; }
+    var at: usize = 0;
+    if (!unsafe { EdgeCeeDeserializerBytes(own, length, borrow mut at as *mut usize) }) {
+        return Err(readFailed(call.env(), "ReadRawBytes() failed"));
+    }
+    return call.env().uint32(truncate<u32>(at));
+}
+
+impl Methods for Deserializer {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"readHeader", call: readHeader },
+        1 => Method { name: c"readValue", call: readValue },
+        2 => Method { name: c"getWireFormatVersion", call: getWireFormatVersion },
+        3 => Method { name: c"transferArrayBuffer", call: deserializerTransfer },
+        4 => Method { name: c"readUint32", call: readUint32 },
+        5 => Method { name: c"readUint64", call: readUint64 },
+        6 => Method { name: c"readDouble", call: readDouble },
+        7 => Method { name: c"_readRawBytes", call: readRawBytes },
+        _ => null,
+    };
+}
+
+fn serdesBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    let serializer = classOf<Serializer>(env)?;
+    serializer.define(c"prototype", serializer.get(c"prototype")?, false, false, false)?;
+    binding.set(c"Serializer", serializer)?;
+    let deserializer = classOf<Deserializer>(env)?;
+    deserializer.define(c"length", env.int32(1)?, false, false, true)?;
+    deserializer.define(c"prototype", deserializer.get(c"prototype")?, false, false, false)?;
+    binding.set(c"Deserializer", deserializer)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitSerdes")
+unsafe fn installSerdes(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, serdesBinding) as *mut napi_value__;

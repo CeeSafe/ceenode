@@ -226,7 +226,7 @@ struct ReportState {
 
 static REPORTS: Mutex<Vector<ReportState>> = Mutex<Vector<ReportState>>.constant(Vector<ReportState>.empty());
 
-/// The reports that were given a name by the process.
+/// The files, reports and heap snapshots, that were given a name by the process.
 static REPORT_COUNT: AtomicU32 = AtomicU32.constant(0);
 
 /// The heap was full, after which the engine is asked for no frames.
@@ -931,9 +931,13 @@ fn reportEndpoint(to: borrow mut JsonWriter, handle: *mut uv_handle_s, name: Str
 // Where a report goes.
 
 /// The name that a report has when it was given none.
+fn reportName(env: *mut void) -> Result<Vector<u8>, Failure> => diagnosticName(env, "report", ".json");
+
+/// Node's DiagnosticFilename: what it is, the time, the process, the thread, and which of the process's files it is.
 /// Safety: uv_os_getpid() takes nothing.
-fn reportName(env: *mut void) -> Result<Vector<u8>, Failure> {
-    var name = bytesFrom("report.".bytes())?;
+fn diagnosticName(env: *mut void, what: StringView, ending: StringView) -> Result<Vector<u8>, Failure> {
+    var name = bytesFrom(what.bytes())?;
+    name.push(46)?;
     let time = reportTime();
     for (i in 0..6) {
         digitsTo(mut name, truncate<u64>(time.parts[i]), if (i == 0) 4 else 2)?;
@@ -945,7 +949,7 @@ fn reportName(env: *mut void) -> Result<Vector<u8>, Failure> {
     digitsTo(mut name, if (env.isNull()) 0 else truncate<u64>(threadOf(env as usize as u64)), 1)?;
     name.push(46)?;
     digitsTo(mut name, REPORT_COUNT.fetchAdd(1) as u64 + 1, 3)?;
-    name.extend(".json".bytes())?;
+    name.extend(ending.bytes())?;
     return Ok(name);
 }
 

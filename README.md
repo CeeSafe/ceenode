@@ -48,6 +48,9 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `permission` (`--permission`: `process.permission.has()`, and the checks before files, processes, workers, addons and the inspector are used) | `binding_permission.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `report` (`process.report`, and the reports of a signal, an uncaught error and a fatal one) | the reports in `edge_process.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `trace_events` (`--trace-event-categories`, `trace_events.createTracing()`, and the events of the runtime, of V8 and of these bindings) | the stub in `edge_module_loader.cc`, which traced nothing | Node 24.13.1: the same events, where the C++ differs |
+| `v8` and `internal_only_v8` (`v8`'s heap statistics, those of the C++ heap, `setFlagsFromString()`, `startCpuProfile()`, `GCProfiler`, `queryObjects()`, `setHeapSnapshotNearHeapLimit()` and `--heapsnapshot-near-heap-limit`) | `binding_v8.cc` and `binding_internal_only_v8.cc`, mostly stubs | Node 24.13.1: the same output, where the C++ differs |
+| `heap_utils` (`v8.writeHeapSnapshot()`, `v8.getHeapSnapshot()`, `--heapsnapshot-signal`) | the stubs in `binding_heap_utils.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `serdes` (`v8.serialize()`, `v8.deserialize()`, `v8.Serializer`, `v8.Deserializer`) | `binding_serdes.cc` and the V8 provider's | Node 24.13.1: the same output |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
 
@@ -103,8 +106,8 @@ Known gaps:
   and mean is the same) and Node's milestones, where Edge.js's C++ records nothing and stamps every milestone with the
   binding's creation. The milestones come from the runtime: the patch has Edge.js's `main()`, its V8 start, each env's
   attach and its event loop call `EdgePerformanceMark`, which the C++ binding ignores. The time origin is the process's
-  start as Edge.js's first static sees it, so `nodeStart` is the time to `main()`. There are no `gc` entries, since
-  N-API has no GC callbacks, and the event-loop histogram has HandleWrap's methods but not AsyncWrap's (`getAsyncId`,
+  start as Edge.js's first static sees it, so `nodeStart` is the time to `main()`. The `gc` entries come from
+  V8's own word of each collection (`v8`, below). The event-loop histogram has HandleWrap's methods but not AsyncWrap's (`getAsyncId`,
   `asyncReset`, `getProviderType`).
 - `fs_event_wrap` has Node's prototypes (`FSEvent.prototype` with `start` and `initialized`, under HandleWrap's) and
   is an async resource from `new`, as in Node; AsyncWrap's methods are missing, so `sequential/test-async-wrap-getasyncid`
@@ -496,8 +499,7 @@ Known gaps:
   C++ mark those that it wraps. It makes `process.env` as Node does, too: an object with interceptors where Edge.js
   had a `Proxy`, which cannot be sent. A key and a certificate give a message their part in CeeSafe. The QuickJS
   provider has no serializer here, so nothing can be sent with it. Where Node stops the process on misuse (arguments
-  of the wrong kinds, a port used at the wrong time) it throws or does nothing. Objects of the `serdes` binding, which
-  the V8 provider makes, are cloned as empty ones, where Node refuses them.
+  of the wrong kinds, a port used at the wrong time) it throws or does nothing.
 - `worker` follows Node's node_worker.cc. A worker's thread is CeeSafe's from its start to its end; making an env,
   running Node's bootstrap in it and taking it down are Edge.js's, behind a small C++ file (`edge/worker_env.cc`, which
   the patch adds). What two threads share is under one lock: the worker's env, only while others may stop it or
@@ -526,8 +528,8 @@ Known gaps:
   0 lib/ took for no time at all.
 - `permission` follows Node's src/permission. The allowed paths are a tree, and a path is allowed when one of them
   covers it, and not otherwise. Each binding asks before it acts, with the error that Node gives, thrown, called back or
-  rejected as Node does it: `fs` and its kin, `process_wrap`, `spawn_sync`, `worker`, `process_methods` and `blob` in
-  CeeSafe, and modules, the compile cache, heap snapshots and addons in Edge.js's C++, by way of one function.
+  rejected as Node does it: `fs` and its kin, `process_wrap`, `spawn_sync`, `worker`, `process_methods`, `blob`
+  and `heap_utils` in CeeSafe, and modules, the compile cache and addons in Edge.js's C++, by way of one function.
   A path is copied before it is checked, so that what is checked is what is opened.
 - `report` follows Node's node_report.cc. One writer serves `process.report`, a signal, an uncaught error, and a fatal
   error or a full heap, when no JavaScript can run; it has a worker's part too, and its text is Node's to the space.
@@ -539,6 +541,15 @@ Known gaps:
   A file that cannot be opened or takes no more is said or left, and the process goes on; a name is escaped, unless lib/
   has done it, so that the file is always JSON. Each thread of V8's
   pool is named in the metadata, and Edge.js has another number of them.
+- `v8`, `heap_utils`, `internal_only_v8` and `serdes` follow Node's node_v8.cc, heap_utils.cc, internal_only_v8.cc and
+  node_serdes.cc. What N-API has no call for is one request of V8's each, in a small C++ file (`edge/napi_heap_v8.cc`,
+  which the patch adds); what is made of the answers is CeeSafe's. A heap that is almost full writes its snapshot in the
+  middle of V8's collection, and has its old limit again after. A serializer's memory goes in the collection that takes
+  it, as Node's does, though N-API's finalizers wait for the loop; a deserializer reads the memory it was given, held,
+  or a copy where JavaScript could shrink it. V8 is another version than Node's, so that the names of the heap's spaces,
+  the version in a serialized value's first bytes and the parts of a snapshot differ. Not here: Node's graph of its own
+  native objects, so that a snapshot has none of their names, and `buildEmbedderGraph()` gives an empty array. Where
+  Node stops the process on misuse it throws.
 - `crypto` follows Node's crypto_hash.cc, crypto_hmac.cc, crypto_random.cc, crypto_timing.cc, crypto_util.cc,
   crypto_keys.cc, crypto_keygen.cc and those of each kind of key, crypto_cipher.cc, crypto_aes.cc,
   crypto_chacha20_poly1305.cc, crypto_sig.cc, crypto_dh.cc, crypto_ec.cc, crypto_hkdf.cc, crypto_pbkdf2.cc,

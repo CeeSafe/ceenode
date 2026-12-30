@@ -110,7 +110,7 @@ struct WorkerMatter {
 struct WorkerProfile { id: u32; profile: *mut void; }
 
 /// A worker, in a box that its object owns. The thread is over before the object is let go of. What is not a cell is
-/// written before the thread starts; the last three cells are the thread's, and the others the parent's.
+/// written before the thread starts; the last four cells are the thread's, and the others the parent's.
 struct Worker {
     threadId: i32;
     name: Vector<u8>;
@@ -141,6 +141,8 @@ struct Worker {
     cpuProfiles: RefCell<Vector<WorkerProfile>>;
     lastProfile: Cell<u32>;
     heapProfile: Cell<*mut void>;
+    /// The limit that the heap was first full at; 0 before.
+    heapFullAt: Cell<usize>;
 }
 
 /// Safety: the box is live: its object has it, and is held while the thread runs.
@@ -188,9 +190,11 @@ fn workerWrong(matter: borrow mut WorkerMatter, wrong: StringView, reason: Slice
 /// after some rounds gets no more, which the engine takes for a fatal error; else it would take all the memory there is.
 /// Safety: the engine calls this on the worker's thread, with the worker, until the env is closed.
 @callback
-fn workerHeapFull(_env: *mut void, data: *mut void, limit: usize, initial: usize) -> usize {
+fn workerHeapFull(_env: *mut void, data: *mut void, limit: usize, _initial: usize) -> usize {
     workerExit(workerBox(data as *mut Worker), 1, "ERR_WORKER_OUT_OF_MEMORY", "JS heap out of memory".bytes());
-    return if (limit >= initial + HEAP_LEEWAY_ROUNDS * HEAP_LEEWAY) limit else limit + HEAP_LEEWAY;
+    let worker = workerBox(data as *mut Worker);
+    if (worker.heapFullAt.get() == 0) { worker.heapFullAt.set(limit); }
+    return if (limit >= worker.heapFullAt.get() + HEAP_LEEWAY_ROUNDS * HEAP_LEEWAY) limit else limit + HEAP_LEEWAY;
 }
 
 /// The thread.

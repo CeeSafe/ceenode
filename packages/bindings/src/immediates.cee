@@ -3,8 +3,8 @@ import napi;
 // Node's native immediates, Environment::SetImmediate: what a binding has to tell JavaScript, but not from where it
 // learnt it, waits for the check phase. All that wait run there, those added meanwhile too, and then process.nextTick's
 // queue and the microtasks, once: an immediate that those add waits for the next check, after the JavaScript ones.
-// While any waits the check runs, with an idle handle so that the poll does not block. cares_wrap's answers and a
-// stream pipe's onunpipe come so.
+// While any waits the check runs, with an idle handle so that the poll does not block, unless it is one that does not
+// keep the loop. cares_wrap's answers, a stream pipe's onunpipe and the entries of garbage collections come so.
 
 /// One of them: what to run, with what. `run` is called once: in the check phase, live, or at the env's teardown, when
 /// it lets `data` go without JavaScript.
@@ -84,21 +84,22 @@ fn immediatesFor(env: Env) -> Result<*mut Immediates, Failure> {
 fn immediatesOf<region h>(raw: *mut Immediates) -> borrow(h) Immediates => unsafe { Ptr.toBorrow(raw as *Immediates) };
 
 /// Has `run(host, data, true)` called in the check phase. Once the env is torn down it is let go at once.
+fn immediatesAdd(raw: *mut Immediates, data: *mut void, run: fn(Host, *mut void, bool)) { immediatesPut(raw, data, run, true); }
+
+/// The same; one that does not keep the loop runs only if the loop goes on for something else.
 /// Safety: the handles are open until the teardown, which lets go of what waits and sets `teardown`.
-fn immediatesAdd(raw: *mut Immediates, data: *mut void, run: fn(Host, *mut void, bool)) {
+fn immediatesPut(raw: *mut Immediates, data: *mut void, run: fn(Host, *mut void, bool), keeps: bool) {
     let queue = immediatesOf(raw);
     if (queue.teardown.get() || queue.due.write().data().push(Immediate { data: data, run: run }) is Err(_)) {
         run(queue.host, data, false);
         return;
     }
+    let writable = unsafe { Ptr.toBorrowMut(raw) };
     if (!queue.started.get()) {
         queue.started.set(true);
-        let writable = unsafe { Ptr.toBorrowMut(raw) };
-        unsafe {
-            let _ = uv_check_start(borrow mut writable.check as *mut uv_check_s, immediatesDue);
-            let _ = uv_idle_start(borrow mut writable.idle as *mut uv_idle_s, immediatesIdle);
-        }
+        unsafe { let _ = uv_check_start(borrow mut writable.check as *mut uv_check_s, immediatesDue); }
     }
+    if (keeps) { unsafe { let _ = uv_idle_start(borrow mut writable.idle as *mut uv_idle_s, immediatesIdle); } }
 }
 
 /// The check phase: each immediate in turn, those queued meanwhile too, then the tick queue and the microtasks; the

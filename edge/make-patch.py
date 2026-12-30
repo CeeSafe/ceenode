@@ -249,6 +249,9 @@ void EdgeWorkerEnvRemoveUnmanagedFd(napi_env env, int fd);
 """, """extern "C" void EdgeWorkerEnvAddUnmanagedFd(napi_env env, int fd);
 extern "C" void EdgeWorkerEnvRemoveUnmanagedFd(napi_env env, int fd);
 """)
+for name in ("InitHeapUtils", "InitInternalOnlyV8", "InitSerdes", "InitV8"):
+    sub("src/internal_binding/binding_initializers.h", f"napi_value {name}(napi_env env);\n",
+        f'extern "C" napi_value {name}(napi_env env);  // or CeeSafe\'s\n')
 sub("src/internal_binding/binding_initializers.h", "napi_value InitPerformance(napi_env env);\n",
     'extern "C" napi_value InitPerformance(napi_env env);  // or CeeSafe\'s\n')
 # perf_hooks: the runtime marks Node's milestones through a C function, which the C++ binding takes and ignores (it keeps
@@ -1348,34 +1351,6 @@ sub("src/edge_util.cc", """    store.entries.emplace_back(std::move(data));
 
     napi_property_descriptor descriptor = {
 """)
-sub("src/internal_binding/binding_v8.cc", """napi_value V8SetFlagsFromString(napi_env env, napi_callback_info /*info*/) {
-  return MakeUndefined(env);
-}
-""", """extern "C" void EdgeCeeEngineFlags(const char* flags, size_t length);
-extern "C" void EdgeCeeAbortOnUncaught(bool abort);
-
-napi_value V8SetFlagsFromString(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1] = {nullptr};
-  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-  size_t length = 0;
-  if (argc < 1 || napi_get_value_string_utf8(env, argv[0], nullptr, 0, &length) != napi_ok) return MakeUndefined(env);
-  std::string flags(length + 1, '\\0');
-  if (napi_get_value_string_utf8(env, argv[0], flags.data(), flags.size(), &length) == napi_ok) {
-    std::string flag(flags.data());
-    for (size_t i = 2; i < flag.size(); ++i) {
-      if (flag[i] == '_') flag[i] = '-';
-    }
-    // The runtime aborts for this one, as it knows who handles an exception; V8 alone would abort for a handled one too.
-    if (flag == "--abort-on-uncaught-exception" || flag == "--no-abort-on-uncaught-exception") {
-      EdgeCeeAbortOnUncaught(flag[2] == 'a');
-    } else {
-      EdgeCeeEngineFlags(flags.data(), length);
-    }
-  }
-  return MakeUndefined(env);
-}
-""")
 sub("src/edge_runtime.cc", """bool ShouldAbortOnUncaughtException() {
   return EdgeExecArgvHasFlag("--abort-on-uncaught-exception") ||
 """, """bool ShouldAbortOnUncaughtException() {
@@ -2141,7 +2116,7 @@ extern "C" void EdgeCeeHeapDefaults(uint64_t total_memory, uint64_t constrained_
   limits[2] = constraints.code_range_size_in_bytes();
 }
 """, encoding="utf8")
-for name in ("napi_message_v8.cc", "napi_report_v8.cc", "napi_trace_v8.cc"):
+for name in ("napi_message_v8.cc", "napi_report_v8.cc", "napi_trace_v8.cc", "napi_heap_v8.cc"):
     (root / "ceesafe" / name).write_text((pathlib.Path(__file__).parent / name).read_text(encoding="utf8"), encoding="utf8")
 (root / "ceesafe/napi_memory.cc").write_text("""// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 #include "node_api.h"
@@ -2173,6 +2148,48 @@ extern "C" void EdgeCeeTracePoolEach(void*, void (*)(void*, int32_t)) {}
 extern "C" napi_value EdgeCeeTraceFunction(napi_env, const char*) { return nullptr; }
 extern "C" napi_value EdgeCeeTraceFlag(napi_env, const char*) { return nullptr; }
 extern "C" void EdgeCeePromiseRejections(napi_env) {}
+extern "C" uint32_t EdgeCeeCodeTag() { return 0; }
+extern "C" bool EdgeCeeOneByte(napi_value) { return false; }
+extern "C" uint64_t EdgeCeeHashSeed(napi_env) { return 0; }
+extern "C" void EdgeCeeHeapCode(napi_env, double*) {}
+extern "C" const void* EdgeCeeSnapshotTake(napi_env, bool, bool) { return nullptr; }
+extern "C" bool EdgeCeeSnapshotWrite(const void*, void*, bool (*)(void*, const char*, size_t)) { return false; }
+extern "C" void EdgeCeeSnapshotFree(const void*) {}
+extern "C" void* EdgeCeeGcWatchNew(napi_env, void*, void (*)(void*, uint32_t, uint32_t), void (*)(void*, uint32_t, uint32_t)) {
+  return nullptr;
+}
+extern "C" void EdgeCeeGcWatchFree(void*) {}
+extern "C" void EdgeCeeHeapFullWatch(napi_env, size_t (*)(void*, size_t, size_t), void*) {}
+extern "C" void EdgeCeeHeapFullForget(napi_env, size_t (*)(void*, size_t, size_t)) {}
+extern "C" void EdgeCeeHeapLimitRestore(napi_env, double) {}
+extern "C" bool EdgeCeeCppHeap(napi_env, bool, void*, void (*)(void*, double), void (*)(void*, const char*, size_t)) { return false; }
+extern "C" napi_value EdgeCeeQueryObjects(napi_env env, napi_value) {
+  napi_value none = nullptr;
+  napi_create_array(env, &none);
+  return none;
+}
+// No serializer is made, so that none of its calls comes.
+extern "C" void* EdgeCeeSerializerNew(napi_env, napi_value, const void*) { return nullptr; }
+extern "C" void EdgeCeeSerializerFree(void*) {}
+extern "C" void EdgeCeeSerializerHeader(void*) {}
+extern "C" int32_t EdgeCeeSerializerValue(napi_env, void*, void*, napi_value, bool*) { return 2; }
+extern "C" uint8_t* EdgeCeeSerializerRelease(void*, size_t*) { return nullptr; }
+extern "C" bool EdgeCeeSerializerTransfer(void*, uint32_t, napi_value) { return false; }
+extern "C" void EdgeCeeSerializerUint32(void*, uint32_t) {}
+extern "C" void EdgeCeeSerializerUint64(void*, uint64_t) {}
+extern "C" void EdgeCeeSerializerDouble(void*, double) {}
+extern "C" void EdgeCeeSerializerBytes(void*, const void*, size_t) {}
+extern "C" void EdgeCeeSerializerViews(void*, bool) {}
+extern "C" void* EdgeCeeDeserializerNew(napi_env, napi_value, const void*, void*, const uint8_t*, size_t) { return nullptr; }
+extern "C" void EdgeCeeDeserializerFree(void*) {}
+extern "C" int32_t EdgeCeeDeserializerHeader(napi_env, void*, bool*) { return 2; }
+extern "C" int32_t EdgeCeeDeserializerValue(napi_env, void*, void*, napi_value*) { return 2; }
+extern "C" bool EdgeCeeDeserializerTransfer(void*, uint32_t, napi_value) { return false; }
+extern "C" uint32_t EdgeCeeDeserializerVersion(void*) { return 0; }
+extern "C" bool EdgeCeeDeserializerUint32(void*, uint32_t*) { return false; }
+extern "C" bool EdgeCeeDeserializerUint64(void*, uint64_t*) { return false; }
+extern "C" bool EdgeCeeDeserializerDouble(void*, double*) { return false; }
+extern "C" bool EdgeCeeDeserializerBytes(void*, size_t, size_t*) { return false; }
 // Nothing fills: the thread that asks sleeps for good.
 extern "C" void EdgeCeeTraceWait() { for (;;) pause(); }
 
@@ -2246,13 +2263,17 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_fs.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_dir.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_fs_event_wrap.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_heap_utils.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_http2.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_internal_only_v8.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_messaging.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_permission.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_serdes.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_stream_pipe.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_v8.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_worker.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
   )
@@ -2274,7 +2295,7 @@ if(EDGE_CEESAFE_BINDINGS)
   endif()
   # Compiled as the provider is, for its engine's headers.
   if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
-    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc)
+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc)
     # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
     foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
       target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
@@ -2334,24 +2355,6 @@ inline bool EdgePermit(napi_env env, EdgePermissionScope scope, const std::strin
   return true;
 #endif
 }
-""")
-sub("src/internal_binding/binding_heap_utils.cc", '#include "internal_binding/helpers.h"\n',
-    '#include "edge_runtime.h"\n#include "internal_binding/helpers.h"\n\n#include <filesystem>\n')
-sub("src/internal_binding/binding_heap_utils.cc", """    if (napi_typeof(env, argv[0], &t) == napi_ok && t == napi_string) {
-      return argv[0];
-    }
-  }
-""", """    if (napi_typeof(env, argv[0], &t) == napi_ok && t == napi_string) {
-      size_t length = 0;
-      napi_get_value_string_utf8(env, argv[0], nullptr, 0, &length);
-      std::string path(length + 1, '\\0');
-      napi_get_value_string_utf8(env, argv[0], path.data(), path.size(), &length);
-      path.resize(length);
-      return EdgePermit(env, kEdgePermissionWrite, path) ? argv[0] : nullptr;
-    }
-  }
-  std::error_code ec;
-  if (!EdgePermit(env, kEdgePermissionWrite, std::filesystem::current_path(ec).string())) return nullptr;
 """)
 # process.dlopen() where addons are not allowed.
 sub("src/edge_process.cc", """napi_value ProcessMethodsDlopenCallback(napi_env env, napi_callback_info info) {
