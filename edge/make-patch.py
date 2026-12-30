@@ -1022,12 +1022,6 @@ extern "C" bool EdgeCeeEnvCleanupStarted(napi_env env) {
   return EdgeEnvironmentGet(env) == nullptr || EdgeStreamBaseEnvCleanupStarted(env);
 }
 
-// The event loop's time in milliseconds from the env's beginning, as Node's Environment::GetNow.
-extern "C" double EdgeCeeEnvNow(napi_env env) {
-  auto* environment = EdgeEnvironmentGet(env);
-  return environment != nullptr ? environment->GetNowMs() : 0;
-}
-
 extern "C" uv_stream_t* EdgeCeeStreamHandle(void* stream) {
   return stream != nullptr ? &CeeSafeStreamOf(stream)->uv.stream : nullptr;
 }
@@ -1608,12 +1602,6 @@ sub("src/edge_runtime.cc", """  if (!has_secure_heap && !has_secure_heap_min) re
 sub("src/edge_runtime.cc", """napi_status DrainProcessTickCallback(napi_env env) {
 """, """napi_status DrainProcessTickCallback(napi_env env) {
   edge::CallbackScopeDepthGuard within(EdgeEnvironmentGet(env));
-""")
-sub("src/edge_runtime.cc", """  EdgeCallbackTrace(env, "scope.checkpoint.begin");
-  edge::HandleScope scope(env);
-""", """  EdgeCallbackTrace(env, "scope.checkpoint.begin");
-  edge::CallbackScopeDepthGuard within(EdgeEnvironmentGet(env));
-  edge::HandleScope scope(env);
 """)
 sub("src/edge_tty_wrap.h", """napi_value EdgeInstallTtyWrapBinding(napi_env env);
 uv_stream_t* EdgeTtyWrapGetStream(napi_env env, napi_value value);
@@ -2297,6 +2285,8 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/edge_js_stream.cc"
     "${EDGE_ROOT}/src/edge_tls_wrap.cc"
     "${EDGE_ROOT}/src/edge_fs.cc"
+    "${EDGE_ROOT}/src/edge_task_queue.cc"
+    "${EDGE_ROOT}/src/edge_timers_host.cc"
   )
   list(REMOVE_ITEM EDGE_INTERNAL_BINDING_SOURCES
     "${EDGE_ROOT}/src/internal_binding/binding_async_context_frame.cc"
@@ -2365,6 +2355,7 @@ if(EDGE_CEESAFE_BINDINGS)
   foreach(edge_objects edge_loader edge_node_api edge_environment_core edge_runtime_core edge_bindings)
     target_compile_definitions(${edge_objects} PRIVATE EDGE_CEESAFE_OPTIONS=1)
   endforeach()
+  target_compile_definitions(edge_environment_core PUBLIC EDGE_CEESAFE_OPTIONS=1)
 endif()
 ''')
 sub("CMakeLists.txt", """if(ENABLE_TRACING)
@@ -3013,30 +3004,13 @@ sub("src/edge_module_loader.cc", """    ClearContextifyHostDefinedOptionProperti
   const unofficial_napi_js_source run_source =
 """)
 sub("src/edge_environment.cc", '#include "edge_worker_env.h"\n', '#include "edge_worker_env.h"\n#include "edge_ceesafe_trace.h"\n')
-for start, name in (("void Environment::OnTimer(uv_timer_t* handle) {\n  auto* env = static_cast<Environment*>(handle != nullptr ? handle->data : nullptr);\n", "RunTimers"),
-                    ("void Environment::OnImmediateCheck(uv_check_t* handle) {\n  auto* env = static_cast<Environment*>(handle != nullptr ? handle->data : nullptr);\n", "CheckImmediate"),
+for start, name in (
                     ("void Environment::RunCleanup(bool close_event_loop) {\n", "RunCleanup"),
                     ("void Environment::RunAtExitCallbacks() {\n", "AtExit")):
     sub("src/edge_environment.cc", start, start + """#ifdef EDGE_CEESAFE_OPTIONS
   EdgeCeeTraceSpan trace(kEdgeTraceEnvironment, "%s");
 #endif
 """ % name)
-sub("src/edge_environment.cc", """  if (env->immediate_count() == 0 && !EdgeRuntimePlatformHasImmediateTasks(env->env())) {
-""", """#ifdef EDGE_CEESAFE_OPTIONS
-  std::optional<EdgeCeeTraceSpan> native;
-  native.emplace(kEdgeTraceEnvironment, "RunAndClearNativeImmediates");
-#endif
-  if (env->immediate_count() == 0 && !EdgeRuntimePlatformHasImmediateTasks(env->env())) {
-""")
-sub("src/edge_environment.cc", """  (void)EdgeRuntimePlatformDrainImmediateTasks(env->env());
-  if (!env->can_call_into_js()) return;
-""", """  (void)EdgeRuntimePlatformDrainImmediateTasks(env->env());
-#ifdef EDGE_CEESAFE_OPTIONS
-  native.reset();
-#endif
-  if (!env->can_call_into_js()) return;
-""")
-sub("src/edge_environment.cc", "#include <new>\n", "#include <new>\n#include <optional>\n")
 sub("src/edge_runtime.cc", '#include "internal_binding/binding_performance.h"\n', '#include "internal_binding/binding_performance.h"\n#include "edge_ceesafe_trace.h"\n')
 sub("src/edge_runtime.cc", """    EdgeAsyncWrapDrainDestroyIds(env);
     EmitProcessLifecycleEvent(env, "beforeExit", before_exit_code);
@@ -3100,17 +3074,6 @@ sub("src/node_api.cc", """  (void)EdgeAsyncWrapPopContext(env, async_context->as
   if (restore_frame)""", """  (void)EdgeAsyncWrapPopContext(env, async_context->async_id);
   TraceAsyncContext('a', async_context);
   if (restore_frame)""")
-# The provider's callback for rejections gives way to one that counts them for a trace.
-sub("src/edge_task_queue.cc", "  (void)unofficial_napi_set_promise_reject_callback(env, argv[0]);\n", """  (void)unofficial_napi_set_promise_reject_callback(env, argv[0]);
-#ifdef EDGE_CEESAFE_OPTIONS
-  EdgeCeePromiseRejections(env);
-#endif
-""")
-sub("src/edge_task_queue.cc", "static napi_value TaskQueueSetPromiseRejectCallback(", """#ifdef EDGE_CEESAFE_OPTIONS
-extern "C" void EdgeCeePromiseRejections(napi_env env);
-#endif
-
-static napi_value TaskQueueSetPromiseRejectCallback(""")
 # The env's time starts with it, as Node's does, and not with the first who asks: lib/ takes a time of 0 for none.
 sub("src/edge_environment.cc", "Environment::Environment(napi_env env) : env_(env) {\n", """Environment::Environment(napi_env env) : env_(env) {
   timer_base_ms_ = static_cast<double>(uv_hrtime() / 1000000);
@@ -3193,4 +3156,94 @@ extern "C" napi_value InitTypes(napi_env env);
 #endif
 
 struct TypesBindingState {
+""")
+# timers and task_queue: an env's timer, its check phase and the end of a callback scope are CeeSafe's (env_loop.cee).
+p = root / "src/edge_timers_host.h"
+s = p.read_text(encoding="utf8")
+p.write_text(re.sub(r"^(?=(?:\w+) Edge(?!TimersHost)\w+\()", 'extern "C" ', s, flags=re.M), encoding="utf8")
+p = root / "src/edge_task_queue.h"
+s = p.read_text(encoding="utf8")
+p.write_text(re.sub(r"^(?=(?:\w+) Edge\w+\()", 'extern "C" ', s, flags=re.M), encoding="utf8")
+sub("src/edge_runtime.h", "napi_status EdgeRunCallbackScopeCheckpoint(napi_env env);\n",
+    'extern "C" napi_status EdgeRunCallbackScopeCheckpoint(napi_env env);  // or CeeSafe\'s\n')
+guard("src/edge_runtime.cc", "EDGE_CEESAFE_OPTIONS", "napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {\n")
+guard("src/edge_environment.cc", "EDGE_CEESAFE_OPTIONS", "void StopLoopOnJsError(edge::Environment* env) {\n")
+guard("src/edge_environment.cc", "EDGE_CEESAFE_OPTIONS", "bool Environment::EnsureTimerHandleLocked() {\n",
+      "bool Environment::EnsureImmediateIdleHandleLocked() {\n")
+guard("src/edge_environment.cc", "EDGE_CEESAFE_OPTIONS", "void Environment::ScheduleTimerFromExpiry(double next_expiry, double now_ms) {\n")
+guard("src/edge_environment.cc", "EDGE_CEESAFE_OPTIONS", "napi_status Environment::InitializeTimers() {\n",
+      "void Environment::ToggleImmediateRef(bool ref) {\n")
+guard("src/edge_environment.cc", "EDGE_CEESAFE_OPTIONS", "void Environment::OnTimer(uv_timer_t* handle) {\n",
+      "void Environment::OnImmediateCheck(uv_check_t* handle) {\n")
+guard("src/edge_runtime_platform_v8.cc", "EDGE_CEESAFE_OPTIONS", "napi_status EdgeRuntimePlatformEnqueueTask(napi_env env,\n",
+      "bool EdgeRuntimePlatformHasRefedImmediateTasks(napi_env env) {\n")
+# The C++'s own queue of native immediates goes too, and its test with it.
+guard("tests/runners/test_0_runtime_phase01.cc", "EDGE_CEESAFE_OPTIONS", "void RunPlatformImmediateTask(napi_env env, void* data) {\n")
+guard("tests/runners/test_0_runtime_phase01.cc", "EDGE_CEESAFE_OPTIONS",
+      "TEST_F(Test0RuntimePhase01, NativeImmediateQueueRunsBeforeJsImmediatesAndDrainsNestedTasks) {\n")
+sub("src/edge_environment.h", "  double GetNowMs();\n", "  double GetNowMs();\n  double timer_base_ms() const { return timer_base_ms_; }\n")
+p = root / "src/edge_environment.cc"
+p.write_text(p.read_text(encoding="utf8") + """
+// For CeeSafe's env_loop.cee.
+extern "C" uint64_t EdgeCeeTimerBase(napi_env env) {
+  auto* environment = EdgeEnvironmentGet(env);
+  return static_cast<uint64_t>(environment != nullptr ? environment->timer_base_ms() : 0);
+}
+
+extern "C" bool EdgeCeeEnvRuns(napi_env env) {
+  auto* environment = EdgeEnvironmentGet(env);
+  return environment != nullptr && environment->can_call_into_js() && !environment->exiting();
+}
+
+extern "C" size_t EdgeCeeScopeDepth(napi_env env, bool more) {
+  auto* environment = EdgeEnvironmentGet(env);
+  if (environment == nullptr) return 0;
+  if (more) {
+    environment->IncrementCallbackScopeDepth();
+  } else {
+    environment->DecrementCallbackScopeDepth();
+  }
+  return environment->callback_scope_depth();
+}
+""", encoding="utf8")
+# An error that native code gives to 'uncaughtException' is printed, if it ends the process, with the line that threw it,
+# which N-API kept as it took the error.
+sub("src/edge_errors_binding.cc", "  (void)unofficial_napi_preserve_error_source_message(env, exception);\n\n  napi_value global = nullptr;\n", """  std::string thrown_line;
+  std::string thrown_at;
+#ifdef EDGE_CEESAFE_OPTIONS
+  unofficial_napi_error_metadata kept = {};
+  if (keep_worker_stopped &&
+      unofficial_napi_get_error_metadata(env, exception, unofficial_napi_error_metadata_take_preserved, &kept) == napi_ok) {
+    if (kept.stderr_line != nullptr) thrown_line = ValueToUtf8(env, kept.stderr_line);
+    if (kept.thrown_at != nullptr) thrown_at = ValueToUtf8(env, kept.thrown_at);
+  }
+  if (thrown_line.empty())
+#endif
+    (void)unofficial_napi_preserve_error_source_message(env, exception);
+
+  napi_value global = nullptr;
+""")
+sub("src/edge_errors_binding.cc", "      (void)EdgeFinalizeFatalExceptionNow(env, exception, 6);\n", "      (void)EdgeFinalizeFatalExceptionNow(env, exception, 6, thrown_line, thrown_at);\n")
+sub("src/edge_errors_binding.cc", "  (void)EdgeFinalizeFatalExceptionNow(env, exception);\n", "  (void)EdgeFinalizeFatalExceptionNow(env, exception, 1, thrown_line, thrown_at);\n")
+sub("src/edge_runtime.cc", "    std::string message = FormatFatalExceptionMessage(env, exception, {}, {});\n", """    std::string line;
+    std::string thrown_at;
+#ifdef EDGE_CEESAFE_OPTIONS
+    unofficial_napi_error_metadata kept = {};
+    if (unofficial_napi_get_error_metadata(env, exception, unofficial_napi_error_metadata_take_preserved, &kept) == napi_ok) {
+      if (kept.stderr_line != nullptr) line = NapiValueToUtf8(env, kept.stderr_line);
+      if (kept.thrown_at != nullptr) thrown_at = NapiValueToUtf8(env, kept.thrown_at);
+    }
+#endif
+    std::string message = FormatFatalExceptionMessage(env, exception, line, thrown_at);
+""")
+# Ticks that an exception left waiting are for the next callback scope, as in Node, and the microtasks for after them:
+# the loop's own checkpoint does not come between while there is a callback to come.
+sub("src/edge_runtime.cc", """  EdgeCallbackTrace(env,
+                    "provider.checkpoint.begin",
+""", """#ifdef EDGE_CEESAFE_OPTIONS
+  bool ticks_wait = false;
+  if (has_runnable_work && EdgeGetTaskQueueFlags(env, &ticks_wait, nullptr) && ticks_wait) return napi_ok;
+#endif
+  EdgeCallbackTrace(env,
+                    "provider.checkpoint.begin",
 """)

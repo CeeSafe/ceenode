@@ -108,7 +108,7 @@ struct PerfState {
     gcWatch: Cell<*mut void>;
     gcType: Cell<u32>;
     gcBegan: Cell<u64>;
-    gcQueue: Cell<*mut Immediates>;
+    gcQueue: Cell<*mut EnvLoop>;
 }
 
 impl PerfState {
@@ -135,7 +135,7 @@ impl PerfState {
             gcWatch: Cell.create(0 as *mut void),
             gcType: Cell<u32>.create(0),
             gcBegan: Cell<u64>.create(0),
-            gcQueue: Cell.create(0 as *mut Immediates),
+            gcQueue: Cell.create(0 as *mut EnvLoop),
         };
     }
 }

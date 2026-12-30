@@ -158,7 +158,14 @@ fn yardHears(uv: *mut uv_async_s) {
         unsafe { yard.host.enter(borrow TakerTold { worker: workerBox(news.worker as *mut Worker), done: news.done }); }
     }
     for (raw in ended.view()) { if (!yard.over.get()) { workerJoined(yard, raw as *mut Worker, true); } }
-    if ((told || ended.length != 0) && !yard.over.get()) { unsafe { yard.host.enter(borrow ImmediateTicks {}); } }
+    if ((told || ended.length != 0) && !yard.over.get()) { unsafe { yard.host.enter(borrow YardTicks {}); } }
+}
+
+/// process.nextTick's queue and the microtasks.
+struct YardTicks {}
+
+impl Entry for YardTicks {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => env.drainTicks();
 }
 
 fn yardNext(yard: borrow WorkerYard) -> WorkerNews? {

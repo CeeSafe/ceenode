@@ -1,0 +1,252 @@
+import napi;
+
+// internalBinding('task_queue'), as Node's node_task_queue.cc, and the end of its InternalCallbackScope: process.nextTick's
+// queue and the microtasks run as the outermost callback ends, whoever made it, these bindings or N-API's
+// (src/node_api.cc), which comes here by C functions. And what V8 tells of promises that are rejected goes to lib/, in the
+// async context of the promise, which lib/ has left on it.
+//
+// Where Node stops the process on misuse (an argument that is no function) this throws.
+
+extern "C" {
+    /// Runs the microtasks (mode 0), then a task of V8's that waits, if any. A napi_status.
+    fn unofficial_napi_event_loop_checkpoint(env: *mut void, mode: i32, runnable: bool, state: *mut u32) -> i32;
+    fn unofficial_napi_enqueue_microtask(env: *mut void, callback: *mut void) -> i32;
+    fn unofficial_napi_set_promise_reject_callback(env: *mut void, callback: *mut void) -> i32;
+    /// Has V8 tell of rejections by EdgeCeeRejected.
+    fn EdgeCeePromiseRejections(env: *mut void);
+}
+
+/// napi_pending_exception, for the host.
+const QUEUES_THREW: i32 = 10;
+
+static REJECTIONS_UNHANDLED: AtomicU64 = AtomicU64.constant(0);
+static REJECTIONS_HANDLED_AFTER: AtomicU64 = AtomicU64.constant(0);
+
+/// Safety: as immediatesInfo.
+fn tickInfo(state: borrow EnvLoop, index: usize) -> bool => unsafe { state.ticks.add(index).read() } != 0;
+
+/// The microtasks; fails Pending when the env ends in one. What one throws V8 has told of by then.
+/// Safety: `env` is live and this is its thread; V8 does nothing when the microtasks are running already.
+unsafe fn microtasksRun(env: *mut void) -> Result<void, Failure> {
+    var state = 0u32;
+    return if (unofficial_napi_event_loop_checkpoint(env, 0, false, borrow mut state as *mut u32) == 0) Ok() else Err(Failure.Pending);
+}
+
+/// The end of InternalCallbackScope::Close: without a tick that is due the microtasks run, and lib/'s
+/// processTicksAndRejections only for a tick, or a rejection to warn of, that is there then. It runs both queues itself.
+/// Safety: the env is live and this is its thread.
+fn queuesRun(env: Env, state: borrow EnvLoop) -> Result<void, Failure> {
+    if (!envRuns(state)) { return Ok(); }
+    if (!tickInfo(state, TICK_SCHEDULED)) {
+        unsafe { microtasksRun(state.env)?; }
+        if (!tickInfo(state, TICK_SCHEDULED) && !tickInfo(state, TICK_REJECTION)) { return Ok(); }
+    }
+    return ticksRun(env, state);
+}
+
+fn ticksRun(env: Env, state: borrow EnvLoop) -> Result<void, Failure> {
+    if (!envRuns(state)) { return Ok(); }
+    let callback = envHeld(env, borrow state.tickCallback)? ?? { return Ok(); };
+    let _ = callback.call(envProcess(env, state)?, [])?;
+    return Ok();
+}
+
+/// The queues for the host: `onlyTicks` has lib/'s function called whatever waits.
+struct QueuesEntry<region a> { state: borrow(a) EnvLoop; onlyTicks: bool; }
+
+impl<region a> Entry for QueuesEntry<a> {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> => if (this.onlyTicks) ticksRun(env, this.state) else queuesRun(env, this.state);
+}
+
+/// Within a callback, so that what a tick calls back does not run the queues in the middle of it.
+/// Safety: the env is live and this is its thread.
+unsafe fn queuesEntered(state: borrow EnvLoop, onlyTicks: bool) -> i32 {
+    let _ = EdgeCeeScopeDepth(state.env, true);
+    let result = state.host.reenter(borrow QueuesEntry { state: state, onlyTicks: onlyTicks });
+    let _ = EdgeCeeScopeDepth(state.env, false);
+    return if (result is Ok(_)) 0 else QUEUES_THREW;
+}
+
+/// A callback of the host's ends. A napi_status: what the queues throw is left pending.
+/// Safety: the host calls this with a live env, on its thread.
+@export("EdgeRunCallbackScopeCheckpoint")
+unsafe fn queuesForHost(env: *mut napi_env__) -> i32 {
+    let raw = env as *mut void;
+    if (raw.isNull()) { return 1; }
+    if (Host.of(raw).unwinding()) { return QUEUES_THREW; }
+    let state = envLoopOf(raw) ?? { return if (microtasksRun(raw) is Ok(_)) 0 else QUEUES_THREW; };
+    return queuesEntered(state, false);
+}
+
+/// Safety: as queuesForHost.
+@export("EdgeRunTaskQueueTickCallback")
+unsafe fn ticksForHost(env: *mut napi_env__) -> i32 => match (envLoopOf(env as *mut void)) { Some(state) => queuesEntered(state, true), null => 9 };
+
+/// Whether a tick, or a rejection to warn of, waits; false when the env has no queues.
+/// Safety: as queuesForHost; each pointer is null or a place for the answer.
+@export("EdgeGetTaskQueueFlags")
+unsafe fn ticksWaiting(env: *mut napi_env__, tick: *mut bool, rejection: *mut bool) -> bool {
+    let state = envLoopOf(env as *mut void);
+    if (!tick.isNull()) { tick.write(match (state) { Some(own) => tickInfo(own, TICK_SCHEDULED), null => false }); }
+    if (!rejection.isNull()) { rejection.write(match (state) { Some(own) => tickInfo(own, TICK_REJECTION), null => false }); }
+    return state is Some(_);
+}
+
+// Rejections.
+
+/// V8's events.
+const REJECTED_UNHANDLED: i32 = 0;
+const REJECTED_HANDLED_AFTER: i32 = 1;
+const REJECTED_KINDS: i32 = 4;
+
+struct Rejection { state: *EnvLoop; promise: *mut void; id: Cell<f64>; }
+
+/// V8 tells of a promise. Gives lib/'s function, for V8 to call with the event, the promise and its value, or null; and in
+/// `id` the async id of the promise, now the one that runs, or -1. EdgeCeeRejectedOver ends it.
+/// Safety: the shim (edge/napi_trace_v8.cc) calls this in a handle scope that outlives the call, with a live env on its
+/// thread, a handle of the promise, and a place for the id.
+@export("EdgeCeeRejected")
+unsafe fn rejected(env: *mut napi_env__, event: i32, promise: *mut napi_value__, id: *mut f64) -> *mut napi_value__ {
+    let none = 0 as *mut napi_value__;
+    id.write(-1.0);
+    let state = envLoopOf(env as *mut void) ?? { return none; };
+    if (!envRuns(state) || event < 0 || event >= REJECTED_KINDS) { return none; }
+    if (event == REJECTED_UNHANDLED) { let _ = REJECTIONS_UNHANDLED.fetchAdd(1); }
+    if (event == REJECTED_HANDLED_AFTER) { let _ = REJECTIONS_HANDLED_AFTER.fetchAdd(1); }
+    if (event <= REJECTED_HANDLED_AFTER && traceOn(TRACE_REJECTIONS)) {
+        traceAdd(TRACE_REJECTIONS, "C", "rejections".bytes(), 0, [
+            traceWhole(c"unhandled", truncate<i64>(REJECTIONS_UNHANDLED.load())),
+            traceWhole(c"handledAfter", truncate<i64>(REJECTIONS_HANDLED_AFTER.load())),
+        ][..]);
+    }
+    let told = Rejection { state: state as *EnvLoop, promise: promise as *mut void, id: Cell.create(-1.0) };
+    let callback = enterWith(state.env, borrow told as *Rejection as *mut void, rejectionBegins);
+    id.write(told.id.get());
+    return callback as *mut napi_value__;
+}
+
+/// Safety: `data` is rejected's, whose handles live for the call; what fails here leaves nothing pending behind.
+fn rejectionBegins(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let told = unsafe { Ptr.toBorrow(data as *Rejection) };
+    let state = unsafe { Ptr.toBorrow(told.state) };
+    let callback = envHeld(env, borrow state.rejectCallback)? ?? { return env.undefined(); };
+    if (rejectionPlaced(env, state, told) is Err(_)) { let _ = env.clearPending(); }
+    return Ok(callback);
+}
+
+/// Enters the async context that the promise was made in, when lib/ has noted it.
+/// Safety: as rejectionBegins.
+fn rejectionPlaced(env: Env, state: borrow EnvLoop, told: borrow Rejection) -> Result<void, Failure> {
+    let promise = unsafe { env.adopt(told.promise) };
+    var ids = [-1.0f64; 2];
+    let symbols = [envHeld(env, borrow state.idSymbol)?, envHeld(env, borrow state.triggerSymbol)?];
+    for (i in 0..2) {
+        let id = promise.property(symbols[i] ?? { return Ok(); })?;
+        if (id.kind()? == Kind.Number) { ids[i] = id.asNumber()?; }
+    }
+    // Below 0 is none, and what is no number at all could not be told from the others.
+    if (!(ids[0] >= 0.0) || !(ids[1] >= 0.0)) { return Ok(); }
+    asyncPush(env, asyncHooksFor(env)?, ids[0], ids[1], told.promise)?;
+    told.id.set(ids[0]);
+    return Ok();
+}
+
+/// Safety: as rejected, after it gave `id` and lib/'s function has returned.
+@export("EdgeCeeRejectedOver")
+unsafe fn rejectedOver(env: *mut napi_env__, id: f64) {
+    if (id == -1.0) { return; }
+    let state = asyncHooksOf(env as *mut void) ?? { return; };
+    // The context is another when hooks were turned on meanwhile, or gone when the function threw.
+    if (asyncId(state, ASYNC_EXECUTION) == id) { let _ = asyncPop(state, id); }
+    let _ = state.scopes.write().data().pop();
+}
+
+// The binding.
+
+fn queueFunction(call: Call, message: StringView) -> Result<Reference, Failure> {
+    let given = call.argument(0);
+    if (given.kind()? != Kind.Function) { return Err(badCall(call.env(), message)); }
+    return Reference.of(given);
+}
+
+/// Safety: the handle is the call's.
+fn enqueueMicrotask(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.argument(0).kind()? != Kind.Function) { return Err(badCall(env, "enqueueMicrotask takes a function")); }
+    if (unsafe { unofficial_napi_enqueue_microtask(env.raw(), call.argument(0).handle()) } != 0) {
+        return Err(env.throwError("ERR_OPERATION_FAILED", "The microtask was not queued"));
+    }
+    return env.undefined();
+}
+
+fn setTickCallback(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let callback = queueFunction(call, "setTickCallback takes a function")?;
+    let state = envLoopFor(env)?;
+    envKeepsProcess(env, state)?;
+    let _ = state.tickCallback.replace(Some(callback));
+    return env.undefined();
+}
+
+/// Safety: the call is the env's, on its thread.
+fn runMicrotasks(call: Call) -> Result<Value, Failure> {
+    unsafe { microtasksRun(call.env().raw())?; }
+    return call.env().undefined();
+}
+
+/// Safety: the handle is the call's; the provider keeps its own hold on the function, for what it calls itself.
+fn setPromiseRejectCallback(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let callback = queueFunction(call, "setPromiseRejectCallback takes a function")?;
+    let state = envLoopFor(env)?;
+    let symbols = perIsolate(env)?;
+    let _ = state.idSymbol.replace(Some(Reference.of(symbols.get(c"async_id_symbol")?)?));
+    let _ = state.triggerSymbol.replace(Some(Reference.of(symbols.get(c"trigger_async_id_symbol")?)?));
+    let _ = state.rejectCallback.replace(Some(callback));
+    unsafe {
+        let _ = unofficial_napi_set_promise_reject_callback(env.raw(), call.argument(0).handle());
+        EdgeCeePromiseRejections(env.raw());
+    }
+    return env.undefined();
+}
+
+struct TaskQueueMethods {}
+
+impl Methods for TaskQueueMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"enqueueMicrotask", call: enqueueMicrotask },
+        1 => Method { name: c"setTickCallback", call: setTickCallback },
+        2 => Method { name: c"runMicrotasks", call: runMicrotasks },
+        _ => null,
+    };
+}
+
+struct TaskQueueLast {}
+
+impl Methods for TaskQueueLast {
+    fn method(index: usize) -> Method<static>? => if (index == 0) Method { name: c"setPromiseRejectCallback", call: setPromiseRejectCallback } else null;
+}
+
+/// What the binding is kept under.
+struct TaskQueue {}
+
+fn taskQueueBinding(env: Env) -> Result<Value, Failure> {
+    if (kept<TaskQueue>(env)? is Some(own)) { return Ok(own); }
+    let state = envLoopFor(env)?;
+    let binding = env.object()?;
+    binding.methods<TaskQueueMethods>()?;
+    binding.set(c"tickInfo", state.tickArray.array.value(env)?)?;
+    let events = env.object()?;
+    let names = [c"kPromiseRejectWithNoHandler", c"kPromiseHandlerAddedAfterReject", c"kPromiseResolveAfterResolved", c"kPromiseRejectAfterResolved"];
+    // V8 numbers the last two the other way round.
+    let numbers = [0i32, 1, 3, 2];
+    for (i in 0..4) { constant(env, events, names[i], numbers[i], false)?; }
+    binding.set(c"promiseRejectEvents", events)?;
+    binding.methods<TaskQueueLast>()?;
+    keep<TaskQueue>(binding)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeGetOrCreateTaskQueueBinding")
+unsafe fn installTaskQueue(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, taskQueueBinding) as *mut napi_value__;

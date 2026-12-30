@@ -22,6 +22,7 @@ const TRACE_DNS: i32 = 9;
 const TRACE_POOL_SYNC: i32 = 10;
 const TRACE_POOL_ASYNC: i32 = 11;
 const TRACE_EVENT_LOOP: i32 = 12;
+const TRACE_REJECTIONS: i32 = 13;
 
 /// Events of a file, after which another is begun.
 const TRACE_EVENTS_PER_FILE: usize = 1 << 19;
@@ -85,6 +86,7 @@ extern "C" {
     fn gettid() -> i32;
     fn EdgeCeeTraceOn(which: i32) -> bool;
     fn EdgeCeeTraceAdd(which: i32, phase: u8, name: *u8, length: usize, id: u64, at: i64, arguments: *TraceGiven, count: usize) -> u64;
+    fn EdgeCeeTraceLasted(which: i32, name: *CChar, event: u64);
     fn EdgeCeeTraceStart(categories: **CChar, count: usize) -> bool;
     fn EdgeCeeTraceStop(to: *mut void, each: extern "C" fn(*mut void, *TraceEvent));
     fn EdgeCeeTraceWait();
@@ -133,6 +135,27 @@ fn traceAddAt(which: i32, phase: StringView, name: Slice<u8>, id: u64, at: i64, 
 
 fn traceAdd(which: i32, phase: StringView, name: Slice<u8>, id: u64, arguments: Slice<TraceArgument>) {
     traceAddAt(which, phase, name, id, 0, arguments);
+}
+
+/// An event that lasts as long as this does.
+struct TraceSpan<region t> {
+    which: i32;
+    name: CStr<t>;
+    event: u64;
+
+    /// Safety: the name lasts, and V8 takes its end.
+    drop { if (this.event != 0) { unsafe { EdgeCeeTraceLasted(this.which, this.name.ptr(), this.event); } } }
+}
+
+impl<region t> TraceSpan<t> {
+    /// Safety: as traceAddAt, with no arguments.
+    fn of(which: i32, name: CStr<t>) -> TraceSpan<t> {
+        var event = 0u64;
+        if (traceOn(which)) {
+            event = unsafe { EdgeCeeTraceAdd(which, "X".bytes()[0], name.view().bytes().ptr, name.length(), 0, 0, 0 as *TraceGiven, 0) };
+        }
+        return TraceSpan { which: which, name: name, event: event };
+    }
 }
 
 /// The two names in one, as `fs.sync.` and `open`, for an event.

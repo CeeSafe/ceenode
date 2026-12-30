@@ -313,14 +313,19 @@ extern "C" void EdgeCeeWorkersStop(napi_env env);
 
 void EdgeWorkerStopAllForEnv(napi_env env) { EdgeCeeWorkersStop(env); }
 
-// The env that a thread asked async_wrap.cee for last, and its state there.
-struct EdgeCeeAsyncPlaceOf {
+// The env that a thread asked async_wrap.cee for last, or env_loop.cee, and its state there.
+struct EdgeCeePlaceOf {
   void* env;
   void* state;
 };
 
-extern "C" EdgeCeeAsyncPlaceOf* EdgeCeeAsyncPlace() {
-  static thread_local EdgeCeeAsyncPlaceOf place{};
+extern "C" EdgeCeePlaceOf* EdgeCeeAsyncPlace() {
+  static thread_local EdgeCeePlaceOf place{};
+  return &place;
+}
+
+extern "C" EdgeCeePlaceOf* EdgeCeeLoopPlace() {
+  static thread_local EdgeCeePlaceOf place{};
   return &place;
 }
 

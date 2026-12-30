@@ -5,10 +5,12 @@
 
 #include <cstdint>
 #include <new>
+#include <string>
 
 #include <v8.h>
 
 #include "internal/napi_v8_env.h"
+#include "unofficial_napi_error_utils.h"
 
 // CeeSafe's. The first is called in the middle of a collection: it only takes note, and says whether the second is to be
 // called after it, when V8 may be used again.
@@ -68,6 +70,11 @@ void Said(v8::Local<v8::Message> message, v8::Local<v8::Value> error) {
                        message->GetLineNumber(isolate->GetCurrentContext()).FromMaybe(-1),
                        JsValueFromV8LocalValue(message->Get()));
     return;
+  }
+  // Where it was thrown, for the end of the process: the error itself knows only where it was made.
+  if (!isolate->IsExecutionTerminating()) {
+    const std::string source = unofficial_napi_internal::GetErrorSource(env, message).text;
+    unofficial_napi_internal::PreserveErrorFormatting(env, error, source, unofficial_napi_internal::GetThrownAtString(isolate, message));
   }
   napi_fatal_exception(env, JsValueFromV8LocalValue(error));
 }

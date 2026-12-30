@@ -1,0 +1,150 @@
+import napi;
+
+// internalBinding('timers'), as Node's timers.cc and the timers of its env.cc: one timer of libuv's, on which lib/'s lists
+// of timeouts stand. When it is due lib/ runs all that are, and says when it wants to be called next. Where Node stops the
+// process on misuse (setupTimers() without functions) this throws.
+
+/// Environment::ScheduleTimer: a time below 0 is a time far off, as libuv reads it.
+/// Safety: the timer is open until the env's teardown.
+fn timerStart(state: borrow EnvLoop, after: i64) {
+    if (state.teardown.get()) { return; }
+    let _ = unsafe { uv_timer_start(borrow state.timer as *uv_timer_s as *mut uv_timer_s, timerDue, truncate<u64>(after), 0) };
+}
+
+/// Environment::ToggleTimerRef: whether the timer keeps the loop.
+/// Safety: as timerStart.
+fn timerKeep(state: borrow EnvLoop, keep: bool) {
+    if (state.teardown.get()) { return; }
+    let timer = borrow state.timer as *uv_timer_s as *mut uv_handle_s;
+    unsafe { if (keep) { uv_ref(timer); } else { uv_unref(timer); } }
+}
+
+/// Safety: libuv calls this on the loop's thread with the started timer, whose data is its state.
+@callback
+fn timerDue(timer: *mut uv_timer_s) {
+    let state = unsafe { Ptr.toBorrow(uv_handle_get_data(timer as *uv_handle_s) as *EnvLoop) };
+    let span = TraceSpan.of(TRACE_ENVIRONMENT, c"RunTimers");
+    if (envRuns(state)) { unsafe { state.host.enter(borrow TimersCall { state: state }); } }
+}
+
+/// Environment::RunTimers.
+struct TimersCall<region a> { state: borrow(a) EnvLoop; }
+
+impl<region a> Entry for TimersCall<a> {
+    /// Safety: the depth that this raises, envCallbackOver lowers.
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let outermost = unsafe { EdgeCeeScopeDepth(this.state.env, true) } == 1;
+        return envCallbackOver(env, this.state, outermost, this.call(env));
+    }
+}
+
+impl<region a> TimersCall<a> {
+    /// Calls lib/'s processTimers until it has run all that are due: one that throws has left the rest. What it gives is
+    /// when the next is due, 0 for no more, and below 0 when none of them keeps the loop.
+    fn call(borrow this, env: Env) -> Result<void, Failure> {
+        let state = this.state;
+        let process = envProcess(env, state)?;
+        let callback = envHeld(env, borrow state.timersCallback)? ?? { return Ok(); };
+        let now = env.number(envNow(state))?;
+        while (true) {
+            match (callback.call(process, [now][..])) {
+                Ok(next) => {
+                    this.next(integerValue(next)?);
+                    return Ok();
+                }
+                Err(Failure.Pending) => { if (!env.reportPending() || !envRuns(state)) { return Err(Failure.Pending); } }
+                Err(other) => { return Err(other); }
+            }
+        }
+        return Ok();
+    }
+
+    fn next(borrow this, expiry: i64) {
+        if (expiry != 0) {
+            let after = expiry.unsignedAbs();
+            let since = envSince(this.state);
+            timerStart(this.state, if (after > since) truncate<i64>(after - since) else 1);
+        }
+        timerKeep(this.state, expiry > 0);
+    }
+}
+
+fn timersFunction(call: Call, index: usize) -> Result<Reference, Failure> {
+    let given = call.argument(index);
+    if (given.kind()? != Kind.Function) { return Err(badCall(call.env(), "setupTimers takes two functions")); }
+    return Reference.of(given);
+}
+
+fn setupTimers(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let immediate = timersFunction(call, 0)?;
+    let timers = timersFunction(call, 1)?;
+    let state = envLoopFor(env)?;
+    envKeepsProcess(env, state)?;
+    let _ = state.immediateCallback.replace(Some(immediate));
+    let _ = state.timersCallback.replace(Some(timers));
+    return env.undefined();
+}
+
+fn getLibuvNow(call: Call) -> Result<Value, Failure> => call.env().number(envNow(envLoopFor(call.env())?));
+
+fn scheduleTimer(call: Call) -> Result<Value, Failure> {
+    let after = integerValue(call.argument(0))?;
+    timerStart(envLoopFor(call.env())?, after);
+    return call.env().undefined();
+}
+
+fn toggleTimerRef(call: Call) -> Result<Value, Failure> {
+    timerKeep(envLoopFor(call.env())?, isTrueValue(call.argument(0))?);
+    return call.env().undefined();
+}
+
+fn toggleImmediateRef(call: Call) -> Result<Value, Failure> {
+    immediatesKeep(envLoopFor(call.env())?, isTrueValue(call.argument(0))?);
+    return call.env().undefined();
+}
+
+struct TimersMethods {}
+
+impl Methods for TimersMethods {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setupTimers", call: setupTimers },
+        1 => Method { name: c"getLibuvNow", call: getLibuvNow },
+        2 => Method { name: c"scheduleTimer", call: scheduleTimer },
+        3 => Method { name: c"toggleTimerRef", call: toggleTimerRef },
+        4 => Method { name: c"toggleImmediateRef", call: toggleImmediateRef },
+        _ => null,
+    };
+}
+
+fn timersBinding(env: Env) -> Result<Value, Failure> {
+    let state = envLoopFor(env)?;
+    let binding = env.object()?;
+    binding.methods<TimersMethods>()?;
+    binding.set(c"immediateInfo", state.immediateArray.array.value(env)?)?;
+    binding.set(c"timeoutInfo", state.timeoutArray.array.value(env)?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallTimersHostBinding")
+unsafe fn installTimers(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, timersBinding) as *mut napi_value__;
+
+struct TimersBegin {}
+
+impl Entry for TimersBegin {
+    fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
+        let _ = envLoopFor(env)?;
+        return Ok();
+    }
+}
+
+/// An env begins: it has its handles before anything else is on its loop. A napi_status.
+/// Safety: the host calls this with a live env, on its thread.
+@export("EdgeInitializeTimersHost")
+unsafe fn timersBegin(env: *mut napi_env__) -> i32 => if (Host.of(env as *mut void).reenter(borrow TimersBegin {}) is Ok(_)) 0 else 9;
+
+/// For process.getActiveResourcesInfo().
+/// Safety: as timersBegin; the count is in memory that the state holds.
+@export("EdgeGetActiveTimeoutCount")
+unsafe fn timersActive(env: *mut napi_env__) -> i32 => match (envLoopOf(env as *mut void)) { Some(state) => state.timeouts.read(), null => 0 };

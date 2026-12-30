@@ -22,11 +22,6 @@ import napi;
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values, a connection that has been
 // destroyed), this throws.
 
-extern "C" {
-    /// The event loop's time in milliseconds, from the env's beginning, as Node's Environment::GetNow.
-    fn EdgeCeeEnvNow(env: *mut void) -> f64;
-}
-
 /// What V8 is told that a connection takes outside its heap, as Node reckons it.
 const TLS_MEMORY: i64 = 6224 + 1040 + 42 * 1024;
 /// How much is taken from OpenSSL at a time.
@@ -950,7 +945,7 @@ fn tlsOnInfo(ssl: *ssl_st, where: i32, ret: i32) {
 
 /// Safety: the env is live.
 fn tlsAskBegun(env: Env, asked: borrow TlsAsked) -> Result<void, Failure> {
-    let now = unsafe { EdgeCeeEnvNow(env.raw()) };
+    let now = envNow(envLoopFor(env)?);
     let _ = tlsCall(env, asked.own, "onhandshakestart", [env.number(now)?][..])?;
     return Ok();
 }

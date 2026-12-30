@@ -331,7 +331,7 @@ fn queryDue(host: Host, data: *mut void, live: bool) {
 struct AresChannel {
     host: Host;
     loop_: *mut uv_loop_s;
-    queue: *mut Immediates;
+    queue: *mut EnvLoop;
     /// The channel; null once it is destroyed, or when it could not be made again.
     ares: Cell<*mut ares_channeldata>;
     timeout: i32;

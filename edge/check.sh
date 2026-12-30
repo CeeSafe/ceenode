@@ -66,6 +66,8 @@ same "serializers" "$N" serdes-dump.js
 same "async_hooks and its stores" "$N" async-wrap-dump.js
 same "the objects that are async resources" "$N" async-owners-dump.js
 same types "$N" types-dump.js
+same timers "$N" timers-dump.js
+same task_queue "$N" task-queue-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -130,6 +132,7 @@ misuse report-misuse.js
 misuse trace-misuse.js
 misuse v8-misuse.js
 misuse async-wrap-misuse.js
+misuse task-queue-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
@@ -214,7 +217,10 @@ misuse stream-under-misuse.js
 # and test-util-types fail on the C++ build.
 # The async_wrap and types bindings' are all of test/async-hooks, those of async_hooks, AsyncLocalStorage, promises'
 # hooks, domains and microtasks in the two folders, and test-util-*. Some twenty fail on the C++ build. Two fail on both:
-# test-promise-swallowed-event and test-promises-unhandled-symbol-rejections, for what Edge.js's C++ tells of rejections.
+# test-promise-swallowed-event, as Edge.js's V8 is newer than Node's and no longer tells of a promise that is settled
+# twice, and test-promises-unhandled-symbol-rejections, as the errors binding, which is C++ still, does not name a symbol.
+# The timers and task_queue bindings' are those of timers, immediates, ticks, microtasks, rejections, uncaught errors and
+# the process's exit, with the sequential ones.
 # The options and permission bindings' are those of the command line, NODE_OPTIONS, files of variables and of options, the
 # compile cache and --permission, which the C++ build ignores. Of them test-process-env-allowed-flags-are-documented and
 # test-cli-node-print-help want a build without an inspector to refuse --cpu-prof, --inspect and their kin, which are
@@ -270,6 +276,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(permission|cli-|options-binding|disable-proto|compile-cache|trace-env|preload|v8-flag|no-addons|repl-cli|force-repl|eval-disallow|node-run|max-old-space|pending-deprecation|set-http-max|tls-cli).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/async-hooks | sed -nE 's/^(test-.*)\.(js|mjs)$/async-hooks\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(async-|asynclocal|domain|.*microtask|promise|util-|v8-promise|.*async-(local|context|hooks|wrap)).*)\.(js|mjs)$/parallel\/\1/p'
+  ls test/parallel | sed -nE 's/^(test-(timers?|set(immediate|interval|timeout)|immediate|clear|next-?tick|process-(next-tick|beforeexit|exit|emitwarning|exception|uncaught)|.*unhandled|.*uncaught|.*rejection|exception-handler|event-loop|beforeexit|unref|ref-|stream-.*tick).*)\.(js|mjs)$/parallel\/\1/Ip'
   echo es-module/test-cjs-legacyMainResolve-permission
   ls test/report | grep -v oomerror | sed -nE 's/^(test-.*)\.js$/report\/\1/p'
   ls test/module-hooks | sed -nE 's/^(test-.*permission.*)\.mjs$/module-hooks\/\1/p'
@@ -287,7 +294,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-https?-server-connections-checking-leak$|test-http-client-leaky-with-double-response$' \
   | sort -u \
   | xargs python3 tools/test.py --shell "$S" -p dots -j 4 || bad=1
-{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-|child-process|zlib|https?-|dgram|buffer|tls|http2|crypto|async-|without-async).*)\.m?js$/sequential\/\1/p'
+{ ls test/sequential | sed -nE 's/^(test-(perf|performance|fs-|child-process|zlib|https?-|dgram|buffer|tls|http2|crypto|async-|without-async|timers|set-|next-tick).*)\.m?js$/sequential\/\1/p'
   ls test/pummel | sed -nE 's/^(test-(fs-|blob|buffer|string-decoder).*)\.js$/pummel\/\1/p'
 } | xargs python3 tools/test.py --shell "$S" -p dots -j 1 || bad=1
 # The encoding, URL, compression, URLPattern, Blob, File and Web Crypto web-platform tests run each file in a vm context in a

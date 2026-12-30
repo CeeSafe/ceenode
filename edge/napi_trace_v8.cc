@@ -25,7 +25,12 @@
 
 #include "internal/napi_v8_agent.h"
 #include "internal/napi_v8_env.h"
+#include "unofficial_napi_error_utils.h"
 #include "../src/edge_ceesafe_trace.h"
+
+// CeeSafe's, in task_queue.cee.
+extern "C" napi_value EdgeCeeRejected(napi_env env, int32_t event, napi_value promise, double* id);
+extern "C" void EdgeCeeRejectedOver(napi_env env, double id);
 
 namespace v8::internal {
 class V8 {
@@ -281,47 +286,46 @@ v8::Local<v8::String> Text(v8::Isolate* isolate, const char* text) {
   return v8::String::NewFromUtf8(isolate, text).ToLocalChecked();
 }
 
-std::atomic<uint64_t> unhandled{0};
-std::atomic<uint64_t> handled_after{0};
-
-void CountRejections() {
-  if (!EdgeCeeTraceOn(13)) return;
-  const EdgeCeeTraceArgument counts[] = {{"unhandled", unhandled.load(), nullptr, 0, 3},
-                                         {"handledAfter", handled_after.load(), nullptr, 0, 3}};
-  EdgeCeeTraceAdd(13, 'C', "rejections", 10, 0, 0, counts, 2);
+// Node's PrintCaughtException.
+void PrintCaught(napi_env env, const v8::TryCatch& caught) {
+  v8::Isolate* isolate = env->isolate;
+  const v8::Local<v8::Message> message = caught.Message();
+  std::string text;
+  if (!message.IsEmpty()) text = unofficial_napi_internal::GetErrorSource(env, message).text + "\n";
+  v8::Local<v8::String> detail;
+  if (!caught.Exception()->ToDetailString(isolate->GetCurrentContext()).ToLocal(&detail)) detail = v8::String::Empty(isolate);
+  v8::String::Utf8Value reason(isolate, detail);
+  text += std::string(*reason != nullptr ? *reason : "<toString() threw exception>") + "\n";
+  std::fprintf(stderr, "%s\n", text.c_str());
+  std::fflush(stderr);
 }
 
-// The provider's own callback for rejections, with the counts of Node's.
+// Has CeeSafe say what lib/ has to call, calls it, and says when that is over: what the call throws nobody can catch.
 void Rejected(v8::PromiseRejectMessage message) {
-  const v8::PromiseRejectEvent event = message.GetEvent();
   v8::Isolate* isolate = v8::Isolate::GetCurrent();
   v8::HandleScope scope(isolate);
-  v8::Local<v8::Value> value;
-  if (event == v8::kPromiseRejectWithNoHandler) {
-    value = message.GetValue();
-    unhandled.fetch_add(1);
-    CountRejections();
-  } else if (event == v8::kPromiseHandlerAddedAfterReject) {
-    handled_after.fetch_add(1);
-    CountRejections();
-  } else {
-    value = message.GetValue();
-  }
-  if (value.IsEmpty()) value = v8::Undefined(isolate);
-  napi_agent__* agent = napi_agent__::From(isolate);
+  const napi_agent__* agent = napi_agent__::From(isolate);
   napi_env env = agent != nullptr ? agent->principal_env : nullptr;
-  if (env == nullptr || env->promise_reject_callback.IsEmpty()) return;
+  if (env == nullptr) return;
+  const v8::PromiseRejectEvent event = message.GetEvent();
+  v8::Local<v8::Value> value;
+  if (event != v8::kPromiseHandlerAddedAfterReject) value = message.GetValue();
+  if (value.IsEmpty()) value = v8::Undefined(isolate);
   v8::Local<v8::Context> context = env->main_context();
   v8::Context::Scope context_scope(context);
   v8::TryCatch caught(isolate);
+  double id = -1;
+  const napi_value found = EdgeCeeRejected(env, event, JsValueFromV8LocalValue(message.GetPromise()), &id);
+  if (found == nullptr || !napi_v8_unwrap_value(found)->IsFunction()) return;
   v8::Local<v8::Value> arguments[] = {v8::Integer::New(isolate, static_cast<int>(event)), message.GetPromise(), value};
-  (void)env->promise_reject_callback.Get(isolate)->Call(context, v8::Undefined(isolate), 3, arguments);
+  (void)napi_v8_unwrap_value(found).As<v8::Function>()->Call(context, v8::Undefined(isolate), 3, arguments);
+  EdgeCeeRejectedOver(env, id);
   if (caught.HasTerminated()) {
     // V8 goes on after this without a look, and forgets it: it is asked again.
     isolate->TerminateExecution();
   } else if (caught.HasCaught()) {
-    v8::String::Utf8Value text(isolate, caught.Exception());
-    std::fprintf(stderr, "Exception in PromiseRejectCallback:\n%s\n", *text != nullptr ? *text : "<exception>");
+    std::fprintf(stderr, "Exception in PromiseRejectCallback:\n");
+    PrintCaught(env, caught);
   }
 }
 

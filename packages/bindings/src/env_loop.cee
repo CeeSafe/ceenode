@@ -1,0 +1,261 @@
+import napi;
+
+// What an env has on its event loop for the whole of its life, as the members of Node's Environment: the timer that every
+// setTimeout() stands on (timers.cee), the check phase with setImmediate() and the native immediates (immediates.cee), and
+// the state of process.nextTick's queue and of the promises (task_queue.cee). The env's first use of any of it makes all;
+// it is let go at the env's teardown, after everything that was made later.
+//
+// A call into JavaScript from the loop is the outermost callback, as in Node's InternalCallbackScope: when it ends well,
+// the queues run, once, still within it. What it throws goes to process 'uncaughtException' at once.
+
+/// What EdgeCeeLoopPlace gives.
+@repr(C)
+struct LoopPlace { env: *mut void; state: *mut void; }
+
+extern "C" {
+    /// The env that this thread asked for last, and its EnvLoop.
+    fn EdgeCeeLoopPlace() -> *mut LoopPlace;
+    /// uv_hrtime() in milliseconds as the env was made.
+    fn EdgeCeeTimerBase(env: *mut void) -> u64;
+    /// One more callback runs, or one less; how many do then.
+    fn EdgeCeeScopeDepth(env: *mut void, more: bool) -> usize;
+    /// Whether JavaScript may be called: the env does not end, and process.exit() has not been called.
+    fn EdgeCeeEnvRuns(env: *mut void) -> bool;
+}
+
+/// tickInfo.
+const TICK_SCHEDULED: usize = 0;
+const TICK_REJECTION: usize = 1;
+/// immediateInfo.
+const IMMEDIATES_COUNT: usize = 0;
+const IMMEDIATES_KEEPING: usize = 1;
+const IMMEDIATES_OUTSTANDING: usize = 2;
+
+/// An env's. A box, freed once its three handles have closed.
+struct EnvLoop {
+    timer: uv_timer_s;
+    check: uv_check_s;
+    idle: uv_idle_s;
+    loop_: *mut uv_loop_s;
+    host: Host;
+    env: *mut void;
+    /// The loop's time, in milliseconds, as the env was made.
+    base: u64;
+    /// The memory of the arrays that lib/ shares, which they hold.
+    ticks: *mut u8;
+    immediates: *mut u32;
+    timeouts: *mut i32;
+    tickArray: AsyncArray;
+    immediateArray: AsyncArray;
+    timeoutArray: AsyncArray;
+    /// lib/'s: processTimers, processImmediate, processTicksAndRejections, promiseRejectHandler, and the process object.
+    timersCallback: RefCell<Reference?>;
+    immediateCallback: RefCell<Reference?>;
+    tickCallback: RefCell<Reference?>;
+    rejectCallback: RefCell<Reference?>;
+    process: RefCell<Reference?>;
+    /// async_id_symbol and trigger_async_id_symbol, for a promise that is rejected.
+    idSymbol: RefCell<Reference?>;
+    triggerSymbol: RefCell<Reference?>;
+    /// The native immediates, oldest first.
+    due: RefCell<Vector<Immediate>>;
+    teardown: Cell<bool>;
+    /// The handles not yet closed.
+    open: Cell<u32>;
+}
+
+static ENV_LOOPS: Mutex<Vector<Registered>> = Mutex<Vector<Registered>>.constant(Vector<Registered>.empty());
+
+/// The env's, if it has one.
+/// Safety: a registered address is an EnvLoop's box, which is freed only after envLoopTornDown took it out of the list and
+/// of this thread's place, on the env's thread: the one thread that looks the env up.
+fn envLoopOf<region a>(env: *mut void) -> (borrow(a) EnvLoop)? {
+    let place = unsafe { Ptr.toBorrowMut(EdgeCeeLoopPlace()) };
+    if (place.env != env || place.state.isNull()) {
+        var found: usize = 0;
+        {
+            var guard = ENV_LOOPS.lock();
+            let list = guard.data();
+            for (i in 0..list.length) { if (list[i].env == env as usize as u64) { found = list[i].state; } }
+        }
+        if (found == 0) { return null; }
+        place.env = env;
+        place.state = found as *mut void;
+    }
+    return Some(unsafe { Ptr.toBorrow(place.state as *EnvLoop) });
+}
+
+/// The env's, made the first time; an env that ends does not get one.
+/// Safety: as envLoopOf. The arrays' memory is held by the state. libuv has each handle from its init, which cannot fail for
+/// these three, until its close callback, which only envLoopTornDown or a failure here asks for.
+fn envLoopFor<region s>(env: Env<s>) -> Result<borrow(s) EnvLoop, Failure> {
+    let host = env.host();
+    let raw = unsafe { env.raw() };
+    if (envLoopOf(raw) is Some(state)) { return Ok(state); }
+    if (!unsafe { EdgeEnvironmentCanCallIntoJs(raw) }) { return Err(env.throwError("ERR_INVALID_STATE", "The environment is ending")); }
+    let loop_ = host.eventLoop()? as *mut uv_loop_s;
+    let ticks = env.typedArray(Typed.Uint8, env.arrayBuffer(2)?, 0, 2)?;
+    let immediates = env.typedArray(Typed.Uint32, env.arrayBuffer(12)?, 0, 3)?;
+    let timeouts = env.typedArray(Typed.Int32, env.arrayBuffer(4)?, 0, 1)?;
+    let box_ = Box.intoRaw(Box.create(EnvLoop {
+        loop_: loop_,
+        host: host,
+        env: raw,
+        base: unsafe { EdgeCeeTimerBase(raw) },
+        ticks: unsafe { asyncMemory(ticks)? },
+        immediates: unsafe { asyncMemory(immediates)? } as *mut u32,
+        timeouts: unsafe { asyncMemory(timeouts)? } as *mut i32,
+        tickArray: asyncArray(ticks)?,
+        immediateArray: asyncArray(immediates)?,
+        timeoutArray: asyncArray(timeouts)?,
+        timersCallback: RefCell<Reference?>.create(null),
+        immediateCallback: RefCell<Reference?>.create(null),
+        tickCallback: RefCell<Reference?>.create(null),
+        rejectCallback: RefCell<Reference?>.create(null),
+        process: RefCell<Reference?>.create(null),
+        idSymbol: RefCell<Reference?>.create(null),
+        triggerSymbol: RefCell<Reference?>.create(null),
+        due: RefCell.create(Vector<Immediate>.create()),
+        teardown: Cell.create(false),
+        open: Cell<u32>.create(3),
+    })?);
+    let state = unsafe { Ptr.toBorrowMut(box_) };
+    unsafe {
+        let timer = borrow mut state.timer as *mut uv_timer_s;
+        let check = borrow mut state.check as *mut uv_check_s;
+        let idle = borrow mut state.idle as *mut uv_idle_s;
+        let _ = uv_timer_init(loop_, timer);
+        let _ = uv_check_init(loop_, check);
+        let _ = uv_idle_init(loop_, idle);
+        uv_handle_set_data(timer as *mut uv_handle_s, box_ as *mut void);
+        uv_handle_set_data(check as *mut uv_handle_s, box_ as *mut void);
+        uv_handle_set_data(idle as *mut uv_handle_s, box_ as *mut void);
+        uv_unref(timer as *mut uv_handle_s);
+        uv_unref(check as *mut uv_handle_s);
+        let _ = uv_check_start(check, immediatesDue);
+    }
+    if (unsafe { host.addCleanup(envLoopTornDown, box_ as *mut void) } is Err(e)) {
+        envLoopClose(box_);
+        return Err(e);
+    }
+    var guard = ENV_LOOPS.lock();
+    if (guard.data().push(Registered { env: env.id(), state: box_ as usize }) is Err(e)) {
+        unsafe { host.removeCleanup(envLoopTornDown, box_ as *mut void); }
+        envLoopClose(box_);
+        return Err(Failure.OutOfMemory(e));
+    }
+    return Ok(unsafe { Ptr.toBorrow(box_ as *EnvLoop) });
+}
+
+/// The env is being torn down: what waits goes, without JavaScript, and the handles close.
+/// Safety: `data` is the box that added this hook. Nothing looks the env up from here on but to find that it has none.
+@callback
+fn envLoopTornDown(data: *mut void) {
+    {
+        var guard = ENV_LOOPS.lock();
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].state == data as usize) {
+                let _ = list.swapRemove(i);
+                break;
+            }
+        }
+    }
+    let place = unsafe { Ptr.toBorrowMut(EdgeCeeLoopPlace()) };
+    if (place.state == data) {
+        place.env = 0 as *mut void;
+        place.state = 0 as *mut void;
+    }
+    let state = unsafe { Ptr.toBorrow(data as *EnvLoop) };
+    state.teardown.set(true);
+    let due = state.due.replace(Vector<Immediate>.create());
+    for (next in due.view()) { (next.run)(state.host, next.data, false); }
+    // The references go while the env can still delete them: the handles close after it.
+    let _ = state.timersCallback.replace(null);
+    let _ = state.immediateCallback.replace(null);
+    let _ = state.tickCallback.replace(null);
+    let _ = state.rejectCallback.replace(null);
+    let _ = state.process.replace(null);
+    let _ = state.idSymbol.replace(null);
+    let _ = state.triggerSymbol.replace(null);
+    envLoopClose(data as *mut EnvLoop);
+}
+
+/// Safety: the handles were initialised and are closed once, here.
+fn envLoopClose(raw: *mut EnvLoop) {
+    let state = unsafe { Ptr.toBorrowMut(raw) };
+    unsafe {
+        uv_close(borrow mut state.timer as *mut uv_timer_s as *mut uv_handle_s, envLoopClosed);
+        uv_close(borrow mut state.check as *mut uv_check_s as *mut uv_handle_s, envLoopClosed);
+        uv_close(borrow mut state.idle as *mut uv_idle_s as *mut uv_handle_s, envLoopClosed);
+    }
+}
+
+/// Safety: libuv is done with one of the handles; the last one frees the box, once.
+@callback
+fn envLoopClosed(handle: *mut uv_handle_s) {
+    let raw = unsafe { uv_handle_get_data(handle as *uv_handle_s) } as *mut EnvLoop;
+    let state = unsafe { Ptr.toBorrow(raw as *EnvLoop) };
+    state.open.set(state.open.get() - 1);
+    if (state.open.get() == 0) { let freed: Box<EnvLoop> = unsafe { Box.fromRaw(raw) }; }
+}
+
+/// Environment::GetNow: the loop's time from the env's beginning, in milliseconds, read anew.
+/// Safety: the loop is the env's, which lives.
+fn envNow(state: borrow EnvLoop) -> f64 {
+    unsafe { uv_update_time(state.loop_); }
+    return round<f64>(envSince(state));
+}
+
+/// The same as the loop has it already. The clocks of the two may differ by what the coarser one rounds off.
+/// Safety: as envNow.
+fn envSince(state: borrow EnvLoop) -> u64 {
+    let now = unsafe { uv_now(state.loop_ as *uv_loop_s) };
+    return if (now > state.base) now - state.base else 0;
+}
+
+/// Safety: the state lives while its env can run JavaScript, and asks no more of it than that.
+fn envRuns(state: borrow EnvLoop) -> bool => !state.teardown.get() && unsafe { EdgeCeeEnvRuns(state.env) };
+
+/// The process object, which each function of lib/'s that the loop calls has as its `this`: as it was when lib/ gave the
+/// function, before a program ran.
+fn envKeepsProcess(env: Env, state: borrow EnvLoop) -> Result<void, Failure> {
+    let global = env.global()?;
+    let process = global.get(c"process")?;
+    let _ = state.process.replace(Some(Reference.of(if (process.isObject()) process else global)?));
+    return Ok();
+}
+
+fn envProcess<region s>(env: Env<s>, state: borrow EnvLoop) -> Result<Value<s>, Failure> => match (envHeld(env, borrow state.process)?) {
+    Some(process) => Ok(process),
+    null => env.global(),
+};
+
+/// What lib/ gave, if it has yet. The slot is free again before JavaScript runs, which may fill it anew.
+fn envHeld<region s>(env: Env<s>, slot: borrow RefCell<Reference?>) -> Result<Value<s>?, Failure> {
+    let guard = slot.read();
+    if (guard.data() is Some(held)) { return Ok(Some(held.value(env)?)); }
+    return Ok(null);
+}
+
+/// Ends a callback from the loop that EdgeCeeScopeDepth began, `outermost` when no other was running: after one that went
+/// well the queues run. An exception goes to 'uncaughtException'; where the env cannot go on after that the loop stops.
+/// Safety: the env is live, and its depth was raised by the caller.
+fn envCallbackOver(env: Env, state: borrow EnvLoop, outermost: bool, called: Result<void, Failure>) -> Result<void, Failure> {
+    var result = called;
+    if (outermost && result is Ok(_)) { result = queuesRun(env, state); }
+    if (result is Err(Failure.Pending)) {
+        if (!env.reportPending()) { unsafe { uv_stop(state.loop_); } }
+        result = Ok();
+    }
+    let _ = unsafe { EdgeCeeScopeDepth(state.env, false) };
+    return result;
+}
+
+/// As V8's IntegerValue gives a number: cut, and the least or the greatest there is for one beyond.
+fn integerValue(value: Value) -> Result<i64, Failure> {
+    let number = value.toNumber()?;
+    if (checkedTruncate<i64>(number) is Some(whole)) { return Ok(whole); }
+    let most = 9223372036854775807i64;
+    return Ok(if (number > 0.0) most else -most - 1);
+}

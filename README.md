@@ -52,6 +52,8 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `heap_utils` (`v8.writeHeapSnapshot()`, `v8.getHeapSnapshot()`, `--heapsnapshot-signal`) | the stubs in `binding_heap_utils.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `serdes` (`v8.serialize()`, `v8.deserialize()`, `v8.Serializer`, `v8.Deserializer`) | `binding_serdes.cc` and the V8 provider's | Node 24.13.1: the same output |
 | `async_wrap` and `async_context_frame` (`async_hooks`: `createHook()`, `AsyncResource`, `AsyncLocalStorage`, `executionAsyncId()` and its kin; `v8.promiseHooks`; and the async id, the hooks and the store of every callback of the runtime's) | `edge_async_wrap.cc`, `binding_async_wrap.cc`, `binding_async_context_frame.cc` | Node 24.13.1: the same output, where the C++ differs |
+| `timers` (`setTimeout()`, `setInterval()`, `setImmediate()`, and the event loop's own call of them) | `edge_timers_host.cc` and the timers of `edge_environment.cc` | Node 24.13.1: the same output |
+| `task_queue` (`process.nextTick()`, `queueMicrotask()`, `'unhandledRejection'` and its kin, and the end of every callback of the runtime's, where the two queues run) | `edge_task_queue.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `types` (`util.types`, and `lib/`'s checks of what it is given) | the binding in `edge_util.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
@@ -85,8 +87,7 @@ forty of the options' and the permission model's (`test-permission-*`, `test-cli
 `async_wrap`'s (`test-promise-hook-*`, six of `async-hooks/`, `test-async-hooks-recursive-stack-runInAsyncScope`,
 `test-domain-async-id-map-leak`, `test-queue-microtask-uncaught-asynchooks`, `sequential/test-async-wrap-getasyncid` and
 `sequential/test-without-async-context-frame`), `test-util-inspect`, and
-others that the patch's changes to the runtime mend: 125 fail in the last run, three of which
-(`test-async-hooks-stack-overflow*`) pass since, and a few more or fewer as races are lost
+others that the patch's changes to the runtime mend: 119 fail in the last run, and a few more or fewer as races are lost
 or won. Five of them pass on the C++ build: `test-vm-cross-context`, which there loses what it throws at `'exit'`;
 `test-process-env-allowed-flags-are-documented`, as the inspector's options are taken here though Edge.js has no
 inspector; `es-module/test-vm-synthetic-module-leak`, which asks for a heap of 16 MB and has it only here, where Edge.js's
@@ -567,8 +568,18 @@ Known gaps:
   `getProviderType()`, and has its new id before the `init` hook hears of it. V8's own promise hooks in JavaScript are
   not in Edge.js's V8, so that a hook costs a call through C++, and hooks nest less deep before the stack is full; the
   error for that is, as in Node, for the code that made the promise to catch when no room is left to tell of it. An
-  error that nobody caught in a microtask is printed without its line of source, and one in a promise hook with that of
-  what made the promise. V8 15 no longer compiles asm.js, so that it has no warning of it to give.
+  error in a promise hook is printed with the line of source of what made the promise. V8 15 no longer compiles asm.js, so that it has no warning of it to give.
+- `timers` and `task_queue` follow Node's timers.cc, node_task_queue.cc and the event loop's part of its env.cc. An env
+  has one timer, one check handle and one idle handle of libuv's, made before anything else is on its loop, and the
+  three arrays that lib/ shares; the native immediates of these bindings run in the same check phase, before
+  `setImmediate()`'s. A call from the loop is one callback, at whose end the queues run once, within it. An error goes to
+  `'uncaughtException'` where it is thrown, and the timers and immediates after it run in the same turn; the ticks that it
+  left wait for the next callback, and the microtasks for them. No tick runs after `process.exit()`, where Edge.js ran
+  those that waited. A rejection is told of in the async context of its promise. An error of a callback, a microtask or a
+  hook that ends the process is printed with its line of source, and so is one that an `'uncaughtException'` listener throws.
+  Not here: `'multipleResolves'`, as Edge.js's V8 is newer than Node's and no longer tells of a promise settled twice; and
+  a rejection's error is printed with the line of lib/ that reports it, not its own. Where Node stops the process on
+  misuse (an argument that is no function, a time that is no number) this throws.
 - `types` asks V8 for the kind of a value, as Node's node_types.cc does, where the C++ called the prototypes' methods to
   see whether they threw: an async generator is an async function, a prototype that was changed changes nothing, and
   `isRegExp()` of an object takes 0.1 µs, not 10.
@@ -630,9 +641,8 @@ Known gaps:
   `arguments` and `caller`.
 - Node makes every binding's object from a V8 template, with an unnamed `constructor` on its prototype; these are plain
   objects. Only `internalBinding` shows it.
-- An uncaught exception from a signal listener is printed without its source line, as Edge.js prints any that reaches
-  `napi_fatal_exception`; the C++ build, through Edge.js's internal callback path, prints it. Both builds emit `exit`
-  twice for it.
+- `--abort-on-uncaught-exception` ends the process with an abort (134) and the runtime's own words, where Node's V8 traps
+  (133) with its own.
 
 To add a binding: write it in `packages/bindings/src` with an `@export`, take its C++ file out in `make-patch.py`,
 regenerate the patch, and add its checks to `check.sh`.

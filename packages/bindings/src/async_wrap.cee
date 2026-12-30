@@ -43,6 +43,7 @@ const HOOK_DESTROY: usize = 3;
 const HOOK_PROMISE_RESOLVE: usize = 4;
 const HOOK_CHECK: usize = 6;
 const ASYNC_STACK_LENGTH: usize = 7;
+const ASYNC_USES_RESOURCE: usize = 8;
 const ASYNC_FIELDS: usize = 9;
 
 /// async_id_fields.
@@ -95,7 +96,7 @@ struct AsyncHooks {
     scopes: RefCell<Vector<AsyncScope>>;
     /// Ids that have ended, for the destroy hook.
     destroys: RefCell<Vector<f64>>;
-    queue: Cell<*mut Immediates>;
+    queue: Cell<*mut EnvLoop>;
     /// There are many of them, and no microtask yet.
     many: Cell<bool>;
     /// EdgeCeeFollow's.
@@ -151,7 +152,7 @@ fn asyncHooksFor<region s>(env: Env<s>) -> Result<borrow(s) AsyncHooks, Failure>
         trampoline: RefCell<Reference?>.create(null),
         scopes: RefCell.create(Vector<AsyncScope>.create()),
         destroys: RefCell.create(Vector<f64>.create()),
-        queue: Cell.create(0 as *mut Immediates),
+        queue: Cell.create(0 as *mut EnvLoop),
         many: Cell.create(false),
         followed: unsafe { EdgeCeeFollowList() },
         frames: optionOn(env, "--async-context-frame")?,
@@ -412,6 +413,13 @@ fn setCallbackTrampoline(call: Call) -> Result<Value, Failure> {
     let trampoline = if (given.kind()? == Kind.Function) Some(Reference.of(given)?) else null;
     let _ = asyncHooksFor(call.env())?.trampoline.replace(trampoline);
     return call.env().undefined();
+}
+
+/// What lib/ has calls made through while hooks look on.
+fn asyncTrampoline<region s>(env: Env<s>, state: borrow AsyncHooks) -> Result<Value<s>?, Failure> {
+    let guard = state.trampoline.read();
+    if (guard.data() is Some(trampoline)) { return Ok(Some(trampoline.value(env)?)); }
+    return Ok(null);
 }
 
 /// pushAsyncContext(asyncId, triggerAsyncId): for lib/ when the array has no room, whose resource it has.
