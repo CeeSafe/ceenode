@@ -784,22 +784,6 @@ sub("src/edge_runtime.cc", """        (void)RunUvOnceWithDeadline(loop, 1);
           return async_status;
         }
 """)
-# A vm.Script's instance is destroyed once: by the collector's finalizer while the loader still lists it, or by the
-# loader's teardown, after which a finalizer that had not run yet finds nothing to do.
-sub("src/edge_module_loader.cc", """  ModuleLoaderState* state = GetModuleLoaderState(env);
-  if (state != nullptr && !state->finalized) {
-    auto& scripts = state->contextify_scripts;
-    scripts.erase(std::remove(scripts.begin(), scripts.end(), instance), scripts.end());
-  }
-  DestroyContextifyScriptInstance(env, instance, false);
-""", """  ModuleLoaderState* state = GetModuleLoaderState(env);
-  if (state == nullptr || state->finalized) return;
-  auto& scripts = state->contextify_scripts;
-  auto listed = std::find(scripts.begin(), scripts.end(), instance);
-  if (listed == scripts.end()) return;
-  scripts.erase(listed);
-  DestroyContextifyScriptInstance(env, instance, false);
-""")
 # A request's `error` is set when there is a message for it, as Node's, and is not made undefined otherwise.
 sub("src/edge_stream_base.cc", """  napi_value undefined = nullptr;
   if (napi_get_undefined(env, &undefined) == napi_ok && undefined != nullptr) {
@@ -1229,22 +1213,6 @@ extern "C" napi_value EdgeCeePerContextFunction(napi_env env, const char* name) 
 }
 
 napi_value EdgeInstallOptionsBinding(napi_env env) {
-""")
-# Node's vm.Script is no BaseObject.
-sub("src/edge_module_loader.cc", """static ContextifyScriptInstance* TrackContextifyScript(napi_env env,
-""", """extern "C" void EdgeCeeWrappedPlain(napi_env env, napi_value value);
-
-static ContextifyScriptInstance* TrackContextifyScript(napi_env env,
-""")
-sub("src/edge_module_loader.cc", """  state->contextify_scripts.push_back(instance);
-""", """  EdgeCeeWrappedPlain(env, wrapper);
-  state->contextify_scripts.push_back(instance);
-""")
-sub("src/edge_module_loader.cc", """  napi_set_named_property(env, target, "contextifyHostDefinedOptionId", value);
-""", """  const napi_property_descriptor hidden = {"contextifyHostDefinedOptionId", nullptr, nullptr, nullptr, nullptr, value,
-                                           static_cast<napi_property_attributes>(napi_writable | napi_configurable),
-                                           nullptr};
-  napi_define_properties(env, target, 1, &hidden);
 """)
 # crypto: all of it is CeeSafe's, but for what it needs of Edge.js's other files: lib/'s classes of keys, which are made
 # when it is loaded (a key that arrives in a message is of one), the certificates that come with Node, in a header, and
@@ -1984,7 +1952,8 @@ extern "C" void EdgeCeeHeapDefaults(uint64_t total_memory, uint64_t constrained_
   limits[2] = constraints.code_range_size_in_bytes();
 }
 """, encoding="utf8")
-for name in ("napi_message_v8.cc", "napi_report_v8.cc", "napi_trace_v8.cc", "napi_heap_v8.cc", "napi_async_v8.cc", "napi_errors_v8.cc"):
+for name in ("napi_message_v8.cc", "napi_report_v8.cc", "napi_trace_v8.cc", "napi_heap_v8.cc", "napi_async_v8.cc", "napi_errors_v8.cc",
+             "napi_contextify_v8.cc"):
     (root / "ceesafe" / name).write_text((pathlib.Path(__file__).parent / name).read_text(encoding="utf8"), encoding="utf8")
 (root / "ceesafe/napi_memory.cc").write_text("""// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 #include "node_api.h"
@@ -2079,7 +2048,6 @@ extern "C" void EdgeCeeMessageLookAt(napi_env env, napi_value value, uint64_t, u
   look[0] = napi_typeof(env, value, &type) == napi_ok && (type == napi_object || type == napi_function);
 }
 
-extern "C" void EdgeCeeWrappedPlain(napi_env, napi_value) {}
 extern "C" napi_value EdgeCeeEnvironmentObject(napi_env, const void*) { return nullptr; }
 extern "C" napi_value EdgeCeeConstructorName(napi_env, napi_value) { return nullptr; }
 
@@ -2105,6 +2073,42 @@ extern "C" void* EdgeCeeMessageReaderNew(napi_env, void*, void*, napi_value (*)(
 extern "C" void EdgeCeeMessageReaderFree(void*) {}
 extern "C" int32_t EdgeCeeMessageReaderBegin(napi_env, void*) { return 2; }
 extern "C" int32_t EdgeCeeMessageReaderValue(napi_env, void*, napi_value*) { return 2; }
+
+// Nor contexts and scripts.
+static void NoContextify(napi_env env) {
+  napi_throw_error(env, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "This engine's provider has no vm");
+}
+extern "C" napi_value EdgeCeeContextMake(napi_env env, napi_value, napi_value, bool, bool, bool) { NoContextify(env); return nullptr; }
+extern "C" void* EdgeCeeContextOf(napi_env, napi_value) { return nullptr; }
+extern "C" bool EdgeCeeScriptCompile(napi_env env, napi_value, const void*, void*, void*) { NoContextify(env); return false; }
+extern "C" bool EdgeCeeIsScript(napi_env, napi_value) { return false; }
+extern "C" napi_value EdgeCeeScriptRun(napi_env env, napi_value, void*, bool, int32_t (*over)(void*), void* data, int32_t*) {
+  (void)over(data);
+  NoContextify(env);
+  return nullptr;
+}
+extern "C" bool EdgeCeeCompileFunction(napi_env env, const void*, void*, const napi_value*, size_t, const napi_value*, size_t,
+                                       bool, void*) {
+  NoContextify(env);
+  return false;
+}
+extern "C" bool EdgeCeeCompilesAsModule(napi_env, const void*) { return false; }
+extern "C" bool EdgeCeeScriptCache(napi_env, napi_value, void*) { return false; }
+extern "C" bool EdgeCeeFunctionCache(napi_env, napi_value, void*) { return false; }
+extern "C" void EdgeCeeCacheFree(void*) {}
+extern "C" napi_value EdgeCeeMeasureMemory(napi_env env, int32_t, int32_t) { NoContextify(env); return nullptr; }
+extern "C" void EdgeCeeTerminate(napi_env) {}
+extern "C" void EdgeCeeContextTidy(napi_env) {}
+extern "C" bool EdgeCeeMeasures() { return false; }
+extern "C" napi_value EdgeCeeErrorIn(napi_env, unofficial_napi_realm, napi_value, napi_value) { return nullptr; }
+extern "C" void* EdgeCeeBellNew() { return nullptr; }
+extern "C" bool EdgeCeeBellWait(void*, uint64_t) { return true; }
+extern "C" void EdgeCeeBellRing(void*) {}
+extern "C" void EdgeCeeBellFree(void*) {}
+extern "C" bool EdgeCeeSigintTake() { return false; }
+extern "C" void EdgeCeeSigintGive() {}
+extern "C" bool EdgeCeeSigintWait() { return false; }
+extern "C" void EdgeCeeSigintWake() {}
 """, encoding="utf8")
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
@@ -2183,13 +2187,13 @@ if(EDGE_CEESAFE_BINDINGS)
   endif()
   # Compiled as the provider is, for its engine's headers.
   if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
-    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc)
+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc)
     # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
     foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
       target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
     endforeach()
     target_link_libraries(ceesafe_napi PUBLIC napi_v8)
-    target_include_directories(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,INCLUDE_DIRECTORIES>)
+    target_include_directories(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,INCLUDE_DIRECTORIES> "${CMAKE_SOURCE_DIR}/deps/uv/include")
     target_compile_definitions(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,COMPILE_DEFINITIONS>)
     target_compile_options(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,COMPILE_OPTIONS>)
   else()
@@ -2599,28 +2603,6 @@ sub("src/edge_runtime.cc", """  if (!execute_bootstrapper("internal/per_context/
 sub("src/edge_runtime.h", """extern "C" bool EdgeCeePermit(""", """extern "C" bool EdgeCeeDisablesProto();
 extern "C" bool EdgeCeeDisableProto(napi_env env, napi_value prototype);
 extern "C" bool EdgeCeePermit(""")
-sub("src/edge_module_loader.cc", """  napi_value context_symbol = GetUtilPrivateSymbolByName(env, "contextify_context_private_symbol");
-  if (context_symbol != nullptr) {
-    napi_value true_value""", """#ifdef EDGE_CEESAFE_OPTIONS
-  if (EdgeCeeDisablesProto()) {
-    // The prototype of a literal, as the sandbox may have an Object of its own.
-    napi_value code = nullptr;
-    napi_value filename = nullptr;
-    napi_value prototype = nullptr;
-    if (napi_create_string_utf8(env, "({}).__proto__", NAPI_AUTO_LENGTH, &code) != napi_ok ||
-        napi_create_string_utf8(env, "node:vm", NAPI_AUTO_LENGTH, &filename) != napi_ok) {
-      return nullptr;
-    }
-    const unofficial_napi_js_source source = unofficial_napi_js_source_from_text(code);
-    if (unofficial_napi_run_script(env, realm, &source, filename, 0, 0, -1, false, false, false, nullptr, &prototype) != napi_ok ||
-        !EdgeCeeDisableProto(env, prototype)) {
-      return nullptr;
-    }
-  }
-#endif
-  napi_value context_symbol = GetUtilPrivateSymbolByName(env, "contextify_context_private_symbol");
-  if (context_symbol != nullptr) {
-    napi_value true_value""")
 
 # report: CeeSafe makes every one, of whatever asks for it, and ends the process after a fatal error as Node does. Edge.js
 # says what it is made of.
@@ -2714,42 +2696,6 @@ guard("src/edge_module_loader.cc", "EDGE_CEESAFE_OPTIONS", "static napi_value Tr
       "static napi_value GetOrCreateTraceEventsBinding(napi_env env) {")
 guard("src/edge_module_loader.cc", "EDGE_CEESAFE_OPTIONS", "napi_value EdgeInstallTraceEventsBinding(napi_env env) {")
 sub("src/edge_module_loader.cc", '#include "edge_trace.h"\n', '#include "edge_trace.h"\n#include "edge_ceesafe_trace.h"\n')
-sub("src/edge_module_loader.cc", """  if (script_bytecode.Open(env,
-                           code,
-                           filename,
-                           unofficial_napi_bytecode_shape_script,
-""", """#ifdef EDGE_CEESAFE_OPTIONS
-  // The event begins and ends, whatever becomes of the script.
-  struct ScriptTrace {
-    const bool on = EdgeCeeTraceOn(kEdgeTraceVmScript);
-    explicit ScriptTrace(const std::string& name) {
-      const EdgeCeeTraceArgument filename = {"filename", 0, name.data(), name.size(), 7};
-      if (on) EdgeCeeTraceAdd(kEdgeTraceVmScript, 'B', "ContextifyScript::New", 21, 0, 0, &filename, 1);
-    }
-    ~ScriptTrace() {
-      if (on) EdgeCeeTraceAdd(kEdgeTraceVmScript, 'E', "ContextifyScript::New", 21, 0, 0, nullptr, 0);
-    }
-  } script_trace(EdgeCeeTraceOn(kEdgeTraceVmScript) ? ValueToUtf8(env, filename) : std::string());
-#endif
-  if (script_bytecode.Open(env,
-                           code,
-                           filename,
-                           unofficial_napi_bytecode_shape_script,
-""")
-sub("src/edge_module_loader.cc", """    ClearContextifyHostDefinedOptionProperties(env, this_arg);
-    return nullptr;
-  }
-  napi_value result = nullptr;
-  const unofficial_napi_js_source run_source =
-""", """    ClearContextifyHostDefinedOptionProperties(env, this_arg);
-    return nullptr;
-  }
-#ifdef EDGE_CEESAFE_OPTIONS
-  EdgeCeeTraceSpan trace(kEdgeTraceVmScript, "RunInContext");
-#endif
-  napi_value result = nullptr;
-  const unofficial_napi_js_source run_source =
-""")
 sub("src/edge_environment.cc", '#include "edge_worker_env.h"\n', '#include "edge_worker_env.h"\n#include "edge_ceesafe_trace.h"\n')
 for start, name in (
                     ("void Environment::RunCleanup(bool close_event_loop) {\n", "RunCleanup"),
@@ -3152,3 +3098,152 @@ sub("src/internal_binding/binding_module_wrap.cc", """          const std::strin
 """, "")
 guard("src/internal_binding/binding_module_wrap.cc", "EDGE_CEESAFE_OPTIONS", "std::string GetFirstSourceLine(std::string source_text) {\n",
       "void DecorateModuleCompileError(napi_env env,\n")
+
+# contextify: CeeSafe has the contexts, the scripts and the compiling of functions (contextify.cee over
+# napi_contextify_v8.cc). The module loader keeps the compile cache's files, and what compiles the modules of lib/.
+sub("src/edge_loader_bindings.h", "napi_value EdgeInstallContextifyBinding(napi_env env);\n",
+    'extern "C" napi_value EdgeInstallContextifyBinding(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_module_loader.cc", """  for (ContextifyScriptInstance* script : state->contextify_scripts) {
+    DestroyContextifyScriptInstance(env, script, true);
+  }
+  state->contextify_scripts.clear();
+""", """#ifndef EDGE_CEESAFE_OPTIONS
+  for (ContextifyScriptInstance* script : state->contextify_scripts) {
+    DestroyContextifyScriptInstance(env, script, true);
+  }
+  state->contextify_scripts.clear();
+#endif
+""")
+for start, last in (
+        ("static void ClearContextifyHostDefinedOptionProperties(napi_env env, napi_value target);\n",
+         "static void ContextifyScriptFinalize(napi_env env, void* data, void* /*hint*/) {\n"),
+        ("static napi_value GetUtilPrivateSymbolByName(napi_env env, const char* key_name) {\n",
+         "static napi_value GetContextifyHostDefinedOption(napi_env env, napi_value wrapper) {\n"),
+        ("static napi_value CreateContextifyCjsLoaderResult(napi_env env,\n", None),
+        ("// vm APIs promise node Buffers for cachedData; the provider returns the bytes\n",
+         "static napi_value ContextifyScriptRunInContextCallback(napi_env env, napi_callback_info info) {\n"),
+        ("static napi_value ContextifyScriptCreateCachedDataCallback(napi_env env, napi_callback_info info) {\n",
+         "static napi_value ContextifyContainsModuleSyntaxCallback(napi_env env, napi_callback_info info) {\n"),
+        ("static napi_value CreateContextifyBinding(napi_env env) {\n", None),
+        ("napi_value EdgeInstallContextifyBinding(napi_env env) {\n", None)):
+    guard("src/edge_module_loader.cc", "EDGE_CEESAFE_OPTIONS", start, last)
+p = root / "src/edge_module_loader.cc"
+p.write_text(p.read_text(encoding="utf8").rstrip("\n") + r"""
+
+#ifdef EDGE_CEESAFE_OPTIONS
+// For CeeSafe's contextify: the code that is kept of a CommonJS file, by Node's compile cache (NODE_COMPILE_CACHE) when it
+// is on, or beside the file.
+struct EdgeCeeCache {
+  const uint8_t* data;
+  size_t length;
+  void* owner;
+};
+extern "C" bool EdgeCeeFunctionCache(napi_env env, napi_value function, EdgeCeeCache* out);
+extern "C" void EdgeCeeCacheFree(void* owner);
+
+namespace {
+struct CodeCacheFile {
+  edge_compile_cache::Entry entry;
+  edge_bytecode_cache::SidecarPayload beside;
+  std::string path;
+  std::string source;
+  bool found = false;
+};
+}  // namespace
+
+extern "C" void* EdgeCeeCodeCacheOpen(napi_env env, napi_value filename, napi_value code, const uint8_t** data, size_t* length) {
+  const bool kept = edge_compile_cache::Enabled();
+  if (!kept && !edge_bytecode_cache::Enabled()) return nullptr;
+  auto file = std::make_unique<CodeCacheFile>();
+  file->path = ValueToUtf8(env, filename);
+  file->source = ValueToUtf8(env, code);
+  if (kept) {
+    if (!file->entry.Open(file->path, edge_compile_cache::CodeType::kCommonJS, file->source)) return nullptr;
+    file->found = file->entry.hit();
+    *data = file->entry.payload();
+    *length = file->entry.payload_size();
+  } else {
+    const fs::path path(file->path);
+    if (!path.is_absolute() || !PathExistsRegularFile(path)) return nullptr;
+    file->found = edge_bytecode_cache::ReadSidecar(file->path, file->source, edge_bytecode_cache::kFlagCjsFunctionV1, &file->beside);
+    if (file->found) {
+      *data = file->beside.data();
+      *length = file->beside.payload_size;
+    }
+  }
+  return file.release();
+}
+
+extern "C" void EdgeCeeCodeCacheClose(napi_env env, void* opened, napi_value function, bool rejected) {
+  const std::unique_ptr<CodeCacheFile> file(static_cast<CodeCacheFile*>(opened));
+  const bool kept = file->entry.active();
+  if (function == nullptr) {
+    if (kept) file->entry.CompileFailed();
+    return;
+  }
+  if (!(kept ? file->entry.NeedsSave(rejected) : (!file->found || rejected))) return;
+  EdgeCeeCache made = {};
+  if (!EdgeCeeFunctionCache(env, function, &made)) return;
+  if (kept) {
+    file->entry.Save(made.data, made.length);
+  } else {
+    if (rejected) edge_bytecode_cache::RemoveSidecar(file->path);
+    edge_bytecode_cache::WriteSidecar(file->path, file->source, edge_bytecode_cache::kFlagCjsFunctionV1, made.data, made.length);
+  }
+  EdgeCeeCacheFree(made.owner);
+}
+#endif
+""", encoding="utf8")
+# Edge.js's C++ asks CeeSafe's extension for the context that an object stands for.
+sub("src/edge_realm.h", '#include "unofficial_napi.h"\n', """#include "unofficial_napi.h"
+
+#ifdef EDGE_CEESAFE_OPTIONS
+extern "C" unofficial_napi_realm EdgeCeeContextOf(napi_env env, napi_value object);
+#endif
+""")
+sub("src/edge_realm.h", "  status = unofficial_napi_get_realm(env, context, realm_out);\n", """#ifdef EDGE_CEESAFE_OPTIONS
+  *realm_out = EdgeCeeContextOf(env, context);
+#else
+  status = unofficial_napi_get_realm(env, context, realm_out);
+#endif
+""")
+p = root / "src/edge_process.cc"
+p.write_text(p.read_text(encoding="utf8").rstrip("\n") + """
+
+// lib/'s function that warns at once; null before it is set.
+extern "C" napi_value EdgeCeeWarner(napi_env env) {
+  ProcessMethodsBindingState* state = GetProcessMethodsState(env);
+  napi_value warn = nullptr;
+  if (state == nullptr || state->emit_warning_sync_ref == nullptr ||
+      napi_get_reference_value(env, state->emit_warning_sync_ref, &warn) != napi_ok) {
+    return nullptr;
+  }
+  return warn;
+}
+""", encoding="utf8")
+
+# A measurement of memory that is to be done at once is done before the loop ends.
+sub("src/edge_runtime.cc", """    const bool loop_alive = loop != nullptr && uv_loop_alive(loop) != 0;
+    if (!loop_alive && !has_pending_provider_work""", """#ifdef EDGE_CEESAFE_OPTIONS
+    if (loop != nullptr && EdgeCeeMeasures()) {
+      (void)RunUvOnceWithDeadline(loop, 1);
+      continue;
+    }
+#endif
+    const bool loop_alive = loop != nullptr && uv_loop_alive(loop) != 0;
+    if (!loop_alive && !has_pending_provider_work""")
+sub("src/edge_runtime.cc", """    bool more = uv_loop_alive(loop) != 0 ||
+""", """#ifdef EDGE_CEESAFE_OPTIONS
+    if (EdgeCeeMeasures()) {
+      (void)RunUvOnceWithDeadline(loop, 1);
+      continue;
+    }
+#endif
+    bool more = uv_loop_alive(loop) != 0 ||
+""")
+sub("src/edge_runtime.cc", "int RunUvOnceWithDeadline(uv_loop_t* loop, int64_t max_wait_ms) {\n", """#ifdef EDGE_CEESAFE_OPTIONS
+extern "C" bool EdgeCeeMeasures();
+#endif
+
+int RunUvOnceWithDeadline(uv_loop_t* loop, int64_t max_wait_ms) {
+""")

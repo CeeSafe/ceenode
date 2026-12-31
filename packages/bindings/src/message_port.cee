@@ -20,9 +20,7 @@ extern "C" {
     /// Edge.js's private symbols, a null-prototype object, or null.
     fn EdgeGetPrivateSymbols(env: *mut void) -> *mut void;
 
-    /// N-API's realms: that of a sandbox, or null for an object that is none; and what is made between these two calls
-    /// is the realm's.
-    fn unofficial_napi_get_realm(env: *mut void, value: *mut void, realm: *mut *mut void) -> i32;
+    /// N-API's realms: what is made between these two calls is the realm's.
     fn unofficial_napi_enter_realm(env: *mut void, realm: *mut void, scope: *mut u64) -> i32;
     fn unofficial_napi_leave_realm(env: *mut void, scope: u64) -> i32;
 }
@@ -437,11 +435,12 @@ struct RealmScope {
 }
 
 /// Enters the realm of a vm context, by its sandbox; the main one, which a call can come to from another, by null.
-/// Safety: the env is live, and N-API checks the sandbox; it writes one handle and one number.
+/// Safety: the env is live, and the shim checks the sandbox; N-API writes one number.
 fn realmEntered(env: Env, sandbox: Value?) -> Result<RealmScope, Failure> {
     var raw = 0 as *mut void;
     if (sandbox is Some(value)) {
-        if (unsafe { unofficial_napi_get_realm(env.raw(), value.handle(), borrow mut raw as *mut *mut void) } != 0 || raw.isNull()) {
+        raw = unsafe { EdgeCeeContextOf(env.raw(), value.handle()) };
+        if (raw.isNull()) {
             return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "Invalid context argument"));
         }
     }

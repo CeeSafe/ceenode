@@ -1,0 +1,780 @@
+import napi;
+
+// internalBinding('contextify'), the binding behind vm and the CommonJS loader, as Node's node_contextify.cc: contexts, the
+// scripts that run in them, functions compiled from their bodies, and what tells a CommonJS source from an ES module's. V8
+// makes the contexts and compiles, through an extension of the V8 provider's (edge/napi_contextify_v8.cc); a script or a
+// context lives as long as the object that stands for it. What stops a script that runs too long, or at SIGINT, is here.
+// Where Node stops the process at an argument that lib/ never passes, this throws.
+
+extern "C" {
+    fn EdgeCeeContextMake(env: *mut void, sandbox: *mut void, id: *mut void, strings: bool, wasm: bool, ownQueue: bool) -> *mut void;
+    fn EdgeCeeContextOf(env: *mut void, object: *mut void) -> *mut void;
+    fn EdgeCeeScriptCompile(env: *mut void, object: *mut void, source: *ScriptSource, realm: *mut void, out: *mut ScriptCode) -> bool;
+    fn EdgeCeeIsScript(env: *mut void, object: *mut void) -> bool;
+    fn EdgeCeeScriptRun(
+        env: *mut void,
+        object: *mut void,
+        realm: *mut void,
+        decorate: bool,
+        over: extern "C" fn(*mut void) -> i32,
+        data: *mut void,
+        stopped: *mut i32,
+    ) -> *mut void;
+    fn EdgeCeeCompileFunction(
+        env: *mut void,
+        source: *ScriptSource,
+        realm: *mut void,
+        parameters: **mut void,
+        parameterCount: usize,
+        extensions: **mut void,
+        extensionCount: usize,
+        caught: bool,
+        out: *mut ScriptCode,
+    ) -> bool;
+    fn EdgeCeeCompilesAsModule(env: *mut void, source: *ScriptSource) -> bool;
+    fn EdgeCeeScriptCache(env: *mut void, object: *mut void, out: *mut ScriptCache) -> bool;
+    fn EdgeCeeFunctionCache(env: *mut void, function: *mut void, out: *mut ScriptCache) -> bool;
+    fn EdgeCeeCacheFree(owner: *mut void);
+    fn EdgeCeeMeasureMemory(env: *mut void, mode: i32, execution: i32) -> *mut void;
+    fn EdgeCeeTerminate(env: *mut void);
+    fn EdgeCeeContextTidy(env: *mut void);
+    fn EdgeCeeErrorIn(env: *mut void, realm: *mut void, code: *mut void, message: *mut void) -> *mut void;
+    /// A bell that rings once, and those who wait for it: true when it has rung, false when the milliseconds are over.
+    fn EdgeCeeBellNew() -> *mut void;
+    fn EdgeCeeBellWait(bell: *mut void, wait: u64) -> bool;
+    fn EdgeCeeBellRing(bell: *mut void);
+    fn EdgeCeeBellFree(bell: *mut void);
+    /// Has SIGINT end a wait, until it is given back; false when the system refuses. A wake ends one as well, which the
+    /// wait then gives false for.
+    fn EdgeCeeSigintTake() -> bool;
+    fn EdgeCeeSigintGive();
+    fn EdgeCeeSigintWait() -> bool;
+    fn EdgeCeeSigintWake();
+    /// The module compile cache's entry for a CommonJS file, with the code that it has; null when it keeps none for it.
+    fn EdgeCeeCodeCacheOpen(env: *mut void, filename: *mut void, code: *mut void, data: *mut *u8, length: *mut usize) -> *mut void;
+    /// Closes it, and keeps the function's code when what there was is no good. Null is a source that does not compile.
+    fn EdgeCeeCodeCacheClose(env: *mut void, entry: *mut void, function: *mut void, rejected: bool);
+    /// lib/'s function that warns at once; null before there is one.
+    fn EdgeCeeWarner(env: *mut void) -> *mut void;
+}
+
+const TRACE_VM_SCRIPT: i32 = 14;
+
+/// What is compiled (EdgeCeeSource in edge/napi_contextify_v8.cc): handles, and the code that V8 made of it before.
+@repr(C)
+struct ScriptSource {
+    code: *mut void;
+    filename: *mut void;
+    id: *mut void;
+    cache: *u8;
+    cacheLength: usize;
+    line: i32;
+    column: i32;
+    cached: bool;
+}
+
+/// What came of it (EdgeCeeCode): handles, null where there is nothing.
+@repr(C)
+struct ScriptCode {
+    function: *mut void;
+    sourceUrl: *mut void;
+    sourceMapUrl: *mut void;
+    error: *mut void;
+    message: *mut void;
+    rejected: bool;
+}
+
+/// V8's code as bytes (EdgeCeeCache).
+@repr(C)
+struct ScriptCache { data: *u8; length: usize; owner: *mut void; }
+
+const NOTHING: *mut void = 0 as *mut void;
+
+fn noCode() -> ScriptCode =>
+    ScriptCode { function: NOTHING, sourceUrl: NOTHING, sourceMapUrl: NOTHING, error: NOTHING, message: NOTHING, rejected: false };
+
+/// Safety: the handles are used while the call's scope is open.
+fn sourceOf(code: Value, filename: Value, id: Value) -> ScriptSource => ScriptSource {
+    code: unsafe { code.handle() },
+    filename: unsafe { filename.handle() },
+    id: unsafe { id.handle() },
+    cache: 0 as *u8,
+    cacheLength: 0,
+    line: 0,
+    column: 0,
+    cached: false,
+};
+
+// Arguments.
+
+fn textArgument<region s>(call: Call<s>, index: usize) -> Result<Value<s>, Failure> {
+    let value = call.argument(index);
+    if (value.kind()? != Kind.String) { return Err(badCall(call.env(), "A string is wanted")); }
+    return Ok(value);
+}
+
+fn symbolArgument<region s>(call: Call<s>, index: usize) -> Result<Value<s>, Failure> {
+    let value = call.argument(index);
+    if (value.kind()? != Kind.Symbol) { return Err(badCall(call.env(), "A symbol is wanted")); }
+    return Ok(value);
+}
+
+fn boolArgument(call: Call, index: usize) -> Result<bool, Failure> {
+    let value = call.argument(index);
+    if (value.kind()? != Kind.Boolean) { return Err(badCall(call.env(), "A boolean is wanted")); }
+    return value.asBool();
+}
+
+fn offsetArgument(call: Call, index: usize) -> Result<i32, Failure> {
+    let value = call.argument(index);
+    if (value.kind()? != Kind.Number) { return Err(badCall(call.env(), "A number is wanted")); }
+    return value.asInt32();
+}
+
+fn isGiven(value: Value) -> Result<bool, Failure> => Ok(value.kind()? != Kind.Undefined);
+
+/// The realm of the context that `object` stands for.
+/// Safety: V8 only reads a private property of the object.
+fn vmContextOf(env: Env, object: Value) -> Result<*mut void, Failure> {
+    let realm = if (isObjectOrFunction(object)?) unsafe { EdgeCeeContextOf(env.raw(), object.handle()) } else NOTHING;
+    if (realm.isNull()) { return Err(badCall(env, "A context is wanted")); }
+    return Ok(realm);
+}
+
+/// Safety: as vmContextOf.
+fn realmArgument(call: Call, index: usize) -> Result<*mut void, Failure> {
+    let object = call.argument(index);
+    if (!isGiven(object)?) { return Ok(NOTHING); }
+    return vmContextOf(call.env(), object);
+}
+
+/// Gives the source the bytes of cachedData, when there is some.
+/// Safety: the compiler reads the bytes before any JavaScript can run.
+fn withCache(source: borrow mut ScriptSource, value: Value) -> Result<void, Failure> {
+    if (!isGiven(value)?) { return Ok(); }
+    if (!value.isArrayBufferView()?) { return Err(badCall(value.env(), "A view of an ArrayBuffer is wanted")); }
+    let bytes = unsafe { viewBytes(value)? };
+    source.cache = bytes.ptr as *u8;
+    source.cacheLength = bytes.length;
+    source.cached = true;
+    return Ok();
+}
+
+/// The elements of an array argument, all strings or all objects, as handles; none when it is not given.
+/// Safety: the handles are used while the call's scope is open.
+fn handlesOf(call: Call, index: usize, texts: bool) -> Result<Vector<*mut void>, Failure> {
+    var handles = Vector<*mut void>.create();
+    let list = call.argument(index);
+    if (!isGiven(list)?) { return Ok(handles); }
+    if (!list.isArray()?) { return Err(badCall(call.env(), "An array is wanted")); }
+    for (i in 0..list.length()?) {
+        let element = list.at(i)?;
+        let fits = if (texts) element.kind()? == Kind.String else isObjectOrFunction(element)?;
+        if (!fits) { return Err(badCall(call.env(), if (texts) "An array of strings is wanted" else "An array of objects is wanted")); }
+        handles.push(unsafe { element.handle() })?;
+    }
+    return Ok(handles);
+}
+
+/// A handle that V8 gave, or undefined.
+/// Safety: V8 made it in the call's scope.
+fn valueOr<region s>(env: Env<s>, raw: *mut void) -> Result<Value<s>, Failure> => if (raw.isNull()) env.undefined() else Ok(unsafe { env.adopt(raw) });
+
+/// Node's StoreCodeCacheResult.
+/// Safety: V8's bytes are copied, and then freed.
+fn cacheStored(env: Env, target: Value, consumed: bool, rejected: bool, made: ScriptCache?) -> Result<void, Failure> {
+    let copy = match (made) {
+        Some(cache) => {
+            let copied = env.buffer(unsafe { Slice.fromRaw(cache.data, cache.length) });
+            unsafe { EdgeCeeCacheFree(cache.owner); }
+            Some(copied?)
+        }
+        null => null,
+    };
+    if (consumed) { target.set(c"cachedDataRejected", env.boolean(rejected)?)?; }
+    if (copy is Some(buffer)) {
+        target.set(c"cachedData", buffer)?;
+        target.set(c"cachedDataProduced", env.boolean(true)?)?;
+    }
+    return Ok();
+}
+
+// Contexts.
+
+/// makeContext(sandbox or a symbol for a context without one, name, origin, allow strings, allow wasm, own microtask queue,
+/// host-defined option): the sandbox, or the new context's global. The name and the origin are for an inspector.
+/// Safety: V8 makes the context in the call's scope.
+fn makeContext(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 7) { return Err(badCall(env, "Seven arguments are wanted")); }
+    let given = call.argument(0);
+    let bare = given.kind()? == Kind.Symbol;
+    if (!bare) {
+        if (!isObjectOrFunction(given)?) { return Err(badCall(env, "An object or a symbol is wanted")); }
+        if (!unsafe { EdgeCeeContextOf(env.raw(), given.handle()) }.isNull()) { return Err(badCall(env, "The object has a context already")); }
+    }
+    let _ = textArgument(call, 1)?;
+    if (isGiven(call.argument(2))?) { let _ = textArgument(call, 2)?; }
+    let strings = boolArgument(call, 3)?;
+    let wasm = boolArgument(call, 4)?;
+    let ownQueue = isTrueValue(call.argument(5))?;
+    let id = symbolArgument(call, 6)?;
+    let sandbox = if (bare) NOTHING else unsafe { given.handle() };
+    let global = unsafe { EdgeCeeContextMake(env.raw(), sandbox, id.handle(), strings, wasm, ownQueue) };
+    if (global.isNull()) { return Err(Failure.Pending); }
+    return if (bare) Ok(unsafe { env.adopt(global) }) else Ok(given);
+}
+
+// Scripts. The object holds V8's script itself.
+
+struct ContextifyScript {}
+
+/// Begins and ends the event of a script that is made, whatever becomes of it.
+struct ScriptTrace {
+    on: bool;
+
+    drop { if (this.on) { traceAdd(TRACE_VM_SCRIPT, "E", "ContextifyScript::New".bytes(), 0, []); } }
+}
+
+impl ScriptTrace {
+    fn of(filename: Value) -> Result<ScriptTrace, Failure> {
+        let on = traceOn(TRACE_VM_SCRIPT);
+        if (on) {
+            let name = filename.utf8()?;
+            traceAdd(TRACE_VM_SCRIPT, "B", "ContextifyScript::New".bytes(), 0, [traceText(c"filename", name.view())][..]);
+        }
+        return Ok(ScriptTrace { on: on });
+    }
+}
+
+impl Class for ContextifyScript {
+    fn name() -> CStr<static> => c"ContextifyScript";
+
+    /// new ContextifyScript(code, filename[, line, column, cachedData, produceCachedData, context, host-defined option])
+    /// Safety: V8 compiles in the call's scope, and reads what the source points to in that call only.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let self = call.receiver();
+        let code = textArgument(call, 0)?;
+        let filename = textArgument(call, 1)?;
+        var source = sourceOf(code, filename, env.undefined()?);
+        var produce = false;
+        var realm = NOTHING;
+        if (call.count() > 2) {
+            if (call.count() != 8) { return Err(badCall(env, "Two arguments, or eight, are wanted")); }
+            source.line = offsetArgument(call, 2)?;
+            source.column = offsetArgument(call, 3)?;
+            produce = boolArgument(call, 5)?;
+            realm = realmArgument(call, 6)?;
+            source.id = unsafe { symbolArgument(call, 7)?.handle() };
+            withCache(mut source, call.argument(4))?;
+        }
+        let trace = ScriptTrace.of(filename)?;
+        var made = noCode();
+        if (!unsafe { EdgeCeeScriptCompile(env.raw(), self.handle(), borrow source as *ScriptSource, realm, borrow mut made as *mut ScriptCode) }) {
+            return Err(Failure.Pending);
+        }
+        cacheStored(env, self, source.cached, made.rejected, if (produce) scriptCache(env, self) else null)?;
+        self.set(c"sourceURL", valueOr(env, made.sourceUrl)?)?;
+        return self.set(c"sourceMapURL", valueOr(env, made.sourceMapUrl)?);
+    }
+}
+
+/// Safety: the object holds a script; V8 fills the struct.
+fn scriptCache(env: Env, script: Value) -> ScriptCache? {
+    var cache = ScriptCache { data: 0 as *u8, length: 0, owner: NOTHING };
+    return if (unsafe { EdgeCeeScriptCache(env.raw(), script.handle(), borrow mut cache as *mut ScriptCache) }) Some(cache) else null;
+}
+
+/// Safety: as scriptCache, of a function.
+fn functionCache(env: Env, function: Value) -> ScriptCache? {
+    var cache = ScriptCache { data: 0 as *u8, length: 0, owner: NOTHING };
+    return if (unsafe { EdgeCeeFunctionCache(env.raw(), function.handle(), borrow mut cache as *mut ScriptCache) }) Some(cache) else null;
+}
+
+/// The receiver, which has to hold a script.
+/// Safety: V8 only reads a private property of the object.
+fn scriptIn<region s>(call: Call<s>) -> Result<Value<s>, Failure> {
+    let self = call.receiver();
+    if (!isObjectOrFunction(self)? || !unsafe { EdgeCeeIsScript(call.env().raw(), self.handle()) }) {
+        return Err(call.env().throwPlainTypeError("Illegal invocation"));
+    }
+    return Ok(self);
+}
+
+/// Safety: V8's bytes are copied, and then freed.
+fn createCachedData(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let cache = scriptCache(env, scriptIn(call)?) ?? { return env.buffer([]); };
+    let copy = env.buffer(unsafe { Slice.fromRaw(cache.data, cache.length) });
+    unsafe { EdgeCeeCacheFree(cache.owner); }
+    return copy;
+}
+
+/// Throws an error of the context's own Error, as the script would.
+/// Safety: V8 makes it in the call's scope.
+fn stoppedError(env: Env, realm: *mut void, code: StringView, message: Slice<u8>) -> Result<Failure, Failure> {
+    let error = unsafe { EdgeCeeErrorIn(env.raw(), realm, env.string(code)?.handle(), env.decoded(message)?.handle()) };
+    if (error.isNull()) { return Ok(Failure.Pending); }
+    return Ok(env.throw_(unsafe { env.adopt(error) }));
+}
+
+/// runInContext(sandbox or null, timeout or -1, displayErrors, breakOnSigint, breakOnFirstLine). There is no inspector to
+/// break for.
+/// Safety: the watch lives on this stack until V8 has called `watchOver` with it, which ends its thread; no other call has it.
+fn runInContext(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let script = scriptIn(call)?;
+    if (call.count() != 5) { return Err(badCall(env, "Five arguments are wanted")); }
+    let sandbox = call.argument(0);
+    let realm = if (sandbox.kind()? == Kind.Null) NOTHING else vmContextOf(env, sandbox)?;
+    let trace = TraceSpan.of(TRACE_VM_SCRIPT, c"RunInContext");
+    if (call.argument(1).kind()? != Kind.Number) { return Err(badCall(env, "A number is wanted")); }
+    let timeout = saturatingTruncate<i64>(call.argument(1).asNumber()?);
+    let decorate = boolArgument(call, 2)?;
+    let breakOnSigint = boolArgument(call, 3)?;
+    if (boolArgument(call, 4)?) { permit(env, SCOPE_INSPECTOR, "PauseOnNextJavascriptStatement".bytes())?; }
+    if (!unsafe { EdgeEnvironmentCanCallIntoJs(env.raw()) }) { return env.undefined(); }
+
+    let watch = ScriptWatch {
+        env: unsafe { env.raw() },
+        timed: timeout != -1,
+        signals: breakOnSigint,
+        wait: truncate<u64>(timeout),
+        thread: RawCell.create(0 as CULong),
+        over: if (timeout != -1) unsafe { EdgeCeeBellNew() } else NOTHING,
+        fired: AtomicBool.create(false),
+        signalled: AtomicBool.create(false),
+    };
+    if (!watchBegins(borrow watch)) { return Err(env.throwError("ERR_OPERATION_FAILED", "The script's watchdog did not start")); }
+    var stopped = 0;
+    let result = unsafe { EdgeCeeScriptRun(env.raw(), script.handle(), realm, decorate, watchOver, borrow watch as *ScriptWatch as *mut void, borrow mut stopped as *mut i32) };
+    if (stopped == WATCH_TIMED_OUT) {
+        var text = Vector<u8>.create();
+        text.extend("Script execution timed out after ".bytes())?;
+        digitsTo(mut text, truncate<u64>(timeout), 1)?;
+        text.extend("ms".bytes())?;
+        return Err(stoppedError(env, realm, "ERR_SCRIPT_EXECUTION_TIMEOUT", text.view())?);
+    }
+    if (stopped == WATCH_INTERRUPTED) {
+        return Err(stoppedError(env, realm, "ERR_SCRIPT_EXECUTION_INTERRUPTED", "Script execution was interrupted by `SIGINT`".bytes())?);
+    }
+    if (result.isNull()) { return Err(Failure.Pending); }
+    return Ok(unsafe { env.adopt(result) });
+}
+
+impl Methods for ContextifyScript {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"createCachedData", call: createCachedData },
+        1 => Method { name: c"runInContext", call: runInContext },
+        _ => null,
+    };
+}
+
+// What stops a script.
+
+const WATCH_TIMED_OUT: i32 = 1;
+const WATCH_INTERRUPTED: i32 = 2;
+
+/// A run of a script that has only so much time, or ends at SIGINT.
+struct ScriptWatch {
+    env: *mut void;
+    timed: bool;
+    signals: bool;
+    wait: u64;
+    thread: RawCell<CULong>;
+    /// The bell that says that the script has run.
+    over: *mut void;
+    fired: AtomicBool;
+    signalled: AtomicBool;
+}
+
+/// Safety: the thread has the watch until watchOver has joined it.
+fn watchBegins(watch: borrow ScriptWatch) -> bool {
+    if (watch.timed) {
+        if (unsafe { uv_thread_create(watch.thread.pointer(), watchTime, watch as *ScriptWatch as *mut void) } != 0) {
+            unsafe { EdgeCeeBellFree(watch.over); }
+            return false;
+        }
+    }
+    if (watch.signals) { sigintWatched(watch as *ScriptWatch as usize); }
+    return true;
+}
+
+/// The thread that waits for the time to pass.
+/// Safety: `data` is a ScriptWatch that is there, and its env, until this thread is joined.
+@callback
+fn watchTime(data: *mut void) {
+    let watch = unsafe { Ptr.toBorrow(data as *ScriptWatch) };
+    unsafe {
+        let _ = uv_thread_setname(c"Watchdog".ptr());
+        if (EdgeCeeBellWait(watch.over, watch.wait)) { return; }
+        watch.fired.store(true);
+        EdgeCeeTerminate(watch.env);
+    }
+}
+
+/// The script has run: nothing stops it from now on. What did.
+/// Safety: `data` is the ScriptWatch that runInContext began, on its own thread.
+@callback
+fn watchOver(data: *mut void) -> i32 {
+    let watch = unsafe { Ptr.toBorrow(data as *ScriptWatch) };
+    if (watch.signals) { sigintUnwatched(data as usize); }
+    if (watch.timed) {
+        unsafe {
+            EdgeCeeBellRing(watch.over);
+            let _ = uv_thread_join(watch.thread.pointer());
+            EdgeCeeBellFree(watch.over);
+        }
+        if (watch.fired.load()) { return WATCH_TIMED_OUT; }
+    }
+    return if (watch.signalled.load()) WATCH_INTERRUPTED else 0;
+}
+
+/// What takes SIGINT, for the whole process, while anybody wants it: a handler that only wakes a thread, and the thread,
+/// which stops the script that began last. A signal that finds no script is remembered.
+struct SigintTaker { users: i32; running: bool; thread: CULong; }
+
+struct SigintNews { watches: Vector<usize>; pending: bool; stopping: bool; }
+
+static SIGINT_TAKER: Mutex<SigintTaker> = Mutex<SigintTaker>.constant(SigintTaker { users: 0, running: false, thread: 0 });
+static SIGINT_NEWS: Mutex<SigintNews> = Mutex<SigintNews>.constant(SigintNews { watches: Vector<usize>.empty(), pending: false, stopping: false });
+
+/// Wakes the threads of the watches when SIGINT comes.
+/// Safety: a watch leaves the list, under the lock, before it goes.
+@callback
+fn sigintThread(_none: *mut void) {
+    unsafe { let _ = uv_thread_setname(c"SigintWatchdog".ptr()); }
+    loop {
+        let real = unsafe { EdgeCeeSigintWait() };
+        var guard = SIGINT_NEWS.lock();
+        let news = guard.data();
+        let stopping = news.stopping;
+        if (real && news.watches.length > 0) {
+            let watch = unsafe { Ptr.toBorrow(news.watches[news.watches.length - 1] as *ScriptWatch) };
+            watch.signalled.store(true);
+            unsafe { EdgeCeeTerminate(watch.env); }
+        } else if (real) {
+            news.pending = true;
+        }
+        if (stopping) { return; }
+    }
+}
+
+/// Safety: the thread uses only statics, and is joined before the signal is given back.
+fn sigintStart() -> bool {
+    var guard = SIGINT_TAKER.lock();
+    let taker = guard.data();
+    taker.users += 1;
+    if (taker.users > 1) { return true; }
+    {
+        var told = SIGINT_NEWS.lock();
+        told.data().pending = false;
+        told.data().stopping = false;
+    }
+    unsafe {
+        if (!EdgeCeeSigintTake()) { return false; }
+        if (uv_thread_create(borrow mut taker.thread as *mut CULong, sigintThread, NOTHING) != 0) {
+            EdgeCeeSigintGive();
+            return false;
+        }
+    }
+    taker.running = true;
+    return true;
+}
+
+/// Whether a signal had come that found no script.
+/// Safety: as sigintStart.
+fn sigintStop() -> bool {
+    var guard = SIGINT_TAKER.lock();
+    let taker = guard.data();
+    var had = false;
+    {
+        var told = SIGINT_NEWS.lock();
+        let news = told.data();
+        had = news.pending;
+        taker.users -= 1;
+        if (taker.users > 0) {
+            news.pending = false;
+            return had;
+        }
+        if (taker.users < 0) { taker.users = 0; }
+        news.stopping = true;
+    }
+    if (taker.running) {
+        unsafe {
+            EdgeCeeSigintWake();
+            let _ = uv_thread_join(borrow mut taker.thread as *mut CULong);
+            EdgeCeeSigintGive();
+        }
+        taker.running = false;
+    }
+    var told = SIGINT_NEWS.lock();
+    had = told.data().pending;
+    told.data().pending = false;
+    return had;
+}
+
+fn sigintWatched(watch: usize) {
+    let _ = SIGINT_NEWS.lock().data().watches.push(watch);
+    let _ = sigintStart();
+}
+
+fn sigintUnwatched(watch: usize) {
+    {
+        var guard = SIGINT_NEWS.lock();
+        let watches = borrow mut guard.data().watches;
+        for (i in 0..watches.length) {
+            if (watches[i] == watch) {
+                let _ = watches.remove(i);
+                break;
+            }
+        }
+    }
+    let _ = sigintStop();
+}
+
+fn startSigintWatchdog(call: Call) -> Result<Value, Failure> => call.env().boolean(sigintStart());
+
+fn stopSigintWatchdog(call: Call) -> Result<Value, Failure> => call.env().boolean(sigintStop());
+
+fn watchdogHasPendingSigint(call: Call) -> Result<Value, Failure> => call.env().boolean(SIGINT_NEWS.lock().data().pending);
+
+// Functions.
+
+/// compileFunction(code, filename, line, column, cachedData, produceCachedData, context, extensions, parameters,
+/// host-defined option): { function, sourceURL, sourceMapURL, cachedDataRejected, cachedDataProduced, cachedData }
+/// Safety: V8 compiles in the call's scope, and reads what it is pointed to in that call only.
+fn compileFunction(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let code = textArgument(call, 0)?;
+    let filename = textArgument(call, 1)?;
+    var source = sourceOf(code, filename, symbolArgument(call, 9)?);
+    source.line = offsetArgument(call, 2)?;
+    source.column = offsetArgument(call, 3)?;
+    let produce = boolArgument(call, 5)?;
+    let realm = realmArgument(call, 6)?;
+    let extensions = handlesOf(call, 7, false)?;
+    let parameters = handlesOf(call, 8, true)?;
+    withCache(mut source, call.argument(4))?;
+    var made = noCode();
+    if (!unsafe { EdgeCeeCompileFunction(
+        env.raw(),
+        borrow source as *ScriptSource,
+        realm,
+        parameters.view().ptr,
+        parameters.length,
+        extensions.view().ptr,
+        extensions.length,
+        false,
+        borrow mut made as *mut ScriptCode,
+    ) }) {
+        return Err(Failure.Pending);
+    }
+    let function = valueOr(env, made.function)?;
+    let undefined = env.undefined()?;
+    let result = env.object()?;
+    result.set(c"function", function)?;
+    result.set(c"sourceURL", valueOr(env, made.sourceUrl)?)?;
+    result.set(c"sourceMapURL", valueOr(env, made.sourceMapUrl)?)?;
+    result.set(c"cachedDataRejected", undefined)?;
+    result.set(c"cachedDataProduced", undefined)?;
+    result.set(c"cachedData", undefined)?;
+    cacheStored(env, result, source.cached, made.rejected, if (produce) functionCache(env, function) else null)?;
+    return Ok(result);
+}
+
+/// The parameters of a CommonJS module's function.
+struct ModuleParameters {}
+
+fn moduleParametersMade<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    let list = ["exports", "require", "module", "__filename", "__dirname"];
+    let made = env.array(list.length)?;
+    for (i in 0..list.length) { made.setAt(truncate<u32>(i), env.string(list[i])?)?; }
+    keep<ModuleParameters>(made)?;
+    return Ok(made);
+}
+
+/// Safety: as handlesOf.
+fn moduleParameters(env: Env) -> Result<Vector<*mut void>, Failure> {
+    let names = kept<ModuleParameters>(env)? ?? moduleParametersMade(env)?;
+    var handles = Vector<*mut void>.withCapacity(5)?;
+    for (i in 0..5u32) { handles.push(unsafe { names.at(i)?.handle() })?; }
+    return Ok(handles);
+}
+
+/// Compiles a CommonJS module, with the code that the module compile cache has of it. False with V8's error in `made`.
+/// Safety: as compileFunction; the cache's entry is closed once.
+fn compiledAsCommonJs(env: Env, code: Value, filename: Value, scoped: bool, made: borrow mut ScriptCode) -> Result<bool, Failure> {
+    let parameters = if (scoped) moduleParameters(env)? else Vector<*mut void>.create();
+    var source = sourceOf(code, filename, perIsolate(env)?.get(c"vm_dynamic_import_default_internal")?);
+    let entry = unsafe { EdgeCeeCodeCacheOpen(
+        env.raw(),
+        source.filename,
+        source.code,
+        borrow mut source.cache as *mut *u8,
+        borrow mut source.cacheLength as *mut usize,
+    ) };
+    source.cached = !source.cache.isNull();
+    let compiled = unsafe { EdgeCeeCompileFunction(
+        env.raw(),
+        borrow source as *ScriptSource,
+        NOTHING,
+        parameters.view().ptr,
+        parameters.length,
+        0 as **mut void,
+        0,
+        true,
+        made as *mut ScriptCode,
+    ) };
+    if (!entry.isNull()) { unsafe { EdgeCeeCodeCacheClose(env.raw(), entry, made.function, made.rejected); } }
+    if (!compiled && made.error.isNull()) { return Err(Failure.Pending); }
+    return Ok(compiled);
+}
+
+/// Whether `text` has `part` in it.
+fn saysPart(text: Slice<u8>, part: StringView) -> bool {
+    var at: usize = 0;
+    while (at + part.length <= text.length) {
+        if (text[at..at + part.length] == part.bytes()) { return true; }
+        at += 1;
+    }
+    return false;
+}
+
+/// Whether a source that is no CommonJS module, for V8's reason `message`, is an ES module's. Some of the reasons only an ES
+/// module gives; others may come of the names that a CommonJS module has, or of a top-level await, and then the source is
+/// compiled as an ES module's to see.
+/// Safety: as compileFunction.
+fn isModuleSource(env: Env, message: Value, code: Value, name: Value) -> Result<bool, Failure> {
+    let said = message.utf8()?;
+    for (sure in ["Cannot use import statement outside a module", "Unexpected token 'export'", "Cannot use 'import.meta' outside a module"]) {
+        if (saysPart(said.view(), sure)) { return Ok(true); }
+    }
+    let perhaps = [
+        "Identifier 'module' has already been declared", "Identifier 'exports' has already been declared",
+        "Identifier 'require' has already been declared", "Identifier '__filename' has already been declared",
+        "Identifier '__dirname' has already been declared",
+        "await is only valid in async functions and the top level bodies of modules", "missing ) after argument list",
+        "SyntaxError: Unexpected",
+    ];
+    var may = false;
+    for (reason in perhaps) { may = may || saysPart(said.view(), reason); }
+    if (!may) { return Ok(false); }
+    let source = sourceOf(code, name, perIsolate(env)?.get(c"source_text_module_default_hdo")?);
+    return Ok(unsafe { EdgeCeeCompilesAsModule(env.raw(), borrow source as *ScriptSource) });
+}
+
+/// compileFunctionForCJSLoader(code, filename, is the main script of a single executable, detect ES modules):
+/// { cachedDataRejected, sourceMapURL, sourceURL, function, canParseAsESM }
+/// Safety: the error and the message are V8's handles of the call's scope.
+fn compileFunctionForCJSLoader(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let code = textArgument(call, 0)?;
+    let filename = textArgument(call, 1)?;
+    let _ = boolArgument(call, 2)?;
+    let detects = boolArgument(call, 3)?;
+    var made = noCode();
+    let compiled = compiledAsCommonJs(env, code, filename, true, mut made)?;
+    if (!compiled) {
+        let error = unsafe { env.adopt(made.error) };
+        if (!isModuleSource(env, unsafe { env.adopt(made.message) }, code, filename)?) { return Err(env.throw_(error)); }
+        if (!detects) {
+            warnOfModule(env, filename)?;
+            return Err(env.throw_(error));
+        }
+    }
+    let result = env.object()?;
+    result.set(c"cachedDataRejected", env.boolean(made.rejected)?)?;
+    result.set(c"sourceMapURL", valueOr(env, made.sourceMapUrl)?)?;
+    result.set(c"sourceURL", valueOr(env, made.sourceUrl)?)?;
+    result.set(c"function", valueOr(env, made.function)?)?;
+    result.set(c"canParseAsESM", env.boolean(!compiled)?)?;
+    return Ok(result);
+}
+
+/// Safety: the function is lib/'s, in a handle of the call's scope.
+fn warnOfModule(env: Env, filename: Value) -> Result<void, Failure> {
+    let warner = unsafe { EdgeCeeWarner(env.raw()) };
+    if (warner.isNull()) { return Ok(); }
+    var text = Vector<u8>.create();
+    text.extend("Failed to load the ES module: ".bytes())?;
+    text.extend(filename.utf8()?.view())?;
+    text.extend(". Make sure to set \"type\": \"module\" in the nearest package.json file or use the .mjs extension.".bytes())?;
+    let _ = unsafe { env.adopt(warner) }.call(env.undefined()?, [env.decoded(text.view())?][..])?;
+    return Ok();
+}
+
+/// containsModuleSyntax(code, filename[, the name as a module[, a string when a CommonJS module's names are not there]])
+/// Safety: as compileFunctionForCJSLoader.
+fn containsModuleSyntax(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let code = textArgument(call, 0)?;
+    let filename = textArgument(call, 1)?;
+    let name = if (call.argument(2).kind()? == Kind.String) call.argument(2) else filename;
+    let scoped = call.argument(3).kind()? != Kind.String;
+    var made = noCode();
+    if (compiledAsCommonJs(env, code, filename, scoped, mut made)?) { return env.boolean(false); }
+    return env.boolean(isModuleSource(env, unsafe { env.adopt(made.message) }, code, name)?);
+}
+
+// Memory.
+
+/// measureMemory(mode, execution): a promise.
+/// Safety: V8 makes it in the call's scope.
+fn measureMemory(call: Call) -> Result<Value, Failure> {
+    let promise = unsafe { EdgeCeeMeasureMemory(call.env().raw(), offsetArgument(call, 0)?, offsetArgument(call, 1)?) };
+    if (promise.isNull()) { return Err(Failure.Pending); }
+    return Ok(unsafe { call.env().adopt(promise) });
+}
+
+struct Contexts {}
+
+impl Methods for Contexts {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"makeContext", call: makeContext },
+        _ => null,
+    };
+}
+
+struct Compiling {}
+
+impl Methods for Compiling {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"compileFunction", call: compileFunction },
+        1 => Method { name: c"startSigintWatchdog", call: startSigintWatchdog },
+        2 => Method { name: c"stopSigintWatchdog", call: stopSigintWatchdog },
+        3 => Method { name: c"watchdogHasPendingSigint", call: watchdogHasPendingSigint },
+        4 => Method { name: c"measureMemory", call: measureMemory },
+        5 => Method { name: c"compileFunctionForCJSLoader", call: compileFunctionForCJSLoader },
+        6 => Method { name: c"containsModuleSyntax", call: containsModuleSyntax },
+        _ => null,
+    };
+}
+
+/// Safety: the env is there, and it is its own thread.
+fn contextifyBinding(env: Env) -> Result<Value, Failure> {
+    unsafe { EdgeCeeContextTidy(env.raw()); }
+    let binding = env.object()?;
+    binding.methods<Contexts>()?;
+    binding.set(c"ContextifyScript", classOf<ContextifyScript>(env)?)?;
+    binding.methods<Compiling>()?;
+    // V8's MeasureMemoryMode and MeasureMemoryExecution.
+    let mode = env.object()?;
+    constant(env, mode, c"SUMMARY", 0, false)?;
+    constant(env, mode, c"DETAILED", 1, false)?;
+    let execution = env.object()?;
+    constant(env, execution, c"DEFAULT", 0, false)?;
+    constant(env, execution, c"EAGER", 1, false)?;
+    let measure = env.object()?;
+    measure.setReadOnly(c"mode", mode)?;
+    measure.setReadOnly(c"execution", execution)?;
+    let constants = env.object()?;
+    constants.setReadOnly(c"measureMemory", measure)?;
+    binding.set(c"constants", constants)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("EdgeInstallContextifyBinding")
+unsafe fn installContextify(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, contextifyBinding) as *mut napi_value__;

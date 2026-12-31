@@ -56,6 +56,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `task_queue` (`process.nextTick()`, `queueMicrotask()`, `'unhandledRejection'` and its kin, and the end of every callback of the runtime's, where the two queues run) | `edge_task_queue.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `util` (`util.getCallSites()`, `util.parseEnv()`, what `util.inspect()` asks of promises, proxies, maps and class names, and what lib/ asks of the engine besides) | `edge_util.cc`, `binding_util.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `errors` (what becomes of an error that nobody caught: what is printed, asked of `lib/` and reported, and the exit code) | `edge_errors_binding.cc`, and what `edge_runtime.cc` had of the same | Node 24.13.1: the same output, where the C++ differs |
+| `contextify` (`vm`: contexts over an object and without one, scripts, `compileFunction()`, time limits, `breakOnSigint`, code caches and `measureMemory()`; and how CommonJS modules are compiled and ES modules told from them) | the binding in `edge_module_loader.cc` and the V8 provider's | Node 24.13.1: the same output, where the C++ differs |
 | `types` (`util.types`, and `lib/`'s checks of what it is given) | the binding in `edge_util.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
@@ -88,12 +89,13 @@ forty of the options' and the permission model's (`test-permission-*`, `test-cli
 `test-heapsnapshot-near-heap-limit-*`, `sequential/test-heapdump*` and four more of heap snapshots), those of
 `async_wrap`'s (`test-promise-hook-*`, six of `async-hooks/`, `test-async-hooks-recursive-stack-runInAsyncScope`,
 `test-domain-async-id-map-leak`, `test-queue-microtask-uncaught-asynchooks`, `sequential/test-async-wrap-getasyncid` and
-`sequential/test-without-async-context-frame`), `test-util-inspect`, and
-others that the patch's changes to the runtime mend: 112 fail in the last run, and a few more or fewer as races are lost
-or won. Five of them pass on the C++ build: `test-vm-cross-context`, which there loses what it throws at `'exit'`;
+`sequential/test-without-async-context-frame`), `test-util-inspect`,
+twenty-odd of `vm`'s, and
+others that the patch's changes to the runtime mend: 86 fail in the last run, and a few more or fewer as races are lost
+or won. Four of them pass on the C++ build:
 `test-process-env-allowed-flags-are-documented`, as the inspector's options are taken here though Edge.js has no
-inspector; `es-module/test-vm-synthetic-module-leak`, which asks for a heap of 16 MB and has it only here, where Edge.js's
-`vm` needs a little more; `es-module/test-vm-source-text-module-leak`, which counts the modules that are left with
+inspector; `es-module/test-vm-synthetic-module-leak`, which makes 4,096 modules in a heap of 16 MB, as `vm`'s module classes,
+which are C++ still, let none go; `es-module/test-vm-source-text-module-leak`, which counts the modules that are left with
 `v8.queryObjects()`, and that finds none on the C++ build; and, in some runs, `test-process-finalization`, whose object V8's scavenger takes when it runs just before the worker's exit, on either
 build, where that of Node's older V8 leaves it. `test-worker-stack-overflow-stack-size`, which crashes on the C++ build,
 fails here on a busy machine, as V8 compiles its function later in one worker than in another. The others that differ
@@ -133,8 +135,8 @@ Known gaps:
   `encodeInto` destination that is not a Uint8Array) it throws. A SharedArrayBuffer is told apart as V8 would, by its
   `byteLength` getter, as N-API has no test for one. Decoding a megabyte takes up to a quarter longer than Node's
   simdutf; encoding one is faster than Node. Of Node's encoding tests, four fail on both builds, in Edge.js's C++ `icu`
-  binding (UTF-16 and Shift_JIS); the web-platform tests for encoding and URLs can die as a Worker's vm contexts are
-  torn down, also on both builds, so `check.sh` runs them on their own.
+  binding (UTF-16 and Shift_JIS); the web-platform tests for encoding and URLs can die on the C++ build as a Worker's vm
+  contexts are torn down, so `check.sh` runs them on their own.
 - `url` parses with ada through its C API, as Node's parses with ada's C++. `format` takes the parts out of the href by
   ada's offsets and puts the host through ada's `to_unicode`, which is what Node's `ada::url` serializes, as the C API
   has only the other URL type; a flag is true only if it is `true`, where Edge.js's C++ takes `1` or `'true'` for the
@@ -406,8 +408,7 @@ Known gaps:
   arrives while there is no `onread` is counted and dropped. One more thing is mended in Edge.js, in the patch: an
   exception that a native callback threw and `uncaughtException` handled was still prepared for printing, which
   inspects the error and asks `process.stderr` for its colors, and so made that stream; Node prepares only an
-  exception that ends the process, and so does this now. The patch also has the native state of a `vm.Script` let
-  go once when an env ends, which the suite's `known_issues/test-repl-require-context` needs to end cleanly.
+  exception that ends the process, and so does this now.
 - `js_stream` follows Node's js_stream.cc, on the same stream state as a handle's, with no handle: `JSStream.prototype`
   has `finishWrite`, `finishShutdown`, `readBuffer` and `emitEOF` before a stream's methods, and the reading, the
   writing and the shutting are the object's own functions (`onreadstart`, `onreadstop`, `onwrite`, `onshutdown`), called in the
@@ -593,8 +594,20 @@ Known gaps:
   look at a proxy without a call of its traps. The global object no longer has `internalBinding()`, which was there for
   `-e`, stdin and workers, nor `getInternalBinding()` and `getLinkedBinding()`, which were always there; and the runtime's C++
   does not look there for them, where a program could put its own. Not here: the source maps of code made with `eval()`,
-  of which the V8 provider does not tell; and the line of what `vm`'s code throws when that is no error
-  object, or `displayErrors` is false, which is that of the call. Where Node stops the process on misuse this throws.
+  of which the V8 provider does not tell. Where Node stops the process on misuse this throws.
+- `contextify` follows Node's node_contextify.cc and node_watchdog.cc. The global object of a context looks everything up
+  in its sandbox as it is asked, with V8's interceptors, where Edge.js's C++ copied the properties before a script and
+  back after it: so accessors, symbols, indices, deletions, functions that outlive their script and what is changed
+  meanwhile are as in Node, as are an exception's line, the errors of a script that is stopped, `createContext()` of an
+  object without a prototype, and `DONT_CONTEXTIFY`. The V8 part is a shim, `napi_contextify_v8.cc`; the arguments, the
+  watches of time and of SIGINT, the code caches and the telling of an ES module from its errors are CeeSafe's. A context
+  and a script are held by the object that stands for them, in a way that V8's collector sees, so that a sandbox that
+  has its own global object, or a script that has its own function, goes when nobody else has it. This V8 is newer than
+  Node's and asks whether a name is there before a strict-mode `x = 5`, and that shows in two places: a sandbox that is
+  a proxy says which names it has, where in Node `'x' in globalThis`, `Object.keys(globalThis)` and `delete x` miss them; and
+  a strict `x = 5` for a name that the sandbox only inherits is a ReferenceError (`globalThis.x = 5` is not). A
+  parameter's name that is none is a SyntaxError, where Node stops the process. A measurement of memory that is to be done
+  at once is done before the process ends, as in Node. Not here: `breakOnFirstLine`, as there is no inspector.
 - `types` asks V8 for the kind of a value, as Node's node_types.cc does, where the C++ called the prototypes' methods to
   see whether they threw: an async generator is an async function, a prototype that was changed changes nothing, and
   `isRegExp()` of an object takes 0.1 µs, not 10.
@@ -631,8 +644,7 @@ Known gaps:
   before `'beforeExit'`, as Node does, and none after `'exit'`; `--allow-natives-syntax` and
   `--expose-externalize-string` reach V8, for which a dozen tests more pass; and
   `v8.setFlagsFromString('--abort-on-uncaught-exception')` spares an exception that is handled. The seventh,
-  `test-vm-cross-context`, fails on both builds, as Edge.js's `vm` copies a sandbox's properties where Node's context
-  looks them up. Taking back a cleanup hook went through all of the env's, one for each open handle and each request
+  `test-vm-cross-context`, passes with `contextify`. Taking back a cleanup hook went through all of the env's, one for each open handle and each request
   in the pool. The global object's lazy classes were getters where Node has plain values. And
   `v8.setFlagsFromString()` did nothing. A script ran in another folder than the one it was started in when
   `NODE_TEST_DIR` was set, or for some paths.

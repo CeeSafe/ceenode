@@ -583,12 +583,6 @@ extern "C" napi_status EdgeCeeWrap(napi_env env, napi_value value, void* data, n
   return napi_ok;
 }
 
-// A native object that Node has as V8's own, not a BaseObject: a message has it as a plain object.
-extern "C" void EdgeCeeWrappedPlain(napi_env env, napi_value value) {
-  v8::HandleScope scope(env->isolate);
-  (void)napi_v8_unwrap_value(value).As<v8::Object>()->DeletePrivate(env->context(), NativeKey(env->isolate));
-}
-
 // A writer lives within one call from JavaScript, in whose handle scope it is made.
 extern "C" void* EdgeCeeMessageWriterNew(napi_env env, void* context, uint64_t mark, HostWrite write_host,
                                          CloneError clone_error) {
