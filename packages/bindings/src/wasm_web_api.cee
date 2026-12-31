@@ -1,0 +1,149 @@
+import napi;
+
+// internalBinding('wasm_web_api'), what WebAssembly.compileStreaming() and instantiateStreaming() ask lib/ through, as
+// Node's node_wasm_web_api.cc: V8, through an extension of the V8 provider's (edge/napi_wasm_v8.cc), gives a stream for a
+// source, and lib/'s function reads the source, a Response, into the object that stands for the stream. A stream that was
+// finished or aborted, or an object that never had one, takes no more: V8 allows no call then, and Node stops the process
+// or makes it. This throws.
+
+extern "C" {
+    fn EdgeCeeWasmFree(stream: *mut void);
+    fn EdgeCeeWasmUrl(env: *mut void, stream: *mut void, url: *mut void);
+    fn EdgeCeeWasmBytes(stream: *mut void, chunk: *mut void) -> bool;
+    fn EdgeCeeWasmFinish(stream: *mut void);
+    fn EdgeCeeWasmAbort(stream: *mut void, reason: *mut void);
+}
+
+struct WasmStream {
+    /// V8's, or null once it has ended.
+    stream: Cell<*mut void>;
+
+    /// Safety: the shim gave the stream to this alone.
+    drop { unsafe { EdgeCeeWasmFree(this.stream.get()); } }
+}
+
+impl Class for WasmStream {
+    fn name() -> CStr<static> => c"";
+
+    fn construct(call: Call) -> Result<void, Failure> =>
+        Native.attach(call.receiver(), WasmStream { stream: Cell.create(0 as *mut void) });
+}
+
+/// The receiver, which has a stream that is open, when the call has as many arguments as it takes.
+fn openStream(call: Call, arguments: usize) -> Result<borrow WasmStream, Failure> {
+    let own = Native.of<WasmStream>(call.receiver())?;
+    if (own.stream.get().isNull()) { return Err(call.env().throwError("ERR_INVALID_STATE", "Invalid state: The stream has ended")); }
+    if (call.count() != arguments) { return Err(badCall(call.env(), "Another number of arguments is wanted")); }
+    return Ok(own);
+}
+
+/// setURL(url): what the module's code is said to be from
+/// Safety: the stream is open, and the receiver holds it for the call. So in the others.
+fn wasmSetUrl(call: Call) -> Result<Value, Failure> {
+    let own = openStream(call, 1)?;
+    let url = textArgument(call, 0)?;
+    unsafe { EdgeCeeWasmUrl(call.env().raw(), own.stream.get(), url.handle()); }
+    return call.env().undefined();
+}
+
+/// push(chunk): the next bytes
+/// Safety: as wasmSetUrl.
+fn wasmPush(call: Call) -> Result<Value, Failure> {
+    let own = openStream(call, 1)?;
+    if (!unsafe { EdgeCeeWasmBytes(own.stream.get(), call.argument(0).handle()) }) {
+        return Err(badCall(call.env(), "chunk must be an ArrayBufferView or an ArrayBuffer"));
+    }
+    return call.env().undefined();
+}
+
+/// finish(): there are no more bytes
+/// Safety: as wasmSetUrl; the stream is this function's from the time that the object has it no more, whatever V8 runs.
+fn wasmFinish(call: Call) -> Result<Value, Failure> {
+    let own = openStream(call, 0)?;
+    let stream = own.stream.replace(0 as *mut void);
+    unsafe {
+        EdgeCeeWasmFinish(stream);
+        EdgeCeeWasmFree(stream);
+    }
+    return call.env().undefined();
+}
+
+/// abort(error): the promise is rejected with it
+/// Safety: as wasmFinish.
+fn wasmAbort(call: Call) -> Result<Value, Failure> {
+    let own = openStream(call, 1)?;
+    let stream = own.stream.replace(0 as *mut void);
+    unsafe {
+        EdgeCeeWasmAbort(stream, call.argument(0).handle());
+        EdgeCeeWasmFree(stream);
+    }
+    return call.env().undefined();
+}
+
+impl Methods for WasmStream {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setURL", call: wasmSetUrl },
+        1 => Method { name: c"push", call: wasmPush },
+        2 => Method { name: c"finish", call: wasmFinish },
+        3 => Method { name: c"abort", call: wasmAbort },
+        _ => null,
+    };
+}
+
+/// What lib/'s function, and the class, are kept under.
+struct WasmReader {}
+struct WasmStreamClass {}
+
+/// setImplementation(function): what reads a source into a stream
+fn setImplementation(call: Call) -> Result<Value, Failure> {
+    if (call.argument(0).kind()? != Kind.Function) { return Err(badCall(call.env(), "A function is wanted")); }
+    keep<WasmReader>(call.argument(0))?;
+    return call.env().undefined();
+}
+
+/// What V8 asks: its stream, and the source that the program gave.
+struct WasmQuestion { stream: *mut void; source: *mut void; }
+
+/// Safety: `data` is the WasmQuestion of the call that this is beneath, on its stack; the stream is the object's once that
+/// has it, and until then the question's.
+fn wasmRead(env: Env, data: *mut void) -> Result<Value, Failure> {
+    let question = unsafe { Ptr.toBorrowMut(data as *mut WasmQuestion) };
+    let reader = kept<WasmReader>(env)? ?? { return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: Nothing reads a source")); };
+    let class_ = kept<WasmStreamClass>(env)? ?? {
+        let made = classOf<WasmStream>(env)?;
+        keep<WasmStreamClass>(made)?;
+        made
+    };
+    let object = class_.construct([])?;
+    Native.of<WasmStream>(object)?.stream.set(question.stream);
+    question.stream = 0 as *mut void;
+    return reader.call(env.undefined()?, [object, unsafe { env.adopt(question.source) }][..]);
+}
+
+/// Safety: V8's callback calls this in a scope of its own, with a stream that is this function's now, and the source.
+@export("EdgeCeeWasmAsked")
+unsafe fn wasmAsked(env: *mut void, stream: *mut void, source: *mut void) -> bool {
+    var question = WasmQuestion { stream: stream, source: source };
+    let done = enterWith(env, borrow mut question as *mut WasmQuestion as *mut void, wasmRead);
+    EdgeCeeWasmFree(question.stream);
+    return !done.isNull();
+}
+
+struct WasmFunctions {}
+
+impl Methods for WasmFunctions {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setImplementation", call: setImplementation },
+        _ => null,
+    };
+}
+
+fn wasmWebApiBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.methods<WasmFunctions>()?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitWasmWebApi")
+unsafe fn initWasmWebApi(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, wasmWebApiBinding) as *mut napi_value__;

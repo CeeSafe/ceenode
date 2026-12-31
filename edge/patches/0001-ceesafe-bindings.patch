@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58d164cc..5cd25758 100644
+index 58d164cc..7e097bc6 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -325,6 +325,42 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
+@@ -325,6 +325,46 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
  elseif(EDGE_NAPI_PROVIDER STREQUAL "quickjs")
    target_link_libraries(edge_runtime PUBLIC napi_quickjs)
  endif()
@@ -17,7 +17,11 @@ index 58d164cc..5cd25758 100644
 +  endif()
 +  # Compiled as the provider is, for its engine's headers.
 +  if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
-+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc ceesafe/napi_module_v8.cc)
++    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc ceesafe/napi_module_v8.cc ceesafe/napi_wasm_v8.cc ceesafe/napi_platform_v8.cc)
++    # Two calls of the provider's go through CeeSafe's extensions: the making of an isolate, before there is a context
++    # (napi_wasm_v8.cc), and of V8's platform (napi_platform_v8.cc).
++    target_link_options(ceesafe_napi INTERFACE "LINKER:--wrap=_ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE"
++                        "LINKER:--wrap=_ZN2v82V818InitializePlatformEPNS_8PlatformE")
 +    # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
 +    foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
 +      target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
@@ -45,7 +49,7 @@ index 58d164cc..5cd25758 100644
  if(EDGE_IS_WASIX_TARGET)
    target_sources(edge_runtime PRIVATE
      wasix/src/wasix_compat.cc
-@@ -353,6 +389,9 @@ target_compile_definitions(edge_cli
+@@ -353,6 +393,9 @@ target_compile_definitions(edge_cli
      EDGE_VERSION_COMMIT="${EDGE_VERSION_COMMIT}"
      EDGE_VERSION_SUFFIX="${EDGE_VERSION_SUFFIX}"
  )
@@ -1612,10 +1616,10 @@ index 00000000..7a678f5c
 +}
 diff --git a/ceesafe/napi_memory.cc b/ceesafe/napi_memory.cc
 new file mode 100644
-index 00000000..1f77de8d
+index 00000000..1f763302
 --- /dev/null
 +++ b/ceesafe/napi_memory.cc
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,197 @@
 +// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 +#include "node_api.h"
 +
@@ -1803,6 +1807,16 @@ index 00000000..1f77de8d
 +extern "C" napi_value EdgeCeeModuleFacade(void*) { return nullptr; }
 +extern "C" bool EdgeCeeModuleHook(napi_env, bool, napi_value) { return true; }
 +extern "C" bool EdgeCeeModuleSettled(napi_env, napi_value, bool) { return true; }
++
++// Nor WebAssembly from a stream.
++extern "C" void EdgeCeeWasmFree(void*) {}
++extern "C" void EdgeCeeWasmUrl(napi_env, void*, napi_value) {}
++extern "C" bool EdgeCeeWasmBytes(void*, napi_value) { return false; }
++extern "C" void EdgeCeeWasmFinish(void*) {}
++extern "C" void EdgeCeeWasmAbort(void*, napi_value) {}
++
++// Nor worker threads that the loop is to wait for.
++extern "C" bool EdgeCeeWorkGoesOn() { return false; }
 diff --git a/ceesafe/napi_memory_v8.cc b/ceesafe/napi_memory_v8.cc
 new file mode 100644
 index 00000000..ec255cf4
@@ -3311,6 +3325,157 @@ index 00000000..d65cce8e
 +  if (!module->IsSourceTextModule() || module->GetStatus() < Module::kInstantiated || !module->IsGraphAsync()) return true;
 +  return !PrintStalled(env, module, warn ? "Warning: Detected unsettled top-level await at " : nullptr);
 +}
+diff --git a/ceesafe/napi_platform_v8.cc b/ceesafe/napi_platform_v8.cc
+new file mode 100644
+index 00000000..11b657e1
+--- /dev/null
++++ b/ceesafe/napi_platform_v8.cc
+@@ -0,0 +1,145 @@
++// An extension of the V8 provider's, for the runtime's loop: what V8 does on its worker threads. The provider's platform
++// counts the tasks that wait for the env's thread, but not the work that has yet to post one, such as the compiling of
++// WebAssembly.compile(): with nothing else to do the loop would end, and the program with it, before its promise settles.
++// Node's platform counts the tasks that V8 marks as user-blocking, and waits for them where its loop would end
++// (WorkerThreadsTaskRunner::BlockingDrain()). So the platform that V8 has is one that counts these and leaves the rest to
++// the provider's. Each env waits for what its own thread set going, not for another's as in Node.
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <utility>
++
++#include <v8-platform.h>
++#include <v8.h>
++
++namespace {
++
++using v8::SourceLocation;
++using v8::Task;
++using v8::TaskPriority;
++
++// What one env's thread set going.
++struct Work {
++  std::mutex mutex;
++  std::condition_variable done;
++  size_t pending = 0;
++  uint64_t ended = 0;
++  // What had ended when the loop last asked.
++  uint64_t seen = 0;
++};
++
++// The thread's own, or while it runs a task that of the thread that the task goes back to. V8 may post a task when the
++// thread's variables are gone, as the process ends: that is nobody's.
++std::shared_ptr<Work>& Current() {
++  thread_local bool over = false;
++  struct Own {
++    std::shared_ptr<Work> work = std::make_shared<Work>();
++    ~Own() { over = true; }
++  };
++  static auto* const nobody = new std::shared_ptr<Work>(std::make_shared<Work>());
++  if (over) return *nobody;
++  thread_local Own own;
++  return own.work;
++}
++
++class CountedTask final : public Task {
++ public:
++  CountedTask(std::unique_ptr<Task> task, bool counts) : task_(std::move(task)), work_(Current()), counts_(counts) {
++    if (!counts_) return;
++    std::lock_guard<std::mutex> lock(work_->mutex);
++    work_->pending += 1;
++  }
++
++  // Also when it never ran.
++  ~CountedTask() override {
++    task_.reset();
++    if (!counts_) return;
++    std::lock_guard<std::mutex> lock(work_->mutex);
++    work_->pending -= 1;
++    work_->ended += 1;
++    work_->done.notify_all();
++  }
++
++  void Run() override {
++    std::shared_ptr<Work> before = std::exchange(Current(), work_);
++    task_->Run();
++    task_.reset();
++    Current() = std::move(before);
++  }
++
++ private:
++  std::unique_ptr<Task> task_;
++  std::shared_ptr<Work> work_;
++  const bool counts_;
++};
++
++class CountingPlatform final : public v8::Platform {
++ public:
++  explicit CountingPlatform(v8::Platform* inner) : inner_(inner) {}
++
++  v8::PageAllocator* GetPageAllocator() override { return inner_->GetPageAllocator(); }
++  v8::ThreadIsolatedAllocator* GetThreadIsolatedAllocator() override { return inner_->GetThreadIsolatedAllocator(); }
++  size_t GetZeroSegmentSize() override { return inner_->GetZeroSegmentSize(); }
++  void OnCriticalMemoryPressure() override { inner_->OnCriticalMemoryPressure(); }
++  int NumberOfWorkerThreads() override { return inner_->NumberOfWorkerThreads(); }
++  std::shared_ptr<v8::TaskRunner> GetForegroundTaskRunner(v8::Isolate* isolate, TaskPriority priority) override {
++    return inner_->GetForegroundTaskRunner(isolate, priority);
++  }
++  bool IdleTasksEnabled(v8::Isolate* isolate) override { return inner_->IdleTasksEnabled(isolate); }
++  std::unique_ptr<v8::ScopedBoostablePriority> CreateBoostablePriorityScope() override {
++    return inner_->CreateBoostablePriorityScope();
++  }
++  std::unique_ptr<v8::ScopedBlockingCall> CreateBlockingScope(v8::BlockingType type) override {
++    return inner_->CreateBlockingScope(type);
++  }
++  double MonotonicallyIncreasingTime() override { return inner_->MonotonicallyIncreasingTime(); }
++  int64_t CurrentClockTimeMilliseconds() override { return inner_->CurrentClockTimeMilliseconds(); }
++  double CurrentClockTimeMillis() override { return inner_->CurrentClockTimeMillis(); }
++  double CurrentClockTimeMillisecondsHighResolution() override { return inner_->CurrentClockTimeMillisecondsHighResolution(); }
++  StackTracePrinter GetStackTracePrinter() override { return inner_->GetStackTracePrinter(); }
++  v8::TracingController* GetTracingController() override { return inner_->GetTracingController(); }
++  void DumpWithoutCrashing() override { inner_->DumpWithoutCrashing(); }
++  v8::HighAllocationThroughputObserver* GetHighAllocationThroughputObserver() override {
++    return inner_->GetHighAllocationThroughputObserver();
++  }
++
++ protected:
++  std::unique_ptr<v8::JobHandle> CreateJobImpl(TaskPriority priority, std::unique_ptr<v8::JobTask> job,
++                                               const SourceLocation& location) override {
++    return inner_->CreateJob(priority, std::move(job), location);
++  }
++  void PostTaskOnWorkerThreadImpl(TaskPriority priority, std::unique_ptr<Task> task, const SourceLocation& location) override {
++    inner_->PostTaskOnWorkerThread(priority, std::make_unique<CountedTask>(std::move(task), priority == TaskPriority::kUserBlocking),
++                                   location);
++  }
++  void PostDelayedTaskOnWorkerThreadImpl(TaskPriority priority, std::unique_ptr<Task> task, double delay_in_seconds,
++                                         const SourceLocation& location) override {
++    inner_->PostDelayedTaskOnWorkerThread(priority, std::move(task), delay_in_seconds, location);
++  }
++
++ private:
++  v8::Platform* const inner_;
++};
++
++}  // namespace
++
++// The linker leads the provider's call of v8::V8::InitializePlatform() here (--wrap in the patch's CMakeLists.txt). The
++// provider keeps its platform for the process, and so is this one kept.
++extern "C" void __real__ZN2v82V818InitializePlatformEPNS_8PlatformE(v8::Platform* platform);
++extern "C" void __wrap__ZN2v82V818InitializePlatformEPNS_8PlatformE(v8::Platform* platform) {
++  __real__ZN2v82V818InitializePlatformEPNS_8PlatformE(new CountingPlatform(platform));
++}
++
++// For the loop when it has nothing left to do: whether it is to look again, as some of this thread's work ended since it
++// last asked, or is not over yet. It waits a little for that, not to its end: V8 may want something of this thread first.
++extern "C" bool EdgeCeeWorkGoesOn() {
++  Work& own = *Current();
++  std::unique_lock<std::mutex> lock(own.mutex);
++  if (own.pending == 0 && own.ended == own.seen) return false;
++  own.done.wait_for(lock, std::chrono::milliseconds(5), [&own] { return own.pending == 0; });
++  own.seen = own.ended;
++  return true;
++}
 diff --git a/ceesafe/napi_report_v8.cc b/ceesafe/napi_report_v8.cc
 new file mode 100644
 index 00000000..2a652ba2
@@ -3926,6 +4091,98 @@ index 00000000..62b8f8d6
 +}
 +
 +extern "C" void EdgeCeePromiseRejections(napi_env env) { env->isolate->SetPromiseRejectCallback(Rejected); }
+diff --git a/ceesafe/napi_wasm_v8.cc b/ceesafe/napi_wasm_v8.cc
+new file mode 100644
+index 00000000..62599ac2
+--- /dev/null
++++ b/ceesafe/napi_wasm_v8.cc
+@@ -0,0 +1,86 @@
++// An extension of the V8 provider's, for CeeSafe's wasm_web_api (wasm_web_api.cee): V8's streaming compilation of
++// WebAssembly, as Node's node_wasm_web_api.cc has it. V8 offers WebAssembly.compileStreaming() and instantiateStreaming()
++// to a program once its host says that it can read a source, and gives the host, for each, what takes the module's bytes.
++#include "node_api.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <new>
++#include <utility>
++
++#include <v8.h>
++
++#include "internal/napi_v8_agent.h"
++#include "internal/napi_v8_env.h"
++
++// CeeSafe's: makes the object that stands for `stream`, which is its own from then on, and hands both to lib/. False with
++// an exception pending.
++extern "C" bool EdgeCeeWasmAsked(napi_env env, void* stream, napi_value source);
++
++namespace {
++
++using Stream = std::shared_ptr<v8::WasmStreaming>;
++
++void Asked(const v8::FunctionCallbackInfo<v8::Value>& info) {
++  v8::Isolate* isolate = info.GetIsolate();
++  v8::HandleScope scope(isolate);
++  napi_agent__* agent = napi_agent__::From(isolate);
++  napi_env env = agent != nullptr ? agent->principal_env : nullptr;
++  if (env == nullptr) return;
++  auto* stream = new (std::nothrow) Stream(v8::WasmStreaming::Unpack(isolate, info.DataV2()));
++  if (stream == nullptr) return;
++  // lib/ is of the main context, also when a program in another one asks.
++  v8::Context::Scope entered(env->main_context());
++  if (EdgeCeeWasmAsked(env, stream, napi_v8_wrap_value(env, info[0]))) return;
++  napi_value error = nullptr;
++  if (!isolate->IsExecutionTerminating() && napi_get_and_clear_last_exception(env, &error) == napi_ok && error != nullptr) {
++    isolate->ThrowException(napi_v8_unwrap_value(error));
++  }
++}
++
++}  // namespace
++
++// V8 gives a context both functions as it is made, if the host has said by then that it can read a source; the provider
++// makes the main one as soon as it has the isolate. So the linker leads the provider's call of v8::Isolate::Initialize()
++// here (--wrap in the patch's CMakeLists.txt).
++extern "C" void __real__ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE(v8::Isolate* isolate, const v8::Isolate::CreateParams& params);
++extern "C" void __wrap__ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE(v8::Isolate* isolate, const v8::Isolate::CreateParams& params) {
++  __real__ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE(isolate, params);
++  isolate->SetWasmStreamingCallback(Asked);
++}
++
++extern "C" void EdgeCeeWasmFree(void* stream) { delete static_cast<Stream*>(stream); }
++
++extern "C" void EdgeCeeWasmUrl(napi_env env, void* stream, napi_value url) {
++  const v8::String::Utf8Value text(env->isolate, napi_v8_unwrap_value(url));
++  if (*text != nullptr) (*static_cast<Stream*>(stream))->SetUrl(*text, static_cast<size_t>(text.length()));
++}
++
++// V8 copies the bytes. False for what is neither an ArrayBuffer nor a view of one.
++extern "C" bool EdgeCeeWasmBytes(void* stream, napi_value chunk) {
++  v8::Local<v8::Value> value = napi_v8_unwrap_value(chunk);
++  const uint8_t* bytes = nullptr;
++  size_t size = 0;
++  if (value->IsArrayBufferView()) {
++    v8::Local<v8::ArrayBufferView> view = value.As<v8::ArrayBufferView>();
++    bytes = static_cast<const uint8_t*>(view->Buffer()->Data());
++    if (bytes != nullptr) bytes += view->ByteOffset();
++    size = view->ByteLength();
++  } else if (value->IsArrayBuffer()) {
++    v8::Local<v8::ArrayBuffer> buffer = value.As<v8::ArrayBuffer>();
++    bytes = static_cast<const uint8_t*>(buffer->Data());
++    size = buffer->ByteLength();
++  } else {
++    return false;
++  }
++  if (bytes != nullptr && size != 0) (*static_cast<Stream*>(stream))->OnBytesReceived(bytes, size);
++  return true;
++}
++
++// The two ends, after which V8 may not be given more: the caller lets go of the stream.
++extern "C" void EdgeCeeWasmFinish(void* stream) { (*static_cast<Stream*>(stream))->Finish({}); }
++
++extern "C" void EdgeCeeWasmAbort(void* stream, napi_value reason) {
++  (*static_cast<Stream*>(stream))->Abort(napi_v8_unwrap_value(reason));
++}
 diff --git a/lib/internal/blob.js b/lib/internal/blob.js
 index ac9f331d..46abb4f7 100644
 --- a/lib/internal/blob.js
@@ -3953,10 +4210,10 @@ index 047499eb..dfa37b57 100644
    V(undici, internal_binding::InitUndici)      \
    V(url, EdgeInstallUrlBinding)                \
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..e372f6af 100644
+index d6364884..13c3b85a 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,69 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,70 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -4021,6 +4278,7 @@ index d6364884..e372f6af 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_util.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_v8.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_wasm_web_api.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_worker.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
 +  )
@@ -6203,7 +6461,7 @@ index 5370a50d..2ef6c944 100644
  
    // Internal callers may explicitly pass the principal global. An ordinary
 diff --git a/src/edge_runtime.cc b/src/edge_runtime.cc
-index a1793128..6897531f 100644
+index a1793128..cfe88b2c 100644
 --- a/src/edge_runtime.cc
 +++ b/src/edge_runtime.cc
 @@ -29,6 +29,23 @@
@@ -6441,18 +6699,19 @@ index a1793128..6897531f 100644
    if (settled) return false;
  
    return SetProcessExitCodeIfNeeded(env, kExitCodeUnsettledTopLevelAwait, true);
-@@ -1741,6 +1858,10 @@ bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {
+@@ -1741,6 +1858,11 @@ bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {
  
  void EdgeLoopWakeTimer(uv_timer_t* /*timer*/) {}
  
 +#ifdef EDGE_CEESAFE_OPTIONS
 +extern "C" bool EdgeCeeMeasures();
++extern "C" bool EdgeCeeWorkGoesOn();
 +#endif
 +
  int RunUvOnceWithDeadline(uv_loop_t* loop, int64_t max_wait_ms) {
    if (loop == nullptr) return UV_EINVAL;
    if (max_wait_ms <= 0) return uv_run(loop, UV_RUN_ONCE);
-@@ -1829,6 +1950,12 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
+@@ -1829,9 +1951,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
      if (checkpoint_async_status >= 0) {
        return checkpoint_async_status;
      }
@@ -6465,7 +6724,13 @@ index a1793128..6897531f 100644
      const bool loop_alive = loop != nullptr && uv_loop_alive(loop) != 0;
      if (!loop_alive && !has_pending_provider_work && !has_pending_edge_work &&
          !made_edge_progress) {
-@@ -1883,6 +2010,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
++#ifdef EDGE_CEESAFE_OPTIONS
++      if (EdgeCeeWorkGoesOn()) continue;
++#endif
+       // A pending top-level Promise with no event-loop or provider work is an
+       // unsettled TLA, not work that can make progress by spinning here.
+       break;
+@@ -1883,6 +2014,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
    return -1;
  }
  
@@ -6484,7 +6749,7 @@ index a1793128..6897531f 100644
  int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
    uv_loop_t* loop = EdgeGetEnvLoop(env);
    if (loop == nullptr) {
-@@ -1891,6 +2030,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -1891,6 +2034,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
      return 1;
    }
@@ -6492,7 +6757,7 @@ index a1793128..6897531f 100644
    int64_t loop_timeout_ms = 0;
    if (const char* timeout_env = std::getenv("EDGE_LOOP_TIMEOUT_MS")) {
      char* end = nullptr;
-@@ -2098,6 +2238,12 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2098,6 +2242,12 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
        break;
      }
  
@@ -6505,7 +6770,7 @@ index a1793128..6897531f 100644
      bool more = uv_loop_alive(loop) != 0 ||
                  has_pending_provider_work ||
                  has_pending_edge_work ||
-@@ -2116,6 +2262,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2116,6 +2266,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
              remaining_ms = std::max<int64_t>(1, loop_timeout_ms - elapsed_ms);
            }
            (void)RunUvOnceWithDeadline(loop, remaining_ms);
@@ -6516,7 +6781,20 @@ index a1793128..6897531f 100644
          } else if (has_pending_provider_work) {
            if (error_out != nullptr) {
              *error_out = "Provider reported pending work without admitting a host task";
-@@ -2160,6 +2310,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2126,6 +2280,12 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+       continue;
+     }
+ 
++#ifdef EDGE_CEESAFE_OPTIONS
++    if (EdgeCeeWorkGoesOn()) {
++      idle_drain_turns = 0;
++      continue;
++    }
++#endif
+     // Give V8 foreground tasks (e.g. FinalizationRegistry cleanup callbacks)
+     // a short grace window before declaring the loop quiescent.
+     if (idle_drain_turns < 8) {
+@@ -2160,6 +2320,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
          // window with libuv itself so background platform work gets a real
          // scheduling interval without a CPU polling loop.
          (void)RunUvOnceWithDeadline(loop, 1);
@@ -6527,7 +6805,7 @@ index a1793128..6897531f 100644
        }
        if (uv_loop_alive(loop) != 0 ||
            has_pending_idle_provider_work ||
-@@ -2172,7 +2326,13 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2172,7 +2336,13 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      idle_drain_turns = 0;
  
      const int before_exit_code = GetProcessExitCodeOrZero(env);
@@ -6542,7 +6820,7 @@ index a1793128..6897531f 100644
      (void)EdgeRuntimePlatformDrainTasks(env);
  
      bool has_pending_before_exit_provider_work = false;
-@@ -2207,6 +2367,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2207,6 +2377,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
    }
  
@@ -6550,7 +6828,7 @@ index a1793128..6897531f 100644
    if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
      (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
      EmitProcessLifecycleEvent(env, "exit", GetProcessExitCodeOrZero(env), true);
-@@ -2260,6 +2421,7 @@ std::string ExtractProcessTitleFromExecArgv(const std::vector<std::string>& exec
+@@ -2260,6 +2431,7 @@ std::string ExtractProcessTitleFromExecArgv(const std::vector<std::string>& exec
    return title;
  }
  
@@ -6558,7 +6836,7 @@ index a1793128..6897531f 100644
  edge_options::EffectiveCliState BuildEffectiveCliStateForCurrentEnv(
      napi_env env,
      const std::vector<std::string>& raw_exec_argv) {
-@@ -2370,6 +2532,26 @@ void ParseNodeStyleFlagsFromSource(napi_env env, const char* source_text) {
+@@ -2370,6 +2542,26 @@ void ParseNodeStyleFlagsFromSource(napi_env env, const char* source_text) {
        g_edge_effective_exec_argv.end(), source_flag_tokens.begin(), source_flag_tokens.end());
    g_edge_process_title = ExtractProcessTitleFromExecArgv(g_edge_effective_exec_argv);
  }
@@ -6585,7 +6863,7 @@ index a1793128..6897531f 100644
  
  bool IsPowerOfTwo(uint64_t value) {
    return value != 0 && (value & (value - 1)) == 0;
-@@ -2472,13 +2654,11 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
+@@ -2472,13 +2664,11 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
      }
      return false;
    }
@@ -6602,7 +6880,7 @@ index a1793128..6897531f 100644
      error += "--secure-heap must be a power of 2";
    }
    if (!IsPowerOfTwo(secure_heap_min)) {
-@@ -2492,14 +2672,14 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
+@@ -2492,14 +2682,14 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
  
    if (CRYPTO_secure_malloc_initialized() == 0 &&
        CRYPTO_secure_malloc_init(static_cast<size_t>(secure_heap), static_cast<size_t>(secure_heap_min)) != 1) {
@@ -6621,7 +6899,7 @@ index a1793128..6897531f 100644
  bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
                                    std::string* error_out) {
  #if OPENSSL_VERSION_MAJOR < 3
-@@ -2531,6 +2711,7 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+@@ -2531,6 +2721,7 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
    }
  
    std::string env_openssl_conf;
@@ -6629,7 +6907,7 @@ index a1793128..6897531f 100644
    if (const char* env = std::getenv("OPENSSL_CONF"); env != nullptr && env[0] != '\0') {
      env_openssl_conf = env;
      conf_file = env_openssl_conf.c_str();
-@@ -2561,6 +2742,27 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+@@ -2561,6 +2752,27 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
      return false;
    }
  
@@ -6657,7 +6935,7 @@ index a1793128..6897531f 100644
    openssl_config_loaded = true;
    return true;
  #endif
-@@ -2589,7 +2791,12 @@ bool CliSourceRunsMainEntry(const char* source_text) {
+@@ -2589,7 +2801,12 @@ bool CliSourceRunsMainEntry(const char* source_text) {
  }
  
  bool ShouldExposeGc() {
@@ -6671,7 +6949,7 @@ index a1793128..6897531f 100644
  }
  
  bool ShouldEnableSharedArrayBufferPerContext() {
-@@ -2914,7 +3121,14 @@ int RunScriptWithGlobals(napi_env env,
+@@ -2914,7 +3131,14 @@ int RunScriptWithGlobals(napi_env env,
      }
      return 1;
    }
@@ -6686,7 +6964,7 @@ index a1793128..6897531f 100644
    if (!ConfigureSecureHeapFromExecArgv(error_out)) {
      return 1;
    }
-@@ -3102,6 +3316,18 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3102,6 +3326,18 @@ int RunScriptWithGlobals(napi_env env,
      if (should_abort_worker_bootstrap()) return 1;
      return 1;
    }
@@ -6705,7 +6983,7 @@ index a1793128..6897531f 100644
    if (!execute_bootstrapper("internal/per_context/domexception", nullptr)) {
      if (should_abort_worker_bootstrap()) return 1;
      return 1;
-@@ -3227,6 +3453,7 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3227,6 +3463,7 @@ int RunScriptWithGlobals(napi_env env,
      return 1;
    }
  
@@ -6713,7 +6991,7 @@ index a1793128..6897531f 100644
    // Bridge V8 host dynamic import (napi/v8) into Node's module_wrap callback
    // registry so import('node:...') from CJS follows Node's ESM pathway.
    {
-@@ -3283,6 +3510,7 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3283,6 +3520,7 @@ int RunScriptWithGlobals(napi_env env,
        return 1;
      }
    }
@@ -6721,7 +6999,7 @@ index a1793128..6897531f 100644
  
    // Bootstrapped JS may assign these via plain property sets; enforce
    // Node-like hidden bootstrap hooks before user code starts.
-@@ -3303,11 +3531,17 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3303,11 +3541,17 @@ int RunScriptWithGlobals(napi_env env,
    };
    // Hide `internalBinding` from user-script globals while keeping internal
    // test harness source-mode compatibility.
@@ -6739,7 +7017,7 @@ index a1793128..6897531f 100644
  
    const char* source_to_run = source_text;
    const char* selected_main_builtin_id = native_main_builtin_id;
-@@ -3328,6 +3562,11 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3328,6 +3572,11 @@ int RunScriptWithGlobals(napi_env env,
    // Keep it open while the entry source runs so a nested napi_make_callback()
    // cannot drain nextTick or microtasks in the middle of that source.
    edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
@@ -6751,7 +7029,7 @@ index a1793128..6897531f 100644
    if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\0') {
      if (EdgeExecuteBuiltin(env, selected_main_builtin_id, &result)) {
        status = napi_ok;
-@@ -3353,6 +3592,8 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3353,6 +3602,8 @@ int RunScriptWithGlobals(napi_env env,
      }
      status = napi_run_script(env, script, &result);
    }
@@ -6760,7 +7038,7 @@ index a1793128..6897531f 100644
    entry_callback_scope.Close();
    if (status == napi_ok) {
      napi_value wait_target = result;
-@@ -3414,6 +3655,12 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3414,6 +3665,12 @@ int RunScriptWithGlobals(napi_env env,
    }
  
    bool handled_top_level_exception = false;
@@ -6773,7 +7051,7 @@ index a1793128..6897531f 100644
    PendingExceptionInfo top_level_exception = {};
    if (TakePendingExceptionInfo(env, &top_level_exception) &&
        top_level_exception.has_exception &&
-@@ -3430,6 +3677,8 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3430,6 +3687,8 @@ int RunScriptWithGlobals(napi_env env,
      }
      handled_top_level_exception = true;
    }
@@ -6782,7 +7060,7 @@ index a1793128..6897531f 100644
  
    (void)DrainProcessTickCallback(env);
    bool has_post_exception = false;
-@@ -3539,7 +3788,7 @@ static napi_status EdgeMakeCallbackWithFlagsImpl(napi_env env,
+@@ -3539,7 +3798,7 @@ static napi_status EdgeMakeCallbackWithFlagsImpl(napi_env env,
          WriteTextToFd(2, fatal_error);
        }
        if (EdgeWorkerEnvIsMainThread(env) && !EdgeWorkerEnvIsInternalThread(env)) {
@@ -6791,7 +7069,7 @@ index a1793128..6897531f 100644
        }
        EdgeWorkerEnvRequestStop(env);
        if (uv_loop_t* loop = EdgeGetEnvLoop(env); loop != nullptr) {
-@@ -3661,6 +3910,7 @@ napi_status EdgeMakeCallback(napi_env env,
+@@ -3661,6 +3920,7 @@ napi_status EdgeMakeCallback(napi_env env,
                                    kEdgeMakeCallbackNone);
  }
  
@@ -6799,7 +7077,7 @@ index a1793128..6897531f 100644
  napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
    if (env == nullptr) {
      return napi_invalid_arg;
-@@ -3720,7 +3970,9 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
+@@ -3720,7 +3980,9 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
    EdgeCallbackTrace(env, "scope.checkpoint.end", status, 1);
    return status;
  }
@@ -6809,7 +7087,7 @@ index a1793128..6897531f 100644
  bool EdgeHandlePendingExceptionNow(napi_env env, bool* handled_out) {
    if (handled_out != nullptr) *handled_out = false;
    if (env == nullptr) return false;
-@@ -3790,7 +4042,7 @@ bool EdgeFinalizeFatalExceptionNow(napi_env env,
+@@ -3790,7 +4052,7 @@ bool EdgeFinalizeFatalExceptionNow(napi_env env,
    }
  
    if (EdgeWorkerEnvIsMainThread(env) && !EdgeWorkerEnvIsInternalThread(env)) {
@@ -6818,7 +7096,7 @@ index a1793128..6897531f 100644
    }
  
    EdgeWorkerEnvRequestStop(env);
-@@ -3811,7 +4063,7 @@ void EdgeExitForExceptionInFatalExceptionHandler(napi_env env, napi_value except
+@@ -3811,7 +4073,7 @@ void EdgeExitForExceptionInFatalExceptionHandler(napi_env env, napi_value except
      }
    }
    if (EdgeWorkerEnvIsMainThread(env) && !EdgeWorkerEnvIsInternalThread(env)) {
@@ -6827,7 +7105,7 @@ index a1793128..6897531f 100644
    }
    // A worker ends with that code, as Node's Worker::Exit, and stays
    // terminated meanwhile.
-@@ -3825,6 +4077,7 @@ void EdgeExitForExceptionInFatalExceptionHandler(napi_env env, napi_value except
+@@ -3825,6 +4087,7 @@ void EdgeExitForExceptionInFatalExceptionHandler(napi_env env, napi_value except
    }
    (void)unofficial_napi_terminate_execution(env);
  }
@@ -6835,7 +7113,7 @@ index a1793128..6897531f 100644
  
  napi_status EdgeInstallConsole(napi_env env) {
    if (env == nullptr) {
-@@ -3922,48 +4175,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
+@@ -3922,48 +4185,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
    const char* fs_script_path = normalized_script_path.empty() ? script_path : normalized_script_path.c_str();
    std::string source = ";";
    g_edge_current_script_path = script_path;
@@ -6884,7 +7162,7 @@ index a1793128..6897531f 100644
    const int rc =
        RunScriptWithGlobals(
            env,
-@@ -3973,11 +4184,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
+@@ -3973,11 +4194,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
            error_out,
            keep_event_loop_alive,
            EdgeBootstrapMode::kMainThread);
@@ -6896,7 +7174,7 @@ index a1793128..6897531f 100644
    g_edge_current_script_path.clear();
    return rc;
  }
-@@ -4041,3 +4247,40 @@ void EdgeSetScriptArgv(const std::vector<std::string>& script_argv) {
+@@ -4041,3 +4257,40 @@ void EdgeSetScriptArgv(const std::vector<std::string>& script_argv) {
  void EdgeSetExecArgv(const std::vector<std::string>& exec_argv) {
    g_edge_cli_exec_argv = exec_argv;
  }
@@ -7949,7 +8227,7 @@ index aef5e762..866c3081 100644
                            double async_id,
                            double trigger_async_id,
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..9dab9fb4 100644
+index 2f0cb465..6ad1beef 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
 @@ -5,38 +5,38 @@
@@ -8006,9 +8284,10 @@ index 2f0cb465..9dab9fb4 100644
  napi_value InitUndici(napi_env env);
 -napi_value InitUtil(napi_env env);
 -napi_value InitV8(napi_env env);
+-napi_value InitWasmWebApi(napi_env env);
 +extern "C" napi_value InitUtil(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitV8(napi_env env);  // or CeeSafe's
- napi_value InitWasmWebApi(napi_env env);
++extern "C" napi_value InitWasmWebApi(napi_env env);  // or CeeSafe's
  napi_value InitWatchdog(napi_env env);
 -napi_value InitWorker(napi_env env);
 -napi_value InitZlib(napi_env env);

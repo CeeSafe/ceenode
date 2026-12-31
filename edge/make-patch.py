@@ -1953,7 +1953,7 @@ extern "C" void EdgeCeeHeapDefaults(uint64_t total_memory, uint64_t constrained_
 }
 """, encoding="utf8")
 for name in ("napi_message_v8.cc", "napi_report_v8.cc", "napi_trace_v8.cc", "napi_heap_v8.cc", "napi_async_v8.cc", "napi_errors_v8.cc",
-             "napi_contextify_v8.cc", "napi_module_v8.cc"):
+             "napi_contextify_v8.cc", "napi_module_v8.cc", "napi_wasm_v8.cc", "napi_platform_v8.cc"):
     (root / "ceesafe" / name).write_text((pathlib.Path(__file__).parent / name).read_text(encoding="utf8"), encoding="utf8")
 (root / "ceesafe/napi_memory.cc").write_text("""// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 #include "node_api.h"
@@ -2142,6 +2142,16 @@ extern "C" bool EdgeCeeModuleCache(void*, void*) { return false; }
 extern "C" napi_value EdgeCeeModuleFacade(void*) { return nullptr; }
 extern "C" bool EdgeCeeModuleHook(napi_env, bool, napi_value) { return true; }
 extern "C" bool EdgeCeeModuleSettled(napi_env, napi_value, bool) { return true; }
+
+// Nor WebAssembly from a stream.
+extern "C" void EdgeCeeWasmFree(void*) {}
+extern "C" void EdgeCeeWasmUrl(napi_env, void*, napi_value) {}
+extern "C" bool EdgeCeeWasmBytes(void*, napi_value) { return false; }
+extern "C" void EdgeCeeWasmFinish(void*) {}
+extern "C" void EdgeCeeWasmAbort(void*, napi_value) {}
+
+// Nor worker threads that the loop is to wait for.
+extern "C" bool EdgeCeeWorkGoesOn() { return false; }
 """, encoding="utf8")
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
@@ -2200,6 +2210,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_symbols.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_util.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_v8.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_wasm_web_api.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_worker.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_zlib.cc"
   )
@@ -2221,7 +2232,11 @@ if(EDGE_CEESAFE_BINDINGS)
   endif()
   # Compiled as the provider is, for its engine's headers.
   if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
-    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc ceesafe/napi_module_v8.cc)
+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc ceesafe/napi_module_v8.cc ceesafe/napi_wasm_v8.cc ceesafe/napi_platform_v8.cc)
+    # Two calls of the provider's go through CeeSafe's extensions: the making of an isolate, before there is a context
+    # (napi_wasm_v8.cc), and of V8's platform (napi_platform_v8.cc).
+    target_link_options(ceesafe_napi INTERFACE "LINKER:--wrap=_ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE"
+                        "LINKER:--wrap=_ZN2v82V818InitializePlatformEPNS_8PlatformE")
     # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
     foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
       target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
@@ -3332,4 +3347,30 @@ sub("src/edge_module_loader.cc", "  if (is_eval_entry && !EvalEntryUsesModuleInp
   const bool gives_globals = is_eval_entry && !EvalEntryUsesModuleInputType(env);
 #endif
   if (gives_globals) {
+""")
+
+# wasm_web_api: CeeSafe has it (wasm_web_api.cee over napi_wasm_v8.cc), and tells V8 that sources can be read.
+sub("src/internal_binding/binding_initializers.h", "napi_value InitWasmWebApi(napi_env env);\n",
+    'extern "C" napi_value InitWasmWebApi(napi_env env);  // or CeeSafe\'s\n')
+# The loop does not end while V8's worker threads have something for this thread, a module of WebAssembly.compile()'s say.
+sub("src/edge_runtime.cc", """#ifdef EDGE_CEESAFE_OPTIONS
+extern "C" bool EdgeCeeMeasures();
+""", """#ifdef EDGE_CEESAFE_OPTIONS
+extern "C" bool EdgeCeeMeasures();
+extern "C" bool EdgeCeeWorkGoesOn();
+""")
+sub("src/edge_runtime.cc", """      // A pending top-level Promise with no event-loop or provider work is an
+""", """#ifdef EDGE_CEESAFE_OPTIONS
+      if (EdgeCeeWorkGoesOn()) continue;
+#endif
+      // A pending top-level Promise with no event-loop or provider work is an
+""")
+sub("src/edge_runtime.cc", """    // Give V8 foreground tasks (e.g. FinalizationRegistry cleanup callbacks)
+""", """#ifdef EDGE_CEESAFE_OPTIONS
+    if (EdgeCeeWorkGoesOn()) {
+      idle_drain_turns = 0;
+      continue;
+    }
+#endif
+    // Give V8 foreground tasks (e.g. FinalizationRegistry cleanup callbacks)
 """)

@@ -72,6 +72,7 @@ same util "$N" util-dump.js
 same errors "$N" errors-dump.js
 same "vm and its contexts" "$N" contextify-dump.js
 same "ES modules and vm's" "$N" module-wrap-dump.js
+same "WebAssembly from a stream" "$N" wasm-web-api-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -140,6 +141,7 @@ misuse task-queue-misuse.js
 misuse util-misuse.js
 misuse contextify-misuse.js
 misuse module-wrap-misuse.js
+misuse wasm-web-api-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
@@ -232,7 +234,7 @@ misuse stream-under-misuse.js
 # asm.js. test-node-output-vm and test-throw-*-traced fail on the C++ build, whose vm throws anew what its code threw.
 # The contextify binding's are vm's (test-vm-*, in four folders), and those of the REPL's contexts, compiling and import() in scripts;
 # some thirty fail on the C++ build. The module_wrap binding's are all of test/es-module and test/module-hooks; some twenty fail on the
-# C++ build. test-wasm-web-api wants a binding that Edge.js does not have.
+# C++ build, and so does the wasm_web_api binding's own, test-wasm-web-api.
 # The options and permission bindings' are those of the command line, NODE_OPTIONS, files of variables and of options, the
 # compile cache and --permission, which the C++ build ignores. Of them test-process-env-allowed-flags-are-documented and
 # test-cli-node-print-help want a build without an inspector to refuse --cpu-prof, --inspect and their kin, which are
@@ -303,7 +305,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-permission-(allow-wasi-cli|wasi)$|test-force-repl$|test-max-old-space-size-percentage$' \
   | grep -vE 'test-repl-underscore$' \
   | grep -vE 'test-zlib-unused-weak$' \
-  | grep -vE 'es-module/test-wasm-(web-api|memory-out-of-bound)$' \
+  | grep -vE 'es-module/test-wasm-memory-out-of-bound$' \
   | grep -vE 'test-promise-swallowed-event$' \
   | grep -vE 'test-node-output-(sourcemaps|v8-warning)$' \
   | grep -vE 'test-icu-data-dir$' \

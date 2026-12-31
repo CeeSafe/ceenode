@@ -58,6 +58,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `errors` (what becomes of an error that nobody caught: what is printed, asked of `lib/` and reported, and the exit code) | `edge_errors_binding.cc`, and what `edge_runtime.cc` had of the same | Node 24.13.1: the same output, where the C++ differs |
 | `contextify` (`vm`: contexts over an object and without one, scripts, `compileFunction()`, time limits, `breakOnSigint`, code caches and `measureMemory()`; and how CommonJS modules are compiled and ES modules told from them) | the binding in `edge_module_loader.cc` and the V8 provider's | Node 24.13.1: the same output, where the C++ differs |
 | `module_wrap` (ES modules: linking, instantiating and evaluating them, `import()`, `import.meta`, `require()` of one; and `vm.SourceTextModule` and `vm.SyntheticModule`) | `binding_module_wrap.cc` and the V8 provider's | Node 24.13.1: the same output, where the C++ differs |
+| `wasm_web_api` (`WebAssembly.compileStreaming()` and `instantiateStreaming()`) | `binding_wasm_web_api.cc`, which kept `lib/`'s function and never called it | Node 24.13.1: the same output; the C++ build has neither function |
 | `types` (`util.types`, and `lib/`'s checks of what it is given) | the binding in `edge_util.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
@@ -92,8 +93,8 @@ forty of the options' and the permission model's (`test-permission-*`, `test-cli
 `test-domain-async-id-map-leak`, `test-queue-microtask-uncaught-asynchooks`, `sequential/test-async-wrap-getasyncid` and
 `sequential/test-without-async-context-frame`), `test-util-inspect`,
 twenty-odd of `vm`'s, twenty-one of ES modules' and of `vm`'s modules (`test-vm-module-*`, `es-module/test-esm-detect-ambiguous`,
-`module-hooks/test-async-loader-hooks-*never-settling*` and others), and
-others that the patch's changes to the runtime mend: 64 fail in the last run, and a few more or fewer as races are lost
+`module-hooks/test-async-loader-hooks-*never-settling*` and others), `es-module/test-wasm-web-api`, and
+others that the patch's changes to the runtime mend: 63 fail in the last run, and a few more or fewer as races are lost
 or won. Two of them pass on the C++ build:
 `test-process-env-allowed-flags-are-documented`, as the inspector's options are taken here though Edge.js has no
 inspector; and, in some runs, `test-process-finalization`, whose object V8's scavenger takes when it runs just before the worker's exit, on either
@@ -620,8 +621,15 @@ Known gaps:
   Node's, and ends the process when a module is instantiated or evaluated that imports one whose evaluation is
   under way (`import()` waits for that, and lib/ refuses such a `require()`); so `vm`'s classes throw
   `ERR_VM_MODULE_STATUS` for it, where Node lets a source text module do it. The promise of `evaluate()` in a context
-  with microtasks of its own settles a microtask sooner. Where Node stops the process on misuse this throws. Not here:
-  `WebAssembly.compileStreaming()` and `instantiateStreaming()`, which are another binding's.
+  with microtasks of its own settles a microtask sooner. Where Node stops the process on misuse this throws.
+- `wasm_web_api` follows Node's node_wasm_web_api.cc. The V8 part is a shim, `napi_wasm_v8.cc`. V8 gives a context the two
+  functions as it is made, if its host has said by then that it reads sources; the provider makes the main context as soon
+  as it has an isolate, so the linker leads its call of `v8::Isolate::Initialize()` through the shim. A stream that has
+  ended takes no more: `ERR_INVALID_STATE`, where Node stops the process.
+- A program ends when it has nothing left to do, but Edge.js did not count what V8's worker threads had yet to finish: one
+  that only waited for `WebAssembly.compile()` or `instantiate()` ended before they did, with 0 and without a word. V8's
+  platform is now one that counts, in `napi_platform_v8.cc`, what V8 marks as user-blocking, and the loop waits for that
+  where it would end, as Node's does; each worker waits for its own.
 - `types` asks V8 for the kind of a value, as Node's node_types.cc does, where the C++ called the prototypes' methods to
   see whether they threw: an async generator is an async function, a prototype that was changed changes nothing, and
   `isRegExp()` of an object takes 0.1 µs, not 10.

@@ -129,15 +129,16 @@ async function main() {
     await worker.terminate();
   }
 
-  // Memory over many rounds.
-  for (let i = 0; i < 3; i++) { churn(); globalThis.gc(); }
+  // Memory over many rounds. What the collector took is freed once the loop turns.
+  const collect = async () => { globalThis.gc(); await new Promise((resolve) => setTimeout(resolve, 2)); };
+  for (let i = 0; i < 3; i++) { churn(); await collect(); }
   const before = process.memoryUsage.rss();
   for (let i = 0; i < 10; i++) {
     churn();
     const decoder = new TextDecoder('utf-8');
     for (let j = 0; j < 200; j++) decoder.decode(Buffer.alloc(4096, 0xe2), { stream: true });
     icu.transcode(Buffer.alloc(1 << 16, 0x61), 'latin1', 'utf8');
-    globalThis.gc();
+    await collect();
   }
   const grew = process.memoryUsage.rss() - before;
   assert(grew < 32 * 1024 * 1024, `rss grew by ${grew}`);
