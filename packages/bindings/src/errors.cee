@@ -254,10 +254,7 @@ fn errorReported(env: Env, error: Value, lines: borrow ErrorLines, enhance: bool
     if (!error.isNativeError()?) {
         if (arrow.length == 0 || arrow.view() == lines.shown.view()) {
             arrow.clear();
-            if (lines.shown.length != 0 && !isTrueValue(state.get(c"printed")?)?) {
-                state.set(c"printed", env.boolean(true)?)?;
-                commandSays(["\n".bytes(), lines.shown.view()][..]);
-            }
+            sourceLinePrinted(env, lines.shown.view())?;
         }
     } else if (arrow.length == 0) { arrow = bytesFrom(lines.shown.view())?; }
 
@@ -304,6 +301,15 @@ fn errorReported(env: Env, error: Value, lines: borrow ErrorLines, enhance: bool
         own.taken(2)?;
         commandSays(["\nNode.js v".bytes(), own.node.view(), "\n".bytes()][..]);
     }
+    return Ok();
+}
+
+/// Prints the source's line for something thrown that cannot keep it; only the first of them.
+fn sourceLinePrinted(env: Env, shown: Slice<u8>) -> Result<void, Failure> {
+    let state = errorsState(env)?;
+    if (shown.length == 0 || isTrueValue(state.get(c"printed")?)?) { return Ok(); }
+    state.set(c"printed", env.boolean(true)?)?;
+    commandSays(["\n".bytes(), shown][..]);
     return Ok();
 }
 

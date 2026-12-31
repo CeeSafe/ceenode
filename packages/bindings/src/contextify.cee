@@ -50,10 +50,12 @@ extern "C" {
     fn EdgeCeeSigintGive();
     fn EdgeCeeSigintWait() -> bool;
     fn EdgeCeeSigintWake();
-    /// The module compile cache's entry for a CommonJS file, with the code that it has; null when it keeps none for it.
-    fn EdgeCeeCodeCacheOpen(env: *mut void, filename: *mut void, code: *mut void, data: *mut *u8, length: *mut usize) -> *mut void;
-    /// Closes it, and keeps the function's code when what there was is no good. Null is a source that does not compile.
-    fn EdgeCeeCodeCacheClose(env: *mut void, entry: *mut void, function: *mut void, rejected: bool);
+    /// The module compile cache's entry for a CommonJS file, or for an ES module's URL, with the code that it has; null when
+    /// it keeps none for it.
+    fn EdgeCeeCodeCacheOpen(env: *mut void, module: bool, filename: *mut void, code: *mut void, data: *mut *u8, length: *mut usize) -> *mut void;
+    /// Closes it, and keeps the code of the function, or of the shim's record of the module, when what there was is no good.
+    /// Null is a source that does not compile.
+    fn EdgeCeeCodeCacheClose(env: *mut void, entry: *mut void, made: *mut void, rejected: bool);
     /// lib/'s function that warns at once; null before there is one.
     fn EdgeCeeWarner(env: *mut void) -> *mut void;
 }
@@ -336,28 +338,15 @@ fn runInContext(call: Call) -> Result<Value, Failure> {
     if (boolArgument(call, 4)?) { permit(env, SCOPE_INSPECTOR, "PauseOnNextJavascriptStatement".bytes())?; }
     if (!unsafe { EdgeEnvironmentCanCallIntoJs(env.raw()) }) { return env.undefined(); }
 
-    let watch = ScriptWatch {
-        env: unsafe { env.raw() },
-        timed: timeout != -1,
-        signals: breakOnSigint,
-        wait: truncate<u64>(timeout),
-        thread: RawCell.create(0 as CULong),
-        over: if (timeout != -1) unsafe { EdgeCeeBellNew() } else NOTHING,
-        fired: AtomicBool.create(false),
-        signalled: AtomicBool.create(false),
-    };
+    let watch = scriptWatch(env, timeout, breakOnSigint);
     if (!watchBegins(borrow watch)) { return Err(env.throwError("ERR_OPERATION_FAILED", "The script's watchdog did not start")); }
     var stopped = 0;
     let result = unsafe { EdgeCeeScriptRun(env.raw(), script.handle(), realm, decorate, watchOver, borrow watch as *ScriptWatch as *mut void, borrow mut stopped as *mut i32) };
     if (stopped == WATCH_TIMED_OUT) {
-        var text = Vector<u8>.create();
-        text.extend("Script execution timed out after ".bytes())?;
-        digitsTo(mut text, truncate<u64>(timeout), 1)?;
-        text.extend("ms".bytes())?;
-        return Err(stoppedError(env, realm, "ERR_SCRIPT_EXECUTION_TIMEOUT", text.view())?);
+        return Err(stoppedError(env, realm, "ERR_SCRIPT_EXECUTION_TIMEOUT", timeoutText(timeout)?.view())?);
     }
     if (stopped == WATCH_INTERRUPTED) {
-        return Err(stoppedError(env, realm, "ERR_SCRIPT_EXECUTION_INTERRUPTED", "Script execution was interrupted by `SIGINT`".bytes())?);
+        return Err(stoppedError(env, realm, "ERR_SCRIPT_EXECUTION_INTERRUPTED", INTERRUPTED_TEXT.bytes())?);
     }
     if (result.isNull()) { return Err(Failure.Pending); }
     return Ok(unsafe { env.adopt(result) });
@@ -376,7 +365,17 @@ impl Methods for ContextifyScript {
 const WATCH_TIMED_OUT: i32 = 1;
 const WATCH_INTERRUPTED: i32 = 2;
 
-/// A run of a script that has only so much time, or ends at SIGINT.
+const INTERRUPTED_TEXT: StringView = "Script execution was interrupted by `SIGINT`";
+
+fn timeoutText(timeout: i64) -> Result<Vector<u8>, Failure> {
+    var text = Vector<u8>.create();
+    text.extend("Script execution timed out after ".bytes())?;
+    digitsTo(mut text, truncate<u64>(timeout), 1)?;
+    text.extend("ms".bytes())?;
+    return Ok(text);
+}
+
+/// A run of a script, or of a module, that has only so much time, or ends at SIGINT.
 struct ScriptWatch {
     env: *mut void;
     timed: bool;
@@ -388,6 +387,19 @@ struct ScriptWatch {
     fired: AtomicBool;
     signalled: AtomicBool;
 }
+
+/// A watch for watchBegins; a timeout of -1 is none.
+/// Safety: the env outlives the run; watchOver or watchBegins frees the bell.
+fn scriptWatch(env: Env, timeout: i64, signals: bool) -> ScriptWatch => ScriptWatch {
+    env: unsafe { env.raw() },
+    timed: timeout != -1,
+    signals: signals,
+    wait: truncate<u64>(timeout),
+    thread: RawCell.create(0 as CULong),
+    over: if (timeout != -1) unsafe { EdgeCeeBellNew() } else NOTHING,
+    fired: AtomicBool.create(false),
+    signalled: AtomicBool.create(false),
+};
 
 /// Safety: the thread has the watch until watchOver has joined it.
 fn watchBegins(watch: borrow ScriptWatch) -> bool {
@@ -610,6 +622,7 @@ fn compiledAsCommonJs(env: Env, code: Value, filename: Value, scoped: bool, made
     var source = sourceOf(code, filename, perIsolate(env)?.get(c"vm_dynamic_import_default_internal")?);
     let entry = unsafe { EdgeCeeCodeCacheOpen(
         env.raw(),
+        false,
         source.filename,
         source.code,
         borrow mut source.cache as *mut *u8,

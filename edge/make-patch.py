@@ -1953,7 +1953,7 @@ extern "C" void EdgeCeeHeapDefaults(uint64_t total_memory, uint64_t constrained_
 }
 """, encoding="utf8")
 for name in ("napi_message_v8.cc", "napi_report_v8.cc", "napi_trace_v8.cc", "napi_heap_v8.cc", "napi_async_v8.cc", "napi_errors_v8.cc",
-             "napi_contextify_v8.cc"):
+             "napi_contextify_v8.cc", "napi_module_v8.cc"):
     (root / "ceesafe" / name).write_text((pathlib.Path(__file__).parent / name).read_text(encoding="utf8"), encoding="utf8")
 (root / "ceesafe/napi_memory.cc").write_text("""// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 #include "node_api.h"
@@ -2109,6 +2109,39 @@ extern "C" bool EdgeCeeSigintTake() { return false; }
 extern "C" void EdgeCeeSigintGive() {}
 extern "C" bool EdgeCeeSigintWait() { return false; }
 extern "C" void EdgeCeeSigintWake() {}
+
+// Nor modules.
+extern "C" void EdgeCeeModuleFree(void*) {}
+extern "C" bool EdgeCeeModuleBegin(napi_env env, napi_value) {
+  napi_throw_error(env, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "This engine's provider has no modules");
+  return false;
+}
+extern "C" void* EdgeCeeModuleCompile(napi_env, napi_value, const void*, void*, void*) { return nullptr; }
+extern "C" void* EdgeCeeModuleSynthetic(napi_env, napi_value, napi_value, void*, const napi_value*, size_t, napi_value) { return nullptr; }
+extern "C" napi_value EdgeCeeModuleRequests(void*) { return nullptr; }
+extern "C" napi_value EdgeCeeModuleArray(napi_env, const napi_value*, size_t) { return nullptr; }
+extern "C" void EdgeCeeModuleLink(void*, napi_value) {}
+extern "C" bool EdgeCeeModuleLinked(void*) { return false; }
+extern "C" bool EdgeCeeModuleInstantiate(void*) { return false; }
+extern "C" int32_t EdgeCeeModuleReady(void*) { return 1; }
+extern "C" napi_value EdgeCeeModuleEvaluate(void*, int32_t (*over)(void*), void* data, int32_t*) {
+  if (data != nullptr) (void)over(data);
+  return nullptr;
+}
+extern "C" napi_value EdgeCeeModuleErrorLine(napi_env, napi_value) { return nullptr; }
+extern "C" int32_t EdgeCeeModuleStatus(void*) { return 0; }
+extern "C" bool EdgeCeeModuleIsAsync(void*) { return false; }
+extern "C" napi_value EdgeCeeModuleNamespace(void*) { return nullptr; }
+extern "C" void EdgeCeeModulePrintAwaits(void*) {}
+extern "C" napi_value EdgeCeeModuleError(void*) { return nullptr; }
+extern "C" bool EdgeCeeModuleExport(void*, napi_value, napi_value) { return false; }
+extern "C" napi_value EdgeCeeModuleSourceObject(void*) { return nullptr; }
+extern "C" void EdgeCeeModuleSetSourceObject(void*, napi_value) {}
+extern "C" void EdgeCeeModuleNoSource(void*) {}
+extern "C" bool EdgeCeeModuleCache(void*, void*) { return false; }
+extern "C" napi_value EdgeCeeModuleFacade(void*) { return nullptr; }
+extern "C" bool EdgeCeeModuleHook(napi_env, bool, napi_value) { return true; }
+extern "C" bool EdgeCeeModuleSettled(napi_env, napi_value, bool) { return true; }
 """, encoding="utf8")
 p = root / "src/bindings/CMakeLists.txt"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + '''
@@ -2159,6 +2192,7 @@ if(EDGE_CEESAFE_BINDINGS)
     "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_internal_only_v8.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_messaging.cc"
+    "${EDGE_ROOT}/src/internal_binding/binding_module_wrap.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_permission.cc"
     "${EDGE_ROOT}/src/internal_binding/binding_serdes.cc"
@@ -2187,7 +2221,7 @@ if(EDGE_CEESAFE_BINDINGS)
   endif()
   # Compiled as the provider is, for its engine's headers.
   if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
-    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc)
+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc ceesafe/napi_module_v8.cc)
     # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
     foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
       target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
@@ -3079,25 +3113,6 @@ sub("src/edge_module_loader.cc", """  if (napi_value fn = lookup("internalBindin
   if (napi_value fn = lookup("internalBinding"); fn != nullptr) return fn;
   return lookup("getInternalBinding");
 """)
-sub("src/internal_binding/binding_module_wrap.cc", """  napi_value internal_binding = nullptr;
-  if (!GetNamedProperty(env, global, "internalBinding", &internal_binding) ||
-      !IsFunctionValue(env, internal_binding)) {
-    if (!GetNamedProperty(env, global, "getInternalBinding", &internal_binding) ||
-        !IsFunctionValue(env, internal_binding)) {
-      return nullptr;
-    }
-  }
-""", """  napi_value internal_binding = EdgeGetInternalBinding(env);
-  if (!IsFunctionValue(env, internal_binding)) return nullptr;
-""")
-# A module's syntax error has the stack that the engine gives it; the line is errors' to print, if nobody catches it.
-sub("src/internal_binding/binding_module_wrap.cc", """          const std::string resource_name =
-              argc >= 1 && argv[0] != nullptr ? ValueToUtf8(env, argv[0]) : "";
-          const std::string source_text = argc >= 3 && argv[2] != nullptr ? ValueToUtf8(env, argv[2]) : "";
-          DecorateModuleCompileError(env, err, resource_name, source_text);
-""", "")
-guard("src/internal_binding/binding_module_wrap.cc", "EDGE_CEESAFE_OPTIONS", "std::string GetFirstSourceLine(std::string source_text) {\n",
-      "void DecorateModuleCompileError(napi_env env,\n")
 
 # contextify: CeeSafe has the contexts, the scripts and the compiling of functions (contextify.cee over
 # napi_contextify_v8.cc). The module loader keeps the compile cache's files, and what compiles the modules of lib/.
@@ -3131,18 +3146,20 @@ p = root / "src/edge_module_loader.cc"
 p.write_text(p.read_text(encoding="utf8").rstrip("\n") + r"""
 
 #ifdef EDGE_CEESAFE_OPTIONS
-// For CeeSafe's contextify: the code that is kept of a CommonJS file, by Node's compile cache (NODE_COMPILE_CACHE) when it
-// is on, or beside the file.
+// For CeeSafe's contextify and module_wrap: the code that is kept of a CommonJS file or an ES module's, by Node's compile
+// cache (NODE_COMPILE_CACHE) when it is on, or beside the file.
 struct EdgeCeeCache {
   const uint8_t* data;
   size_t length;
   void* owner;
 };
 extern "C" bool EdgeCeeFunctionCache(napi_env env, napi_value function, EdgeCeeCache* out);
+extern "C" bool EdgeCeeModuleCache(void* record, EdgeCeeCache* out);
 extern "C" void EdgeCeeCacheFree(void* owner);
 
 namespace {
 struct CodeCacheFile {
+  bool module = false;
   edge_compile_cache::Entry entry;
   edge_bytecode_cache::SidecarPayload beside;
   std::string path;
@@ -3151,21 +3168,29 @@ struct CodeCacheFile {
 };
 }  // namespace
 
-extern "C" void* EdgeCeeCodeCacheOpen(napi_env env, napi_value filename, napi_value code, const uint8_t** data, size_t* length) {
+extern "C" void* EdgeCeeCodeCacheOpen(napi_env env, bool module, napi_value filename, napi_value code, const uint8_t** data, size_t* length) {
   const bool kept = edge_compile_cache::Enabled();
   if (!kept && !edge_bytecode_cache::Enabled()) return nullptr;
   auto file = std::make_unique<CodeCacheFile>();
+  file->module = module;
   file->path = ValueToUtf8(env, filename);
+  // What is no file has nothing kept.
+  if (module && file->path.rfind("file://", 0) != 0) return nullptr;
   file->source = ValueToUtf8(env, code);
   if (kept) {
-    if (!file->entry.Open(file->path, edge_compile_cache::CodeType::kCommonJS, file->source)) return nullptr;
+    if (!file->entry.Open(file->path, module ? edge_compile_cache::CodeType::kESM : edge_compile_cache::CodeType::kCommonJS,
+                          file->source)) {
+      return nullptr;
+    }
     file->found = file->entry.hit();
     *data = file->entry.payload();
     *length = file->entry.payload_size();
   } else {
+    if (module) file->path = edge_path::NormalizeFileURLOrPath(file->path);
     const fs::path path(file->path);
     if (!path.is_absolute() || !PathExistsRegularFile(path)) return nullptr;
-    file->found = edge_bytecode_cache::ReadSidecar(file->path, file->source, edge_bytecode_cache::kFlagCjsFunctionV1, &file->beside);
+    file->found = edge_bytecode_cache::ReadSidecar(
+        file->path, file->source, module ? edge_bytecode_cache::kFlagEsmModuleV1 : edge_bytecode_cache::kFlagCjsFunctionV1, &file->beside);
     if (file->found) {
       *data = file->beside.data();
       *length = file->beside.payload_size;
@@ -3174,21 +3199,23 @@ extern "C" void* EdgeCeeCodeCacheOpen(napi_env env, napi_value filename, napi_va
   return file.release();
 }
 
-extern "C" void EdgeCeeCodeCacheClose(napi_env env, void* opened, napi_value function, bool rejected) {
+extern "C" void EdgeCeeCodeCacheClose(napi_env env, void* opened, void* code, bool rejected) {
   const std::unique_ptr<CodeCacheFile> file(static_cast<CodeCacheFile*>(opened));
   const bool kept = file->entry.active();
-  if (function == nullptr) {
+  if (code == nullptr) {
     if (kept) file->entry.CompileFailed();
     return;
   }
   if (!(kept ? file->entry.NeedsSave(rejected) : (!file->found || rejected))) return;
   EdgeCeeCache made = {};
-  if (!EdgeCeeFunctionCache(env, function, &made)) return;
+  if (!(file->module ? EdgeCeeModuleCache(code, &made) : EdgeCeeFunctionCache(env, static_cast<napi_value>(code), &made))) return;
   if (kept) {
     file->entry.Save(made.data, made.length);
   } else {
     if (rejected) edge_bytecode_cache::RemoveSidecar(file->path);
-    edge_bytecode_cache::WriteSidecar(file->path, file->source, edge_bytecode_cache::kFlagCjsFunctionV1, made.data, made.length);
+    edge_bytecode_cache::WriteSidecar(file->path, file->source,
+                                      file->module ? edge_bytecode_cache::kFlagEsmModuleV1 : edge_bytecode_cache::kFlagCjsFunctionV1,
+                                      made.data, made.length);
   }
   EdgeCeeCacheFree(made.owner);
 }
@@ -3246,4 +3273,63 @@ extern "C" bool EdgeCeeMeasures();
 #endif
 
 int RunUvOnceWithDeadline(uv_loop_t* loop, int64_t max_wait_ms) {
+""")
+
+# module_wrap: CeeSafe has the modules (module_wrap.cee over napi_module_v8.cc), and answers import() and import.meta. The
+# engine's own answer to import(), which looked for a function on `process`, is not needed; nor does an import() that does
+# not settle keep the loop going, as it does not in Node.
+sub("src/internal_binding/binding_initializers.h", "napi_value InitModuleWrap(napi_env env);\n",
+    'extern "C" napi_value InitModuleWrap(napi_env env);  // or CeeSafe\'s\n')
+sub("src/edge_runtime.cc", """  // Bridge V8 host dynamic import (napi/v8) into Node's module_wrap callback
+""", """#ifndef EDGE_CEESAFE_OPTIONS
+  // Bridge V8 host dynamic import (napi/v8) into Node's module_wrap callback
+""")
+sub("src/edge_runtime.cc", """        *error_out = "Failed to install __napi_dynamic_import bridge";
+      }
+      return 1;
+    }
+  }
+""", """        *error_out = "Failed to install __napi_dynamic_import bridge";
+      }
+      return 1;
+    }
+  }
+#endif
+""")
+sub("src/edge_runtime.cc", """  unofficial_napi_module module_handle =
+      internal_binding::GetModuleWrapHandle(env, module);
+  if (module_handle == nullptr) return false;
+
+  bool settled = true;
+  if (unofficial_napi_module_wrap_check_unsettled_top_level_await(
+          env, module_handle, AreProcessWarningsEnabled(), &settled) != napi_ok) {
+    return false;
+  }
+""", """#ifdef EDGE_CEESAFE_OPTIONS
+  const bool settled = EdgeCeeModuleSettled(env, module, AreProcessWarningsEnabled());
+#else
+  unofficial_napi_module module_handle =
+      internal_binding::GetModuleWrapHandle(env, module);
+  if (module_handle == nullptr) return false;
+
+  bool settled = true;
+  if (unofficial_napi_module_wrap_check_unsettled_top_level_await(
+          env, module_handle, AreProcessWarningsEnabled(), &settled) != napi_ok) {
+    return false;
+  }
+#endif
+""")
+sub("src/edge_runtime.cc", "bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {\n", """#ifdef EDGE_CEESAFE_OPTIONS
+extern "C" bool EdgeCeeModuleSettled(napi_env env, napi_value object, bool warn);
+#endif
+
+bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {
+""")
+# For -e lib/ itself gives a CommonJS program its globals, and an ES module's has none.
+sub("src/edge_module_loader.cc", "  if (is_eval_entry && !EvalEntryUsesModuleInputType(env)) {\n", """#ifdef EDGE_CEESAFE_OPTIONS
+  const bool gives_globals = false;
+#else
+  const bool gives_globals = is_eval_entry && !EvalEntryUsesModuleInputType(env);
+#endif
+  if (gives_globals) {
 """)

@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58d164cc..f97f9318 100644
+index 58d164cc..5cd25758 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -325,6 +325,42 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
@@ -17,7 +17,7 @@ index 58d164cc..f97f9318 100644
 +  endif()
 +  # Compiled as the provider is, for its engine's headers.
 +  if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
-+    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc)
++    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc ceesafe/napi_module_v8.cc)
 +    # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
 +    foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
 +      target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
@@ -1612,10 +1612,10 @@ index 00000000..7a678f5c
 +}
 diff --git a/ceesafe/napi_memory.cc b/ceesafe/napi_memory.cc
 new file mode 100644
-index 00000000..ccb6102c
+index 00000000..1f77de8d
 --- /dev/null
 +++ b/ceesafe/napi_memory.cc
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,187 @@
 +// For the other providers, which have no share to give: the bindings copy instead. Nor do they write messages.
 +#include "node_api.h"
 +
@@ -1770,6 +1770,39 @@ index 00000000..ccb6102c
 +extern "C" void EdgeCeeSigintGive() {}
 +extern "C" bool EdgeCeeSigintWait() { return false; }
 +extern "C" void EdgeCeeSigintWake() {}
++
++// Nor modules.
++extern "C" void EdgeCeeModuleFree(void*) {}
++extern "C" bool EdgeCeeModuleBegin(napi_env env, napi_value) {
++  napi_throw_error(env, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "This engine's provider has no modules");
++  return false;
++}
++extern "C" void* EdgeCeeModuleCompile(napi_env, napi_value, const void*, void*, void*) { return nullptr; }
++extern "C" void* EdgeCeeModuleSynthetic(napi_env, napi_value, napi_value, void*, const napi_value*, size_t, napi_value) { return nullptr; }
++extern "C" napi_value EdgeCeeModuleRequests(void*) { return nullptr; }
++extern "C" napi_value EdgeCeeModuleArray(napi_env, const napi_value*, size_t) { return nullptr; }
++extern "C" void EdgeCeeModuleLink(void*, napi_value) {}
++extern "C" bool EdgeCeeModuleLinked(void*) { return false; }
++extern "C" bool EdgeCeeModuleInstantiate(void*) { return false; }
++extern "C" int32_t EdgeCeeModuleReady(void*) { return 1; }
++extern "C" napi_value EdgeCeeModuleEvaluate(void*, int32_t (*over)(void*), void* data, int32_t*) {
++  if (data != nullptr) (void)over(data);
++  return nullptr;
++}
++extern "C" napi_value EdgeCeeModuleErrorLine(napi_env, napi_value) { return nullptr; }
++extern "C" int32_t EdgeCeeModuleStatus(void*) { return 0; }
++extern "C" bool EdgeCeeModuleIsAsync(void*) { return false; }
++extern "C" napi_value EdgeCeeModuleNamespace(void*) { return nullptr; }
++extern "C" void EdgeCeeModulePrintAwaits(void*) {}
++extern "C" napi_value EdgeCeeModuleError(void*) { return nullptr; }
++extern "C" bool EdgeCeeModuleExport(void*, napi_value, napi_value) { return false; }
++extern "C" napi_value EdgeCeeModuleSourceObject(void*) { return nullptr; }
++extern "C" void EdgeCeeModuleSetSourceObject(void*, napi_value) {}
++extern "C" void EdgeCeeModuleNoSource(void*) {}
++extern "C" bool EdgeCeeModuleCache(void*, void*) { return false; }
++extern "C" napi_value EdgeCeeModuleFacade(void*) { return nullptr; }
++extern "C" bool EdgeCeeModuleHook(napi_env, bool, napi_value) { return true; }
++extern "C" bool EdgeCeeModuleSettled(napi_env, napi_value, bool) { return true; }
 diff --git a/ceesafe/napi_memory_v8.cc b/ceesafe/napi_memory_v8.cc
 new file mode 100644
 index 00000000..ec255cf4
@@ -2514,6 +2547,770 @@ index 00000000..747a0d9b
 +  *result = napi_v8_wrap_value(env, scope.Escape(value));
 +  return kDone;
 +}
+diff --git a/ceesafe/napi_module_v8.cc b/ceesafe/napi_module_v8.cc
+new file mode 100644
+index 00000000..d65cce8e
+--- /dev/null
++++ b/ceesafe/napi_module_v8.cc
+@@ -0,0 +1,758 @@
++// An extension of the V8 provider's, for CeeSafe's module_wrap (module_wrap.cee): V8's modules, as Node's module_wrap.cc
++// has them. The object that stands for a module keeps it, and all that it needs, so that modules that import one another
++// go when nobody has them. What V8 asks of its host while modules run is answered here: what a request resolves to,
++// import(), import.meta, and what a synthetic module's evaluation does.
++#include "node_api.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++#include <span>
++#include <string>
++#include <tuple>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include <v8.h>
++
++#include "internal/napi_v8_agent.h"
++#include "internal/napi_v8_env.h"
++#include "unofficial_napi_error_utils.h"
++
++// Contextify's, in contextify.cee.
++struct EdgeCeeSource {
++  napi_value code;
++  napi_value filename;
++  napi_value id;
++  const uint8_t* cache;
++  size_t cache_length;
++  int32_t line;
++  int32_t column;
++  bool cached;
++};
++
++struct EdgeCeeCache {
++  const uint8_t* data;
++  size_t length;
++  void* owner;
++};
++
++// ModuleMade in module_wrap.cee.
++struct EdgeCeeModuleMade {
++  napi_value source_url;
++  napi_value source_map_url;
++  bool awaits;
++  bool rejected;
++};
++
++namespace {
++
++using v8::Context;
++using v8::Data;
++using v8::FixedArray;
++using v8::Function;
++using v8::Isolate;
++using v8::Local;
++using v8::MaybeLocal;
++using v8::Module;
++using v8::Object;
++using v8::Promise;
++using v8::ScriptCompiler;
++using v8::String;
++using v8::TryCatch;
++using v8::Value;
++
++// What an object that stands for a module keeps, in the fields of an object that is its private property.
++enum Field { kModule, kSourceObject, kSteps, kContext, kLinked, kFields };
++
++struct Record {
++  napi_env env;
++  unofficial_napi_realm__* realm;
++  int hash;
++  // All weak: the object keeps the holder, and the holder the module.
++  v8::Global<Module> module;
++  v8::Global<Object> object;
++  v8::Global<Object> holder;
++};
++
++// Of the isolate that lives on this thread.
++struct Modules {
++  Isolate* isolate = nullptr;
++  v8::Eternal<v8::ObjectTemplate> holder;
++  v8::Eternal<v8::Private> key;
++  v8::Eternal<v8::Private> id;
++  v8::Eternal<v8::Private> arrow;
++  v8::Eternal<v8::Private> import;
++  v8::Eternal<v8::Private> meta;
++  std::unordered_multimap<int, Record*> all;
++  // How many calls to evaluate one are not over.
++  int running = 0;
++  // What the facade that is being linked stands before.
++  Local<Module>* original = nullptr;
++};
++
++Local<String> Text(Isolate* isolate, const char* text) {
++  return String::NewFromUtf8(isolate, text, v8::NewStringType::kInternalized).ToLocalChecked();
++}
++
++Modules& ModulesOf(Isolate* isolate) {
++  thread_local Modules own;
++  if (own.isolate == isolate) return own;
++  own = Modules{};
++  own.isolate = isolate;
++  v8::HandleScope scope(isolate);
++  const auto key = [&](v8::Eternal<v8::Private>& at, const char* name) {
++    at.Set(isolate, v8::Private::ForApi(isolate, Text(isolate, name)));
++  };
++  key(own.key, "ceesafe:module");
++  key(own.id, "node:host_defined_option_symbol");
++  key(own.arrow, "node:arrowMessage");
++  key(own.import, "ceesafe:import");
++  key(own.meta, "ceesafe:import.meta");
++  Local<v8::ObjectTemplate> holder = v8::FunctionTemplate::New(isolate)->InstanceTemplate();
++  holder->SetInternalFieldCount(kFields);
++  own.holder.Set(isolate, holder);
++  return own;
++}
++
++napi_env EnvOf(Isolate* isolate) {
++  napi_agent__* agent = napi_agent__::From(isolate);
++  return agent != nullptr ? agent->principal_env : nullptr;
++}
++
++Record* RecordOf(Isolate* isolate, Local<Module> module) {
++  const auto [first, last] = ModulesOf(isolate).all.equal_range(module->GetIdentityHash());
++  for (auto it = first; it != last; ++it) {
++    if (it->second->module == module) return it->second;
++  }
++  return nullptr;
++}
++
++// The holder of an object that stands for a module; empty for others.
++Local<Object> HolderOf(Isolate* isolate, Local<Context> context, Local<Value> object) {
++  Local<Value> holder;
++  if (object.IsEmpty() || !object->IsObject() ||
++      !object.As<Object>()->GetPrivate(context, ModulesOf(isolate).key.Get(isolate)).ToLocal(&holder) || !holder->IsObject()) {
++    return {};
++  }
++  return holder.As<Object>();
++}
++
++Local<Module> ModuleIn(Local<Object> holder) { return holder->GetInternalField(kModule).As<Module>(); }
++
++Local<Context> ContextOf(const Record* record) {
++  return record->realm == nullptr ? record->env->main_context() : record->realm->context.Get(record->env->isolate);
++}
++
++std::string Utf8(Isolate* isolate, Local<Value> value) {
++  const String::Utf8Value text(isolate, value);
++  return *text == nullptr ? std::string() : std::string(*text, static_cast<size_t>(text.length()));
++}
++
++std::string NameOf(Isolate* isolate, Local<Module> module) { return Utf8(isolate, module->GetResourceName()); }
++
++// Throws an error with a code, of the context's own Error or SyntaxError.
++void Throw(Isolate* isolate, Local<Context> context, const char* code, const std::string& text, bool syntax = false) {
++  Local<String> message;
++  if (!String::NewFromUtf8(isolate, text.data(), v8::NewStringType::kNormal, static_cast<int>(text.size())).ToLocal(&message)) return;
++  Local<Object> error = (syntax ? v8::Exception::SyntaxError(message) : v8::Exception::Error(message)).As<Object>();
++  if (error->Set(context, Text(isolate, "code"), Text(isolate, code)).IsNothing()) return;
++  isolate->ThrowException(error);
++}
++
++// Node's AppendExceptionLine(): the source's line, for whoever prints the error.
++void AddLine(napi_env env, Local<Value> error, Local<v8::Message> message) {
++  if (message.IsEmpty() || !error->IsObject()) return;
++  Isolate* isolate = env->isolate;
++  Local<Context> context = env->main_context();
++  Local<v8::Private> key = ModulesOf(isolate).arrow.Get(isolate);
++  Local<Object> object = error.As<Object>();
++  Local<Value> found;
++  if (!object->GetPrivate(context, key).ToLocal(&found) || found->IsString()) return;
++  const unofficial_napi_internal::ErrorSource source = unofficial_napi_internal::GetErrorSource(env, message);
++  Local<String> line;
++  if (source.attach_arrow &&
++      String::NewFromUtf8(isolate, source.text.data(), v8::NewStringType::kNormal, static_cast<int>(source.text.size()))
++          .ToLocal(&line)) {
++    (void)object->SetPrivate(context, key, line);
++  }
++}
++
++// The exception goes on to JavaScript with the message that it has, and so with the place where it was thrown.
++void Rethrow(napi_env env, TryCatch& caught, bool line) {
++  if (!caught.HasCaught() || caught.HasTerminated()) return;
++  if (line) AddLine(env, caught.Exception(), caught.Message());
++  caught.ReThrow();
++}
++
++Local<v8::PrimitiveArray> Options(Isolate* isolate, Local<v8::Primitive> id) {
++  Local<v8::PrimitiveArray> options = v8::PrimitiveArray::New(isolate, 9);
++  for (int i = 0; i < 8; ++i) options->Set(isolate, i, v8::Undefined(isolate));
++  options->Set(isolate, 8, id);
++  return options;
++}
++
++// The import attributes, of which V8 gives a key, a value and, for a module's own requests, a place in the source.
++Local<Object> Attributes(Isolate* isolate, Local<Context> context, Local<FixedArray> given, int step) {
++  v8::LocalVector<v8::Name> names(isolate);
++  v8::LocalVector<Value> values(isolate);
++  for (int i = 0; i + 1 < given->Length(); i += step) {
++    names.push_back(given->Get(i).As<String>());
++    values.push_back(given->Get(i + 1).As<String>());
++  }
++  Local<Object> made = Object::New(isolate, v8::Null(isolate), names.data(), values.data(), names.size());
++  (void)made->SetIntegrityLevel(context, v8::IntegrityLevel::kFrozen);
++  return made;
++}
++
++// The holder of the module that a request of the referrer's was linked to. Empty with an exception thrown.
++Local<Object> Resolve(Local<Context> context, size_t index, Local<Module> referrer) {
++  Isolate* isolate = Isolate::GetCurrent();
++  Local<String> specifier = referrer->GetModuleRequests()->Get(static_cast<int>(index)).As<v8::ModuleRequest>()->GetSpecifier();
++  const char* const code = "ERR_VM_MODULE_LINK_FAILURE";
++  const auto request = [&] { return "request for '" + Utf8(isolate, specifier) + "' "; };
++  Record* record = RecordOf(isolate, referrer);
++  if (record == nullptr) {
++    Throw(isolate, context, code, request() + "is from invalid module");
++    return {};
++  }
++  Local<Data> linked = record->holder.Get(isolate)->GetInternalField(kLinked);
++  if (!linked.As<Value>()->IsArray()) {
++    Throw(isolate, context, code,
++          request() + "can not be resolved on module '" + NameOf(isolate, referrer) + "' that is not linked");
++    return {};
++  }
++  Local<Value> object;
++  Local<Object> holder;
++  if (linked.As<v8::Array>()->Get(context, static_cast<uint32_t>(index)).ToLocal(&object)) {
++    holder = HolderOf(isolate, context, object);
++  }
++  if (holder.IsEmpty()) {
++    Throw(isolate, context, code, request() + "is not cached on module '" + NameOf(isolate, referrer) + "'");
++  }
++  return holder;
++}
++
++MaybeLocal<Module> ResolveModule(Local<Context> context, size_t index, Local<Module> referrer) {
++  v8::EscapableHandleScope scope(Isolate::GetCurrent());
++  Local<Object> holder = Resolve(context, index, referrer);
++  if (holder.IsEmpty()) return {};
++  return scope.Escape(ModuleIn(holder));
++}
++
++void NoSourceObject(Isolate* isolate, Local<Context> context, Local<Module> module) {
++  Throw(isolate, context, "ERR_SOURCE_PHASE_NOT_DEFINED",
++        "Source phase import object is not defined for module '" + NameOf(isolate, module) + "'", true);
++}
++
++MaybeLocal<Object> ResolveSource(Local<Context> context, size_t index, Local<Module> referrer) {
++  Isolate* isolate = Isolate::GetCurrent();
++  v8::EscapableHandleScope scope(isolate);
++  Local<Object> holder = Resolve(context, index, referrer);
++  if (holder.IsEmpty()) return {};
++  Local<Value> source = holder->GetInternalField(kSourceObject).As<Value>();
++  if (!source->IsObject()) {
++    NoSourceObject(isolate, context, ModuleIn(holder));
++    return {};
++  }
++  return scope.Escape(source.As<Object>());
++}
++
++MaybeLocal<Module> ResolveFacade(Local<Context>, Local<String>, Local<FixedArray>, Local<Module>) {
++  return *ModulesOf(Isolate::GetCurrent()).original;
++}
++
++// lib/'s function for import() or import.meta; the env's own context keeps it.
++Local<Function> HookOf(napi_env env, const v8::Eternal<v8::Private>& key) {
++  Local<Context> main = env->main_context();
++  Local<Value> hook;
++  if (!main->GetExtrasBindingObject()->GetPrivate(main, key.Get(env->isolate)).ToLocal(&hook) || !hook->IsFunction()) return {};
++  return hook.As<Function>();
++}
++
++MaybeLocal<Promise> ImportWithPhase(Local<Context> context, Local<Data> given, Local<Value> name, Local<String> specifier,
++                                    v8::ModuleImportPhase phase, Local<FixedArray> attributes) {
++  Isolate* isolate = Isolate::GetCurrent();
++  v8::EscapableHandleScope scope(isolate);
++  napi_env env = EnvOf(isolate);
++  Modules& own = ModulesOf(isolate);
++  Local<Function> hook;
++  if (env != nullptr) hook = HookOf(env, own.import);
++  if (hook.IsEmpty()) {
++    Throw(isolate, context, "ERR_EXECUTION_ENVIRONMENT_NOT_AVAILABLE", "Context not associated with Node.js environment");
++    return {};
++  }
++  // The referrer's id, or without any that of its context.
++  Local<Value> id;
++  Local<FixedArray> options = given.As<FixedArray>();
++  if (options->Length() == 9) {
++    id = options->Get(8).As<Value>();
++  } else if (!context->Global()->GetPrivate(context, own.id.Get(isolate)).ToLocal(&id)) {
++    return {};
++  }
++  Local<Value> arguments[] = {id, specifier, v8::Integer::New(isolate, phase == v8::ModuleImportPhase::kSource ? 1 : 2),
++                              Attributes(isolate, context, attributes, 2), name};
++  Local<Value> result;
++  if (!hook->Call(context, v8::Undefined(isolate), 5, arguments).ToLocal(&result)) return {};
++  // The promise is one of the referrer's context.
++  Local<Promise::Resolver> resolver;
++  if (!Promise::Resolver::New(context).ToLocal(&resolver) || resolver->Resolve(context, result).IsNothing()) return {};
++  return scope.Escape(resolver->GetPromise());
++}
++
++MaybeLocal<Promise> Import(Local<Context> context, Local<Data> options, Local<Value> name, Local<String> specifier,
++                           Local<FixedArray> attributes) {
++  return ImportWithPhase(context, options, name, specifier, v8::ModuleImportPhase::kEvaluation, attributes);
++}
++
++void ImportMeta(Local<Context> context, Local<Module> module, Local<Object> meta) {
++  Isolate* isolate = Isolate::GetCurrent();
++  v8::HandleScope scope(isolate);
++  Record* record = RecordOf(isolate, module);
++  if (record == nullptr) return;
++  Modules& own = ModulesOf(isolate);
++  Local<Object> object = record->object.Get(isolate);
++  Local<Function> hook = HookOf(record->env, own.meta);
++  Local<Value> id;
++  if (hook.IsEmpty() || object.IsEmpty() || !object->GetPrivate(context, own.id.Get(isolate)).ToLocal(&id)) return;
++  Local<Value> arguments[] = {id, meta, object};
++  TryCatch caught(isolate);
++  (void)hook->Call(context, v8::Undefined(isolate), 3, arguments);
++  Rethrow(record->env, caught, false);
++}
++
++MaybeLocal<Promise> Steps(Local<Context> context, Local<Module> module) {
++  Isolate* isolate = Isolate::GetCurrent();
++  v8::EscapableHandleScope scope(isolate);
++  Record* record = RecordOf(isolate, module);
++  if (record != nullptr) {
++    Local<Object> holder = record->holder.Get(isolate);
++    Local<Value> steps = holder->GetInternalField(kSteps).As<Value>();
++    // They run once.
++    holder->SetInternalField(kSteps, v8::Undefined(isolate));
++    const bool ran = !steps->IsFunction() || !steps.As<Function>()->Call(context, record->object.Get(isolate), 0, nullptr).IsEmpty();
++    if (!ran) return {};
++  }
++  Local<Promise::Resolver> resolver;
++  if (!Promise::Resolver::New(context).ToLocal(&resolver) || resolver->Resolve(context, v8::Undefined(isolate)).IsNothing()) return {};
++  return scope.Escape(resolver->GetPromise());
++}
++
++// Whether the graph is known to have a top-level await somewhere, once it is instantiated. The object has the answer as a
++// property from then on.
++void HasAsyncGraph(Local<v8::Name>, const v8::PropertyCallbackInfo<Value>& info) {
++  Isolate* isolate = info.GetIsolate();
++  Local<Context> context = isolate->GetCurrentContext();
++  Local<Object> holder = HolderOf(isolate, context, info.Holder());
++  if (holder.IsEmpty()) return;
++  Local<Module> module = ModuleIn(holder);
++  if (module->GetStatus() < Module::kInstantiated) {
++    Throw(isolate, context, "ERR_MODULE_NOT_INSTANTIATED", "Module is not instantiated");
++    return;
++  }
++  info.GetReturnValue().Set(module->IsGraphAsync());
++}
++
++// The object stands for the module from now on. Null with an exception thrown.
++Record* Stand(napi_env env, unofficial_napi_realm__* realm, Local<Object> object, Local<Module> module, Local<Value> steps) {
++  Isolate* isolate = env->isolate;
++  Modules& own = ModulesOf(isolate);
++  Local<Context> main = env->main_context();
++  Local<Object> holder;
++  if (!own.holder.Get(isolate)->NewInstance(main).ToLocal(&holder)) return nullptr;
++  auto record = std::make_unique<Record>();
++  record->env = env;
++  record->realm = realm;
++  record->hash = module->GetIdentityHash();
++  holder->SetInternalField(kModule, module);
++  holder->SetInternalField(kSourceObject, v8::Undefined(isolate));
++  holder->SetInternalField(kSteps, steps);
++  holder->SetInternalField(kContext, ContextOf(record.get()));
++  holder->SetInternalField(kLinked, v8::Undefined(isolate));
++  if (object->SetPrivate(main, own.key.Get(isolate), holder).IsNothing()) return nullptr;
++  record->module.Reset(isolate, module);
++  record->module.SetWeak();
++  record->object.Reset(isolate, object);
++  record->object.SetWeak();
++  record->holder.Reset(isolate, holder);
++  record->holder.SetWeak();
++  own.all.emplace(record->hash, record.get());
++  return record.release();
++}
++
++// V8 ends the process when it is to instantiate or evaluate a module that is being evaluated, which happens to one that
++// imports it, when what it runs has that one at hand.
++bool ReachesRunning(const Record* record) {
++  Isolate* isolate = record->env->isolate;
++  if (ModulesOf(isolate).running == 0) return false;
++  Local<Context> context = record->env->main_context();
++  v8::LocalVector<Object> todo(isolate);
++  std::unordered_multimap<int, Local<Module>> seen;
++  todo.push_back(record->holder.Get(isolate));
++  while (!todo.empty()) {
++    Local<Object> holder = todo.back();
++    todo.pop_back();
++    Local<Module> module = ModuleIn(holder);
++    const auto [first, last] = seen.equal_range(module->GetIdentityHash());
++    bool known = false;
++    for (auto it = first; it != last; ++it) known = known || it->second == module;
++    if (known) continue;
++    seen.emplace(module->GetIdentityHash(), module);
++    if (module->GetStatus() == Module::kEvaluating) return true;
++    Local<Value> linked = holder->GetInternalField(kLinked).As<Value>();
++    if (module->GetStatus() > Module::kInstantiated || !linked->IsArray()) continue;
++    Local<v8::Array> modules = linked.As<v8::Array>();
++    for (uint32_t i = 0; i < modules->Length(); ++i) {
++      Local<Value> object;
++      if (!modules->Get(context, i).ToLocal(&object)) continue;
++      Local<Object> next = HolderOf(isolate, context, object);
++      if (!next.IsEmpty()) todo.push_back(next);
++    }
++  }
++  return false;
++}
++
++// What V8 has to say of the top-level awaits that hold a module up.
++bool PrintStalled(napi_env env, Local<Module> module, const char* before) {
++  const auto messages = std::get<1>(module->GetStalledTopLevelAwaitMessages(env->isolate));
++  for (const auto& message : messages) {
++    if (before == nullptr) break;
++    const std::string source = unofficial_napi_internal::GetErrorSource(env, message).text;
++    std::fprintf(stderr, "%s%s\n\n\n", before, source.c_str());
++  }
++  return !messages.empty();
++}
++
++}  // namespace
++
++extern "C" void EdgeCeeModuleFree(void* data) {
++  Record* record = static_cast<Record*>(data);
++  auto& all = ModulesOf(record->env->isolate).all;
++  const auto [first, last] = all.equal_range(record->hash);
++  for (auto it = first; it != last; ++it) {
++    if (it->second == record) {
++      all.erase(it);
++      break;
++    }
++  }
++  delete record;
++}
++
++// Has `object` tell whether its graph is async; it is the first of its properties.
++extern "C" bool EdgeCeeModuleBegin(napi_env env, napi_value object) {
++  Local<Object> self = napi_v8_unwrap_value(object).As<Object>();
++  return self->SetLazyDataProperty(env->main_context(), Text(env->isolate, "hasAsyncGraph"), HasAsyncGraph, Local<Data>(), v8::DontEnum)
++      .FromMaybe(false);
++}
++
++// Compiles a module's source for `object` to stand for. Without an id the module gets one of its own, a symbol of its URL's.
++// Null with the exception thrown.
++extern "C" void* EdgeCeeModuleCompile(napi_env env, napi_value object, const EdgeCeeSource* given, unofficial_napi_realm__* realm,
++                                      EdgeCeeModuleMade* out) {
++  Isolate* isolate = env->isolate;
++  Modules& own = ModulesOf(isolate);
++  Local<Object> self = napi_v8_unwrap_value(object).As<Object>();
++  Local<String> url = napi_v8_unwrap_value(given->filename).As<String>();
++  Local<v8::Symbol> id = given->id == nullptr ? v8::Symbol::New(isolate, url) : napi_v8_unwrap_value(given->id).As<v8::Symbol>();
++  if (self->SetPrivate(env->main_context(), own.id.Get(isolate), id).IsNothing()) return nullptr;
++  const v8::ScriptOrigin origin(url, given->line, given->column, true, -1, Local<Value>(), false, false, true, Options(isolate, id));
++  ScriptCompiler::Source source(
++      napi_v8_unwrap_value(given->code).As<String>(), origin,
++      given->cached ? new ScriptCompiler::CachedData(given->cache, static_cast<int>(given->cache_length)) : nullptr);
++  TryCatch caught(isolate);
++  Local<Module> module;
++  {
++    Context::Scope entered(realm == nullptr ? env->main_context() : realm->context.Get(isolate));
++    if (!ScriptCompiler::CompileModule(isolate, &source,
++                                       given->cached ? ScriptCompiler::kConsumeCodeCache : ScriptCompiler::kNoCompileOptions)
++             .ToLocal(&module)) {
++      Rethrow(env, caught, true);
++      return nullptr;
++    }
++  }
++  Record* record = Stand(env, realm, self, module, v8::Undefined(isolate));
++  if (record == nullptr) {
++    Rethrow(env, caught, false);
++    return nullptr;
++  }
++  Local<v8::UnboundModuleScript> script = module->GetUnboundModuleScript();
++  out->source_url = napi_v8_wrap_value(env, script->GetSourceURL());
++  out->source_map_url = napi_v8_wrap_value(env, script->GetSourceMappingURL());
++  out->awaits = module->HasTopLevelAwait();
++  out->rejected = given->cached && source.GetCachedData()->rejected;
++  return record;
++}
++
++// The same for a synthetic module.
++extern "C" void* EdgeCeeModuleSynthetic(napi_env env, napi_value object, napi_value url, unofficial_napi_realm__* realm,
++                                        const napi_value* exports, size_t count, napi_value steps) {
++  Isolate* isolate = env->isolate;
++  v8::LocalVector<String> names(isolate);
++  for (size_t i = 0; i < count; ++i) names.push_back(napi_v8_unwrap_value(exports[i]).As<String>());
++  TryCatch caught(isolate);
++  Local<Module> module;
++  {
++    Context::Scope entered(realm == nullptr ? env->main_context() : realm->context.Get(isolate));
++    module = Module::CreateSyntheticModule(isolate, napi_v8_unwrap_value(url).As<String>(),
++                                           std::span<const Local<String>>(names.data(), names.size()), Steps);
++  }
++  Record* record = Stand(env, realm, napi_v8_unwrap_value(object).As<Object>(), module, napi_v8_unwrap_value(steps));
++  if (record == nullptr) Rethrow(env, caught, false);
++  return record;
++}
++
++// The requests, each an array of its specifier, its phase, and its attributes' keys and values.
++extern "C" napi_value EdgeCeeModuleRequests(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  Isolate* isolate = record->env->isolate;
++  Local<FixedArray> requests = record->module.Get(isolate)->GetModuleRequests();
++  v8::LocalVector<Value> all(isolate);
++  for (int i = 0; i < requests->Length(); ++i) {
++    Local<v8::ModuleRequest> request = requests->Get(i).As<v8::ModuleRequest>();
++    v8::LocalVector<Value> one(isolate);
++    one.push_back(request->GetSpecifier());
++    one.push_back(v8::Integer::New(isolate, request->GetPhase() == v8::ModuleImportPhase::kSource ? 1 : 2));
++    Local<FixedArray> attributes = request->GetImportAttributes();
++    for (int j = 0; j + 1 < attributes->Length(); j += 3) {
++      one.push_back(attributes->Get(j).As<Value>());
++      one.push_back(attributes->Get(j + 1).As<Value>());
++    }
++    all.push_back(v8::Array::New(isolate, one.data(), one.size()));
++  }
++  return napi_v8_wrap_value(record->env, v8::Array::New(isolate, all.data(), all.size()));
++}
++
++extern "C" napi_value EdgeCeeModuleArray(napi_env env, const napi_value* values, size_t count) {
++  v8::LocalVector<Value> all(env->isolate);
++  for (size_t i = 0; i < count; ++i) all.push_back(napi_v8_unwrap_value(values[i]));
++  return napi_v8_wrap_value(env, v8::Array::New(env->isolate, all.data(), all.size()));
++}
++
++// `modules` is an array that only the module has. What V8 has instantiated stays as it was linked.
++extern "C" void EdgeCeeModuleLink(void* data, napi_value modules) {
++  const Record* record = static_cast<Record*>(data);
++  Isolate* isolate = record->env->isolate;
++  if (record->module.Get(isolate)->GetStatus() != Module::kUninstantiated) return;
++  record->holder.Get(isolate)->SetInternalField(kLinked, napi_v8_unwrap_value(modules));
++}
++
++extern "C" bool EdgeCeeModuleLinked(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  Isolate* isolate = record->env->isolate;
++  v8::HandleScope scope(isolate);
++  return record->module.Get(isolate)->IsSyntheticModule() ||
++         record->holder.Get(isolate)->GetInternalField(kLinked).As<Value>()->IsArray();
++}
++
++// False with the exception thrown.
++extern "C" bool EdgeCeeModuleInstantiate(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  Isolate* isolate = record->env->isolate;
++  TryCatch caught(isolate);
++  const bool done = record->module.Get(isolate)->InstantiateModule(ContextOf(record), ResolveModule, ResolveSource).FromMaybe(false);
++  Rethrow(record->env, caught, true);
++  return done;
++}
++
++// How far the module is, for V8: 0 it can be evaluated; 1 it can be instantiated; 2 it can be neither, as it is being
++// evaluated, or something that it imports is.
++extern "C" int32_t EdgeCeeModuleReady(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  Isolate* isolate = record->env->isolate;
++  v8::HandleScope scope(isolate);
++  const Module::Status status = record->module.Get(isolate)->GetStatus();
++  if (ReachesRunning(record)) return 2;
++  return status < Module::kInstantiated ? 1 : 0;
++}
++
++// Evaluates the module: a promise, or null with the exception thrown. With a watch the microtasks of a context that has
++// its own run too, and then `over(watch)` says what stopped it all, as for EdgeCeeScriptRun().
++extern "C" napi_value EdgeCeeModuleEvaluate(void* data, int32_t (*over)(void*), void* watch, int32_t* stopped) {
++  const Record* record = static_cast<Record*>(data);
++  napi_env env = record->env;
++  Isolate* isolate = env->isolate;
++  v8::EscapableHandleScope scope(isolate);
++  TryCatch caught(isolate);
++  int& running = ModulesOf(isolate).running;
++  ++running;
++  MaybeLocal<Value> result = record->module.Get(isolate)->Evaluate(ContextOf(record)).FromMaybe(Local<Promise>());
++  --running;
++  Local<Value> value;
++  bool evaluated = result.ToLocal(&value);
++  if (watch != nullptr) {
++    v8::MicrotaskQueue* queue = record->realm != nullptr ? record->realm->own_microtask_queue.Get() : nullptr;
++    if (evaluated && queue != nullptr) {
++      // Whoever waits for a promise of the context's would have a job queued there, where nothing runs it after this. So
++      // that job is queued now, for a promise of the caller's context.
++      Local<Context> outer = isolate->GetCurrentContext();
++      Local<Promise::Resolver> resolver;
++      evaluated = Promise::Resolver::New(outer).ToLocal(&resolver) && !resolver->Resolve(outer, value).IsNothing();
++      if (evaluated) value = resolver->GetPromise();
++      napi_microtask_checkpoint_scope__ checkpoint(env->agent);
++      queue->PerformCheckpoint(isolate);
++    }
++    *stopped = over(watch);
++    if (*stopped != 0) {
++      // process.exit() or worker.terminate() may have come as well, and that is not to be cancelled.
++      if (env->agent->termination_requested.load(std::memory_order_acquire)) *stopped = 0;
++      else isolate->CancelTerminateExecution();
++      if (*stopped != 0) caught.Reset();
++      return nullptr;
++    }
++  }
++  if (caught.HasCaught()) {
++    Rethrow(env, caught, false);
++    return nullptr;
++  }
++  return evaluated ? napi_v8_wrap_value(env, scope.Escape(value)) : nullptr;
++}
++
++// Gives an error that a module's promise was rejected with the line that it is of; what is no object cannot keep it, and
++// then the line is what this returns.
++extern "C" napi_value EdgeCeeModuleErrorLine(napi_env env, napi_value error) {
++  Isolate* isolate = env->isolate;
++  Local<Value> value = napi_v8_unwrap_value(error);
++  Local<v8::Message> message = v8::Exception::CreateMessage(isolate, value);
++  AddLine(env, value, message);
++  if (value->IsObject() || message.IsEmpty()) return nullptr;
++  const unofficial_napi_internal::ErrorSource source = unofficial_napi_internal::GetErrorSource(env, message);
++  Local<String> line;
++  if (!source.attach_arrow || !String::NewFromUtf8(isolate, source.text.data(), v8::NewStringType::kNormal,
++                                                   static_cast<int>(source.text.size())).ToLocal(&line)) {
++    return nullptr;
++  }
++  return napi_v8_wrap_value(env, line);
++}
++
++extern "C" int32_t EdgeCeeModuleStatus(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  v8::HandleScope scope(record->env->isolate);
++  return record->module.Get(record->env->isolate)->GetStatus();
++}
++
++// These are of an instantiated module.
++extern "C" bool EdgeCeeModuleIsAsync(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  v8::HandleScope scope(record->env->isolate);
++  return record->module.Get(record->env->isolate)->IsGraphAsync();
++}
++
++extern "C" napi_value EdgeCeeModuleNamespace(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  return napi_v8_wrap_value(record->env, record->module.Get(record->env->isolate)->GetModuleNamespace());
++}
++
++extern "C" void EdgeCeeModulePrintAwaits(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  v8::HandleScope scope(record->env->isolate);
++  (void)PrintStalled(record->env, record->module.Get(record->env->isolate), "Error: unexpected top-level await at ");
++}
++
++// Of a module whose status is "errored".
++extern "C" napi_value EdgeCeeModuleError(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  return napi_v8_wrap_value(record->env, record->module.Get(record->env->isolate)->GetException());
++}
++
++// Of a synthetic module. False with the exception thrown.
++extern "C" bool EdgeCeeModuleExport(void* data, napi_value name, napi_value value) {
++  const Record* record = static_cast<Record*>(data);
++  Isolate* isolate = record->env->isolate;
++  return record->module.Get(isolate)
++      ->SetSyntheticModuleExport(isolate, napi_v8_unwrap_value(name).As<String>(), napi_v8_unwrap_value(value))
++      .FromMaybe(false);
++}
++
++// What `import source` gives. Undefined until it is set.
++extern "C" napi_value EdgeCeeModuleSourceObject(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  Isolate* isolate = record->env->isolate;
++  return napi_v8_wrap_value(record->env, record->holder.Get(isolate)->GetInternalField(kSourceObject).As<Value>());
++}
++
++extern "C" void EdgeCeeModuleSetSourceObject(void* data, napi_value object) {
++  const Record* record = static_cast<Record*>(data);
++  record->holder.Get(record->env->isolate)->SetInternalField(kSourceObject, napi_v8_unwrap_value(object));
++}
++
++extern "C" void EdgeCeeModuleNoSource(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  Isolate* isolate = record->env->isolate;
++  NoSourceObject(isolate, isolate->GetCurrentContext(), record->module.Get(isolate));
++}
++
++// The code that V8 has of a source text module, as EdgeCeeScriptCache() gives it.
++extern "C" bool EdgeCeeModuleCache(void* data, EdgeCeeCache* out) {
++  const Record* record = static_cast<Record*>(data);
++  v8::HandleScope scope(record->env->isolate);
++  ScriptCompiler::CachedData* cache =
++      ScriptCompiler::CreateCodeCache(record->module.Get(record->env->isolate)->GetUnboundModuleScript());
++  if (cache == nullptr) return false;
++  out->data = cache->data;
++  out->length = static_cast<size_t>(cache->length);
++  out->owner = cache;
++  return true;
++}
++
++// The namespace of a module that has all that an evaluated one exports, and __esModule. Null with the exception thrown.
++extern "C" napi_value EdgeCeeModuleFacade(void* data) {
++  const Record* record = static_cast<Record*>(data);
++  napi_env env = record->env;
++  Isolate* isolate = env->isolate;
++  Local<Context> context = isolate->GetCurrentContext();
++  Local<Module> original = record->module.Get(isolate);
++  // The same source and name each time, for V8 to find what it has compiled.
++  const v8::ScriptOrigin origin(Text(isolate, "node:internal/require_module_default_facade"), 0, 0, true, -1, Local<Value>(),
++                                false, false, true);
++  ScriptCompiler::Source source(
++      Text(isolate, "export * from 'original'; export { default } from 'original'; export const __esModule = true;"), origin);
++  TryCatch caught(isolate);
++  Modules& own = ModulesOf(isolate);
++  Local<Module> facade;
++  bool linked = false;
++  if (ScriptCompiler::CompileModule(isolate, &source).ToLocal(&facade)) {
++    own.original = &original;
++    linked = facade->InstantiateModule(context, ResolveFacade).FromMaybe(false);
++    own.original = nullptr;
++  }
++  Local<Promise> evaluated;
++  if (!linked || !facade->Evaluate(context).ToLocal(&evaluated)) {
++    Rethrow(env, caught, false);
++    return nullptr;
++  }
++  return napi_v8_wrap_value(env, facade->GetModuleNamespace());
++}
++
++// Has lib/'s function answer import(), or import.meta.
++extern "C" bool EdgeCeeModuleHook(napi_env env, bool meta, napi_value function) {
++  Isolate* isolate = env->isolate;
++  Local<Context> main = env->main_context();
++  Modules& own = ModulesOf(isolate);
++  if (main->GetExtrasBindingObject()
++          ->SetPrivate(main, (meta ? own.meta : own.import).Get(isolate), napi_v8_unwrap_value(function))
++          .IsNothing()) {
++    return false;
++  }
++  if (meta) {
++    isolate->SetHostInitializeImportMetaObjectCallback(ImportMeta);
++  } else {
++    isolate->SetHostImportModuleDynamicallyCallback(Import);
++    isolate->SetHostImportModuleWithPhaseDynamicallyCallback(ImportWithPhase);
++  }
++  return true;
++}
++
++// For the runtime as it ends: whether no top-level await holds up the module that `object` stands for. It says which do
++// when it is to warn.
++extern "C" bool EdgeCeeModuleSettled(napi_env env, napi_value object, bool warn) {
++  Isolate* isolate = env->isolate;
++  v8::HandleScope scope(isolate);
++  Context::Scope entered(env->main_context());
++  Local<Object> holder = HolderOf(isolate, env->main_context(), napi_v8_unwrap_value(object));
++  if (holder.IsEmpty()) return true;
++  Local<Module> module = ModuleIn(holder);
++  if (!module->IsSourceTextModule() || module->GetStatus() < Module::kInstantiated || !module->IsGraphAsync()) return true;
++  return !PrintStalled(env, module, warn ? "Warning: Detected unsettled top-level await at " : nullptr);
++}
 diff --git a/ceesafe/napi_report_v8.cc b/ceesafe/napi_report_v8.cc
 new file mode 100644
 index 00000000..2a652ba2
@@ -3156,10 +3953,10 @@ index 047499eb..dfa37b57 100644
    V(undici, internal_binding::InitUndici)      \
    V(url, EdgeInstallUrlBinding)                \
 diff --git a/src/bindings/CMakeLists.txt b/src/bindings/CMakeLists.txt
-index d6364884..3974c939 100644
+index d6364884..e372f6af 100644
 --- a/src/bindings/CMakeLists.txt
 +++ b/src/bindings/CMakeLists.txt
-@@ -60,8 +60,68 @@ set(EDGE_NATIVE_BINDING_SOURCES
+@@ -60,8 +60,69 @@ set(EDGE_NATIVE_BINDING_SOURCES
    "${EDGE_ROOT}/src/edge_cares_wrap.cc"
    "${EDGE_ROOT}/src/edge_udp_wrap.cc"
    "${EDGE_ROOT}/src/edge_url.cc"
@@ -3216,6 +4013,7 @@ index d6364884..3974c939 100644
 +    "${EDGE_ROOT}/src/internal_binding/binding_icu.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_internal_only_v8.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_messaging.cc"
++    "${EDGE_ROOT}/src/internal_binding/binding_module_wrap.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_performance.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_permission.cc"
 +    "${EDGE_ROOT}/src/internal_binding/binding_serdes.cc"
@@ -4291,7 +5089,7 @@ index 578819de..9d0ca2ee 100644
    EdgeInitializeCliProcess();
    std::string error;
 diff --git a/src/edge_module_loader.cc b/src/edge_module_loader.cc
-index 7a08c8a6..beedc0dd 100644
+index 7a08c8a6..ff510f18 100644
 --- a/src/edge_module_loader.cc
 +++ b/src/edge_module_loader.cc
 @@ -20,6 +20,7 @@
@@ -4645,24 +5443,40 @@ index 7a08c8a6..beedc0dd 100644
  napi_value EdgeGetInternalBinding(napi_env env) {
    if (env == nullptr) return nullptr;
    ModuleLoaderState* state = GetModuleLoaderState(env);
-@@ -5863,3 +5929,67 @@ napi_status EdgeInstallModuleLoader(napi_env env, const char* entry_script_path)
+@@ -5833,7 +5899,12 @@ napi_status EdgeInstallModuleLoader(napi_env env, const char* entry_script_path)
+   }
+   ResetStateRef(env, &state->require_ref, require_fn);
+ 
+-  if (is_eval_entry && !EvalEntryUsesModuleInputType(env)) {
++#ifdef EDGE_CEESAFE_OPTIONS
++  const bool gives_globals = false;
++#else
++  const bool gives_globals = is_eval_entry && !EvalEntryUsesModuleInputType(env);
++#endif
++  if (gives_globals) {
+     napi_value filename_value = nullptr;
+     napi_value dirname_value = nullptr;
+     if (napi_create_string_utf8(env, "[eval]", NAPI_AUTO_LENGTH, &filename_value) != napi_ok ||
+@@ -5863,3 +5934,79 @@ napi_status EdgeInstallModuleLoader(napi_env env, const char* entry_script_path)
    }
    return napi_ok;
  }
 +
 +#ifdef EDGE_CEESAFE_OPTIONS
-+// For CeeSafe's contextify: the code that is kept of a CommonJS file, by Node's compile cache (NODE_COMPILE_CACHE) when it
-+// is on, or beside the file.
++// For CeeSafe's contextify and module_wrap: the code that is kept of a CommonJS file or an ES module's, by Node's compile
++// cache (NODE_COMPILE_CACHE) when it is on, or beside the file.
 +struct EdgeCeeCache {
 +  const uint8_t* data;
 +  size_t length;
 +  void* owner;
 +};
 +extern "C" bool EdgeCeeFunctionCache(napi_env env, napi_value function, EdgeCeeCache* out);
++extern "C" bool EdgeCeeModuleCache(void* record, EdgeCeeCache* out);
 +extern "C" void EdgeCeeCacheFree(void* owner);
 +
 +namespace {
 +struct CodeCacheFile {
++  bool module = false;
 +  edge_compile_cache::Entry entry;
 +  edge_bytecode_cache::SidecarPayload beside;
 +  std::string path;
@@ -4671,21 +5485,29 @@ index 7a08c8a6..beedc0dd 100644
 +};
 +}  // namespace
 +
-+extern "C" void* EdgeCeeCodeCacheOpen(napi_env env, napi_value filename, napi_value code, const uint8_t** data, size_t* length) {
++extern "C" void* EdgeCeeCodeCacheOpen(napi_env env, bool module, napi_value filename, napi_value code, const uint8_t** data, size_t* length) {
 +  const bool kept = edge_compile_cache::Enabled();
 +  if (!kept && !edge_bytecode_cache::Enabled()) return nullptr;
 +  auto file = std::make_unique<CodeCacheFile>();
++  file->module = module;
 +  file->path = ValueToUtf8(env, filename);
++  // What is no file has nothing kept.
++  if (module && file->path.rfind("file://", 0) != 0) return nullptr;
 +  file->source = ValueToUtf8(env, code);
 +  if (kept) {
-+    if (!file->entry.Open(file->path, edge_compile_cache::CodeType::kCommonJS, file->source)) return nullptr;
++    if (!file->entry.Open(file->path, module ? edge_compile_cache::CodeType::kESM : edge_compile_cache::CodeType::kCommonJS,
++                          file->source)) {
++      return nullptr;
++    }
 +    file->found = file->entry.hit();
 +    *data = file->entry.payload();
 +    *length = file->entry.payload_size();
 +  } else {
++    if (module) file->path = edge_path::NormalizeFileURLOrPath(file->path);
 +    const fs::path path(file->path);
 +    if (!path.is_absolute() || !PathExistsRegularFile(path)) return nullptr;
-+    file->found = edge_bytecode_cache::ReadSidecar(file->path, file->source, edge_bytecode_cache::kFlagCjsFunctionV1, &file->beside);
++    file->found = edge_bytecode_cache::ReadSidecar(
++        file->path, file->source, module ? edge_bytecode_cache::kFlagEsmModuleV1 : edge_bytecode_cache::kFlagCjsFunctionV1, &file->beside);
 +    if (file->found) {
 +      *data = file->beside.data();
 +      *length = file->beside.payload_size;
@@ -4694,21 +5516,23 @@ index 7a08c8a6..beedc0dd 100644
 +  return file.release();
 +}
 +
-+extern "C" void EdgeCeeCodeCacheClose(napi_env env, void* opened, napi_value function, bool rejected) {
++extern "C" void EdgeCeeCodeCacheClose(napi_env env, void* opened, void* code, bool rejected) {
 +  const std::unique_ptr<CodeCacheFile> file(static_cast<CodeCacheFile*>(opened));
 +  const bool kept = file->entry.active();
-+  if (function == nullptr) {
++  if (code == nullptr) {
 +    if (kept) file->entry.CompileFailed();
 +    return;
 +  }
 +  if (!(kept ? file->entry.NeedsSave(rejected) : (!file->found || rejected))) return;
 +  EdgeCeeCache made = {};
-+  if (!EdgeCeeFunctionCache(env, function, &made)) return;
++  if (!(file->module ? EdgeCeeModuleCache(code, &made) : EdgeCeeFunctionCache(env, static_cast<napi_value>(code), &made))) return;
 +  if (kept) {
 +    file->entry.Save(made.data, made.length);
 +  } else {
 +    if (rejected) edge_bytecode_cache::RemoveSidecar(file->path);
-+    edge_bytecode_cache::WriteSidecar(file->path, file->source, edge_bytecode_cache::kFlagCjsFunctionV1, made.data, made.length);
++    edge_bytecode_cache::WriteSidecar(file->path, file->source,
++                                      file->module ? edge_bytecode_cache::kFlagEsmModuleV1 : edge_bytecode_cache::kFlagCjsFunctionV1,
++                                      made.data, made.length);
 +  }
 +  EdgeCeeCacheFree(made.owner);
 +}
@@ -5379,7 +6203,7 @@ index 5370a50d..2ef6c944 100644
  
    // Internal callers may explicitly pass the principal global. An ordinary
 diff --git a/src/edge_runtime.cc b/src/edge_runtime.cc
-index a1793128..b5e1723f 100644
+index a1793128..6897531f 100644
 --- a/src/edge_runtime.cc
 +++ b/src/edge_runtime.cc
 @@ -29,6 +29,23 @@
@@ -5588,7 +6412,36 @@ index a1793128..b5e1723f 100644
    EdgeCallbackTrace(env,
                      "provider.checkpoint.begin",
                      has_runnable_work ? 1 : 0);
-@@ -1741,6 +1850,10 @@ bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {
+@@ -1710,6 +1819,10 @@ bool AreProcessWarningsEnabled() {
+   return warnings;
+ }
+ 
++#ifdef EDGE_CEESAFE_OPTIONS
++extern "C" bool EdgeCeeModuleSettled(napi_env env, napi_value object, bool warn);
++#endif
++
+ bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {
+   if (env == nullptr) return false;
+ 
+@@ -1725,6 +1838,9 @@ bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {
+   napi_value module = GetEntryPointModuleFromUtilSymbol(env, global);
+   if (module == nullptr) return false;
+ 
++#ifdef EDGE_CEESAFE_OPTIONS
++  const bool settled = EdgeCeeModuleSettled(env, module, AreProcessWarningsEnabled());
++#else
+   unofficial_napi_module module_handle =
+       internal_binding::GetModuleWrapHandle(env, module);
+   if (module_handle == nullptr) return false;
+@@ -1734,6 +1850,7 @@ bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {
+           env, module_handle, AreProcessWarningsEnabled(), &settled) != napi_ok) {
+     return false;
+   }
++#endif
+   if (settled) return false;
+ 
+   return SetProcessExitCodeIfNeeded(env, kExitCodeUnsettledTopLevelAwait, true);
+@@ -1741,6 +1858,10 @@ bool ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(napi_env env) {
  
  void EdgeLoopWakeTimer(uv_timer_t* /*timer*/) {}
  
@@ -5599,7 +6452,7 @@ index a1793128..b5e1723f 100644
  int RunUvOnceWithDeadline(uv_loop_t* loop, int64_t max_wait_ms) {
    if (loop == nullptr) return UV_EINVAL;
    if (max_wait_ms <= 0) return uv_run(loop, UV_RUN_ONCE);
-@@ -1829,6 +1942,12 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
+@@ -1829,6 +1950,12 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
      if (checkpoint_async_status >= 0) {
        return checkpoint_async_status;
      }
@@ -5612,7 +6465,7 @@ index a1793128..b5e1723f 100644
      const bool loop_alive = loop != nullptr && uv_loop_alive(loop) != 0;
      if (!loop_alive && !has_pending_provider_work && !has_pending_edge_work &&
          !made_edge_progress) {
-@@ -1883,6 +2002,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
+@@ -1883,6 +2010,18 @@ int WaitForTopLevelPromiseToSettle(napi_env env, napi_value value, std::string*
    return -1;
  }
  
@@ -5631,7 +6484,7 @@ index a1793128..b5e1723f 100644
  int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
    uv_loop_t* loop = EdgeGetEnvLoop(env);
    if (loop == nullptr) {
-@@ -1891,6 +2022,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -1891,6 +2030,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
      return 1;
    }
@@ -5639,7 +6492,7 @@ index a1793128..b5e1723f 100644
    int64_t loop_timeout_ms = 0;
    if (const char* timeout_env = std::getenv("EDGE_LOOP_TIMEOUT_MS")) {
      char* end = nullptr;
-@@ -2098,6 +2230,12 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2098,6 +2238,12 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
        break;
      }
  
@@ -5652,7 +6505,7 @@ index a1793128..b5e1723f 100644
      bool more = uv_loop_alive(loop) != 0 ||
                  has_pending_provider_work ||
                  has_pending_edge_work ||
-@@ -2116,6 +2254,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2116,6 +2262,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
              remaining_ms = std::max<int64_t>(1, loop_timeout_ms - elapsed_ms);
            }
            (void)RunUvOnceWithDeadline(loop, remaining_ms);
@@ -5663,7 +6516,7 @@ index a1793128..b5e1723f 100644
          } else if (has_pending_provider_work) {
            if (error_out != nullptr) {
              *error_out = "Provider reported pending work without admitting a host task";
-@@ -2160,6 +2302,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2160,6 +2310,10 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
          // window with libuv itself so background platform work gets a real
          // scheduling interval without a CPU polling loop.
          (void)RunUvOnceWithDeadline(loop, 1);
@@ -5674,7 +6527,7 @@ index a1793128..b5e1723f 100644
        }
        if (uv_loop_alive(loop) != 0 ||
            has_pending_idle_provider_work ||
-@@ -2172,7 +2318,13 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2172,7 +2326,13 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      idle_drain_turns = 0;
  
      const int before_exit_code = GetProcessExitCodeOrZero(env);
@@ -5689,7 +6542,7 @@ index a1793128..b5e1723f 100644
      (void)EdgeRuntimePlatformDrainTasks(env);
  
      bool has_pending_before_exit_provider_work = false;
-@@ -2207,6 +2359,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
+@@ -2207,6 +2367,7 @@ int RunEventLoopUntilQuiescent(napi_env env, std::string* error_out) {
      }
    }
  
@@ -5697,7 +6550,7 @@ index a1793128..b5e1723f 100644
    if (!IsProcessExiting(env) && !IsEnvironmentExitRequested(env)) {
      (void)ApplyUnsettledTopLevelAwaitExitCodeIfNeeded(env);
      EmitProcessLifecycleEvent(env, "exit", GetProcessExitCodeOrZero(env), true);
-@@ -2260,6 +2413,7 @@ std::string ExtractProcessTitleFromExecArgv(const std::vector<std::string>& exec
+@@ -2260,6 +2421,7 @@ std::string ExtractProcessTitleFromExecArgv(const std::vector<std::string>& exec
    return title;
  }
  
@@ -5705,7 +6558,7 @@ index a1793128..b5e1723f 100644
  edge_options::EffectiveCliState BuildEffectiveCliStateForCurrentEnv(
      napi_env env,
      const std::vector<std::string>& raw_exec_argv) {
-@@ -2370,6 +2524,26 @@ void ParseNodeStyleFlagsFromSource(napi_env env, const char* source_text) {
+@@ -2370,6 +2532,26 @@ void ParseNodeStyleFlagsFromSource(napi_env env, const char* source_text) {
        g_edge_effective_exec_argv.end(), source_flag_tokens.begin(), source_flag_tokens.end());
    g_edge_process_title = ExtractProcessTitleFromExecArgv(g_edge_effective_exec_argv);
  }
@@ -5732,7 +6585,7 @@ index a1793128..b5e1723f 100644
  
  bool IsPowerOfTwo(uint64_t value) {
    return value != 0 && (value & (value - 1)) == 0;
-@@ -2472,13 +2646,11 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
+@@ -2472,13 +2654,11 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
      }
      return false;
    }
@@ -5749,7 +6602,7 @@ index a1793128..b5e1723f 100644
      error += "--secure-heap must be a power of 2";
    }
    if (!IsPowerOfTwo(secure_heap_min)) {
-@@ -2492,14 +2664,14 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
+@@ -2492,14 +2672,14 @@ bool ConfigureSecureHeapFromExecArgv(std::string* error_out) {
  
    if (CRYPTO_secure_malloc_initialized() == 0 &&
        CRYPTO_secure_malloc_init(static_cast<size_t>(secure_heap), static_cast<size_t>(secure_heap_min)) != 1) {
@@ -5768,7 +6621,7 @@ index a1793128..b5e1723f 100644
  bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
                                    std::string* error_out) {
  #if OPENSSL_VERSION_MAJOR < 3
-@@ -2531,6 +2703,7 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+@@ -2531,6 +2711,7 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
    }
  
    std::string env_openssl_conf;
@@ -5776,7 +6629,7 @@ index a1793128..b5e1723f 100644
    if (const char* env = std::getenv("OPENSSL_CONF"); env != nullptr && env[0] != '\0') {
      env_openssl_conf = env;
      conf_file = env_openssl_conf.c_str();
-@@ -2561,6 +2734,27 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
+@@ -2561,6 +2742,27 @@ bool ConfigureOpenSslFromExecArgv(const std::vector<std::string>& exec_argv,
      return false;
    }
  
@@ -5804,7 +6657,7 @@ index a1793128..b5e1723f 100644
    openssl_config_loaded = true;
    return true;
  #endif
-@@ -2589,7 +2783,12 @@ bool CliSourceRunsMainEntry(const char* source_text) {
+@@ -2589,7 +2791,12 @@ bool CliSourceRunsMainEntry(const char* source_text) {
  }
  
  bool ShouldExposeGc() {
@@ -5818,7 +6671,7 @@ index a1793128..b5e1723f 100644
  }
  
  bool ShouldEnableSharedArrayBufferPerContext() {
-@@ -2914,7 +3113,14 @@ int RunScriptWithGlobals(napi_env env,
+@@ -2914,7 +3121,14 @@ int RunScriptWithGlobals(napi_env env,
      }
      return 1;
    }
@@ -5833,7 +6686,7 @@ index a1793128..b5e1723f 100644
    if (!ConfigureSecureHeapFromExecArgv(error_out)) {
      return 1;
    }
-@@ -3102,6 +3308,18 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3102,6 +3316,18 @@ int RunScriptWithGlobals(napi_env env,
      if (should_abort_worker_bootstrap()) return 1;
      return 1;
    }
@@ -5852,7 +6705,23 @@ index a1793128..b5e1723f 100644
    if (!execute_bootstrapper("internal/per_context/domexception", nullptr)) {
      if (should_abort_worker_bootstrap()) return 1;
      return 1;
-@@ -3303,11 +3521,17 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3227,6 +3453,7 @@ int RunScriptWithGlobals(napi_env env,
+     return 1;
+   }
+ 
++#ifndef EDGE_CEESAFE_OPTIONS
+   // Bridge V8 host dynamic import (napi/v8) into Node's module_wrap callback
+   // registry so import('node:...') from CJS follows Node's ESM pathway.
+   {
+@@ -3283,6 +3510,7 @@ int RunScriptWithGlobals(napi_env env,
+       return 1;
+     }
+   }
++#endif
+ 
+   // Bootstrapped JS may assign these via plain property sets; enforce
+   // Node-like hidden bootstrap hooks before user code starts.
+@@ -3303,11 +3531,17 @@ int RunScriptWithGlobals(napi_env env,
    };
    // Hide `internalBinding` from user-script globals while keeping internal
    // test harness source-mode compatibility.
@@ -5870,7 +6739,7 @@ index a1793128..b5e1723f 100644
  
    const char* source_to_run = source_text;
    const char* selected_main_builtin_id = native_main_builtin_id;
-@@ -3328,6 +3552,11 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3328,6 +3562,11 @@ int RunScriptWithGlobals(napi_env env,
    // Keep it open while the entry source runs so a nested napi_make_callback()
    // cannot drain nextTick or microtasks in the middle of that source.
    edge::CallbackScopeDepthGuard entry_callback_scope(EdgeEnvironmentGet(env));
@@ -5882,7 +6751,7 @@ index a1793128..b5e1723f 100644
    if (selected_main_builtin_id != nullptr && selected_main_builtin_id[0] != '\0') {
      if (EdgeExecuteBuiltin(env, selected_main_builtin_id, &result)) {
        status = napi_ok;
-@@ -3353,6 +3582,8 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3353,6 +3592,8 @@ int RunScriptWithGlobals(napi_env env,
      }
      status = napi_run_script(env, script, &result);
    }
@@ -5891,7 +6760,7 @@ index a1793128..b5e1723f 100644
    entry_callback_scope.Close();
    if (status == napi_ok) {
      napi_value wait_target = result;
-@@ -3414,6 +3645,12 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3414,6 +3655,12 @@ int RunScriptWithGlobals(napi_env env,
    }
  
    bool handled_top_level_exception = false;
@@ -5904,7 +6773,7 @@ index a1793128..b5e1723f 100644
    PendingExceptionInfo top_level_exception = {};
    if (TakePendingExceptionInfo(env, &top_level_exception) &&
        top_level_exception.has_exception &&
-@@ -3430,6 +3667,8 @@ int RunScriptWithGlobals(napi_env env,
+@@ -3430,6 +3677,8 @@ int RunScriptWithGlobals(napi_env env,
      }
      handled_top_level_exception = true;
    }
@@ -5913,7 +6782,7 @@ index a1793128..b5e1723f 100644
  
    (void)DrainProcessTickCallback(env);
    bool has_post_exception = false;
-@@ -3539,7 +3778,7 @@ static napi_status EdgeMakeCallbackWithFlagsImpl(napi_env env,
+@@ -3539,7 +3788,7 @@ static napi_status EdgeMakeCallbackWithFlagsImpl(napi_env env,
          WriteTextToFd(2, fatal_error);
        }
        if (EdgeWorkerEnvIsMainThread(env) && !EdgeWorkerEnvIsInternalThread(env)) {
@@ -5922,7 +6791,7 @@ index a1793128..b5e1723f 100644
        }
        EdgeWorkerEnvRequestStop(env);
        if (uv_loop_t* loop = EdgeGetEnvLoop(env); loop != nullptr) {
-@@ -3661,6 +3900,7 @@ napi_status EdgeMakeCallback(napi_env env,
+@@ -3661,6 +3910,7 @@ napi_status EdgeMakeCallback(napi_env env,
                                    kEdgeMakeCallbackNone);
  }
  
@@ -5930,7 +6799,7 @@ index a1793128..b5e1723f 100644
  napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
    if (env == nullptr) {
      return napi_invalid_arg;
-@@ -3720,7 +3960,9 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
+@@ -3720,7 +3970,9 @@ napi_status EdgeRunCallbackScopeCheckpoint(napi_env env) {
    EdgeCallbackTrace(env, "scope.checkpoint.end", status, 1);
    return status;
  }
@@ -5940,7 +6809,7 @@ index a1793128..b5e1723f 100644
  bool EdgeHandlePendingExceptionNow(napi_env env, bool* handled_out) {
    if (handled_out != nullptr) *handled_out = false;
    if (env == nullptr) return false;
-@@ -3790,7 +4032,7 @@ bool EdgeFinalizeFatalExceptionNow(napi_env env,
+@@ -3790,7 +4042,7 @@ bool EdgeFinalizeFatalExceptionNow(napi_env env,
    }
  
    if (EdgeWorkerEnvIsMainThread(env) && !EdgeWorkerEnvIsInternalThread(env)) {
@@ -5949,7 +6818,7 @@ index a1793128..b5e1723f 100644
    }
  
    EdgeWorkerEnvRequestStop(env);
-@@ -3811,7 +4053,7 @@ void EdgeExitForExceptionInFatalExceptionHandler(napi_env env, napi_value except
+@@ -3811,7 +4063,7 @@ void EdgeExitForExceptionInFatalExceptionHandler(napi_env env, napi_value except
      }
    }
    if (EdgeWorkerEnvIsMainThread(env) && !EdgeWorkerEnvIsInternalThread(env)) {
@@ -5958,7 +6827,7 @@ index a1793128..b5e1723f 100644
    }
    // A worker ends with that code, as Node's Worker::Exit, and stays
    // terminated meanwhile.
-@@ -3825,6 +4067,7 @@ void EdgeExitForExceptionInFatalExceptionHandler(napi_env env, napi_value except
+@@ -3825,6 +4077,7 @@ void EdgeExitForExceptionInFatalExceptionHandler(napi_env env, napi_value except
    }
    (void)unofficial_napi_terminate_execution(env);
  }
@@ -5966,7 +6835,7 @@ index a1793128..b5e1723f 100644
  
  napi_status EdgeInstallConsole(napi_env env) {
    if (env == nullptr) {
-@@ -3922,48 +4165,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
+@@ -3922,48 +4175,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
    const char* fs_script_path = normalized_script_path.empty() ? script_path : normalized_script_path.c_str();
    std::string source = ";";
    g_edge_current_script_path = script_path;
@@ -6015,7 +6884,7 @@ index a1793128..b5e1723f 100644
    const int rc =
        RunScriptWithGlobals(
            env,
-@@ -3973,11 +4174,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
+@@ -3973,11 +4184,6 @@ int EdgeRunScriptFileWithLoop(napi_env env,
            error_out,
            keep_event_loop_alive,
            EdgeBootstrapMode::kMainThread);
@@ -6027,7 +6896,7 @@ index a1793128..b5e1723f 100644
    g_edge_current_script_path.clear();
    return rc;
  }
-@@ -4041,3 +4237,40 @@ void EdgeSetScriptArgv(const std::vector<std::string>& script_argv) {
+@@ -4041,3 +4247,40 @@ void EdgeSetScriptArgv(const std::vector<std::string>& script_argv) {
  void EdgeSetExecArgv(const std::vector<std::string>& exec_argv) {
    g_edge_cli_exec_argv = exec_argv;
  }
@@ -7080,7 +7949,7 @@ index aef5e762..866c3081 100644
                            double async_id,
                            double trigger_async_id,
 diff --git a/src/internal_binding/binding_initializers.h b/src/internal_binding/binding_initializers.h
-index 2f0cb465..7d884db4 100644
+index 2f0cb465..9dab9fb4 100644
 --- a/src/internal_binding/binding_initializers.h
 +++ b/src/internal_binding/binding_initializers.h
 @@ -5,38 +5,38 @@
@@ -7121,9 +7990,10 @@ index 2f0cb465..7d884db4 100644
 +extern "C" napi_value InitInternalOnlyV8(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitMessaging(napi_env env);  // or CeeSafe's
  napi_value InitMksnapshot(napi_env env);
- napi_value InitModuleWrap(napi_env env);
+-napi_value InitModuleWrap(napi_env env);
 -napi_value InitPerformance(napi_env env);
 -napi_value InitPermission(napi_env env);
++extern "C" napi_value InitModuleWrap(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitPerformance(napi_env env);  // or CeeSafe's
 +extern "C" napi_value InitPermission(napi_env env);  // or CeeSafe's
  napi_value InitSea(napi_env env);
@@ -7147,54 +8017,6 @@ index 2f0cb465..7d884db4 100644
  
  }  // namespace internal_binding
  
-diff --git a/src/internal_binding/binding_module_wrap.cc b/src/internal_binding/binding_module_wrap.cc
-index 2c07928c..35a78822 100644
---- a/src/internal_binding/binding_module_wrap.cc
-+++ b/src/internal_binding/binding_module_wrap.cc
-@@ -238,14 +238,8 @@ napi_value GetSymbolsBindingProperty(napi_env env, const char* property_name) {
-   napi_value global = nullptr;
-   if (napi_get_global(env, &global) != napi_ok || global == nullptr) return nullptr;
- 
--  napi_value internal_binding = nullptr;
--  if (!GetNamedProperty(env, global, "internalBinding", &internal_binding) ||
--      !IsFunctionValue(env, internal_binding)) {
--    if (!GetNamedProperty(env, global, "getInternalBinding", &internal_binding) ||
--        !IsFunctionValue(env, internal_binding)) {
--      return nullptr;
--    }
--  }
-+  napi_value internal_binding = EdgeGetInternalBinding(env);
-+  if (!IsFunctionValue(env, internal_binding)) return nullptr;
- 
-   napi_value symbols_name = nullptr;
-   if (napi_create_string_utf8(env, "symbols", NAPI_AUTO_LENGTH, &symbols_name) != napi_ok ||
-@@ -264,6 +258,7 @@ napi_value GetSymbolsBindingProperty(napi_env env, const char* property_name) {
-   return out;
- }
- 
-+#ifndef EDGE_CEESAFE_OPTIONS  // CeeSafe's binding
- std::string GetFirstSourceLine(std::string source_text) {
-   const size_t newline = source_text.find('\n');
-   if (newline != std::string::npos) {
-@@ -311,6 +306,7 @@ void DecorateModuleCompileError(napi_env env,
-     napi_set_named_property(env, err, "stack", decorated_stack);
-   }
- }
-+#endif  // EDGE_CEESAFE_OPTIONS
- 
- void SetNamedValue(napi_env env, napi_value obj, const char* key, napi_value value) {
-   if (obj == nullptr || key == nullptr || value == nullptr) return;
-@@ -637,10 +633,6 @@ napi_value ModuleWrapCtor(napi_env env, napi_callback_info info) {
-           !AdoptModuleCreationResult(env, create_result, instance)) {
-         napi_value err = nullptr;
-         if (napi_get_and_clear_last_exception(env, &err) == napi_ok && err != nullptr) {
--          const std::string resource_name =
--              argc >= 1 && argv[0] != nullptr ? ValueToUtf8(env, argv[0]) : "";
--          const std::string source_text = argc >= 3 && argv[2] != nullptr ? ValueToUtf8(env, argv[2]) : "";
--          DecorateModuleCompileError(env, err, resource_name, source_text);
-           napi_throw(env, err);
-         }
-         delete instance;
 diff --git a/src/internal_binding/binding_performance.cc b/src/internal_binding/binding_performance.cc
 index b365f0f9..7320017c 100644
 --- a/src/internal_binding/binding_performance.cc

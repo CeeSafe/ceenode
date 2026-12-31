@@ -1,0 +1,510 @@
+import napi;
+
+// internalBinding('module_wrap'), the binding behind ES modules and vm's module classes, as Node's module_wrap.cc: modules
+// that are compiled, linked, instantiated and evaluated one step at a time. V8 has the modules, through an extension of the
+// V8 provider's (edge/napi_module_v8.cc), and an object that stands for one keeps it. What a module may be asked when, what
+// it is linked to, and what stops one that runs too long is here. Where Node stops the process at what lib/ never does,
+// this throws.
+
+extern "C" {
+    fn EdgeCeeModuleFree(record: *mut void);
+    fn EdgeCeeModuleBegin(env: *mut void, object: *mut void) -> bool;
+    fn EdgeCeeModuleCompile(env: *mut void, object: *mut void, source: *ScriptSource, realm: *mut void, out: *mut ModuleMade) -> *mut void;
+    fn EdgeCeeModuleSynthetic(
+        env: *mut void,
+        object: *mut void,
+        url: *mut void,
+        realm: *mut void,
+        names: **mut void,
+        count: usize,
+        steps: *mut void,
+    ) -> *mut void;
+    fn EdgeCeeModuleRequests(record: *mut void) -> *mut void;
+    fn EdgeCeeModuleArray(env: *mut void, values: **mut void, count: usize) -> *mut void;
+    fn EdgeCeeModuleLink(record: *mut void, modules: *mut void);
+    fn EdgeCeeModuleLinked(record: *mut void) -> bool;
+    fn EdgeCeeModuleInstantiate(record: *mut void) -> bool;
+    /// 0 when the module can be evaluated, 1 when it can be instantiated, 2 when its evaluation, or that of a module that it
+    /// imports, is under way.
+    fn EdgeCeeModuleReady(record: *mut void) -> i32;
+    fn EdgeCeeModuleEvaluate(record: *mut void, over: extern "C" fn(*mut void) -> i32, data: *mut void, stopped: *mut i32) -> *mut void;
+    /// The line of the source that threw the error: the error keeps it, or here it is, when that is no object. Null for none.
+    fn EdgeCeeModuleErrorLine(env: *mut void, error: *mut void) -> *mut void;
+    fn EdgeCeeModuleStatus(record: *mut void) -> i32;
+    fn EdgeCeeModuleIsAsync(record: *mut void) -> bool;
+    fn EdgeCeeModuleNamespace(record: *mut void) -> *mut void;
+    fn EdgeCeeModulePrintAwaits(record: *mut void);
+    fn EdgeCeeModuleError(record: *mut void) -> *mut void;
+    fn EdgeCeeModuleExport(record: *mut void, name: *mut void, value: *mut void) -> bool;
+    fn EdgeCeeModuleSourceObject(record: *mut void) -> *mut void;
+    fn EdgeCeeModuleSetSourceObject(record: *mut void, object: *mut void);
+    fn EdgeCeeModuleNoSource(record: *mut void);
+    fn EdgeCeeModuleCache(record: *mut void, out: *mut ScriptCache) -> bool;
+    fn EdgeCeeModuleFacade(record: *mut void) -> *mut void;
+    fn EdgeCeeModuleHook(env: *mut void, meta: bool, function: *mut void) -> bool;
+}
+
+/// What came of a source (EdgeCeeModuleMade).
+@repr(C)
+struct ModuleMade {
+    sourceUrl: *mut void;
+    sourceMapUrl: *mut void;
+    awaits: bool;
+    rejected: bool;
+}
+
+// V8's Module::Status.
+const MODULE_UNINSTANTIATED: i32 = 0;
+const MODULE_INSTANTIATING: i32 = 1;
+const MODULE_INSTANTIATED: i32 = 2;
+const MODULE_EVALUATING: i32 = 3;
+const MODULE_EVALUATED: i32 = 4;
+const MODULE_ERRORED: i32 = 5;
+
+// Node's ModulePhase.
+const PHASE_SOURCE: i32 = 1;
+const PHASE_EVALUATION: i32 = 2;
+
+/// V8's Promise::PromiseState and kPromiseHandlerAddedAfterReject.
+const PROMISE_REJECTED: i32 = 2;
+const PROMISE_HANDLED_LATE: i32 = 1;
+
+struct ModuleWrap {
+    /// What the shim knows of the module; the module itself lives as long as the object.
+    record: *mut void;
+    synthetic: bool;
+
+    /// Safety: the shim gave the record to this alone.
+    drop { unsafe { EdgeCeeModuleFree(this.record); } }
+}
+
+impl Class for ModuleWrap {
+    fn name() -> CStr<static> => c"ModuleWrap";
+
+    /// new ModuleWrap(url, context, source, line, column[, cachedData or host-defined option]), or
+    /// new ModuleWrap(url, context, names of the exports, evaluation steps[, the CommonJS module it is for])
+    /// Safety: V8 only reads the object.
+    fn construct(call: Call) -> Result<void, Failure> {
+        let env = call.env();
+        let self = call.receiver();
+        if (call.count() < 3) { return Err(badCall(env, "At least three arguments are wanted")); }
+        let url = textArgument(call, 0)?;
+        let realm = realmArgument(call, 1)?;
+        let synthetic = call.argument(2).isArray()?;
+        if (synthetic && call.argument(3).kind()? != Kind.Function) { return Err(badCall(env, "A function is wanted")); }
+        if (!unsafe { EdgeCeeModuleBegin(env.raw(), self.handle()) }) { return Err(Failure.Pending); }
+        if (synthetic) { syntheticModule(call, url, realm)?; } else { sourceTextModule(call, url, realm)?; }
+        self.set(c"synthetic", env.boolean(synthetic)?)?;
+        self.set(c"url", url)?;
+        if (synthetic && isObjectOrFunction(call.argument(4))?) {
+            self.setProperty(perIsolate(env)?.get(c"imported_cjs_symbol")?, call.argument(4))?;
+        }
+        return self.setProperty(privateSymbols(env)?.get(c"source_map_data_private_symbol")?, env.undefined()?);
+    }
+}
+
+/// Safety: the names are strings, and the steps a function, of the call's scope; the record is the object's from then on.
+fn syntheticModule(call: Call, url: Value, realm: *mut void) -> Result<void, Failure> {
+    let env = call.env();
+    let names = handlesOf(call, 2, true)?;
+    let record = unsafe {
+        EdgeCeeModuleSynthetic(env.raw(), call.receiver().handle(), url.handle(), realm, names.view().ptr, names.length, call.argument(3).handle())
+    };
+    if (record.isNull()) { return Err(Failure.Pending); }
+    return Native.attach(call.receiver(), ModuleWrap { record: record, synthetic: true });
+}
+
+/// The code that is kept of a file, by Node's compile cache or beside the file, is for the default loader's modules; those of
+/// vm bring their own.
+/// Safety: V8 compiles in the call's scope, and reads what the source points to in that call only; the cache's entry is
+/// closed once; the record is the object's from then on.
+fn sourceTextModule(call: Call, url: Value, realm: *mut void) -> Result<void, Failure> {
+    let env = call.env();
+    let self = call.receiver();
+    let code = textArgument(call, 2)?;
+    var source = sourceOf(code, url, url);
+    source.line = offsetArgument(call, 3)?;
+    source.column = offsetArgument(call, 4)?;
+    let extra = call.argument(5);
+    var entry = NOTHING;
+    if (extra.kind()? == Kind.Symbol) {
+        source.id = unsafe { extra.handle() };
+        if (extra.same(perIsolate(env)?.get(c"source_text_module_default_hdo")?)?) {
+            entry = unsafe { EdgeCeeCodeCacheOpen(
+                env.raw(),
+                true,
+                source.filename,
+                source.code,
+                borrow mut source.cache as *mut *u8,
+                borrow mut source.cacheLength as *mut usize,
+            ) };
+            source.cached = !source.cache.isNull();
+        }
+    } else {
+        source.id = NOTHING;
+        if (extra.isArrayBufferView()?) { withCache(mut source, extra)?; }
+    }
+
+    var made = ModuleMade { sourceUrl: NOTHING, sourceMapUrl: NOTHING, awaits: false, rejected: false };
+    let record = unsafe { EdgeCeeModuleCompile(env.raw(), self.handle(), borrow source as *ScriptSource, realm, borrow mut made as *mut ModuleMade) };
+    if (!entry.isNull()) { unsafe { EdgeCeeCodeCacheClose(env.raw(), entry, record, made.rejected); } }
+    if (record.isNull()) { return Err(Failure.Pending); }
+    Native.attach(self, ModuleWrap { record: record, synthetic: false })?;
+    if (made.rejected && entry.isNull()) { return Err(env.throwError("ERR_VM_MODULE_CACHED_DATA_REJECTED", "cachedData buffer was rejected")); }
+    self.set(c"hasTopLevelAwait", env.boolean(made.awaits)?)?;
+    self.set(c"sourceURL", valueOr(env, made.sourceUrl)?)?;
+    return self.set(c"sourceMapURL", valueOr(env, made.sourceMapUrl)?);
+}
+
+fn moduleIn<region s>(call: Call<s>) -> Result<borrow(s) ModuleWrap, Failure> => Native.of<ModuleWrap>(call.receiver());
+
+/// Safety: V8 only reads the module.
+fn moduleStatus(wrap: borrow ModuleWrap) -> i32 => unsafe { EdgeCeeModuleStatus(wrap.record) };
+
+/// A handle of the shim's, or the exception that it threw instead.
+/// Safety: the shim made it in the call's scope.
+fn moduleGave<region s>(env: Env<s>, raw: *mut void) -> Result<Value<s>, Failure> => if (raw.isNull()) Err(Failure.Pending) else Ok(unsafe { env.adopt(raw) });
+
+// Linking.
+
+/// The requests: arrays of a specifier, a phase, and the keys and values of the attributes.
+/// Safety: V8 only reads the module.
+fn requestsOf<region s>(env: Env<s>, wrap: borrow ModuleWrap) -> Result<Value<s>, Failure> => moduleGave(env, unsafe { EdgeCeeModuleRequests(wrap.record) });
+
+/// A new array of these, whatever a program has made of Array.prototype.
+/// Safety: the handles are of the call's scope.
+fn moduleArray<region s>(env: Env<s>, handles: borrow Vector<*mut void>) -> Result<Value<s>, Failure> =>
+    moduleGave(env, unsafe { EdgeCeeModuleArray(env.raw(), handles.view().ptr, handles.length) });
+
+/// getModuleRequests(): { specifier, attributes, phase } for each, frozen
+/// Safety: as moduleArray.
+fn getModuleRequests(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let requests = requestsOf(env, moduleIn(call)?)?;
+    let count = requests.length()?;
+    var made = Vector<*mut void>.withCapacity(count as usize)?;
+    for (i in 0..count) {
+        let request = requests.at(i)?;
+        let attributes = env.nullObject()?;
+        var at: u32 = 2;
+        while (at < request.length()?) {
+            attributes.defineKey(request.at(at)?, request.at(at + 1)?, true, true, true)?;
+            at += 2;
+        }
+        attributes.freeze()?;
+        let entry = env.nullObject()?;
+        entry.set(c"specifier", request.at(0)?)?;
+        entry.set(c"attributes", attributes)?;
+        entry.set(c"phase", request.at(1)?)?;
+        entry.freeze()?;
+        made.push(unsafe { entry.handle() })?;
+    }
+    return moduleArray(env, borrow made);
+}
+
+/// What tells a request from others: its specifier and its attributes, but not its phase. Each part comes after its length.
+fn requestKey(request: Value) -> Result<String, Failure> {
+    var key = Vector<u8>.create();
+    for (i in 0..request.length()?) {
+        if (i == 1) { continue; }
+        let part = request.at(i)?.utf8()?;
+        digitsTo(mut key, part.length as u64, 1)?;
+        key.push(':' as u8)?;
+        key.extend(part.view())?;
+    }
+    return match (String.fromUtf8(key)) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(badCall(request.env(), "The request is no text")),
+    };
+}
+
+/// The same to be read, as Node writes it.
+fn requestName(request: Value) -> Result<Vector<u8>, Failure> {
+    var name = Vector<u8>.create();
+    let count = request.length()?;
+    name.extend("ModuleCacheKey(\"".bytes())?;
+    name.extend(request.at(0)?.utf8()?.view())?;
+    name.push('"' as u8)?;
+    var at: u32 = 2;
+    while (at < count) {
+        name.extend((if (at == 2) ", {" else ", ").bytes())?;
+        name.extend(request.at(at)?.utf8()?.view())?;
+        name.extend(": ".bytes())?;
+        name.extend(request.at(at + 1)?.utf8()?.view())?;
+        at += 2;
+    }
+    if (count > 2) { name.push('}' as u8)?; }
+    name.push(')' as u8)?;
+    return Ok(name);
+}
+
+/// link(modules): the module for each request. Requests that differ in their phase only have the same one.
+/// Safety: the array is the module's alone, and V8 only keeps it.
+fn linkModule(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let wrap = moduleIn(call)?;
+    let given = call.argument(0);
+    if (call.count() != 1 || !given.isArray()?) { return Err(badCall(env, "An array of modules is wanted")); }
+    let requests = requestsOf(env, wrap)?;
+    let count = requests.length()?;
+    if (given.length()? != count) { return Err(badCall(env, "A module for each request is wanted")); }
+
+    var each = Vector<*mut void>.withCapacity(count as usize)?;
+    for (i in 0..count) { each.push(unsafe { given.at(i)?.handle() })?; }
+    let modules = moduleArray(env, borrow each)?;
+    if (count > 1) { sameForSame(env, requests, modules)?; }
+    for (i in 0..count) { let _ = Native.of<ModuleWrap>(modules.at(i)?)?; }
+    unsafe { EdgeCeeModuleLink(wrap.record, modules.handle()); }
+    return env.undefined();
+}
+
+fn sameForSame(env: Env, requests: Value, modules: Value) -> Result<void, Failure> {
+    let count = requests.length()?;
+    var last = HashMap<String, u32>.create();
+    for (i in 0..count) { let _ = last.put(requestKey(requests.at(i)?)?, i)?; }
+    if (last.length() == count as usize) { return Ok(); }
+    for (i in 0..count) {
+        let key = requestKey(requests.at(i)?)?;
+        let other = *(last.get(borrow key) ?? { continue; });
+        if (other == i || modules.at(i)?.same(modules.at(other)?)?) { continue; }
+        var text = Vector<u8>.create();
+        text.extend("Module request '".bytes())?;
+        text.extend(requestName(requests.at(i)?)?.view())?;
+        text.extend("' at index ".bytes())?;
+        digitsTo(mut text, i as u64, 1)?;
+        text.extend(" must be linked to the same module requested at index ".bytes())?;
+        digitsTo(mut text, other as u64, 1)?;
+        return Err(match (String.fromUtf8(text)) {
+            Ok(message) => env.throwTypeError("ERR_MODULE_LINK_MISMATCH", message.view()),
+            Err(_) => env.throwTypeError("ERR_MODULE_LINK_MISMATCH", ""),
+        });
+    }
+    return Ok();
+}
+
+/// Safety: V8 instantiates in the call's scope.
+fn instantiateModule(call: Call) -> Result<Value, Failure> {
+    let wrap = moduleIn(call)?;
+    if (!unsafe { EdgeCeeModuleLinked(wrap.record) }) { return Err(call.env().throwError("ERR_VM_MODULE_LINK_FAILURE", "module is not linked")); }
+    let status = moduleStatus(wrap);
+    // V8 has nothing to do for one that is instantiated.
+    if (status < MODULE_INSTANTIATED) {
+        if (unsafe { EdgeCeeModuleReady(wrap.record) } != 1) { return Err(evaluating(call.env())); }
+        if (!unsafe { EdgeCeeModuleInstantiate(wrap.record) }) { return Err(Failure.Pending); }
+    }
+    return call.env().undefined();
+}
+
+// Evaluating.
+
+/// Refuses what V8 ends the process for.
+/// Safety: V8 only reads the modules.
+fn evaluable(env: Env, wrap: borrow ModuleWrap) -> Result<void, Failure> => match (unsafe { EdgeCeeModuleReady(wrap.record) }) {
+    0 => Ok(),
+    1 => Err(notInstantiated(env)),
+    _ => Err(evaluating(env)),
+};
+
+fn evaluating(env: Env) -> Failure => env.throwError("ERR_VM_MODULE_STATUS", "Module status must not be evaluating");
+
+fn notInstantiated(env: Env) -> Failure => env.throwError("ERR_MODULE_NOT_INSTANTIATED", "Module is not instantiated");
+
+/// evaluate(timeout or -1, breakOnSigint): a promise
+/// Safety: the watch lives on this stack until V8 has called `watchOver` with it, which ends its thread; no other call has it.
+fn evaluateModule(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let wrap = moduleIn(call)?;
+    if (call.count() != 2 || call.argument(0).kind()? != Kind.Number) { return Err(badCall(env, "A number and a boolean are wanted")); }
+    let timeout = saturatingTruncate<i64>(call.argument(0).asNumber()?);
+    let breakOnSigint = boolArgument(call, 1)?;
+    evaluable(env, wrap)?;
+    let watch = scriptWatch(env, timeout, breakOnSigint);
+    if (!watchBegins(borrow watch)) { return Err(env.throwError("ERR_OPERATION_FAILED", "The module's watchdog did not start")); }
+    var stopped = 0;
+    let result = unsafe { EdgeCeeModuleEvaluate(wrap.record, watchOver, borrow watch as *ScriptWatch as *mut void, borrow mut stopped as *mut i32) };
+    if (stopped == WATCH_TIMED_OUT) { return Err(errorNamed(env, "ERR_SCRIPT_EXECUTION_TIMEOUT", timeoutText(timeout)?)); }
+    if (stopped == WATCH_INTERRUPTED) { return Err(env.throwError("ERR_SCRIPT_EXECUTION_INTERRUPTED", INTERRUPTED_TEXT)); }
+    return moduleGave(env, result);
+}
+
+/// Throws what the promise was rejected with, if it was: lib/ is told that somebody has seen to the rejection.
+/// Safety: V8 only reads the error's message.
+fn throwRejection(env: Env, promise: Value) -> Result<void, Failure> {
+    var state: i32 = 0;
+    var result = NOTHING;
+    var has = false;
+    let status = unsafe { unofficial_napi_get_promise_details(
+        env.raw(), promise.handle(), borrow mut state as *mut i32, borrow mut result as *mut *mut void, borrow mut has as *mut bool) };
+    if (status != 0 || state != PROMISE_REJECTED) { return Ok(); }
+    let error = valueOr(env, result)?;
+    if (envHeld(env, borrow envLoopFor(env)?.rejectCallback)? is Some(callback)) {
+        let undefined = env.undefined()?;
+        let _ = callback.call(undefined, [env.int32(PROMISE_HANDLED_LATE)?, promise, undefined][..])?;
+    }
+    let shown = unsafe { EdgeCeeModuleErrorLine(env.raw(), error.handle()) };
+    if (!shown.isNull()) { sourceLinePrinted(env, unsafe { env.adopt(shown) }.utf8()?.view())?; }
+    return Err(env.throw_(error));
+}
+
+fn throwIfPromiseRejected(call: Call) -> Result<Value, Failure> {
+    throwRejection(call.env(), call.argument(0))?;
+    return call.env().undefined();
+}
+
+/// evaluateSync(filename, the filename of who requires it): the namespace
+/// Safety: V8 evaluates in the call's scope.
+fn evaluateSync(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let wrap = moduleIn(call)?;
+    evaluable(env, wrap)?;
+    let promise = moduleGave(env, unsafe { EdgeCeeModuleEvaluate(wrap.record, watchOver, NOTHING, 0 as *mut i32) })?;
+    throwRejection(env, promise)?;
+    if (!unsafe { EdgeCeeModuleIsAsync(wrap.record) }) { return moduleGave(env, unsafe { EdgeCeeModuleNamespace(wrap.record) }); }
+    if (optionOn(env, "--experimental-print-required-tla")?) { unsafe { EdgeCeeModulePrintAwaits(wrap.record); } }
+    var text = Vector<u8>.create();
+    text.extend("require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla.".bytes())?;
+    if (call.argument(1).kind()? == Kind.String) {
+        text.extend("\n  From ".bytes())?;
+        text.extend(call.argument(1).utf8()?.view())?;
+    }
+    if (call.argument(0).kind()? == Kind.String) {
+        text.extend("\n  Requiring ".bytes())?;
+        text.extend(call.argument(0).utf8()?.view())?;
+    }
+    return Err(errorNamed(env, "ERR_REQUIRE_ASYNC_MODULE", text));
+}
+
+// What a module has.
+
+/// setExport(name, value), of a synthetic module
+/// Safety: the handles are the call's.
+fn setExport(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let wrap = moduleIn(call)?;
+    if (!wrap.synthetic || call.count() != 2) { return Err(badCall(env, "A synthetic module, a name and a value are wanted")); }
+    let name = textArgument(call, 0)?;
+    if (!unsafe { EdgeCeeModuleExport(wrap.record, name.handle(), call.argument(1).handle()) }) { return Err(Failure.Pending); }
+    return env.undefined();
+}
+
+/// Safety: the handles are the call's.
+fn setModuleSourceObject(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let wrap = moduleIn(call)?;
+    if (call.count() != 1 || !isObjectOrFunction(call.argument(0))?) { return Err(badCall(env, "An object is wanted")); }
+    if (isGiven(moduleGave(env, unsafe { EdgeCeeModuleSourceObject(wrap.record) })?)?) { return Err(badCall(env, "The module has a source object")); }
+    unsafe { EdgeCeeModuleSetSourceObject(wrap.record, call.argument(0).handle()); }
+    return env.undefined();
+}
+
+/// Safety: as setModuleSourceObject.
+fn getModuleSourceObject(call: Call) -> Result<Value, Failure> {
+    let wrap = moduleIn(call)?;
+    let object = moduleGave(call.env(), unsafe { EdgeCeeModuleSourceObject(wrap.record) })?;
+    if (isGiven(object)?) { return Ok(object); }
+    unsafe { EdgeCeeModuleNoSource(wrap.record); }
+    return Err(Failure.Pending);
+}
+
+/// createCachedData(), of a source text module that has not run
+/// Safety: V8's bytes are copied, and then freed.
+fn moduleCachedData(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let wrap = moduleIn(call)?;
+    if (wrap.synthetic || moduleStatus(wrap) >= MODULE_EVALUATING) { return Err(badCall(env, "A source text module that has not been evaluated is wanted")); }
+    var cache = ScriptCache { data: 0 as *u8, length: 0, owner: NOTHING };
+    if (!unsafe { EdgeCeeModuleCache(wrap.record, borrow mut cache as *mut ScriptCache) }) { return env.buffer([]); }
+    let copy = env.buffer(unsafe { Slice.fromRaw(cache.data, cache.length) });
+    unsafe { EdgeCeeCacheFree(cache.owner); }
+    return copy;
+}
+
+/// Safety: the module is instantiated.
+fn getNamespace(call: Call) -> Result<Value, Failure> {
+    let wrap = moduleIn(call)?;
+    if (moduleStatus(wrap) < MODULE_INSTANTIATED) { return Err(notInstantiated(call.env())); }
+    return moduleGave(call.env(), unsafe { EdgeCeeModuleNamespace(wrap.record) });
+}
+
+fn getStatus(call: Call) -> Result<Value, Failure> => call.env().int32(moduleStatus(moduleIn(call)?));
+
+/// Safety: the module has an error.
+fn getModuleError(call: Call) -> Result<Value, Failure> {
+    let wrap = moduleIn(call)?;
+    if (moduleStatus(wrap) != MODULE_ERRORED) { return Err(badCall(call.env(), "A module that failed is wanted")); }
+    return moduleGave(call.env(), unsafe { EdgeCeeModuleError(wrap.record) });
+}
+
+impl Methods for ModuleWrap {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"link", call: linkModule },
+        1 => Method { name: c"getModuleRequests", call: getModuleRequests },
+        2 => Method { name: c"instantiate", call: instantiateModule },
+        3 => Method { name: c"evaluateSync", call: evaluateSync },
+        4 => Method { name: c"evaluate", call: evaluateModule },
+        5 => Method { name: c"setExport", call: setExport },
+        6 => Method { name: c"setModuleSourceObject", call: setModuleSourceObject },
+        7 => Method { name: c"getModuleSourceObject", call: getModuleSourceObject },
+        8 => Method { name: c"createCachedData", call: moduleCachedData },
+        9 => Method { name: c"getNamespace", call: getNamespace },
+        10 => Method { name: c"getStatus", call: getStatus },
+        11 => Method { name: c"getError", call: getModuleError },
+        _ => null,
+    };
+}
+
+// The binding.
+
+/// Safety: the function is the call's, and the env's context keeps it.
+fn hooked(call: Call, meta: bool) -> Result<Value, Failure> {
+    let env = call.env();
+    if (call.count() != 1 || call.argument(0).kind()? != Kind.Function) { return Err(badCall(env, "A function is wanted")); }
+    if (!unsafe { EdgeCeeModuleHook(env.raw(), meta, call.argument(0).handle()) }) { return Err(Failure.Pending); }
+    return env.undefined();
+}
+
+fn setImportModuleDynamicallyCallback(call: Call) -> Result<Value, Failure> => hooked(call, false);
+
+fn setInitializeImportMetaObjectCallback(call: Call) -> Result<Value, Failure> => hooked(call, true);
+
+/// createRequiredModuleFacade(module): the namespace of one that has __esModule as well as all that the module exports
+/// Safety: V8 makes it in the call's scope.
+fn createRequiredModuleFacade(call: Call) -> Result<Value, Failure> {
+    let env = call.env();
+    let wrap = Native.of<ModuleWrap>(call.argument(0))?;
+    if (moduleStatus(wrap) != MODULE_EVALUATED || unsafe { EdgeCeeModuleIsAsync(wrap.record) }) {
+        return Err(badCall(env, "A module that has been evaluated, without waiting, is wanted"));
+    }
+    return moduleGave(env, unsafe { EdgeCeeModuleFacade(wrap.record) });
+}
+
+struct ModuleHooks {}
+
+impl Methods for ModuleHooks {
+    fn method(index: usize) -> Method<static>? => match (index) {
+        0 => Method { name: c"setImportModuleDynamicallyCallback", call: setImportModuleDynamicallyCallback },
+        1 => Method { name: c"setInitializeImportMetaObjectCallback", call: setInitializeImportMetaObjectCallback },
+        2 => Method { name: c"createRequiredModuleFacade", call: createRequiredModuleFacade },
+        3 => Method { name: c"throwIfPromiseRejected", call: throwIfPromiseRejected },
+        _ => null,
+    };
+}
+
+fn moduleWrapBinding(env: Env) -> Result<Value, Failure> {
+    let binding = env.object()?;
+    binding.set(c"ModuleWrap", classOf<ModuleWrap>(env)?)?;
+    binding.methods<ModuleHooks>()?;
+    binding.set(c"kUninstantiated", env.int32(MODULE_UNINSTANTIATED)?)?;
+    binding.set(c"kInstantiating", env.int32(MODULE_INSTANTIATING)?)?;
+    binding.set(c"kInstantiated", env.int32(MODULE_INSTANTIATED)?)?;
+    binding.set(c"kEvaluating", env.int32(MODULE_EVALUATING)?)?;
+    binding.set(c"kEvaluated", env.int32(MODULE_EVALUATED)?)?;
+    binding.set(c"kErrored", env.int32(MODULE_ERRORED)?)?;
+    binding.set(c"kEvaluationPhase", env.int32(PHASE_EVALUATION)?)?;
+    binding.set(c"kSourcePhase", env.int32(PHASE_SOURCE)?)?;
+    return Ok(binding);
+}
+
+/// Safety: `enter`'s; the host's binding registry calls this with its env.
+@export("InitModuleWrap")
+unsafe fn initModuleWrap(env: *mut napi_env__) -> *mut napi_value__ => enter(env as *mut void, moduleWrapBinding) as *mut napi_value__;

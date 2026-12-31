@@ -57,6 +57,7 @@ the C++ between them is replaced one binding at a time over N-API, starting from
 | `util` (`util.getCallSites()`, `util.parseEnv()`, what `util.inspect()` asks of promises, proxies, maps and class names, and what lib/ asks of the engine besides) | `edge_util.cc`, `binding_util.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `errors` (what becomes of an error that nobody caught: what is printed, asked of `lib/` and reported, and the exit code) | `edge_errors_binding.cc`, and what `edge_runtime.cc` had of the same | Node 24.13.1: the same output, where the C++ differs |
 | `contextify` (`vm`: contexts over an object and without one, scripts, `compileFunction()`, time limits, `breakOnSigint`, code caches and `measureMemory()`; and how CommonJS modules are compiled and ES modules told from them) | the binding in `edge_module_loader.cc` and the V8 provider's | Node 24.13.1: the same output, where the C++ differs |
+| `module_wrap` (ES modules: linking, instantiating and evaluating them, `import()`, `import.meta`, `require()` of one; and `vm.SourceTextModule` and `vm.SyntheticModule`) | `binding_module_wrap.cc` and the V8 provider's | Node 24.13.1: the same output, where the C++ differs |
 | `types` (`util.types`, and `lib/`'s checks of what it is given) | the binding in `edge_util.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `crypto`: digests, HMAC, random bytes, primes and the switches (`createHash()`, `hash()`, `createHmac()`, `randomBytes()` and its kin, `generatePrime()`, `checkPrime()`, `timingSafeEqual()`, `setFips()`, `setEngine()`, `secureHeapUsed()`); keys, their making and their forms (`KeyObject`, `createPrivateKey()` and its kin, `generateKeyPair()`, `generateKey()`, JWKs, keys in messages); ciphers (`createCipheriv()`, `createDecipheriv()`, `publicEncrypt()` and its kin, `getCiphers()`, `getCipherInfo()`); signatures (`createSign()`, `createVerify()`, `sign()`, `verify()`); key agreement (`createDiffieHellman()`, `getDiffieHellman()`, `createECDH()`, `diffieHellman()`, `encapsulate()`, `decapsulate()`) and derivation (`hkdf()`, `pbkdf2()`, `scrypt()`, `argon2()`); what `subtle` does with all of these; and certificates (`X509Certificate`, `Certificate`'s signed public keys), secure contexts (`tls.createSecureContext()`) and root certificates (`tls.getCACertificates()`, `tls.setDefaultCACertificates()`, `NODE_EXTRA_CA_CERTS`, `--use-system-ca`) | `binding_crypto.cc`, `edge_crypto_binding.cc`, `edge_crypto_bio.cc`, `edge_crypto.cc` | Node 24.13.1: the same output, where the C++ differs |
 | `constants` (`os.constants`, `fs.constants`, `crypto.constants`, `zlib.constants`, `require('constants')`) | `binding_constants.cc` | Node 24.13.1: the same output, where the C++ differs |
@@ -90,13 +91,12 @@ forty of the options' and the permission model's (`test-permission-*`, `test-cli
 `async_wrap`'s (`test-promise-hook-*`, six of `async-hooks/`, `test-async-hooks-recursive-stack-runInAsyncScope`,
 `test-domain-async-id-map-leak`, `test-queue-microtask-uncaught-asynchooks`, `sequential/test-async-wrap-getasyncid` and
 `sequential/test-without-async-context-frame`), `test-util-inspect`,
-twenty-odd of `vm`'s, and
-others that the patch's changes to the runtime mend: 86 fail in the last run, and a few more or fewer as races are lost
-or won. Four of them pass on the C++ build:
+twenty-odd of `vm`'s, twenty-one of ES modules' and of `vm`'s modules (`test-vm-module-*`, `es-module/test-esm-detect-ambiguous`,
+`module-hooks/test-async-loader-hooks-*never-settling*` and others), and
+others that the patch's changes to the runtime mend: 64 fail in the last run, and a few more or fewer as races are lost
+or won. Two of them pass on the C++ build:
 `test-process-env-allowed-flags-are-documented`, as the inspector's options are taken here though Edge.js has no
-inspector; `es-module/test-vm-synthetic-module-leak`, which makes 4,096 modules in a heap of 16 MB, as `vm`'s module classes,
-which are C++ still, let none go; `es-module/test-vm-source-text-module-leak`, which counts the modules that are left with
-`v8.queryObjects()`, and that finds none on the C++ build; and, in some runs, `test-process-finalization`, whose object V8's scavenger takes when it runs just before the worker's exit, on either
+inspector; and, in some runs, `test-process-finalization`, whose object V8's scavenger takes when it runs just before the worker's exit, on either
 build, where that of Node's older V8 leaves it. `test-worker-stack-overflow-stack-size`, which crashes on the C++ build,
 fails here on a busy machine, as V8 compiles its function later in one worker than in another. The others that differ
 from run to run are races that the C++ build has as well: `test-worker-terminate-microtask-loop`, `test-worker-nexttick-terminate`,
@@ -608,6 +608,20 @@ Known gaps:
   a strict `x = 5` for a name that the sandbox only inherits is a ReferenceError (`globalThis.x = 5` is not). A
   parameter's name that is none is a SyntaxError, where Node stops the process. A measurement of memory that is to be done
   at once is done before the process ends, as in Node. Not here: `breakOnFirstLine`, as there is no inspector.
+- `module_wrap` follows Node's module_wrap.cc. The V8 part is a shim, `napi_module_v8.cc`; the arguments, the linking, the
+  watches of time and of SIGINT, the errors and the code caches are CeeSafe's. An object that stands for a module holds
+  it, and what it was linked with, in a way that V8's collector sees, so that modules that import one another go when
+  nobody else has them, where Edge.js's C++ let none go. A module of a context with microtasks of its own has them run
+  before its time is up; `getNamespace()`, `getError()`, a request that is linked to two modules, and one that is not
+  linked, have Node's errors, with the line of the source that they are of; and `import()` and `import.meta` ask lib/
+  directly, without a function on `process`. An `import()` that does not settle no longer keeps the process going: it ends
+  with 13, as in Node. A program for `-e` that is an ES module no longer finds `require()`, `__filename` and `__dirname` on
+  the global object, so that one that has both `require()` and a top-level `await` is told so. This V8 is newer than
+  Node's, and ends the process when a module is instantiated or evaluated that imports one whose evaluation is
+  under way (`import()` waits for that, and lib/ refuses such a `require()`); so `vm`'s classes throw
+  `ERR_VM_MODULE_STATUS` for it, where Node lets a source text module do it. The promise of `evaluate()` in a context
+  with microtasks of its own settles a microtask sooner. Where Node stops the process on misuse this throws. Not here:
+  `WebAssembly.compileStreaming()` and `instantiateStreaming()`, which are another binding's.
 - `types` asks V8 for the kind of a value, as Node's node_types.cc does, where the C++ called the prototypes' methods to
   see whether they threw: an async generator is an async function, a prototype that was changed changes nothing, and
   `isRegExp()` of an object takes 0.1 µs, not 10.

@@ -71,6 +71,7 @@ same task_queue "$N" task-queue-dump.js
 same util "$N" util-dump.js
 same errors "$N" errors-dump.js
 same "vm and its contexts" "$N" contextify-dump.js
+same "ES modules and vm's" "$N" module-wrap-dump.js
 # Secure mode needs root, to make set-user-id copies: `docker run --user root ...`.
 if [ "$(id -u)" = 0 ]; then
   bash $T/credentials-secure.sh "$N" > "$d/want" && bash $T/credentials-secure.sh "$S" > "$d/got" && diff "$d/want" "$d/got" \
@@ -138,6 +139,7 @@ misuse async-wrap-misuse.js
 misuse task-queue-misuse.js
 misuse util-misuse.js
 misuse contextify-misuse.js
+misuse module-wrap-misuse.js
 misuse stream-under-misuse.js
 # Tests that start with V8's --allow-natives-syntax or --expose-externalize-string (test-os-fast, test-fs-write and others)
 # fail on the C++ build, where Edge.js ignores both; the patch passes them on.
@@ -229,7 +231,8 @@ misuse stream-under-misuse.js
 # Two fail on both builds: test-node-output-sourcemaps, for code made with eval(), and test-node-output-v8-warning, which wants
 # asm.js. test-node-output-vm and test-throw-*-traced fail on the C++ build, whose vm throws anew what its code threw.
 # The contextify binding's are vm's (test-vm-*, in four folders), and those of the REPL's contexts, compiling and import() in scripts;
-# some thirty fail on the C++ build. Those of vm's module classes are module_wrap's, which is C++ still, and seven of them fail.
+# some thirty fail on the C++ build. The module_wrap binding's are all of test/es-module and test/module-hooks; some twenty fail on the
+# C++ build. test-wasm-web-api wants a binding that Edge.js does not have.
 # The options and permission bindings' are those of the command line, NODE_OPTIONS, files of variables and of options, the
 # compile cache and --permission, which the C++ build ignores. Of them test-process-env-allowed-flags-are-documented and
 # test-cli-node-print-help want a build without an inspector to refuse --cpu-prof, --inspect and their kin, which are
@@ -288,7 +291,9 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   ls test/parallel | sed -nE 's/^(test-(timers?|set(immediate|interval|timeout)|immediate|clear|next-?tick|process-(next-tick|beforeexit|exit|emitwarning|exception|uncaught)|.*unhandled|.*uncaught|.*rejection|exception-handler|event-loop|beforeexit|unref|ref-|stream-.*tick).*)\.(js|mjs)$/parallel\/\1/Ip'
   ls test/parallel | sed -nE 's/^(test-(errors?|assert|callsite|source-map|node-output|throw|fatal|global|console|stack|internal-errors|internal-util).*)\.(js|mjs)$/parallel\/\1/p'
   ls test/parallel | sed -nE 's/^(test-(vm-|repl-(context|require-context)|domain-vm|async-hooks-vm|worker-vm|trace-events-vm|event-emitter-emit-context|compile-|intl).*)\.(js|mjs)$/parallel\/\1/p'
-  ls test/es-module | sed -nE 's/^(test-vm-.*|test-esm-cjs-load-error-note)\.(js|mjs)$/es-module\/\1/p'
+  ls test/es-module | sed -nE 's/^(test-.*)\.(js|mjs)$/es-module\/\1/p'
+  ls test/module-hooks | sed -nE 's/^(test-.*)\.(js|mjs)$/module-hooks\/\1/p'
+  echo parallel/test-internal-module-wrap
   ls test/sequential | sed -nE 's/^(test-vm-.*)\.js$/sequential\/\1/p'
   ls test/known_issues | sed -nE 's/^(test-(vm-|repl-require).*)\.js$/known_issues\/\1/p'
   echo es-module/test-cjs-legacyMainResolve-permission
@@ -298,7 +303,7 @@ cd /work/node-src-24.13.1 && { ls test/parallel | sed -nE 's/^(test-(os|.*blockl
   | grep -vE 'test-permission-(allow-wasi-cli|wasi)$|test-force-repl$|test-max-old-space-size-percentage$' \
   | grep -vE 'test-repl-underscore$' \
   | grep -vE 'test-zlib-unused-weak$' \
-  | grep -vE 'test-vm-module-(after-evaluate|basic|instantiate|linkmodulerequests)$|test-vm-timeout-escape-promise-module(-2)?$|test-vm-(source-text|synthetic)-module-leak$' \
+  | grep -vE 'es-module/test-wasm-(web-api|memory-out-of-bound)$' \
   | grep -vE 'test-promise-swallowed-event$' \
   | grep -vE 'test-node-output-(sourcemaps|v8-warning)$' \
   | grep -vE 'test-icu-data-dir$' \
