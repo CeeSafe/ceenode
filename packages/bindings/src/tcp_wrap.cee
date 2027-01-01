@@ -8,7 +8,7 @@ import napi;
 // whether the socket can be read and written. A handle has `reading`, `onconnection` and the owner symbol from the
 // start, as Node's template gives them.
 // Once a handle has closed and its close callback has run, Node's wrap is gone and every method here answers
-// UV_EBADF; until then libuv is asked, which answers for a handle that is closing.
+// UV_EBADF(); until then libuv is asked, which answers for a handle that is closing.
 // Edge.js's C++ finds a handle's stream, and the class, through the C functions at the end.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 
@@ -37,9 +37,9 @@ fn tcpDescriptor(number: f64) -> i32 {
 fn tcpOpen(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     let fd = tcpDescriptor(call.argument(0).toNumber()?);
-    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF as i32); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF() as i32); }
     return env.int32(unsafe { uv_tcp_open(tcpHandle(own), fd) });
 }
 
@@ -49,7 +49,7 @@ fn tcpOpen(call: Call) -> Result<Value, Failure> {
 fn tcpBindWith<region s>(call: Call<s>, family: i32) -> Result<Value<s>, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     let text = jsCString(call.argument(0))?;
     let port = call.argument(1).toInt32()?;
     var flags: u32 = 0;
@@ -60,7 +60,7 @@ fn tcpBindWith<region s>(call: Call<s>, family: i32) -> Result<Value<s>, Failure
     var storage: sockaddr_storage;
     var error = unsafe { addressFor(family, text.view().ptr as *CChar, truncate<u32>(port), borrow mut storage as *mut sockaddr_storage) };
     if (error == 0) {
-        if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
+        if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL() as i32); }
         error = unsafe { uv_tcp_bind(tcpHandle(own), borrow storage as *sockaddr_storage as *sockaddr, flags) };
     }
     return env.int32(error);
@@ -74,7 +74,7 @@ fn tcpBind6(call: Call) -> Result<Value, Failure> => tcpBindWith(call, AF_INET6)
 fn tcpListen(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     return streamListenOn(env, own, call.argument(0).toInt32()?);
 }
 
@@ -106,7 +106,7 @@ fn tcpConnectWith<region s>(call: Call<s>, family: i32) -> Result<Value<s>, Fail
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
     if (!uint32Valued(call.argument(2))?) { return Err(streamMisuse(env, "The \"port\" argument must be an unsigned 32-bit integer")); }
     let port = call.argument(2).asUint32()?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     let request = call.argument(0);
     if (request.kind()? != Kind.Object) { return Err(streamMisuse(env, "The \"req\" argument must be an object")); }
     let text = call.argument(1);
@@ -115,7 +115,7 @@ fn tcpConnectWith<region s>(call: Call<s>, family: i32) -> Result<Value<s>, Fail
     var storage: sockaddr_storage;
     let error = unsafe { addressFor(family, ip.view().ptr as *CChar, port, borrow mut storage as *mut sockaddr_storage) };
     if (error != 0) { return env.int32(error); }
-    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL() as i32); }
     let start = TcpStart { handle: tcpHandle(own), address: borrow storage as *sockaddr_storage as *sockaddr, ip: upToZero(ip.view()), port: port };
     return streamConnect(env, own, call.receiver(), request, "TCPCONNECTWRAP", c"ConnectWrap", true, borrow start);
 }
@@ -131,10 +131,10 @@ fn tcpConnect6(call: Call) -> Result<Value, Failure> => tcpConnectWith(call, AF_
 fn tcpNameWith<region s>(call: Call<s>, peer: bool) -> Result<Value<s>, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     let out = call.argument(0);
     if (!objectLike(out)?) { return Err(streamMisuse(env, "The \"out\" argument must be an object")); }
-    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF as i32); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF() as i32); }
     var storage: sockaddr_storage;
     var size = STORAGE_SIZE;
     let place = borrow mut storage as *mut sockaddr_storage as *mut sockaddr;
@@ -155,7 +155,7 @@ fn tcpPeerName(call: Call) -> Result<Value, Failure> => tcpNameWith(call, true);
 fn tcpSetNoDelay(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     let enable = if (streamTrue(call.argument(0))?) 1 else 0;
     return env.int32(unsafe { uv_tcp_nodelay(tcpHandle(own), enable) });
 }
@@ -165,7 +165,7 @@ fn tcpSetNoDelay(call: Call) -> Result<Value, Failure> {
 fn tcpSetKeepAlive(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     let enable = call.argument(0).toInt32()?;
     let given = call.argument(1);
     let delay = if (given.kind()? == Kind.Number) given.asUint32()? else 0;
@@ -178,7 +178,7 @@ fn tcpSetKeepAlive(call: Call) -> Result<Value, Failure> {
 fn tcpReset(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TCP, STREAM_TCP_SERVER)?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     if (streamState(own) != STREAM_OPEN) { return env.int32(0); }
     let answer = streamShutReset(own);
     if (answer == 0) { streamOnClose(env, call.receiver(), call.argument(0))?; }

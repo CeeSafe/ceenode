@@ -2,7 +2,7 @@
 
 @header("uv.h")
 extern "C" {
-    @ctype("pthread_barrier_t")
+    @ctype("uv_barrier_t")
     struct pthread_barrier_t;
     @ctype("pthread_cond_t")
     struct pthread_cond_t;
@@ -10,7 +10,7 @@ extern "C" {
     struct pthread_mutex_t;
     @ctype("pthread_rwlock_t")
     struct pthread_rwlock_t;
-    @ctype("sem_t")
+    @ctype("uv_sem_t")
     struct sem_t;
     struct sockaddr_in;
     struct sockaddr_storage;
@@ -288,92 +288,6 @@ extern "C" {
     }
     @ctype("uv_errno_t")
     enum uv_errno_t: i32;
-    const UV_E2BIG: uv_errno_t = -7;
-    const UV_EACCES: uv_errno_t = -13;
-    const UV_EADDRINUSE: uv_errno_t = -98;
-    const UV_EADDRNOTAVAIL: uv_errno_t = -99;
-    const UV_EAFNOSUPPORT: uv_errno_t = -97;
-    const UV_EAGAIN: uv_errno_t = -11;
-    const UV_EAI_ADDRFAMILY: uv_errno_t = -3000;
-    const UV_EAI_AGAIN: uv_errno_t = -3001;
-    const UV_EAI_BADFLAGS: uv_errno_t = -3002;
-    const UV_EAI_BADHINTS: uv_errno_t = -3013;
-    const UV_EAI_CANCELED: uv_errno_t = -3003;
-    const UV_EAI_FAIL: uv_errno_t = -3004;
-    const UV_EAI_FAMILY: uv_errno_t = -3005;
-    const UV_EAI_MEMORY: uv_errno_t = -3006;
-    const UV_EAI_NODATA: uv_errno_t = -3007;
-    const UV_EAI_NONAME: uv_errno_t = -3008;
-    const UV_EAI_OVERFLOW: uv_errno_t = -3009;
-    const UV_EAI_PROTOCOL: uv_errno_t = -3014;
-    const UV_EAI_SERVICE: uv_errno_t = -3010;
-    const UV_EAI_SOCKTYPE: uv_errno_t = -3011;
-    const UV_EALREADY: uv_errno_t = -114;
-    const UV_EBADF: uv_errno_t = -9;
-    const UV_EBUSY: uv_errno_t = -16;
-    const UV_ECANCELED: uv_errno_t = -125;
-    const UV_ECHARSET: uv_errno_t = -4080;
-    const UV_ECONNABORTED: uv_errno_t = -103;
-    const UV_ECONNREFUSED: uv_errno_t = -111;
-    const UV_ECONNRESET: uv_errno_t = -104;
-    const UV_EDESTADDRREQ: uv_errno_t = -89;
-    const UV_EEXIST: uv_errno_t = -17;
-    const UV_EFAULT: uv_errno_t = -14;
-    const UV_EFBIG: uv_errno_t = -27;
-    const UV_EHOSTUNREACH: uv_errno_t = -113;
-    const UV_EINTR: uv_errno_t = -4;
-    const UV_EINVAL: uv_errno_t = -22;
-    const UV_EIO: uv_errno_t = -5;
-    const UV_EISCONN: uv_errno_t = -106;
-    const UV_EISDIR: uv_errno_t = -21;
-    const UV_ELOOP: uv_errno_t = -40;
-    const UV_EMFILE: uv_errno_t = -24;
-    const UV_EMSGSIZE: uv_errno_t = -90;
-    const UV_ENAMETOOLONG: uv_errno_t = -36;
-    const UV_ENETDOWN: uv_errno_t = -100;
-    const UV_ENETUNREACH: uv_errno_t = -101;
-    const UV_ENFILE: uv_errno_t = -23;
-    const UV_ENOBUFS: uv_errno_t = -105;
-    const UV_ENODEV: uv_errno_t = -19;
-    const UV_ENOENT: uv_errno_t = -2;
-    const UV_ENOMEM: uv_errno_t = -12;
-    const UV_ENONET: uv_errno_t = -64;
-    const UV_ENOPROTOOPT: uv_errno_t = -92;
-    const UV_ENOSPC: uv_errno_t = -28;
-    const UV_ENOSYS: uv_errno_t = -38;
-    const UV_ENOTCONN: uv_errno_t = -107;
-    const UV_ENOTDIR: uv_errno_t = -20;
-    const UV_ENOTEMPTY: uv_errno_t = -39;
-    const UV_ENOTSOCK: uv_errno_t = -88;
-    const UV_ENOTSUP: uv_errno_t = -95;
-    const UV_EOVERFLOW: uv_errno_t = -75;
-    const UV_EPERM: uv_errno_t = -1;
-    const UV_EPIPE: uv_errno_t = -32;
-    const UV_EPROTO: uv_errno_t = -71;
-    const UV_EPROTONOSUPPORT: uv_errno_t = -93;
-    const UV_EPROTOTYPE: uv_errno_t = -91;
-    const UV_ERANGE: uv_errno_t = -34;
-    const UV_EROFS: uv_errno_t = -30;
-    const UV_ESHUTDOWN: uv_errno_t = -108;
-    const UV_ESPIPE: uv_errno_t = -29;
-    const UV_ESRCH: uv_errno_t = -3;
-    const UV_ETIMEDOUT: uv_errno_t = -110;
-    const UV_ETXTBSY: uv_errno_t = -26;
-    const UV_EXDEV: uv_errno_t = -18;
-    const UV_UNKNOWN: uv_errno_t = -4094;
-    const UV_EOF: uv_errno_t = -4095;
-    const UV_ENXIO: uv_errno_t = -6;
-    const UV_EMLINK: uv_errno_t = -31;
-    const UV_EHOSTDOWN: uv_errno_t = -112;
-    const UV_EREMOTEIO: uv_errno_t = -121;
-    const UV_ENOTTY: uv_errno_t = -25;
-    const UV_EFTYPE: uv_errno_t = -4028;
-    const UV_EILSEQ: uv_errno_t = -84;
-    const UV_ESOCKTNOSUPPORT: uv_errno_t = -94;
-    const UV_ENODATA: uv_errno_t = -61;
-    const UV_EUNATCH: uv_errno_t = -49;
-    const UV_ENOEXEC: uv_errno_t = -8;
-    const UV_ERRNO_MAX: uv_errno_t = -4096;
     @ctype("uv_handle_type")
     enum uv_handle_type: u32;
     const UV_UNKNOWN_HANDLE: uv_handle_type = 0;
@@ -609,7 +523,6 @@ extern "C" {
     const UV_PRIORITY_ABOVE_NORMAL: i32 = -7;
     const UV_PRIORITY_HIGH: i32 = -14;
     const UV_PRIORITY_HIGHEST: i32 = -20;
-    const UV_MAXHOSTNAMESIZE: i32 = 65;
     const UV_FS_COPYFILE_EXCL: i32 = 1;
     const UV_FS_COPYFILE_FICLONE: i32 = 2;
     const UV_FS_COPYFILE_FICLONE_FORCE: i32 = 4;
@@ -870,8 +783,6 @@ extern "C" {
     fn uv_os_getppid() -> i32;
     fn uv_os_getpriority(pid: i32, priority: *mut i32) -> i32;
     fn uv_os_setpriority(pid: i32, priority: i32) -> i32;
-    fn uv_thread_getpriority(tid: CULong, priority: *mut i32) -> i32;
-    fn uv_thread_setpriority(tid: CULong, priority: i32) -> i32;
     fn uv_available_parallelism() -> u32;
     fn uv_cpu_info(cpu_infos: *mut *mut uv_cpu_info_s, count: *mut i32) -> i32;
     fn uv_free_cpu_info(cpu_infos: *mut uv_cpu_info_s, count: i32);
@@ -1163,28 +1074,9 @@ extern "C" {
     fn uv_barrier_wait(barrier: *mut pthread_barrier_t) -> i32;
     fn uv_cond_wait(cond: *mut pthread_cond_t, mutex: *mut pthread_mutex_t);
     fn uv_cond_timedwait(cond: *mut pthread_cond_t, mutex: *mut pthread_mutex_t, timeout: u64) -> i32;
-    fn uv_once(guard: *mut i32, callback: extern "C" fn());
-    fn uv_key_create(key: *mut u32) -> i32;
-    fn uv_key_delete(key: *mut u32);
-    fn uv_key_get(key: *mut u32) -> *mut void;
-    fn uv_key_set(key: *mut u32, value: *mut void);
     fn uv_gettimeofday(tv: *mut uv_timeval64_t) -> i32;
-    fn uv_thread_create(tid: *mut CULong, entry: extern "C" fn(*mut void), arg: *mut void) -> i32;
-    fn uv_thread_detach(tid: *mut CULong) -> i32;
-    fn uv_thread_create_ex(
-        tid: *mut CULong,
-        params: *uv_thread_options_s,
-        entry: extern "C" fn(*mut void),
-        arg: *mut void,
-    ) -> i32;
-    fn uv_thread_setaffinity(tid: *mut CULong, cpumask: *mut CChar, oldmask: *mut CChar, mask_size: usize) -> i32;
-    fn uv_thread_getaffinity(tid: *mut CULong, cpumask: *mut CChar, mask_size: usize) -> i32;
     fn uv_thread_getcpu() -> i32;
-    fn uv_thread_self() -> CULong;
-    fn uv_thread_join(tid: *mut CULong) -> i32;
-    fn uv_thread_equal(t1: *CULong, t2: *CULong) -> i32;
     fn uv_thread_setname(name: *CChar) -> i32;
-    fn uv_thread_getname(tid: *mut CULong, name: *mut CChar, size: usize) -> i32;
     fn uv_loop_get_data(p0: *uv_loop_s) -> *mut void;
     fn uv_loop_set_data(p0: *mut uv_loop_s, data: *mut void);
     fn uv_utf16_length_as_wtf8(utf16: *u16, utf16_len: isize) -> usize;
@@ -1192,6 +1084,34 @@ extern "C" {
     fn uv_wtf8_length_as_utf16(wtf8: *CChar) -> isize;
     fn uv_wtf8_to_utf16(wtf8: *CChar, utf16: *mut u16, utf16_len: usize);
 }
+
+extern "C" {
+    fn ceenode_uv_thread_create(tid: *mut CULong, entry: extern "C" fn(*mut void), arg: *mut void) -> i32;
+    fn ceenode_uv_thread_create_ex(
+        tid: *mut CULong,
+        params: *uv_thread_options_s,
+        entry: extern "C" fn(*mut void),
+        arg: *mut void,
+    ) -> i32;
+    fn ceenode_uv_thread_join(tid: *mut CULong) -> i32;
+}
+
+/// Safety: caller must pass a valid `tid` pointer and thread entry callback.
+unsafe fn uv_thread_create(tid: *mut CULong, entry: extern "C" fn(*mut void), arg: *mut void) -> i32 =>
+    ceenode_uv_thread_create(tid, entry, arg);
+
+/// Safety: caller must pass a valid `tid` pointer, options pointer, and thread entry callback.
+unsafe fn uv_thread_create_ex(
+    tid: *mut CULong,
+    params: *uv_thread_options_s,
+    entry: extern "C" fn(*mut void),
+    arg: *mut void,
+) -> i32 =>
+    ceenode_uv_thread_create_ex(tid, params, entry, arg);
+
+/// Safety: caller must pass a valid `tid` pointer previously initialized by `uv_thread_create`.
+unsafe fn uv_thread_join(tid: *mut CULong) -> i32 =>
+    ceenode_uv_thread_join(tid);
 
 // Not declared:
 //   uv_any_handle: a union with a tag: CeeSafe has no name for `union uv_any_handle`
@@ -1207,3 +1127,73 @@ extern "C" {
 //   uv_print_active_handles: a function with a parameter CeeSafe cannot take, `FILE *`
 //   uv_buf_init: a function whose result CeeSafe cannot take, `uv_buf_t (char *, unsigned int)`
 //   uv_interface_address_s: declared elsewhere (--with or --leave)
+
+extern "C" {
+    fn ceenode_UV_EACCES() -> i32;
+    fn ceenode_UV_EAGAIN() -> i32;
+    fn ceenode_UV_EAI_NODATA() -> i32;
+    fn ceenode_UV_EALREADY() -> i32;
+    fn ceenode_UV_EBADF() -> i32;
+    fn ceenode_UV_ECANCELED() -> i32;
+    fn ceenode_UV_EEXIST() -> i32;
+    fn ceenode_UV_EINVAL() -> i32;
+    fn ceenode_UV_ENOBUFS() -> i32;
+    fn ceenode_UV_ENOENT() -> i32;
+    fn ceenode_UV_ENOMEM() -> i32;
+    fn ceenode_UV_ENOSPC() -> i32;
+    fn ceenode_UV_ENOSYS() -> i32;
+    fn ceenode_UV_ENOTCONN() -> i32;
+    fn ceenode_UV_ENOTDIR() -> i32;
+    fn ceenode_UV_EOF() -> i32;
+    fn ceenode_UV_EPERM() -> i32;
+    fn ceenode_UV_EPIPE() -> i32;
+    fn ceenode_UV_EPROTO() -> i32;
+    fn ceenode_UV_ESRCH() -> i32;
+    fn ceenode_UV_ETIMEDOUT() -> i32;
+    fn ceenode_UV_UNKNOWN() -> i32;
+}
+
+/// Safety: returns `UV_EACCES` from `uv.h`.
+fn UV_EACCES() -> i32 => unsafe { ceenode_UV_EACCES() };
+/// Safety: returns `UV_EAGAIN` from `uv.h`.
+fn UV_EAGAIN() -> i32 => unsafe { ceenode_UV_EAGAIN() };
+/// Safety: returns `UV_EAI_NODATA` from `uv.h`.
+fn UV_EAI_NODATA() -> i32 => unsafe { ceenode_UV_EAI_NODATA() };
+/// Safety: returns `UV_EALREADY` from `uv.h`.
+fn UV_EALREADY() -> i32 => unsafe { ceenode_UV_EALREADY() };
+/// Safety: returns `UV_EBADF` from `uv.h`.
+fn UV_EBADF() -> i32 => unsafe { ceenode_UV_EBADF() };
+/// Safety: returns `UV_ECANCELED` from `uv.h`.
+fn UV_ECANCELED() -> i32 => unsafe { ceenode_UV_ECANCELED() };
+/// Safety: returns `UV_EEXIST` from `uv.h`.
+fn UV_EEXIST() -> i32 => unsafe { ceenode_UV_EEXIST() };
+/// Safety: returns `UV_EINVAL` from `uv.h`.
+fn UV_EINVAL() -> i32 => unsafe { ceenode_UV_EINVAL() };
+/// Safety: returns `UV_ENOBUFS` from `uv.h`.
+fn UV_ENOBUFS() -> i32 => unsafe { ceenode_UV_ENOBUFS() };
+/// Safety: returns `UV_ENOENT` from `uv.h`.
+fn UV_ENOENT() -> i32 => unsafe { ceenode_UV_ENOENT() };
+/// Safety: returns `UV_ENOMEM` from `uv.h`.
+fn UV_ENOMEM() -> i32 => unsafe { ceenode_UV_ENOMEM() };
+/// Safety: returns `UV_ENOSPC` from `uv.h`.
+fn UV_ENOSPC() -> i32 => unsafe { ceenode_UV_ENOSPC() };
+/// Safety: returns `UV_ENOSYS` from `uv.h`.
+fn UV_ENOSYS() -> i32 => unsafe { ceenode_UV_ENOSYS() };
+/// Safety: returns `UV_ENOTCONN` from `uv.h`.
+fn UV_ENOTCONN() -> i32 => unsafe { ceenode_UV_ENOTCONN() };
+/// Safety: returns `UV_ENOTDIR` from `uv.h`.
+fn UV_ENOTDIR() -> i32 => unsafe { ceenode_UV_ENOTDIR() };
+/// Safety: returns `UV_EOF` from `uv.h`.
+fn UV_EOF() -> i32 => unsafe { ceenode_UV_EOF() };
+/// Safety: returns `UV_EPERM` from `uv.h`.
+fn UV_EPERM() -> i32 => unsafe { ceenode_UV_EPERM() };
+/// Safety: returns `UV_EPIPE` from `uv.h`.
+fn UV_EPIPE() -> i32 => unsafe { ceenode_UV_EPIPE() };
+/// Safety: returns `UV_EPROTO` from `uv.h`.
+fn UV_EPROTO() -> i32 => unsafe { ceenode_UV_EPROTO() };
+/// Safety: returns `UV_ESRCH` from `uv.h`.
+fn UV_ESRCH() -> i32 => unsafe { ceenode_UV_ESRCH() };
+/// Safety: returns `UV_ETIMEDOUT` from `uv.h`.
+fn UV_ETIMEDOUT() -> i32 => unsafe { ceenode_UV_ETIMEDOUT() };
+/// Safety: returns `UV_UNKNOWN` from `uv.h`.
+fn UV_UNKNOWN() -> i32 => unsafe { ceenode_UV_UNKNOWN() };

@@ -260,7 +260,7 @@ impl<region h> Entry for PipeTold<h> {
             PIPE_WANTS => pipeWanted(env, pipe, truncate<usize>(this.number)),
             PIPE_SOURCE_GONE => {
                 pipe.sourceGone.set(true);
-                if (pipe.ended.get()) Ok() else pipeReadOver(env, pipe, UV_EPIPE as i32)
+                if (pipe.ended.get()) Ok() else pipeReadOver(env, pipe, UV_EPIPE() as i32)
             }
             _ => {
                 pipe.sinkGone.set(true);

@@ -71,10 +71,12 @@ fn streamHand(own: borrow LibuvStream, nread: isize, room: UvBuf) {
 struct StreamUserBufferKey {}
 
 fn streamUserBufferSymbol<region s>(env: Env<s>) -> Result<Value<s>, Failure> {
+    if (kept<StreamUserBufferKey>(env)? is Some(found)) { return Ok(found); }
+    streamClasses(env)?;
     return Ok(kept<StreamUserBufferKey>(env)? ?? { return Err(env.throwError("ERR_INTERNAL_ASSERTION", "The stream classes are not made")); });
 }
 
-/// Has libuv read the stream: its answer, and UV_EALREADY when it reads already.
+/// Has libuv read the stream: its answer, and UV_EALREADY() when it reads already.
 /// Safety: the handle is made and its memory live; libuv refuses one that is closing. The two callbacks are this
 /// file's, and the handle's data is its state from when it is made.
 fn streamReadBegin(own: borrow LibuvStream) -> i32 {
@@ -84,7 +86,7 @@ fn streamReadBegin(own: borrow LibuvStream) -> i32 {
     if (own.kind == STREAM_HTTP2) { return h2ReadAsk(own, true); }
     if (own.kind == STREAM_SNAPSHOT) { return snapshotReadAsk(own); }
     let error = unsafe { uv_read_start(streamHandle(own), streamRoom, streamArrived) };
-    if (error == 0 || error == UV_EALREADY as i32) { own.reading.set(true); }
+    if (error == 0 || error == UV_EALREADY() as i32) { own.reading.set(true); }
     return error;
 }
 
@@ -106,7 +108,7 @@ fn streamReadStart(call: Call) -> Result<Value, Failure> {
     let own = streamIn(call)?;
     if (streamUnusable(env, own)? is Some(answer)) { return Ok(answer); }
     var error = streamReadBegin(own);
-    if (error == UV_EALREADY as i32 && !own.started.get()) { error = 0; }
+    if (error == UV_EALREADY() as i32 && !own.started.get()) { error = 0; }
     if (error == 0) { own.started.set(true); }
     return env.int32(error);
 }
@@ -180,7 +182,7 @@ fn streamArrived(handle: *mut uv_stream_s, nread: isize, buf: *uv_buf_t) {
     if (raw.isNull()) { return; }
     let own = unsafe { Ptr.toBorrow(raw) };
     // libuv stops reading at the end and at an error, but not for want of room.
-    if (nread < 0 && nread != UV_ENOBUFS as i32 as isize) { own.reading.set(false); }
+    if (nread < 0 && nread != UV_ENOBUFS() as i32 as isize) { own.reading.set(false); }
     if (nread > 0) {
         own.bytesRead.set(own.bytesRead.get() + round<f64>(nread));
         if (own.kind == STREAM_PIPE_IPC && !own.teardown.get() && !unsafe { EdgeCeeEnvCleanupStarted(own.env) }) {
@@ -301,7 +303,7 @@ impl<region h> Entry for ReadDelivery<h> {
         }
         let length = truncate<usize>(this.nread);
         if (this.bytes.isNull() || length > this.room) {
-            let _ = streamDeliver(env, own, object, UV_ENOBUFS as i32, null, 0)?;
+            let _ = streamDeliver(env, own, object, UV_ENOBUFS() as i32, null, 0)?;
             return Ok();
         }
         match (env.arrayBuffer(length)) {
@@ -315,7 +317,7 @@ impl<region h> Entry for ReadDelivery<h> {
             Err(_) => {
                 // No memory for the bytes: onread hears of it, as of libuv's own want of room, and not of an empty read.
                 env.clearPending()?;
-                let _ = streamDeliver(env, own, object, UV_ENOBUFS as i32, null, 0)?;
+                let _ = streamDeliver(env, own, object, UV_ENOBUFS() as i32, null, 0)?;
             }
         }
         return Ok();
@@ -371,7 +373,7 @@ impl<region h> Entry for UserRoom<h> {
 }
 
 /// Room for a read in the user's buffer: all of it, each time. None when the buffer has no memory any more, which
-/// libuv reports as UV_ENOBUFS.
+/// libuv reports as UV_ENOBUFS().
 /// Safety: as streamDefaultRoom.
 @callback
 fn streamUserRoom(listener: *mut StreamListener, size: usize, out: *mut uv_buf_t) -> bool {
@@ -453,7 +455,7 @@ impl Entry for ReadAsked {
         if (streamState(own) != STREAM_OPEN && own.kind != STREAM_FILE) { return Ok(); }
         if (this.how == READ_START) {
             let error = streamReadBegin(own);
-            this.answer.set(if (error == UV_EALREADY as i32) 0 else error);
+            this.answer.set(if (error == UV_EALREADY() as i32) 0 else error);
         } else {
             this.answer.set(streamReadEnd(own));
         }
@@ -462,11 +464,11 @@ impl Entry for ReadAsked {
 }
 
 /// Starts (1) or stops (0) the reading of the stream whose object is `wrapper`: libuv's answer, with a stream that reads
-/// already no error, and UV_EINVAL for one that is not open.
+/// already no error, and UV_EINVAL() for one that is not open.
 /// Safety: the env is live and this its thread, in a handle scope; `wrapper` is a value of it.
 @export("EdgeCeeStreamReadFor")
 unsafe fn streamReadFor(env: *mut napi_env__, wrapper: *mut napi_value__, how: i32) -> i32 {
-    let none = UV_EINVAL as i32;
+    let none = UV_EINVAL() as i32;
     if (env.isNull() || wrapper.isNull()) { return none; }
     let asked = ReadAsked { wrapper: wrapper as *mut void, how: how, answer: Cell.create(none) };
     let _ = Host.of(env as *mut void).reenter(borrow asked);

@@ -17,7 +17,7 @@ import napi;
 extern "C" {
     fn abort();
     fn raise(signum: i32) -> i32;
-    fn umask(mask: u32) -> u32;
+    fn ceenode_umask(mask: u32) -> u32;
     fn write(fd: i32, bytes: *void, count: usize) -> isize;
     fn execve(path: *CChar, arguments: **mut CChar, environment: **mut CChar) -> i32;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
@@ -25,6 +25,9 @@ extern "C" {
     const F_SETFD: i32;
     const FD_CLOEXEC: i32;
 }
+
+/// Safety: `mask` is any file mode creation mask; wraps C `umask`.
+unsafe fn umask(mask: u32) -> u32 => ceenode_umask(mask);
 
 /// Edge.js's unofficial_napi_heap_statistics, version 1: V8's numbers for its heap, each valid where its bit is set.
 @repr(C)
@@ -105,7 +108,7 @@ fn processAbort(call: Call) -> Result<Value, Failure> {
 /// Safety: raise() sends this thread the signal, and abort() does not return.
 fn causeSegfault(call: Call) -> Result<Value, Failure> {
     unsafe {
-        let _ = raise(SIGSEGV);
+        let _ = raise(SIGSEGV());
         abort();
     }
     return call.env().undefined();
@@ -132,7 +135,7 @@ fn cwd(call: Call) -> Result<Value, Failure> {
         var message = Vector<u8>.create();
         message.extend("process.cwd failed with error ".bytes())?;
         message.extend(uvText(error, true)?.view())?;
-        if (error == UV_ENOENT as i32) {
+        if (error == UV_ENOENT() as i32) {
             message.extend(", the current working directory was likely removed without changing the working directory".bytes())?;
         }
         return Err(env.throw_(uvException(env, error, "uv_cwd", Some(message.view()), null)?));
@@ -379,7 +382,7 @@ fn debugProcess(call: Call) -> Result<Value, Failure> {
         return Err(env.throwRangeError("ERR_OUT_OF_RANGE", "The \"pid\" argument is out of range"));
     }
     let pid = truncate<i32>(truncate<i64>(given));
-    let error = unsafe { uv_kill(pid, SIGUSR1) };
+    let error = unsafe { uv_kill(pid, SIGUSR1()) };
     if (error != 0) { return Err(errnoFailure(env, -error, "kill")); }
     return env.undefined();
 }
@@ -770,7 +773,7 @@ fn loadEnvFile(call: Call) -> Result<Value, Failure> {
     match (readEnvFile(zeroEnded(unended(path))?, mut content)?) {
         EnvFile.Valid => {}
         EnvFile.NotOpened => {
-            return Err(env.throw_(uvException(env, UV_ENOENT as i32, "open", null, Some(unended(path)))?));
+            return Err(env.throw_(uvException(env, UV_ENOENT() as i32, "open", null, Some(unended(path)))?));
         }
         EnvFile.NotRead => {
             var message = Vector<u8>.create();

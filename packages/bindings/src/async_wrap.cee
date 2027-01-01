@@ -283,13 +283,17 @@ fn asyncResourcesCut(env: Env, state: borrow AsyncHooks, offset: u32) -> Result<
     return resources.set(c"length", env.uint32(offset)?);
 }
 
+extern "C" {
+    fn ceenode_format_async_corrupted(into: *mut CChar, size: usize, actual: f64, expected: f64) -> i32;
+}
+
 /// FailWithCorruptedAsyncStack: the process ends.
-/// Safety: snprintf writes within `line`; ending the process returns nothing.
+/// Safety: ceenode_format_async_corrupted writes within `line`; ending the process returns nothing.
 fn asyncCorrupted(state: borrow AsyncHooks, expected: f64) {
     var line = [0u8; 900];
-    let _ = unsafe { snprintf(
+    let _ = unsafe { ceenode_format_async_corrupted(
         borrow mut line[0] as *mut u8 as *mut CChar, line.length,
-        c"Error: async hook stack has become corrupted (actual: %.f, expected: %.f)\n".ptr(), asyncId(state, ASYNC_EXECUTION), expected,
+        asyncId(state, ASYNC_EXECUTION), expected,
     ) };
     commandSays([upToZero(line[..])][..]);
     stacksShown();

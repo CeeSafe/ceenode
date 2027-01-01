@@ -590,7 +590,7 @@ fn h2SendNow(env: Env, s: borrow H2Session) -> Result<void, Failure> {
     }
     let live = streamAlive(under);
     let written: Result<StreamWritten, Failure> = if (live) streamWriteTo(env, under, handle, null, bufs.viewMut(), null, output, null, 0 as *mut uv_stream_s, false)
-        else Ok(StreamWritten { error: UV_EBADF as i32, bytes: 0, waits: false });
+        else Ok(StreamWritten { error: UV_EBADF() as i32, bytes: 0, waits: false });
     let waits = match (written) {
         Ok(done) => done.waits,
         Err(_) => false,
@@ -1134,7 +1134,7 @@ fn h2DataFrame(env: Env, said: borrow H2Said) -> Result<void, Failure> {
     if (head.flags as u32 & NGHTTP2_FLAG_END_STREAM as u32 != 0) {
         if (h2Live(s, said.id) is Some(own)) {
             own.looped.set(s.looped.get());
-            streamHand(own, UV_EOF as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+            streamHand(own, UV_EOF() as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
             return h2Settle(env, s);
         }
     }
@@ -1412,7 +1412,7 @@ fn h2Give(env: Env, s: borrow H2Session, own: borrow LibuvStream, bytes: *u8, le
     }
     let room = streamAsk(own, length);
     if (room.base.isNull() || room.len == 0) {
-        streamHand(own, UV_ENOBUFS as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+        streamHand(own, UV_ENOBUFS() as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
         h2Settle(env, s)?;
         return Ok(length);
     }

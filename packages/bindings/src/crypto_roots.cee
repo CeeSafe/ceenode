@@ -171,7 +171,7 @@ fn rootsFile(path: Slice<u8>) -> bool {
     var fs: uv_fs_s;
     let raw = borrow mut fs as *mut uv_fs_s;
     let error = unsafe { uv_fs_stat(0 as *mut uv_loop_s, raw, path.ptr as *CChar, fsAtOnce()) };
-    let file = error == 0 && unsafe { Ptr.toBorrow(uv_fs_get_statbuf(raw) as *uv_stat_t).st_mode } & truncate<u64>(S_IFREG) != 0;
+    let file = error == 0 && unsafe { Ptr.toBorrow(uv_fs_get_statbuf(raw) as *uv_stat_t).st_mode } & truncate<u64>(S_IFREG()) != 0;
     unsafe { uv_fs_req_cleanup(raw); }
     return file;
 }

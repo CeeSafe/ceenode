@@ -326,7 +326,7 @@ fn tlsClearIn(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
     if (done.count > 0 || state.ssl.get().isNull()) { return Ok(); }
     if (fatal) {
         state.scheduled.set(true);
-        return tlsInvoke(env, own, UV_EPROTO as i32, Some(line.view()));
+        return tlsInvoke(env, own, UV_EPROTO() as i32, Some(line.view()));
     }
     let _ = state.waiting.replace(bytes);
     return Ok();
@@ -362,7 +362,7 @@ fn tlsReadAll(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
     if (done.reason == SSL_ERROR_ZERO_RETURN) {
         if (state.eof.get()) { return Ok(); }
         state.eof.set(true);
-        return tlsHand(env, own, UV_EOF as i32 as isize, tlsNoRoom());
+        return tlsHand(env, own, UV_EOF() as i32 as isize, tlsNoRoom());
     }
     if (!tlsFatal(done)) { return Ok(); }
     let error = unsafe { connectionError(env)? } ?? { return Ok(); };
@@ -379,7 +379,7 @@ fn tlsDeliver(env: Env, own: borrow LibuvStream, bytes: Slice<u8>) -> Result<voi
     var at: usize = 0;
     while (at < bytes.length) {
         let room = streamAsk(own, bytes.length - at);
-        if (room.base.isNull() || room.len == 0) { return tlsHand(env, own, UV_ENOBUFS as i32 as isize, tlsNoRoom()); }
+        if (room.base.isNull() || room.len == 0) { return tlsHand(env, own, UV_ENOBUFS() as i32 as isize, tlsNoRoom()); }
         let count = least(room.len, bytes.length - at);
         unsafe { let _ = memmove(room.base as *mut void, bytes.ptr.add(at) as *void, count); }
         own.bytesRead.set(own.bytesRead.get() + round<f64>(count));
@@ -418,7 +418,7 @@ fn tlsEncOut(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
 
 /// Safety: streamWriteTo's, for pieces that are this call's only.
 fn tlsWriteUnder<region s>(env: Env<s>, under: borrow LibuvStream, handle: Value<s>, bufs: SliceMut<UvBuf>) -> Result<StreamWritten, Failure> {
-    if (!streamAlive(under)) { return Ok(StreamWritten { error: UV_EBADF as i32, bytes: 0, waits: false }); }
+    if (!streamAlive(under)) { return Ok(StreamWritten { error: UV_EBADF() as i32, bytes: 0, waits: false }); }
     return streamWriteTo(env, under, handle, null, bufs, null, Vector<u8>.create(), null, 0 as *mut uv_stream_s, false);
 }
 
@@ -427,7 +427,7 @@ fn tlsWriteUnder<region s>(env: Env<s>, under: borrow LibuvStream, handle: Value
 fn tlsWritten(env: Env, own: borrow LibuvStream, status: i32) -> Result<void, Failure> {
     let state = tlsOf(own);
     if (state.empty.replace(null) is Some(held)) { return tlsFinish(env, own, held, state.emptyId.get(), status, null); }
-    let error = if (state.ssl.get().isNull()) UV_ECANCELED as i32 else status;
+    let error = if (state.ssl.get().isNull()) UV_ECANCELED() as i32 else status;
     if (error != 0) {
         if (state.shut.get()) { return Ok(); }
         return tlsInvoke(env, own, error, null);
@@ -608,7 +608,7 @@ fn tlsArrived(env: Env, own: borrow LibuvStream, nread: isize) -> Result<void, F
     if (nread < 0) {
         // What came before the error is read first.
         tlsClearOut(env, own)?;
-        if (nread == UV_EOF as i32 as isize) { state.eof.set(true); }
+        if (nread == UV_EOF() as i32 as isize) { state.eof.set(true); }
         return tlsHand(env, own, nread, tlsNoRoom());
     }
     if (state.ssl.get().isNull()) { return Ok(); }
@@ -645,7 +645,7 @@ fn tlsWriteOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s>
     if (state.current.read().data() is Some(_) || state.empty.read().data() is Some(_)) {
         return Err(env.throwError("ERR_INVALID_STATE", "Invalid state: A write to the TLS connection has not finished"));
     }
-    if (total > 0x7fffffff) { return Ok(StreamWritten { error: UV_ENOBUFS as i32, bytes: total, waits: false }); }
+    if (total > 0x7fffffff) { return Ok(StreamWritten { error: UV_ENOBUFS() as i32, bytes: total, waits: false }); }
     // Making the request tells async_hooks, whose JavaScript may take the bytes from under the pieces.
     var bytes = Vector<u8>.withCapacity(total)?;
     for (buf in bufs) {
@@ -662,7 +662,7 @@ fn tlsWriteOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s>
     if (state.ssl.get().isNull()) {
         streamReqEnd(req);
         tlsMark(object, "Write after DestroySSL".bytes())?;
-        return Ok(StreamWritten { error: UV_EPROTO as i32, bytes: total, waits: false });
+        return Ok(StreamWritten { error: UV_EPROTO() as i32, bytes: total, waits: false });
     }
     let turn = tlsBegin(own, own.looped.get());
     var error: i32 = 0;
@@ -686,7 +686,7 @@ fn tlsWrite<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, id
         // nothing, so that the end comes as any write's.
         tlsClearOut(env, own)?;
         if (tlsPending(state) == 0) { return tlsWriteNothing(env, own, object, id); }
-        if (state.ssl.get().isNull()) { return Ok(UV_ECANCELED as i32); }
+        if (state.ssl.get().isNull()) { return Ok(UV_ECANCELED() as i32); }
     }
     let _ = state.current.replace(Some(Reference.of(object)?));
     state.currentId.set(id);
@@ -701,7 +701,7 @@ fn tlsWrite<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>, id
             unsafe { let _ = ERR_pop_to_mark(); }
             if (tlsFatal(done)) {
                 let _ = state.current.replace(null);
-                return Ok(UV_EPROTO as i32);
+                return Ok(UV_EPROTO() as i32);
             }
             if (done.count <= 0) { let _ = state.waiting.replace(bytes); }
         }
@@ -742,15 +742,15 @@ fn tlsShutdownOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value
     tlsEnd(env, own, turn, tlsGoodbye(env, own))?;
     let at = tlsUnder(own) ?? {
         if (req.id.get() == id) { streamReqEnd(req); }
-        return Ok(UV_ECANCELED as i32);
+        return Ok(UV_ECANCELED() as i32);
     };
     if (at.kind == STREAM_TLS && req.id.get() == id) { return tlsShutdownOut(env, at, request, req); }
-    let handle = streamObject(env, at) ?? { return Ok(UV_ECANCELED as i32); };
-    if (req.id.get() != id) { return Ok(UV_ECANCELED as i32); }
+    let handle = streamObject(env, at) ?? { return Ok(UV_ECANCELED() as i32); };
+    if (req.id.get() != id) { return Ok(UV_ECANCELED() as i32); }
     if (at.kind == STREAM_JS) { return jsShutdownOut(at, handle, request, req); }
     if (at.kind == STREAM_FILE || !streamAlive(at)) {
         streamReqEnd(req);
-        return Ok(if (at.kind == STREAM_FILE) UV_ENOSYS as i32 else UV_ENOTCONN as i32);
+        return Ok(if (at.kind == STREAM_FILE) UV_ENOSYS() as i32 else UV_ENOTCONN() as i32);
     }
     return streamShutdownOn(env, at, handle, request, req);
 }
@@ -777,7 +777,7 @@ fn tlsDestroy(env: Env, own: borrow LibuvStream) -> Result<void, Failure> {
     let state = tlsOf(own);
     if (state.ssl.get().isNull()) { return Ok(); }
     state.scheduled.set(true);
-    let cancelled = tlsInvoke(env, own, UV_ECANCELED as i32, Some("Canceled because of SSL destruction".bytes()));
+    let cancelled = tlsInvoke(env, own, UV_ECANCELED() as i32, Some("Canceled because of SSL destruction".bytes()));
     if (streamObject(env, own) is Some(object)) {
         let none = env.undefined()?;
         object.setProperty(tlsContextSymbol(env)?, none)?;

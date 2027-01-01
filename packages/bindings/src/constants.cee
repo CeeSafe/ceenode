@@ -5,178 +5,122 @@ import napi;
 // Node's own binding; each value is Node's, and the C compiler checks it against the header that defines it. The
 // values Node defines itself (zlib's limits and modes, trace event phases, the module formats) are written here.
 
-@header("dlfcn.h")
 extern "C" {
-    const RTLD_LAZY: i64 = 1;
-    const RTLD_NOW: i64 = 2;
-    const RTLD_GLOBAL: i64 = 256;
-    const RTLD_LOCAL: i64 = 0;
-    const RTLD_DEEPBIND: i64 = 8;
+    fn ceenode_errno_name(err: i32) -> *CChar;
+    fn ceenode_signal_name(sig: i32) -> *CChar;
+    fn ceenode_dlopen_count() -> i32;
+    fn ceenode_dlopen_name(i: i32) -> *CChar;
+    fn ceenode_dlopen_value(i: i32) -> i64;
+    fn ceenode_errno_count() -> i32;
+    fn ceenode_errno_name_at(i: i32) -> *CChar;
+    fn ceenode_errno_value(i: i32) -> i64;
+    fn ceenode_signal_count() -> i32;
+    fn ceenode_signal_name_at(i: i32) -> *CChar;
+    fn ceenode_signal_value(i: i32) -> i64;
+    fn ceenode_fs_count() -> i32;
+    fn ceenode_fs_name(i: i32) -> *CChar;
+    fn ceenode_fs_value(i: i32) -> i64;
+    fn ceenode_O_RDONLY() -> i64;
+    fn ceenode_O_WRONLY() -> i64;
+    fn ceenode_O_APPEND() -> i64;
+    fn ceenode_O_CREAT() -> i64;
+    fn ceenode_O_TRUNC() -> i64;
+    fn ceenode_O_DIRECTORY() -> i64;
+    fn ceenode_O_NOFOLLOW() -> i64;
+    fn ceenode_O_CLOEXEC() -> i64;
+    fn ceenode_S_IFMT() -> i64;
+    fn ceenode_S_IFREG() -> i64;
+    fn ceenode_S_IFDIR() -> i64;
+    fn ceenode_S_IFLNK() -> i64;
+    fn ceenode_S_IFSOCK() -> i64;
+    fn ceenode_S_IFIFO() -> i64;
+    fn ceenode_ENOENT() -> i32;
+    fn ceenode_ENOTDIR() -> i32;
+    fn ceenode_EINVAL() -> i32;
+    fn ceenode_EEXIST() -> i32;
+    fn ceenode_EISDIR() -> i32;
+    fn ceenode_EBUSY() -> i32;
+    fn ceenode_EMFILE() -> i32;
+    fn ceenode_ENFILE() -> i32;
+    fn ceenode_ENOTEMPTY() -> i32;
+    fn ceenode_EPERM() -> i32;
+    fn ceenode_EACCES() -> i32;
+    fn ceenode_ELOOP() -> i32;
+    fn ceenode_ENOTSUP() -> i32;
+    fn ceenode_AT_REMOVEDIR() -> i32;
+    fn ceenode_SIGSEGV() -> i32;
+    fn ceenode_SIGUSR1() -> i32;
+    fn ceenode_SIGKILL() -> i32;
+    fn ceenode_SIGTERM() -> i32;
+    fn ceenode_dirent_name_at() -> usize;
 }
 
-@header("errno.h")
-extern "C" {
-    const E2BIG: i32 = 7;
-    const EACCES: i32 = 13;
-    const EADDRINUSE: i32 = 98;
-    const EADDRNOTAVAIL: i32 = 99;
-    const EAFNOSUPPORT: i32 = 97;
-    const EAGAIN: i32 = 11;
-    const EALREADY: i32 = 114;
-    const EBADF: i32 = 9;
-    const EBADMSG: i32 = 74;
-    const EBUSY: i32 = 16;
-    const ECANCELED: i32 = 125;
-    const ECHILD: i32 = 10;
-    const ECONNABORTED: i32 = 103;
-    const ECONNREFUSED: i32 = 111;
-    const ECONNRESET: i32 = 104;
-    const EDEADLK: i32 = 35;
-    const EDESTADDRREQ: i32 = 89;
-    const EDOM: i32 = 33;
-    const EDQUOT: i32 = 122;
-    const EEXIST: i32 = 17;
-    const EFAULT: i32 = 14;
-    const EFBIG: i32 = 27;
-    const EHOSTUNREACH: i32 = 113;
-    const EIDRM: i32 = 43;
-    const EILSEQ: i32 = 84;
-    const EINPROGRESS: i32 = 115;
-    const EINTR: i32 = 4;
-    const EINVAL: i32 = 22;
-    const EIO: i32 = 5;
-    const EISCONN: i32 = 106;
-    const EISDIR: i32 = 21;
-    const ELOOP: i32 = 40;
-    const EMFILE: i32 = 24;
-    const EMLINK: i32 = 31;
-    const EMSGSIZE: i32 = 90;
-    const EMULTIHOP: i32 = 72;
-    const ENAMETOOLONG: i32 = 36;
-    const ENETDOWN: i32 = 100;
-    const ENETRESET: i32 = 102;
-    const ENETUNREACH: i32 = 101;
-    const ENFILE: i32 = 23;
-    const ENOBUFS: i32 = 105;
-    const ENODATA: i32 = 61;
-    const ENODEV: i32 = 19;
-    const ENOENT: i32 = 2;
-    const ENOEXEC: i32 = 8;
-    const ENOLCK: i32 = 37;
-    const ENOLINK: i32 = 67;
-    const ENOMEM: i32 = 12;
-    const ENOMSG: i32 = 42;
-    const ENOPROTOOPT: i32 = 92;
-    const ENOSPC: i32 = 28;
-    const ENOSR: i32 = 63;
-    const ENOSTR: i32 = 60;
-    const ENOSYS: i32 = 38;
-    const ENOTCONN: i32 = 107;
-    const ENOTDIR: i32 = 20;
-    const ENOTEMPTY: i32 = 39;
-    const ENOTSOCK: i32 = 88;
-    const ENOTSUP: i32 = 95;
-    const ENOTTY: i32 = 25;
-    const ENXIO: i32 = 6;
-    const EOPNOTSUPP: i32 = 95;
-    const EOVERFLOW: i32 = 75;
-    const EPERM: i32 = 1;
-    const EPIPE: i32 = 32;
-    const EPROTO: i32 = 71;
-    const EPROTONOSUPPORT: i32 = 93;
-    const EPROTOTYPE: i32 = 91;
-    const ERANGE: i32 = 34;
-    const EROFS: i32 = 30;
-    const ESPIPE: i32 = 29;
-    const ESRCH: i32 = 3;
-    const ESTALE: i32 = 116;
-    const ETIME: i32 = 62;
-    const ETIMEDOUT: i32 = 110;
-    const ETXTBSY: i32 = 26;
-    const EWOULDBLOCK: i32 = 11;
-    const EXDEV: i32 = 18;
-}
-
-@header("signal.h")
-extern "C" {
-    const SIGHUP: i32 = 1;
-    const SIGINT: i32 = 2;
-    const SIGQUIT: i32 = 3;
-    const SIGILL: i32 = 4;
-    const SIGTRAP: i32 = 5;
-    const SIGABRT: i32 = 6;
-    const SIGIOT: i32 = 6;
-    const SIGBUS: i32 = 7;
-    const SIGFPE: i32 = 8;
-    const SIGKILL: i32 = 9;
-    const SIGUSR1: i32 = 10;
-    const SIGSEGV: i32 = 11;
-    const SIGUSR2: i32 = 12;
-    const SIGPIPE: i32 = 13;
-    const SIGALRM: i32 = 14;
-    const SIGTERM: i32 = 15;
-    const SIGCHLD: i32 = 17;
-    const SIGSTKFLT: i32 = 16;
-    const SIGCONT: i32 = 18;
-    const SIGSTOP: i32 = 19;
-    const SIGTSTP: i32 = 20;
-    const SIGTTIN: i32 = 21;
-    const SIGTTOU: i32 = 22;
-    const SIGURG: i32 = 23;
-    const SIGXCPU: i32 = 24;
-    const SIGXFSZ: i32 = 25;
-    const SIGVTALRM: i32 = 26;
-    const SIGPROF: i32 = 27;
-    const SIGWINCH: i32 = 28;
-    const SIGIO: i32 = 29;
-    const SIGPOLL: i32 = 29;
-    const SIGPWR: i32 = 30;
-    const SIGSYS: i32 = 31;
-}
-
-@header("fcntl.h", "sys/stat.h", "unistd.h", "uv.h")
-extern "C" {
-    const O_RDONLY: i64 = 0;
-    const O_WRONLY: i64 = 1;
-    const O_RDWR: i64 = 2;
-    const S_IFMT: i64 = 61440;
-    const S_IFREG: i64 = 32768;
-    const S_IFDIR: i64 = 16384;
-    const S_IFCHR: i64 = 8192;
-    const S_IFBLK: i64 = 24576;
-    const S_IFIFO: i64 = 4096;
-    const S_IFLNK: i64 = 40960;
-    const S_IFSOCK: i64 = 49152;
-    const O_CREAT: i64 = 64;
-    const O_EXCL: i64 = 128;
-    const UV_FS_O_FILEMAP: i64 = 0;
-    const O_NOCTTY: i64 = 256;
-    const O_TRUNC: i64 = 512;
-    const O_APPEND: i64 = 1024;
-    const O_DIRECTORY: i64 = 65536;
-    const O_NOATIME: i64 = 262144;
-    const O_NOFOLLOW: i64 = 131072;
-    const O_SYNC: i64 = 1052672;
-    const O_DSYNC: i64 = 4096;
-    const O_DIRECT: i64 = 16384;
-    const O_NONBLOCK: i64 = 2048;
-    const S_IRWXU: i64 = 448;
-    const S_IRUSR: i64 = 256;
-    const S_IWUSR: i64 = 128;
-    const S_IXUSR: i64 = 64;
-    const S_IRWXG: i64 = 56;
-    const S_IRGRP: i64 = 32;
-    const S_IWGRP: i64 = 16;
-    const S_IXGRP: i64 = 8;
-    const S_IRWXO: i64 = 7;
-    const S_IROTH: i64 = 4;
-    const S_IWOTH: i64 = 2;
-    const S_IXOTH: i64 = 1;
-    const F_OK: i64 = 0;
-    const R_OK: i64 = 4;
-    const W_OK: i64 = 2;
-    const X_OK: i64 = 1;
-}
+/// Safety: `ceenode_constants` helpers return static NUL-terminated strings or integer constants from C headers.
+fn cstrOr(p: *CChar, fallback: CStr) -> CStr => (unsafe { CStr.fromPtr(p) }) ?? fallback;
+/// Safety: returns a constant from C headers.
+fn O_RDONLY() -> i64 => unsafe { ceenode_O_RDONLY() };
+/// Safety: returns a constant from C headers.
+fn O_WRONLY() -> i64 => unsafe { ceenode_O_WRONLY() };
+/// Safety: returns a constant from C headers.
+fn O_APPEND() -> i64 => unsafe { ceenode_O_APPEND() };
+/// Safety: returns a constant from C headers.
+fn O_CREAT() -> i64 => unsafe { ceenode_O_CREAT() };
+/// Safety: returns a constant from C headers.
+fn O_TRUNC() -> i64 => unsafe { ceenode_O_TRUNC() };
+/// Safety: returns a constant from C headers.
+fn O_DIRECTORY() -> i64 => unsafe { ceenode_O_DIRECTORY() };
+/// Safety: returns a constant from C headers.
+fn O_NOFOLLOW() -> i64 => unsafe { ceenode_O_NOFOLLOW() };
+/// Safety: returns a constant from C headers.
+fn O_CLOEXEC() -> i64 => unsafe { ceenode_O_CLOEXEC() };
+/// Safety: returns a constant from C headers.
+fn S_IFMT() -> i64 => unsafe { ceenode_S_IFMT() };
+/// Safety: returns a constant from C headers.
+fn S_IFREG() -> i64 => unsafe { ceenode_S_IFREG() };
+/// Safety: returns a constant from C headers.
+fn S_IFDIR() -> i64 => unsafe { ceenode_S_IFDIR() };
+/// Safety: returns a constant from C headers.
+fn S_IFLNK() -> i64 => unsafe { ceenode_S_IFLNK() };
+/// Safety: returns a constant from C headers.
+fn S_IFSOCK() -> i64 => unsafe { ceenode_S_IFSOCK() };
+/// Safety: returns a constant from C headers.
+fn S_IFIFO() -> i64 => unsafe { ceenode_S_IFIFO() };
+/// Safety: returns a constant from C headers.
+fn ENOENT() -> i32 => unsafe { ceenode_ENOENT() };
+/// Safety: returns a constant from C headers.
+fn ENOTDIR() -> i32 => unsafe { ceenode_ENOTDIR() };
+/// Safety: returns a constant from C headers.
+fn EINVAL() -> i32 => unsafe { ceenode_EINVAL() };
+/// Safety: returns a constant from C headers.
+fn EEXIST() -> i32 => unsafe { ceenode_EEXIST() };
+/// Safety: returns a constant from C headers.
+fn EISDIR() -> i32 => unsafe { ceenode_EISDIR() };
+/// Safety: returns a constant from C headers.
+fn EBUSY() -> i32 => unsafe { ceenode_EBUSY() };
+/// Safety: returns a constant from C headers.
+fn EMFILE() -> i32 => unsafe { ceenode_EMFILE() };
+/// Safety: returns a constant from C headers.
+fn ENFILE() -> i32 => unsafe { ceenode_ENFILE() };
+/// Safety: returns a constant from C headers.
+fn ENOTEMPTY() -> i32 => unsafe { ceenode_ENOTEMPTY() };
+/// Safety: returns a constant from C headers.
+fn EPERM() -> i32 => unsafe { ceenode_EPERM() };
+/// Safety: returns a constant from C headers.
+fn EACCES() -> i32 => unsafe { ceenode_EACCES() };
+/// Safety: returns a constant from C headers.
+fn ELOOP() -> i32 => unsafe { ceenode_ELOOP() };
+/// Safety: returns a constant from C headers.
+fn ENOTSUP() -> i32 => unsafe { ceenode_ENOTSUP() };
+/// Safety: returns a constant from C headers.
+fn AT_REMOVEDIR() -> i32 => unsafe { ceenode_AT_REMOVEDIR() };
+/// Safety: returns a constant from C headers.
+fn SIGSEGV() -> i32 => unsafe { ceenode_SIGSEGV() };
+/// Safety: returns a constant from C headers.
+fn SIGUSR1() -> i32 => unsafe { ceenode_SIGUSR1() };
+/// Safety: returns a constant from C headers.
+fn SIGKILL() -> i32 => unsafe { ceenode_SIGKILL() };
+/// Safety: returns a constant from C headers.
+fn SIGTERM() -> i32 => unsafe { ceenode_SIGTERM() };
 
 @header("openssl/opensslv.h", "openssl/ssl.h", "openssl/engine.h", "openssl/ec.h", "openssl/rsa.h", "openssl/dh.h")
 extern "C" {
@@ -400,6 +344,7 @@ fn defineAll(object: Value, constants: Slice<Constant>) -> Result<void, Failure>
 }
 
 /// `internalBinding('constants')`, made as Node's CreatePerContextProperties makes it.
+/// Safety: `ceenode_*` table accessors are bounded by `ceenode_*_count()` and return static strings.
 fn constants(env: Env) -> Result<Value, Failure> {
     let all = env.nullObject()?;
 
@@ -408,133 +353,22 @@ fn constants(env: Env) -> Result<Value, Failure> {
         Constant { name: c"UV_UDP_REUSEADDR", value: UV_UDP_REUSEADDR as i64 },
     ][..])?;
     let dlopen = env.nullObject()?;
-    defineAll(dlopen, [
-        Constant { name: c"RTLD_LAZY", value: RTLD_LAZY },
-        Constant { name: c"RTLD_NOW", value: RTLD_NOW },
-        Constant { name: c"RTLD_GLOBAL", value: RTLD_GLOBAL },
-        Constant { name: c"RTLD_LOCAL", value: RTLD_LOCAL },
-        Constant { name: c"RTLD_DEEPBIND", value: RTLD_DEEPBIND },
-    ][..])?;
+    for (i in 0..unsafe { ceenode_dlopen_count() }) {
+        let name = cstrOr(unsafe { ceenode_dlopen_name(i) }, c"");
+        dlopen.define(name, env.int64(unsafe { ceenode_dlopen_value(i) })?, false, true, false)?;
+    }
     os.set(c"dlopen", dlopen)?;
     let errors = env.nullObject()?;
-    defineAll(errors, [
-        Constant { name: c"E2BIG", value: E2BIG as i64 },
-        Constant { name: c"EACCES", value: EACCES as i64 },
-        Constant { name: c"EADDRINUSE", value: EADDRINUSE as i64 },
-        Constant { name: c"EADDRNOTAVAIL", value: EADDRNOTAVAIL as i64 },
-        Constant { name: c"EAFNOSUPPORT", value: EAFNOSUPPORT as i64 },
-        Constant { name: c"EAGAIN", value: EAGAIN as i64 },
-        Constant { name: c"EALREADY", value: EALREADY as i64 },
-        Constant { name: c"EBADF", value: EBADF as i64 },
-        Constant { name: c"EBADMSG", value: EBADMSG as i64 },
-        Constant { name: c"EBUSY", value: EBUSY as i64 },
-        Constant { name: c"ECANCELED", value: ECANCELED as i64 },
-        Constant { name: c"ECHILD", value: ECHILD as i64 },
-        Constant { name: c"ECONNABORTED", value: ECONNABORTED as i64 },
-        Constant { name: c"ECONNREFUSED", value: ECONNREFUSED as i64 },
-        Constant { name: c"ECONNRESET", value: ECONNRESET as i64 },
-        Constant { name: c"EDEADLK", value: EDEADLK as i64 },
-        Constant { name: c"EDESTADDRREQ", value: EDESTADDRREQ as i64 },
-        Constant { name: c"EDOM", value: EDOM as i64 },
-        Constant { name: c"EDQUOT", value: EDQUOT as i64 },
-        Constant { name: c"EEXIST", value: EEXIST as i64 },
-        Constant { name: c"EFAULT", value: EFAULT as i64 },
-        Constant { name: c"EFBIG", value: EFBIG as i64 },
-        Constant { name: c"EHOSTUNREACH", value: EHOSTUNREACH as i64 },
-        Constant { name: c"EIDRM", value: EIDRM as i64 },
-        Constant { name: c"EILSEQ", value: EILSEQ as i64 },
-        Constant { name: c"EINPROGRESS", value: EINPROGRESS as i64 },
-        Constant { name: c"EINTR", value: EINTR as i64 },
-        Constant { name: c"EINVAL", value: EINVAL as i64 },
-        Constant { name: c"EIO", value: EIO as i64 },
-        Constant { name: c"EISCONN", value: EISCONN as i64 },
-        Constant { name: c"EISDIR", value: EISDIR as i64 },
-        Constant { name: c"ELOOP", value: ELOOP as i64 },
-        Constant { name: c"EMFILE", value: EMFILE as i64 },
-        Constant { name: c"EMLINK", value: EMLINK as i64 },
-        Constant { name: c"EMSGSIZE", value: EMSGSIZE as i64 },
-        Constant { name: c"EMULTIHOP", value: EMULTIHOP as i64 },
-        Constant { name: c"ENAMETOOLONG", value: ENAMETOOLONG as i64 },
-        Constant { name: c"ENETDOWN", value: ENETDOWN as i64 },
-        Constant { name: c"ENETRESET", value: ENETRESET as i64 },
-        Constant { name: c"ENETUNREACH", value: ENETUNREACH as i64 },
-        Constant { name: c"ENFILE", value: ENFILE as i64 },
-        Constant { name: c"ENOBUFS", value: ENOBUFS as i64 },
-        Constant { name: c"ENODATA", value: ENODATA as i64 },
-        Constant { name: c"ENODEV", value: ENODEV as i64 },
-        Constant { name: c"ENOENT", value: ENOENT as i64 },
-        Constant { name: c"ENOEXEC", value: ENOEXEC as i64 },
-        Constant { name: c"ENOLCK", value: ENOLCK as i64 },
-        Constant { name: c"ENOLINK", value: ENOLINK as i64 },
-        Constant { name: c"ENOMEM", value: ENOMEM as i64 },
-        Constant { name: c"ENOMSG", value: ENOMSG as i64 },
-        Constant { name: c"ENOPROTOOPT", value: ENOPROTOOPT as i64 },
-        Constant { name: c"ENOSPC", value: ENOSPC as i64 },
-        Constant { name: c"ENOSR", value: ENOSR as i64 },
-        Constant { name: c"ENOSTR", value: ENOSTR as i64 },
-        Constant { name: c"ENOSYS", value: ENOSYS as i64 },
-        Constant { name: c"ENOTCONN", value: ENOTCONN as i64 },
-        Constant { name: c"ENOTDIR", value: ENOTDIR as i64 },
-        Constant { name: c"ENOTEMPTY", value: ENOTEMPTY as i64 },
-        Constant { name: c"ENOTSOCK", value: ENOTSOCK as i64 },
-        Constant { name: c"ENOTSUP", value: ENOTSUP as i64 },
-        Constant { name: c"ENOTTY", value: ENOTTY as i64 },
-        Constant { name: c"ENXIO", value: ENXIO as i64 },
-        Constant { name: c"EOPNOTSUPP", value: EOPNOTSUPP as i64 },
-        Constant { name: c"EOVERFLOW", value: EOVERFLOW as i64 },
-        Constant { name: c"EPERM", value: EPERM as i64 },
-        Constant { name: c"EPIPE", value: EPIPE as i64 },
-        Constant { name: c"EPROTO", value: EPROTO as i64 },
-        Constant { name: c"EPROTONOSUPPORT", value: EPROTONOSUPPORT as i64 },
-        Constant { name: c"EPROTOTYPE", value: EPROTOTYPE as i64 },
-        Constant { name: c"ERANGE", value: ERANGE as i64 },
-        Constant { name: c"EROFS", value: EROFS as i64 },
-        Constant { name: c"ESPIPE", value: ESPIPE as i64 },
-        Constant { name: c"ESRCH", value: ESRCH as i64 },
-        Constant { name: c"ESTALE", value: ESTALE as i64 },
-        Constant { name: c"ETIME", value: ETIME as i64 },
-        Constant { name: c"ETIMEDOUT", value: ETIMEDOUT as i64 },
-        Constant { name: c"ETXTBSY", value: ETXTBSY as i64 },
-        Constant { name: c"EWOULDBLOCK", value: EWOULDBLOCK as i64 },
-        Constant { name: c"EXDEV", value: EXDEV as i64 },
-    ][..])?;
+    for (i in 0..unsafe { ceenode_errno_count() }) {
+        let name = cstrOr(unsafe { ceenode_errno_name_at(i) }, c"");
+        errors.define(name, env.int64(unsafe { ceenode_errno_value(i) })?, false, true, false)?;
+    }
     os.set(c"errno", errors)?;
     let signals = env.nullObject()?;
-    defineAll(signals, [
-        Constant { name: c"SIGHUP", value: SIGHUP as i64 },
-        Constant { name: c"SIGINT", value: SIGINT as i64 },
-        Constant { name: c"SIGQUIT", value: SIGQUIT as i64 },
-        Constant { name: c"SIGILL", value: SIGILL as i64 },
-        Constant { name: c"SIGTRAP", value: SIGTRAP as i64 },
-        Constant { name: c"SIGABRT", value: SIGABRT as i64 },
-        Constant { name: c"SIGIOT", value: SIGIOT as i64 },
-        Constant { name: c"SIGBUS", value: SIGBUS as i64 },
-        Constant { name: c"SIGFPE", value: SIGFPE as i64 },
-        Constant { name: c"SIGKILL", value: SIGKILL as i64 },
-        Constant { name: c"SIGUSR1", value: SIGUSR1 as i64 },
-        Constant { name: c"SIGSEGV", value: SIGSEGV as i64 },
-        Constant { name: c"SIGUSR2", value: SIGUSR2 as i64 },
-        Constant { name: c"SIGPIPE", value: SIGPIPE as i64 },
-        Constant { name: c"SIGALRM", value: SIGALRM as i64 },
-        Constant { name: c"SIGTERM", value: SIGTERM as i64 },
-        Constant { name: c"SIGCHLD", value: SIGCHLD as i64 },
-        Constant { name: c"SIGSTKFLT", value: SIGSTKFLT as i64 },
-        Constant { name: c"SIGCONT", value: SIGCONT as i64 },
-        Constant { name: c"SIGSTOP", value: SIGSTOP as i64 },
-        Constant { name: c"SIGTSTP", value: SIGTSTP as i64 },
-        Constant { name: c"SIGTTIN", value: SIGTTIN as i64 },
-        Constant { name: c"SIGTTOU", value: SIGTTOU as i64 },
-        Constant { name: c"SIGURG", value: SIGURG as i64 },
-        Constant { name: c"SIGXCPU", value: SIGXCPU as i64 },
-        Constant { name: c"SIGXFSZ", value: SIGXFSZ as i64 },
-        Constant { name: c"SIGVTALRM", value: SIGVTALRM as i64 },
-        Constant { name: c"SIGPROF", value: SIGPROF as i64 },
-        Constant { name: c"SIGWINCH", value: SIGWINCH as i64 },
-        Constant { name: c"SIGIO", value: SIGIO as i64 },
-        Constant { name: c"SIGPOLL", value: SIGPOLL as i64 },
-        Constant { name: c"SIGPWR", value: SIGPWR as i64 },
-        Constant { name: c"SIGSYS", value: SIGSYS as i64 },
-    ][..])?;
+    for (i in 0..unsafe { ceenode_signal_count() }) {
+        let name = cstrOr(unsafe { ceenode_signal_name_at(i) }, c"");
+        signals.define(name, env.int64(unsafe { ceenode_signal_value(i) })?, false, true, false)?;
+    }
     os.set(c"signals", signals)?;
     let priority = env.nullObject()?;
     defineAll(priority, [
@@ -549,64 +383,10 @@ fn constants(env: Env) -> Result<Value, Failure> {
     all.set(c"os", os)?;
 
     let fs = env.nullObject()?;
-    defineAll(fs, [
-        Constant { name: c"UV_FS_SYMLINK_DIR", value: UV_FS_SYMLINK_DIR as i64 },
-        Constant { name: c"UV_FS_SYMLINK_JUNCTION", value: UV_FS_SYMLINK_JUNCTION as i64 },
-        Constant { name: c"O_RDONLY", value: O_RDONLY },
-        Constant { name: c"O_WRONLY", value: O_WRONLY },
-        Constant { name: c"O_RDWR", value: O_RDWR },
-        Constant { name: c"UV_DIRENT_UNKNOWN", value: UV_DIRENT_UNKNOWN as i64 },
-        Constant { name: c"UV_DIRENT_FILE", value: UV_DIRENT_FILE as i64 },
-        Constant { name: c"UV_DIRENT_DIR", value: UV_DIRENT_DIR as i64 },
-        Constant { name: c"UV_DIRENT_LINK", value: UV_DIRENT_LINK as i64 },
-        Constant { name: c"UV_DIRENT_FIFO", value: UV_DIRENT_FIFO as i64 },
-        Constant { name: c"UV_DIRENT_SOCKET", value: UV_DIRENT_SOCKET as i64 },
-        Constant { name: c"UV_DIRENT_CHAR", value: UV_DIRENT_CHAR as i64 },
-        Constant { name: c"UV_DIRENT_BLOCK", value: UV_DIRENT_BLOCK as i64 },
-        Constant { name: c"S_IFMT", value: S_IFMT },
-        Constant { name: c"S_IFREG", value: S_IFREG },
-        Constant { name: c"S_IFDIR", value: S_IFDIR },
-        Constant { name: c"S_IFCHR", value: S_IFCHR },
-        Constant { name: c"S_IFBLK", value: S_IFBLK },
-        Constant { name: c"S_IFIFO", value: S_IFIFO },
-        Constant { name: c"S_IFLNK", value: S_IFLNK },
-        Constant { name: c"S_IFSOCK", value: S_IFSOCK },
-        Constant { name: c"O_CREAT", value: O_CREAT },
-        Constant { name: c"O_EXCL", value: O_EXCL },
-        Constant { name: c"UV_FS_O_FILEMAP", value: UV_FS_O_FILEMAP },
-        Constant { name: c"O_NOCTTY", value: O_NOCTTY },
-        Constant { name: c"O_TRUNC", value: O_TRUNC },
-        Constant { name: c"O_APPEND", value: O_APPEND },
-        Constant { name: c"O_DIRECTORY", value: O_DIRECTORY },
-        Constant { name: c"O_NOATIME", value: O_NOATIME },
-        Constant { name: c"O_NOFOLLOW", value: O_NOFOLLOW },
-        Constant { name: c"O_SYNC", value: O_SYNC },
-        Constant { name: c"O_DSYNC", value: O_DSYNC },
-        Constant { name: c"O_DIRECT", value: O_DIRECT },
-        Constant { name: c"O_NONBLOCK", value: O_NONBLOCK },
-        Constant { name: c"S_IRWXU", value: S_IRWXU },
-        Constant { name: c"S_IRUSR", value: S_IRUSR },
-        Constant { name: c"S_IWUSR", value: S_IWUSR },
-        Constant { name: c"S_IXUSR", value: S_IXUSR },
-        Constant { name: c"S_IRWXG", value: S_IRWXG },
-        Constant { name: c"S_IRGRP", value: S_IRGRP },
-        Constant { name: c"S_IWGRP", value: S_IWGRP },
-        Constant { name: c"S_IXGRP", value: S_IXGRP },
-        Constant { name: c"S_IRWXO", value: S_IRWXO },
-        Constant { name: c"S_IROTH", value: S_IROTH },
-        Constant { name: c"S_IWOTH", value: S_IWOTH },
-        Constant { name: c"S_IXOTH", value: S_IXOTH },
-        Constant { name: c"F_OK", value: F_OK },
-        Constant { name: c"R_OK", value: R_OK },
-        Constant { name: c"W_OK", value: W_OK },
-        Constant { name: c"X_OK", value: X_OK },
-        Constant { name: c"UV_FS_COPYFILE_EXCL", value: UV_FS_COPYFILE_EXCL as i64 },
-        Constant { name: c"COPYFILE_EXCL", value: UV_FS_COPYFILE_EXCL as i64 },
-        Constant { name: c"UV_FS_COPYFILE_FICLONE", value: UV_FS_COPYFILE_FICLONE as i64 },
-        Constant { name: c"COPYFILE_FICLONE", value: UV_FS_COPYFILE_FICLONE as i64 },
-        Constant { name: c"UV_FS_COPYFILE_FICLONE_FORCE", value: UV_FS_COPYFILE_FICLONE_FORCE as i64 },
-        Constant { name: c"COPYFILE_FICLONE_FORCE", value: UV_FS_COPYFILE_FICLONE_FORCE as i64 },
-    ][..])?;
+    for (i in 0..unsafe { ceenode_fs_count() }) {
+        let name = cstrOr(unsafe { ceenode_fs_name(i) }, c"");
+        fs.define(name, env.int64(unsafe { ceenode_fs_value(i) })?, false, true, false)?;
+    }
     all.set(c"fs", fs)?;
 
     let crypto = env.nullObject()?;

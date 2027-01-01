@@ -65,7 +65,7 @@ fn fileLeft(env: Env) -> Result<void, Failure> {
 fn fileAfterClose(own: borrow LibuvStream) {
     own.phase.set(STREAM_CLOSED);
     own.file.fd.set(-1);
-    if (own.reading.get()) { streamHand(own, UV_EOF as i32 as isize, fileNoRoom()); }
+    if (own.reading.get()) { streamHand(own, UV_EOF() as i32 as isize, fileNoRoom()); }
 }
 
 /// The handle's object is gone. Whoever listens hears of the end, but not when the env goes with all of them; the state
@@ -299,11 +299,11 @@ fn fileReadGone(data: *mut void) {
     let freed: Box<FileRead> = unsafe { Box.fromRaw(raw) };
 }
 
-/// Has the file read: 0, or UV_EOF when it is closing or closed. When nothing is to be read any more, its listeners are
+/// Has the file read: 0, or UV_EOF() when it is closing or closed. When nothing is to be read any more, its listeners are
 /// told of the end before this returns, and an exception of theirs stays pending.
 /// Safety: the env is live, unless its cleanup has started, and this is its thread, in a handle scope.
 fn fileReadAsk(own: borrow LibuvStream) -> i32 {
-    if (fileMute(own)) { return UV_EOF as i32; }
+    if (fileMute(own)) { return UV_EOF() as i32; }
     let begun = FileReading { own: own, answer: Cell.create(0) };
     let _ = unsafe { own.host.reenter(borrow begun) };
     return begun.answer.get();
@@ -315,13 +315,13 @@ impl<region h> Entry for FileReading<h> {
     fn run<region s>(borrow this, env: Env<s>) -> Result<void, Failure> {
         let own = this.own;
         if (own.phase.get() != STREAM_OPEN) {
-            this.answer.set(UV_EOF as i32);
+            this.answer.set(UV_EOF() as i32);
             return Ok();
         }
         own.reading.set(true);
         if (own.file.busy.get()) { return Ok(); }
         if (own.file.length.get() == 0) {
-            streamHand(own, UV_EOF as i32 as isize, fileNoRoom());
+            streamHand(own, UV_EOF() as i32 as isize, fileNoRoom());
             return fileLeft(env);
         }
         let object = streamObject(env, own) ?? { return Ok(); };
@@ -347,7 +347,7 @@ impl<region h> Entry for FileReading<h> {
     }
 }
 
-/// Gives libuv the read: 0, or UV_EOF when async_hooks, which were told of it, closed the file.
+/// Gives libuv the read: 0, or UV_EOF() when async_hooks, which were told of it, closed the file.
 /// Safety: the request is the read's alone until `fileReadDone`; it holds the handle's object, and so the state, and the
 /// user's buffer. No JavaScript runs from where the room is asked for to where libuv has it, and it is a listener's,
 /// live until it is handed back.
@@ -356,7 +356,7 @@ fn fileReadOut<region s>(env: Env<s>, own: borrow LibuvStream, object: Value<s>,
     if (own.phase.get() != STREAM_OPEN) {
         own.file.busy.set(false);
         fileReadIdle(own, raw);
-        return Ok(UV_EOF as i32);
+        return Ok(UV_EOF() as i32);
     }
     let loop_ = env.host().eventLoop()? as *mut uv_loop_s;
     let _ = read.handle.replace(Some(Reference.of(object)?));
@@ -432,7 +432,7 @@ fn fileReadDone(fs: *mut uv_fs_s) {
         }
         if (own.file.offset.get() >= 0) { own.file.offset.set(own.file.offset.get() + count as i64); }
     }
-    if (count == 0) { count = UV_EOF as i32 as isize; }
+    if (count == 0) { count = UV_EOF() as i32 as isize; }
     if (count > 0) { own.bytesRead.set(own.bytesRead.get() + round<f64>(count)); }
     own.roomFrom.set(from);
     own.looped.set(true);
@@ -697,7 +697,7 @@ fn fileWriteOut<region s>(env: Env<s>, own: borrow LibuvStream, request: Value<s
     let req = streamIdleRequest(env, object)?;
     streamReqStart(object, req, PROVIDER_WRITEWRAP, own.asyncId.get())?;
     streamReqEnd(req);
-    return Ok(StreamWritten { error: UV_ENOSYS as i32, bytes: total, waits: false });
+    return Ok(StreamWritten { error: UV_ENOSYS() as i32, bytes: total, waits: false });
 }
 
 // The stream base's methods, for a file.
@@ -734,10 +734,10 @@ fn fileWriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call
 
 fn fileWriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, fileIn(call)?, BUF_LATIN1);
 
-/// fd: the descriptor; UV_EINVAL once it is not the handle's.
+/// fd: the descriptor; UV_EINVAL() once it is not the handle's.
 fn fileFd(call: Call) -> Result<Value, Failure> {
     let own = fileIn(call)?;
-    return call.env().int32(if (own.phase.get() == STREAM_CLOSED) UV_EINVAL as i32 else own.file.fd.get());
+    return call.env().int32(if (own.phase.get() == STREAM_CLOSED) UV_EINVAL() as i32 else own.file.fd.get());
 }
 
 fn fileExternal(call: Call) -> Result<Value, Failure> => streamExternalOf(call, fileIn(call)?);

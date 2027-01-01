@@ -1,0 +1,109 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 58d164cc..3cfb58f5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -325,6 +325,53 @@ if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
+ elseif(EDGE_NAPI_PROVIDER STREQUAL "quickjs")
+   target_link_libraries(edge_runtime PUBLIC napi_quickjs)
+ endif()
++if(EDGE_CEESAFE_BINDINGS)
++  # A static library made by `ceesafec build --emit lib`, calling back into N-API and libuv.
++  add_library(ceesafe_bindings STATIC IMPORTED GLOBAL)
++  set_target_properties(ceesafe_bindings PROPERTIES IMPORTED_LOCATION "${EDGE_CEESAFE_BINDINGS}")
++  if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
++    target_link_libraries(ceesafe_bindings INTERFACE napi_v8 uv_a)
++  else()
++    target_link_libraries(ceesafe_bindings INTERFACE napi_quickjs uv_a)
++  endif()
++  # Compiled as the provider is, for its engine's headers.
++  if(EDGE_NAPI_PROVIDER STREQUAL "bundled-v8")
++    add_library(ceesafe_napi STATIC ceesafe/napi_memory_v8.cc ceesafe/napi_message_v8.cc ceesafe/napi_report_v8.cc ceesafe/napi_trace_v8.cc ceesafe/napi_heap_v8.cc ceesafe/napi_async_v8.cc ceesafe/napi_errors_v8.cc ceesafe/napi_contextify_v8.cc ceesafe/napi_module_v8.cc ceesafe/napi_wasm_v8.cc ceesafe/napi_platform_v8.cc)
++    # Two calls of the provider's go through CeeSafe's extensions: the making of an isolate, before there is a context
++    # (napi_wasm_v8.cc), and of V8's platform (napi_platform_v8.cc).
++    if(APPLE)
++      target_compile_definitions(napi_v8 PRIVATE EDGE_CEESAFE_DIRECT_HOOKS=1)
++      target_link_options(ceesafe_napi INTERFACE
++        "LINKER:-U,__Z25EdgeUdpWrapUnwrapSendWrapP10napi_env__P12napi_value__"
++        "LINKER:-U,__Z39EdgeProcessWrapForceKillTrackedChildrenv")
++    else()
++      target_link_options(ceesafe_napi INTERFACE "LINKER:--wrap=_ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE"
++                          "LINKER:--wrap=_ZN2v82V818InitializePlatformEPNS_8PlatformE")
++    endif()
++    # The C++'s own objects are marked as it wraps them: a message tells them from an addon's.
++    foreach(edge_objects edge_binding_registry edge_loader edge_runtime_core edge_bindings edge_crypto)
++      target_compile_definitions(${edge_objects} PRIVATE napi_wrap=EdgeCeeWrap)
++    endforeach()
++    target_link_libraries(ceesafe_napi PUBLIC napi_v8)
++    target_include_directories(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,INCLUDE_DIRECTORIES> "${CMAKE_SOURCE_DIR}/deps/uv/include")
++    target_compile_definitions(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,COMPILE_DEFINITIONS>)
++    target_compile_options(ceesafe_napi PRIVATE $<TARGET_PROPERTY:napi_v8,COMPILE_OPTIONS>)
++  else()
++    add_library(ceesafe_napi STATIC ceesafe/napi_memory.cc)
++    target_link_libraries(ceesafe_napi PUBLIC napi_quickjs)
++  endif()
++  target_link_libraries(ceesafe_bindings INTERFACE ceesafe_napi)
++  # zlib's binding, icu's, cares_wrap, tls_wrap and http2 call the libraries Edge.js builds.
++  target_link_libraries(ceesafe_bindings INTERFACE OpenSSL::SSL OpenSSL::Crypto zlibstatic edge_brotli edge_zstd edge_icu_common c-ares::cares edge_nghttp2)
++  target_link_libraries(edge_runtime PUBLIC ceesafe_bindings)
++  # The bindings in the module loader's file that CeeSafe has.
++  target_compile_definitions(edge_loader PRIVATE EDGE_CEESAFE_UV=1)
++  # The command line and the permission model are CeeSafe's too.
++  foreach(edge_objects edge_loader edge_node_api edge_environment_core edge_runtime_core edge_bindings)
++    target_compile_definitions(${edge_objects} PRIVATE EDGE_CEESAFE_OPTIONS=1)
++  endforeach()
++  target_compile_definitions(edge_environment_core PUBLIC EDGE_CEESAFE_OPTIONS=1)
++endif()
+ if(EDGE_IS_WASIX_TARGET)
+   target_sources(edge_runtime PRIVATE
+     wasix/src/wasix_compat.cc
+@@ -353,6 +400,9 @@ target_compile_definitions(edge_cli
+     EDGE_VERSION_COMMIT="${EDGE_VERSION_COMMIT}"
+     EDGE_VERSION_SUFFIX="${EDGE_VERSION_SUFFIX}"
+ )
++if(EDGE_CEESAFE_BINDINGS)
++  target_compile_definitions(edge_cli PRIVATE EDGE_CEESAFE_OPTIONS=1)
++endif()
+ if(ENABLE_TRACING)
+   target_compile_definitions(edge_cli PRIVATE ENABLE_TRACING=1)
+ endif()
+diff --git a/src/edge_process_wrap.h b/src/edge_process_wrap.h
+index d3d7e0e3..604e0cf6 100644
+--- a/src/edge_process_wrap.h
++++ b/src/edge_process_wrap.h
+@@ -3,7 +3,11 @@
+ 
+ #include "node_api.h"
+ 
+-napi_value EdgeInstallProcessWrapBinding(napi_env env);
+-void EdgeProcessWrapForceKillTrackedChildren();
++extern "C" napi_value EdgeInstallProcessWrapBinding(napi_env env);  // or CeeSafe's
++#if defined(__APPLE__)
++__attribute__((weak_import)) void EdgeProcessWrapForceKillTrackedChildren();  // absent with CeeSafe's
++#else
++__attribute__((weak)) void EdgeProcessWrapForceKillTrackedChildren();  // absent with CeeSafe's
++#endif
+ 
+ #endif  // EDGE_PROCESS_WRAP_H_
+diff --git a/src/edge_udp_wrap.h b/src/edge_udp_wrap.h
+index 31624a3e..ef8b38fc 100644
+--- a/src/edge_udp_wrap.h
++++ b/src/edge_udp_wrap.h
+@@ -6,9 +6,14 @@
+ #include "node_api.h"
+ #include "edge_udp_listener.h"
+ 
+-napi_value EdgeInstallUdpWrapBinding(napi_env env);
+-napi_value EdgeGetUdpWrapConstructor(napi_env env);
+-uv_handle_t* EdgeUdpWrapGetHandle(napi_env env, napi_value value);
+-EdgeUdpSendWrap* EdgeUdpWrapUnwrapSendWrap(napi_env env, napi_value value);
++extern "C" napi_value EdgeInstallUdpWrapBinding(napi_env env);  // or CeeSafe's
++extern "C" napi_value EdgeGetUdpWrapConstructor(napi_env env);  // or CeeSafe's
++extern "C" uv_handle_t* EdgeUdpWrapGetHandle(napi_env env, napi_value value);  // or CeeSafe's
++// Absent with CeeSafe's: JSUDPWrap, whose listener only this file's UDPWrap was, then has no SendWrap to finish.
++#if defined(__APPLE__)
++__attribute__((weak_import)) EdgeUdpSendWrap* EdgeUdpWrapUnwrapSendWrap(napi_env env, napi_value value);
++#else
++__attribute__((weak)) EdgeUdpSendWrap* EdgeUdpWrapUnwrapSendWrap(napi_env env, napi_value value);
++#endif
+ 
+ #endif  // EDGE_UDP_WRAP_H_

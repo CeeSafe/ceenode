@@ -5,7 +5,7 @@ import napi;
 // under it is a HandleWrap prototype with close, hasRef, ref and unref, and AsyncWrap's under that, as in Node. An FSEvent is an async resource from
 // `new`, so async_hooks sees its init and its destroy, and onchange runs in it.
 // Where Node stops the process on misuse (start twice, or with fewer than four arguments, or a path that is neither a
-// string nor a Buffer), this throws, and a start on a closing handle returns UV_EINVAL, where Node's would reuse it.
+// string nor a Buffer), this throws, and a start on a closing handle returns UV_EINVAL(), where Node's would reuse it.
 // Not here: the permission model's read check, which
 // Edge.js has no model for; the close callback as a property under the handle_onclose symbol, kept natively instead;
 // and Edge.js's list of active handles, which process._getActiveHandles() reads.
@@ -262,7 +262,7 @@ fn startWatch(call: Call) -> Result<Value, Failure> {
     }
     let path = pathOf(env, call.argument(0))?;
     permit(env, SCOPE_READ, upToZero(path.view()))?;
-    if (watch.phase.get() != Phase.Unmade) { return env.int32(UV_EINVAL as i32); }
+    if (watch.phase.get() != Phase.Unmade) { return env.int32(UV_EINVAL() as i32); }
     let persistent = isTrue(call.argument(1))?;
     let flags: u32 = if (isTrue(call.argument(2))?) UV_FS_EVENT_RECURSIVE as u32 else 0;
     watch.encoding.set(encodingOf(call.argument(3))?);

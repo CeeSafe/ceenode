@@ -188,9 +188,9 @@ fn kill(runner: borrow Runner) {
     runner.killed.set(true);
     if (runner.exitStatus.get() < 0) {
         let sent = unsafe { uv_process_kill(runner.processUv.get(), runner.killSignal.get()) };
-        if (sent < 0 && sent != UV_ESRCH as i32) {
+        if (sent < 0 && sent != UV_ESRCH() as i32) {
             runner.setError(sent);
-            let _ = unsafe { uv_process_kill(runner.processUv.get(), SIGKILL) };
+            let _ = unsafe { uv_process_kill(runner.processUv.get(), SIGKILL()) };
         }
     }
     closePipes(runner);
@@ -215,12 +215,12 @@ fn exited(process: *mut uv_process_s, status: i64, signal: i32) {
 @callback
 fn timedOut(timer: *mut uv_timer_s) {
     let runner = runnerOf(timer as *mut uv_handle_s);
-    runner.setError(UV_ETIMEDOUT as i32);
+    runner.setError(UV_ETIMEDOUT() as i32);
     kill(runner);
 }
 
 /// Room for the next read: the rest of the last chunk, or a new chunk if it is full; none if one cannot be made, which
-/// libuv reads as UV_ENOBUFS.
+/// libuv reads as UV_ENOBUFS().
 /// Safety: libuv asks for one buffer at a time for each stream and gives it back to outputRead before it asks again, so
 /// the last chunk does not grow in between; the room handed out is its spare capacity.
 @callback
@@ -252,7 +252,7 @@ fn outputRoom(handle: *mut uv_handle_s, suggested: usize, buf: *mut uv_buf_t) {
 fn outputRead(stream: *mut uv_stream_s, nread: isize, buf: *uv_buf_t) {
     let pipe = pipeOf(unsafe { uv_handle_get_data(stream as *uv_handle_s) });
     let runner = runnerOfPipe(pipe);
-    if (nread == UV_EOF as i32 as isize) { return; }
+    if (nread == UV_EOF() as i32 as isize) { return; }
     if (nread < 0) {
         runner.setPipeError(truncate<i32>(nread));
         let _ = unsafe { uv_read_stop(stream) };
@@ -272,7 +272,7 @@ fn outputRead(stream: *mut uv_stream_s, nread: isize, buf: *uv_buf_t) {
     // Node's size_t > double: for a whole count, the same as above the limit's floor.
     let limit = runner.maxBuffer.get();
     if (limit > 0.0 && limit < 18446744073709551616.0 && truncate<u64>(buffered) > saturatingTruncate<u64>(limit)) {
-        runner.setError(UV_ENOBUFS as i32);
+        runner.setError(UV_ENOBUFS() as i32);
         kill(runner);
     }
 }
@@ -289,7 +289,7 @@ fn inputWritten(request: *mut uv_write_s, status: i32) {
 @callback
 fn inputEnded(request: *mut uv_shutdown_s, status: i32) {
     let pipe = pipeOf(unsafe { uv_req_get_data(request as *uv_req_s) });
-    if (status < 0 && status != UV_ENOTCONN as i32) { runnerOfPipe(pipe).setPipeError(status); }
+    if (status < 0 && status != UV_ENOTCONN() as i32) { runnerOfPipe(pipe).setPipeError(status); }
 }
 
 /// Starts a pipe once the child runs: its input, then its end, if the child reads it; reading, if the child writes it.
@@ -388,7 +388,7 @@ fn jsCString(value: Value) -> Result<Vector<u8>, Failure> {
     return Ok(bytes);
 }
 
-/// Node's CopyJsStringArray: each element as a string, then a null pointer; UV_EINVAL for a value that is not an array.
+/// Node's CopyJsStringArray: each element as a string, then a null pointer; UV_EINVAL() for a value that is not an array.
 fn stringList(value: Value) -> Result<StringList?, Failure> {
     if (!value.isArray()?) { return Ok(null); }
     let count = value.length()?;
@@ -421,7 +421,7 @@ fn stdioOption(env: Env, runner: borrow Runner, raw: *mut Runner, fd: usize, opt
             if (given.isArrayBufferView()?) {
                 input.extend(unsafe { given.contents()? } ?? [])?;
             } else if (!nullish(given)?) {
-                return Ok(UV_EINVAL as i32);
+                return Ok(UV_EINVAL() as i32);
             }
         }
         if (!readable && !writable) {
@@ -442,7 +442,7 @@ fn stdioOption(env: Env, runner: borrow Runner, raw: *mut Runner, fd: usize, opt
 
 /// Node's ParseStdioOptions: a container and maybe a pipe for each of the child's fds.
 fn stdioOptions(env: Env, runner: borrow Runner, raw: *mut Runner, value: Value, command: borrow mut Command) -> Result<i32, Failure> {
-    if (!value.isArray()?) { return Ok(UV_EINVAL as i32); }
+    if (!value.isArray()?) { return Ok(UV_EINVAL() as i32); }
     let count = truncate<usize>(value.length()?);
     runner.pipesOpen.set(true);
     var fd: usize = 0;
@@ -452,12 +452,12 @@ fn stdioOptions(env: Env, runner: borrow Runner, raw: *mut Runner, value: Value,
         {
             var pipes = runner.pipes.write();
             if (command.stdio.push(StdioContainer { flags: UV_IGNORE as u32, data: 0 }) is Err(_)) {
-                return Ok(UV_ENOMEM as i32);
+                return Ok(UV_ENOMEM() as i32);
             }
-            if (pipes.data().push(0 as *mut Pipe) is Err(_)) { return Ok(UV_ENOMEM as i32); }
+            if (pipes.data().push(0 as *mut Pipe) is Err(_)) { return Ok(UV_ENOMEM() as i32); }
         }
         let option = value.at(truncate<u32>(fd))?;
-        if (!objectLike(option)?) { return Ok(UV_EINVAL as i32); }
+        if (!objectLike(option)?) { return Ok(UV_EINVAL() as i32); }
         let parsed = stdioOption(env, runner, raw, fd, option, command)?;
         if (parsed < 0) { return Ok(parsed); }
         fd += 1;
@@ -467,9 +467,9 @@ fn stdioOptions(env: Env, runner: borrow Runner, raw: *mut Runner, value: Value,
 
 /// Node's ParseOptions, in its order: what a getter throws is the failure; an option libuv cannot take is its error.
 fn parseOptions(env: Env, runner: borrow Runner, raw: *mut Runner, options: Value, command: borrow mut Command) -> Result<i32, Failure> {
-    if (!objectLike(options)?) { return Ok(UV_EINVAL as i32); }
+    if (!objectLike(options)?) { return Ok(UV_EINVAL() as i32); }
     command.file = jsCString(options.get(c"file")?)?;
-    command.args = stringList(options.get(c"args")?)? ?? { return Ok(UV_EINVAL as i32); };
+    command.args = stringList(options.get(c"args")?)? ?? { return Ok(UV_EINVAL() as i32); };
     let cwd = options.get(c"cwd")?;
     if (!nullish(cwd)?) {
         command.cwd = jsCString(cwd)?;
@@ -477,7 +477,7 @@ fn parseOptions(env: Env, runner: borrow Runner, raw: *mut Runner, options: Valu
     }
     let pairs = options.get(c"envPairs")?;
     if (!nullish(pairs)?) {
-        command.env = stringList(pairs)? ?? { return Ok(UV_EINVAL as i32); };
+        command.env = stringList(pairs)? ?? { return Ok(UV_EINVAL() as i32); };
         command.hasEnv = true;
     }
     let uid = options.get(c"uid")?;
@@ -646,46 +646,9 @@ fn closeLoop(runner: borrow Runner) -> bool {
 }
 
 /// Node's signo_string: the name of a signal, in its order, so that an alias gives the first name; "" for one it does
-/// not name. Linux's numbers for SIGSTKFLT and SIGPWR are named only on Linux.
-fn signalName(n: i32) -> StringView {
-    if (n == SIGHUP) { return "SIGHUP"; }
-    if (n == SIGINT) { return "SIGINT"; }
-    if (n == SIGQUIT) { return "SIGQUIT"; }
-    if (n == SIGILL) { return "SIGILL"; }
-    if (n == SIGTRAP) { return "SIGTRAP"; }
-    if (n == SIGABRT) { return "SIGABRT"; }
-    if (n == SIGIOT) { return "SIGIOT"; }
-    if (n == SIGBUS) { return "SIGBUS"; }
-    if (n == SIGFPE) { return "SIGFPE"; }
-    if (n == SIGKILL) { return "SIGKILL"; }
-    if (n == SIGUSR1) { return "SIGUSR1"; }
-    if (n == SIGSEGV) { return "SIGSEGV"; }
-    if (n == SIGUSR2) { return "SIGUSR2"; }
-    if (n == SIGPIPE) { return "SIGPIPE"; }
-    if (n == SIGALRM) { return "SIGALRM"; }
-    if (n == SIGTERM) { return "SIGTERM"; }
-    if (n == SIGCHLD) { return "SIGCHLD"; }
-    if (cfg("target.linux")) {
-        if (n == SIGSTKFLT) { return "SIGSTKFLT"; }
-    }
-    if (n == SIGCONT) { return "SIGCONT"; }
-    if (n == SIGSTOP) { return "SIGSTOP"; }
-    if (n == SIGTSTP) { return "SIGTSTP"; }
-    if (n == SIGTTIN) { return "SIGTTIN"; }
-    if (n == SIGTTOU) { return "SIGTTOU"; }
-    if (n == SIGURG) { return "SIGURG"; }
-    if (n == SIGXCPU) { return "SIGXCPU"; }
-    if (n == SIGXFSZ) { return "SIGXFSZ"; }
-    if (n == SIGVTALRM) { return "SIGVTALRM"; }
-    if (n == SIGPROF) { return "SIGPROF"; }
-    if (n == SIGWINCH) { return "SIGWINCH"; }
-    if (n == SIGIO) { return "SIGIO"; }
-    if (cfg("target.linux")) {
-        if (n == SIGPWR) { return "SIGPWR"; }
-    }
-    if (n == SIGSYS) { return "SIGSYS"; }
-    return "";
-}
+/// not name.
+/// Safety: `ceenode_signal_name` returns a static NUL-terminated ASCII string.
+fn signalName(n: i32) -> StringView => cstrOr(unsafe { ceenode_signal_name(n) }, c"").view();
 
 /// What the child wrote to a pipe, as one Buffer.
 /// Safety: the Buffer's bytes are filled before any JavaScript runs.
@@ -760,7 +723,7 @@ fn spawn(call: Call) -> Result<Value, Failure> {
         timerUv: Cell.create(0 as *mut uv_timer_s),
         maxBuffer: Cell.create(0.0),
         timeout: Cell<u64>.create(0),
-        killSignal: Cell.create(SIGTERM),
+        killSignal: Cell.create(SIGTERM()),
         pipes: RefCell<Vector<*mut Pipe>>.create(Vector<*mut Pipe>.create()),
         loopOpen: Cell.create(false),
         pipesOpen: Cell.create(false),

@@ -24,10 +24,10 @@ fn isTty(call: Call) -> Result<Value, Failure> {
 fn ttyWindowSize(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TTY, STREAM_TTY)?;
-    if (streamGone(own)) { return env.int32(UV_EBADF as i32); }
+    if (streamGone(own)) { return env.int32(UV_EBADF() as i32); }
     let size = call.argument(0);
     if (!size.isArray()?) { return Err(streamMisuse(env, "The \"size\" argument must be an array")); }
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     var width: i32 = 0;
     var height: i32 = 0;
     let error = unsafe { uv_tty_get_winsize(streamHandle(own) as *mut uv_tty_s, borrow mut width as *mut i32, borrow mut height as *mut i32) };
@@ -43,7 +43,7 @@ fn ttyWindowSize(call: Call) -> Result<Value, Failure> {
 fn ttySetRawMode(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = streamAmong(call, STREAM_TTY, STREAM_TTY)?;
-    if (!streamKept(own)) { return env.int32(UV_EBADF as i32); }
+    if (!streamKept(own)) { return env.int32(UV_EBADF() as i32); }
     let mode = if (streamTrue(call.argument(0))?) UV_TTY_MODE_RAW_VT else UV_TTY_MODE_NORMAL;
     return env.int32(unsafe { uv_tty_set_mode(streamHandle(own) as *mut uv_tty_s, mode) });
 }

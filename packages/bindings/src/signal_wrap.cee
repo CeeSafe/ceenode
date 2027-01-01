@@ -3,7 +3,7 @@ import napi;
 // `internalBinding('signal_wrap')`: Signal, the handle behind process.on('SIGINT') and the other signal events. It
 // follows Node's signal_wrap.cc and handle_wrap.cc, not Edge.js's C++: a Signal is an async resource, so async_hooks sees
 // its init, before, after and destroy, and start() converts its argument as V8 does. Where Node stops the process on
-// misuse (start twice, or start or stop on a closing handle), this throws or returns UV_EINVAL.
+// misuse (start twice, or start or stop on a closing handle), this throws or returns UV_EINVAL().
 // Not here: the close callback as a property under the handle_onclose symbol, which N-API cannot reach (it
 // is kept natively); and Edge.js's list of active handles, so process._getActiveHandles() leaves out a ref'd Signal.
 // process.on unrefs every one it makes.
@@ -254,7 +254,7 @@ fn start(call: Call) -> Result<Value, Failure> {
     if (gone(signal)) { return call.env().undefined(); }
     let handle = handleIn(signal);
     let signum = call.argument(0).toInt32()?;
-    if (handle.phase.get() != Phase.Open) { return env.int32(UV_EINVAL as i32); }
+    if (handle.phase.get() != Phase.Open) { return env.int32(UV_EINVAL() as i32); }
     if (handle.started.get()) {
         return Err(env.throwError("ERR_INVALID_STATE", "the signal handle is already started"));
     }
@@ -274,7 +274,7 @@ fn stop(call: Call) -> Result<Value, Failure> {
     let signal = signalOf(call)?;
     if (gone(signal)) { return call.env().undefined(); }
     let handle = handleIn(signal);
-    if (handle.phase.get() != Phase.Open) { return env.int32(UV_EINVAL as i32); }
+    if (handle.phase.get() != Phase.Open) { return env.int32(UV_EINVAL() as i32); }
     unlisten(handle);
     return env.int32(unsafe { uv_signal_stop(signal.uv) });
 }

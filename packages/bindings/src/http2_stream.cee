@@ -206,7 +206,7 @@ fn h2TellStream<region s>(env: Env<s>, s: borrow H2Session, own: borrow LibuvStr
 /// all the same, the peer hears of now.
 /// Safety: nghttp2's session is live while the stream is not over.
 fn h2ReadAsk(own: borrow LibuvStream, start: bool) -> i32 {
-    if (h2Over(own)) { return UV_EINVAL as i32; }
+    if (h2Over(own)) { return UV_EINVAL() as i32; }
     if (!start) {
         h2StreamLog(own, $"reading stopped");
         return 0;
@@ -237,7 +237,7 @@ impl<region h> Entry for H2Asked<h> {
 // Writing.
 
 /// Puts a write in the queue, as streamWriteTo: over when all of it is written. What is neither in `kept` nor in `owned`
-/// is the caller's for this call only, and is copied. A stream whose writing side is shut answers UV_EOF.
+/// is the caller's for this call only, and is copied. A stream whose writing side is shut answers UV_EOF().
 /// Safety: each piece is `len` bytes at `base`, live until JavaScript runs, by when piecesKept keeps it;
 /// nghttp2's session is live while the stream is not over.
 fn h2WriteOut<region s>(
@@ -270,7 +270,7 @@ fn h2WriteOut<region s>(
     let s: borrow H2Session = h2Whose(own);
     if (h2Over(own) || !state.writable.get()) {
         streamReqEnd(req);
-        return Ok(StreamWritten { error: UV_EOF as i32, bytes: total, waits: false });
+        return Ok(StreamWritten { error: UV_EOF() as i32, bytes: total, waits: false });
     }
     let entered = h2Enter(s);
     let write = H2Write { bufs: list, at: 0, kept: keeps, pieces: pieces, request: H2Request { request: of.request, stream: of.stream, id: req.id.get() } };
@@ -293,7 +293,7 @@ fn h2WriteOut<region s>(
 /// Shuts the writing side: at once, which 1 says, so that no request is made. What was written before still goes.
 /// Safety: as h2WriteOut.
 fn h2ShutdownOut(env: Env, own: borrow LibuvStream) -> Result<i32, Failure> {
-    if (h2Over(own)) { return Ok(UV_EPIPE as i32); }
+    if (h2Over(own)) { return Ok(UV_EPIPE() as i32); }
     let s: borrow H2Session = h2Whose(own);
     let entered = h2Enter(s);
     h2Of(own).writable.set(false);
@@ -486,7 +486,7 @@ fn h2StreamGone(env: Env, object: Value) -> Result<void, Failure> {
     var told: Result<void, Failure> = Ok();
     while (told is Ok(_)) {
         let write = h2WriteTaken(state) ?? { break; };
-        told = h2Written(env, s, borrow write.request, UV_ECANCELED as i32);
+        told = h2Written(env, s, borrow write.request, UV_ECANCELED() as i32);
     }
     h2Gave(s, state.available.get() + state.headerLength.get());
     state.available.set(0);

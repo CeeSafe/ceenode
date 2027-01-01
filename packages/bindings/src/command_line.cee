@@ -373,19 +373,23 @@ fn configValue(into: borrow mut Vector<Vector<u8>>, name: Slice<u8>, kind: u8, v
     return Ok(true);
 }
 
+extern "C" {
+    fn ceenode_set_rlimit(id: i32, limit: *u64) -> i32;
+}
+
 /// Raises the limit of open files to the most the process may have, as Node does for itself and so for its children. An
 /// endless one is looked for below 2^20, as the kernel has a limit of its own.
 /// Safety: the kernel reads and fills live locals of two numbers, the limit in force and the most it can be.
 fn raiseOpenFiles() {
     var limit = [0u64; 2];
-    if (unsafe { syscall(SYS_prlimit64 as CLong, 0i32, RLIMIT_NOFILE, 0 as *void, borrow mut limit[0] as *mut u64) } != 0) { return; }
+    if (unsafe { ceenode_rlimit(RLIMIT_NOFILE, borrow mut limit[0] as *mut u64) } != 0) { return; }
     if (limit[0] == limit[1]) { return; }
     let endless = limit[1] == 0xffffffffffffffffu64;
     var least = if (endless) limit[0] else limit[1];
     var most = if (endless) 1048576u64 else limit[1];
     while (true) {
         limit[0] = if (most > least) least + (most - least) / 2 else least;
-        if (unsafe { syscall(SYS_prlimit64 as CLong, 0i32, RLIMIT_NOFILE, borrow limit[0] as *u64, 0 as *void) } != 0) { most = limit[0]; } else { least = limit[0]; }
+        if (unsafe { ceenode_set_rlimit(RLIMIT_NOFILE, borrow limit[0] as *u64) } != 0) { most = limit[0]; } else { least = limit[0]; }
         if (least + 1 >= most) { return; }
     }
 }

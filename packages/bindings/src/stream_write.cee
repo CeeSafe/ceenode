@@ -129,7 +129,7 @@ fn streamWriteTo<region s>(
             return Ok(StreamWritten { error: 0, bytes: 0, waits: false });
         }
         let tried = unsafe { uv_try_write(streamHandle(own), bufs.ptr as *uv_buf_t, truncate<u32>(least(bufs.length, 0x7fffffff))) };
-        if (tried < 0 && tried != UV_EAGAIN as i32 && tried != UV_ENOSYS as i32) {
+        if (tried < 0 && tried != UV_EAGAIN() as i32 && tried != UV_ENOSYS() as i32) {
             return Ok(StreamWritten { error: tried, bytes: total, waits: false });
         }
         if (shortcut) { streamWrote(own, total); }
@@ -395,7 +395,7 @@ fn streamWriteBufferOf<region s>(call: Call<s>, own: borrow LibuvStream) -> Resu
     var target = 0 as *mut uv_stream_s;
     if (sent is Some(object)) {
         target = streamSendTarget(env, request, object)?;
-        if (target.isNull()) { return env.int32(UV_EINVAL as i32); }
+        if (target.isNull()) { return env.int32(UV_EINVAL() as i32); }
     }
     var bufs = [streamPiece(payload)?];
     return streamWriteOut(env, own, call.receiver(), Some(request), mut bufs[..], Some(payload), Vector<u8>.create(), sent, target, false);
@@ -455,7 +455,7 @@ fn streamWriteString<region s>(call: Call<s>, own: borrow LibuvStream, encoding:
     var target = 0 as *mut uv_stream_s;
     if (sent is Some(object)) {
         target = streamSendTarget(env, request, object)?;
-        if (target.isNull()) { return env.int32(UV_EINVAL as i32); }
+        if (target.isNull()) { return env.int32(UV_EINVAL() as i32); }
     }
     var bufs = [UvBuf { base: owned.view().ptr as *mut CChar, len: owned.length }];
     return streamWriteOut(env, own, call.receiver(), Some(request), mut bufs[..], null, owned, sent, target, shortcut);
@@ -538,7 +538,7 @@ impl Entry for DirectWrite {
         if (!streamAlive(own)) { return Ok(); }
         let payload = unsafe { env.adopt(this.payload) };
         if (!payload.isArrayBufferView()?) {
-            this.answer.set(UV_EINVAL as i32);
+            this.answer.set(UV_EINVAL() as i32);
             return Ok();
         }
         var request: Value<s>? = null;
@@ -556,21 +556,21 @@ impl Entry for DirectWrite {
 }
 
 /// A consumer of the stream (a stream pipe) writes a buffer to it, with the request it made or none. The answer is libuv's error or 0; `waits` says whether libuv has some still to write,
-/// which the stream's listeners are told of when it is done. UV_EBADF for a handle that is not open.
+/// which the stream's listeners are told of when it is done. UV_EBADF() for a handle that is not open.
 /// Safety: the env is live and this its thread, in a handle scope; `handle` and `payload` are values of it, `request`
 /// one or null, and `waits` a bool to write or null. What fails leaves its exception pending, as the C++ write did.
 @export("EdgeCeeStreamWriteDirect")
 unsafe fn streamWriteDirect(env: *mut napi_env__, handle: *mut napi_value__, request: *mut napi_value__, payload: *mut napi_value__, waits: *mut bool) -> i32 {
     if (!waits.isNull()) { waits.write(false); }
-    if (handle.isNull() || payload.isNull()) { return UV_EBADF as i32; }
+    if (handle.isNull() || payload.isNull()) { return UV_EBADF() as i32; }
     let asked = DirectWrite {
         handle: handle as *mut void,
         request: request as *mut void,
         payload: payload as *mut void,
-        answer: Cell.create(UV_EBADF as i32),
+        answer: Cell.create(UV_EBADF() as i32),
         waits: Cell.create(false),
     };
-    if (Host.of(env as *mut void).reenter(borrow asked) is Err(_)) { return UV_EPROTO as i32; }
+    if (Host.of(env as *mut void).reenter(borrow asked) is Err(_)) { return UV_EPROTO() as i32; }
     if (!waits.isNull()) { waits.write(asked.waits.get()); }
     return asked.answer.get();
 }
@@ -599,12 +599,12 @@ impl Entry for DirectShutdown {
 }
 
 /// A consumer of the stream (a stream pipe) shuts it down, with the request it made or none. The answer is libuv's error
-/// or 0; UV_EBADF for a handle that is not open.
+/// or 0; UV_EBADF() for a handle that is not open.
 /// Safety: as streamWriteDirect.
 @export("EdgeCeeStreamShutdownDirect")
 unsafe fn streamShutdownDirect(env: *mut napi_env__, handle: *mut napi_value__, request: *mut napi_value__) -> i32 {
-    if (handle.isNull()) { return UV_EBADF as i32; }
-    let asked = DirectShutdown { handle: handle as *mut void, request: request as *mut void, answer: Cell.create(UV_EBADF as i32) };
-    if (Host.of(env as *mut void).reenter(borrow asked) is Err(_)) { return UV_EPROTO as i32; }
+    if (handle.isNull()) { return UV_EBADF() as i32; }
+    let asked = DirectShutdown { handle: handle as *mut void, request: request as *mut void, answer: Cell.create(UV_EBADF() as i32) };
+    if (Host.of(env as *mut void).reenter(borrow asked) is Err(_)) { return UV_EPROTO() as i32; }
     return asked.answer.get();
 }

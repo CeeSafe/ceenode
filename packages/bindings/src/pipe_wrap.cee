@@ -31,7 +31,7 @@ fn pipeBind(call: Call) -> Result<Value, Failure> {
     let own = streamAmong(call, STREAM_PIPE, STREAM_PIPE_IPC)?;
     if (streamGone(own)) { return env.undefined(); }
     let name = pipeName(call.argument(0))?;
-    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL() as i32); }
     return env.int32(unsafe { uv_pipe_bind2(pipeHandle(own), name.view().ptr as *CChar, name.length - 1, truncate<u32>(UV_PIPE_NO_TRUNCATE)) });
 }
 
@@ -42,7 +42,7 @@ fn pipeOpen(call: Call) -> Result<Value, Failure> {
     let own = streamAmong(call, STREAM_PIPE, STREAM_PIPE_IPC)?;
     if (streamGone(own)) { return env.undefined(); }
     let fd = call.argument(0).toInt32()?;
-    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF as i32); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF() as i32); }
     return env.int32(unsafe { uv_pipe_open(pipeHandle(own), fd) });
 }
 
@@ -54,7 +54,7 @@ fn pipeFchmod(call: Call) -> Result<Value, Failure> {
     if (streamGone(own)) { return env.undefined(); }
     if (!int32Valued(call.argument(0))?) { return Err(streamMisuse(env, "The \"mode\" argument must be a 32-bit integer")); }
     let mode = call.argument(0).asInt32()?;
-    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF as i32); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EBADF() as i32); }
     return env.int32(unsafe { uv_pipe_chmod(pipeHandle(own), mode) });
 }
 
@@ -91,7 +91,7 @@ fn pipeConnect(call: Call) -> Result<Value, Failure> {
     let text = call.argument(1);
     if (text.kind()? != Kind.String) { return Err(streamMisuse(env, "The \"name\" argument must be of type string")); }
     let name = pipeName(text)?;
-    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL as i32); }
+    if (streamState(own) != STREAM_OPEN) { return env.int32(UV_EINVAL() as i32); }
     let start = PipeStart { handle: pipeHandle(own), name: name.view()[0..name.length - 1] };
     return streamConnect(env, own, call.receiver(), request, "PIPECONNECTWRAP", c"ConnectWrap", false, borrow start);
 }

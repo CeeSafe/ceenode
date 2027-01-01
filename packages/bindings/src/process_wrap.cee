@@ -7,7 +7,7 @@ import napi;
 // entry's handle is one of Edge.js's streams (a Pipe, a TCP or a TTY), which Edge.js's C++ gives the libuv stream of.
 // Where Node stops the process on misuse (an option of the wrong type, a stdio entry that is not an object or whose
 // handle is not a stream), this throws; a second spawn throws, where Node's would make libuv's handle again while the
-// loop holds it; and kill() on a Process with no child returns UV_ESRCH.
+// loop holds it; and kill() on a Process with no child returns UV_ESRCH().
 // Not here: the close callback as a property under the
 // handle_onclose symbol, kept natively instead; the permission model's child-process check, which Edge.js has no model
 // for; and Edge.js's list of active handles, which process._getActiveHandles() reads.
@@ -340,7 +340,7 @@ fn killChild(call: Call) -> Result<Value, Failure> {
     let process = processIn(call)?;
     if (childGone(process)) { return env.undefined(); }
     let signal = call.argument(0).toInt32()?;
-    if (childIn(process).pid.get() == 0) { return env.int32(UV_ESRCH as i32); }
+    if (childIn(process).pid.get() == 0) { return env.int32(UV_ESRCH() as i32); }
     return env.int32(unsafe { uv_process_kill(process.uv, signal) });
 }
 

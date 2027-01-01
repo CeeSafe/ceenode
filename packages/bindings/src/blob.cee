@@ -428,7 +428,7 @@ fn fileRead(file: borrow FileReader, nread: isize, data: Vector<u8>) -> Out? {
     return Some(Out { status: BOB_CONTINUE, chunk: Some(Chunk.Owned(data)) });
 }
 
-/// The next read of the file, as FileHandle's ReadStart: none past the end, which is then UV_EOF at once, returned
+/// The next read of the file, as FileHandle's ReadStart: none past the end, which is then UV_EOF() at once, returned
 /// here; an error libuv gives at once, returned too.
 /// Safety: the request's box is libuv's from a read that starts until blobRead; the buffer is its spare capacity,
 /// which nothing else touches; the state outlives the request, or marks it orphaned as it goes.

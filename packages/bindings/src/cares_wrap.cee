@@ -1436,7 +1436,7 @@ fn recordType(kind: QueryKind) -> ares_dns_rec_type_t => match (kind) {
     _ => ARES_REC_TYPE_TXT,
 };
 
-/// Node's ReverseTraits::Send: getHostByAddr for an IPv4 or IPv6 address; UV_EINVAL for a name that is neither.
+/// Node's ReverseTraits::Send: getHostByAddr for an IPv4 or IPv6 address; UV_EINVAL() for a name that is neither.
 /// Safety: libuv writes 4 or 16 bytes; c-ares copies the address. The name ends in a zero byte.
 fn sendReverse(raw: *mut AresChannel, query: *mut Query, name: Slice<u8>) -> i32 {
     var address = [0u8; 16];
@@ -1445,7 +1445,7 @@ fn sendReverse(raw: *mut AresChannel, query: *mut Query, name: Slice<u8>) -> i32
     var length: i32 = 4;
     var family = AF_INET;
     if (unsafe { uv_inet_pton(AF_INET, text, place) } != 0) {
-        if (unsafe { uv_inet_pton(AF_INET6, text, place) } != 0) { return UV_EINVAL as i32; }
+        if (unsafe { uv_inet_pton(AF_INET6, text, place) } != 0) { return UV_EINVAL() as i32; }
         length = 16;
         family = AF_INET6;
     }
@@ -1870,7 +1870,7 @@ fn addressLookupTornDown(data: *mut void) {
 }
 
 /// Node's AfterGetAddrInfo: oncomplete(status, addresses), the addresses in the request's order; with none, status
-/// UV_EAI_NODATA and an empty list; null for an error.
+/// UV_EAI_NODATA() and an empty list; null for an error.
 struct AddressesGiven<region h> { lookup: borrow(h) AddressLookup; status: i32; addresses: *mut addrinfo; }
 
 impl<region h> Entry for AddressesGiven<h> {
@@ -1890,7 +1890,7 @@ impl<region h> Entry for AddressesGiven<h> {
             } else {
                 count = addressesInto(env, this.addresses, list, count, true, true)?;
             }
-            if (count == 0) { status = UV_EAI_NODATA as i32; }
+            if (count == 0) { status = UV_EAI_NODATA() as i32; }
             results = list;
         }
         if (traceOn(TRACE_DNS)) {

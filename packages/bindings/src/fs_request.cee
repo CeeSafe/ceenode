@@ -383,12 +383,13 @@ fn fsNeed(work: borrow FsWork, index: usize) -> FsNeed? {
 fn fsNeedOf(index: usize, scopes: Slice<usize>, there: usize) -> FsNeed? =>
     if (index < scopes.length) Some(FsNeed { scope: scopes[index], dest: index >= there }) else null;
 
+/// Safety: reads read/write flags from `constants.cee`.
 fn fsNeedToOpen(flags: i32, index: usize) -> FsNeed? {
     let given = truncate<u32>(flags);
     let way = given & 3;
-    let writes = way != truncate<u32>(O_RDONLY) ||
-        (given & (truncate<u32>(O_APPEND) | truncate<u32>(O_CREAT) | truncate<u32>(O_TRUNC))) != 0;
-    if (way == truncate<u32>(O_WRONLY)) { return fsNeedOf(index, [SCOPE_WRITE][..], 1); }
+    let writes = way != truncate<u32>(O_RDONLY()) ||
+        (given & (truncate<u32>(O_APPEND()) | truncate<u32>(O_CREAT()) | truncate<u32>(O_TRUNC()))) != 0;
+    if (way == truncate<u32>(O_WRONLY())) { return fsNeedOf(index, [SCOPE_WRITE][..], 1); }
     return if (writes) fsNeedOf(index, [SCOPE_READ, SCOPE_WRITE][..], 2) else fsNeedOf(index, [SCOPE_READ][..], 1);
 }
 
@@ -431,8 +432,8 @@ fn fsNow<region s>(env: Env<s>, work: borrow FsWork, quiet: FsQuiet) -> Result<V
     let error = unsafe { fsStart(0 as *mut uv_loop_s, raw, work, fsAtOnce()) };
     if (error < 0) {
         unsafe { uv_fs_req_cleanup(raw); }
-        if (quiet != FsQuiet.None && error == UV_ENOENT as i32) { return env.undefined(); }
-        if (quiet == FsQuiet.NoEntryOrDirectory && error == UV_ENOTDIR as i32) { return env.undefined(); }
+        if (quiet != FsQuiet.None && error == UV_ENOENT() as i32) { return env.undefined(); }
+        if (quiet == FsQuiet.NoEntryOrDirectory && error == UV_ENOTDIR() as i32) { return env.undefined(); }
         let path: Slice<u8>? = if (work.path.length > 0) Some(upToZero(work.path.view())) else null;
         return Err(env.throw_(fsError(env, work, error, path)?));
     }
@@ -596,7 +597,7 @@ fn fsRequestTold<region s>(env: Env<s>, object: Value<s>, request: borrow FsRequ
 /// The exception that a failure left, to give to a request instead of throwing it, as Node's TryCatch does.
 fn fsCaught<region s>(env: Env<s>, failure: Failure) -> Result<Value<s>, Failure> => match (failure) {
     Failure.Pending => env.takePending(),
-    Failure.OutOfMemory(_) => uvException(env, UV_ENOMEM as i32, "fs", null, null),
+    Failure.OutOfMemory(_) => uvException(env, UV_ENOMEM() as i32, "fs", null, null),
     // Not an exception yet: N-API refused what JavaScript has made of a class.
     _ => env.typeError("ERR_INVALID_STATE", "The answer cannot be made"),
 };
@@ -853,8 +854,8 @@ fn dirsAfterMake(making: borrow DirsMaking, error: i32) -> Result<DirsStep, Fail
         }
         return Ok(if (making.left() == 0) DirsStep.End else DirsStep.Next);
     }
-    if (error == UV_EACCES as i32 || error == UV_ENOSPC as i32 || error == UV_ENOTDIR as i32 || error == UV_EPERM as i32) { return Ok(DirsStep.End); }
-    if (error == UV_ENOENT as i32) {
+    if (error == UV_EACCES() as i32 || error == UV_ENOSPC() as i32 || error == UV_ENOTDIR() as i32 || error == UV_EPERM() as i32) { return Ok(DirsStep.End); }
+    if (error == UV_ENOENT() as i32) {
         // The parent first, and then this one again.
         let path = bytesFrom(making.current.read().data().view())?;
         let name = upToZero(path.view());
@@ -869,7 +870,7 @@ fn dirsAfterMake(making: borrow DirsMaking, error: i32) -> Result<DirsStep, Fail
             return Ok(DirsStep.Next);
         }
         if (making.left() > 0) { return Ok(DirsStep.Next); }
-        making.refused.set(UV_EEXIST as i32);
+        making.refused.set(UV_EEXIST() as i32);
         return Ok(DirsStep.Look);
     }
     making.refused.set(error);
@@ -881,14 +882,15 @@ fn dirsAfterMake(making: borrow DirsMaking, error: i32) -> Result<DirsStep, Fail
 fn dirsAfterLook(making: borrow DirsMaking, error: i32, directory: bool, later: bool) -> i32? {
     let refused = making.refused.replace(0);
     if (error == 0 && directory) { return if (making.left() == 0) Some(0) else null; }
-    let parent = refused == UV_EEXIST as i32 && making.left() > 0;
-    if (parent && (error == 0 || later)) { return Some(UV_ENOTDIR as i32); }
-    return Some(if (error == 0) UV_EEXIST as i32 else error);
+    let parent = refused == UV_EEXIST() as i32 && making.left() > 0;
+    if (parent && (error == 0 || later)) { return Some(UV_ENOTDIR() as i32); }
+    return Some(if (error == 0) UV_EEXIST() as i32 else error);
 }
 
 /// Safety: libuv is done with a stat, which succeeded.
 fn dirsIsDirectory(uv: *mut uv_fs_s) -> bool =>
-    unsafe { Ptr.toBorrow(uv_fs_get_statbuf(uv) as *uv_stat_t) }.st_mode & truncate<u64>(S_IFMT) == truncate<u64>(S_IFDIR);
+    unsafe { Ptr.toBorrow(uv_fs_get_statbuf(uv) as *uv_stat_t) }.st_mode & truncate<u64>(S_IFMT()) ==
+        truncate<u64>(S_IFDIR());
 
 /// The first directory that was made, or undefined.
 fn dirsFirst<region s>(env: Env<s>, making: borrow DirsMaking) -> Result<Value<s>, Failure> => match (making.first.read().data()) {
@@ -901,7 +903,7 @@ fn dirsMakeNow(making: borrow DirsMaking, mode: i32) -> i32 {
     loop {
         let error = dirsAsk(making, mode, false);
         match (dirsAfterMake(making, error)) {
-            Err(_) => { return UV_ENOMEM as i32; }
+            Err(_) => { return UV_ENOMEM() as i32; }
             Ok(DirsStep.End) => { return error; }
             Ok(DirsStep.Next) => {}
             Ok(DirsStep.Look) => {
@@ -940,10 +942,10 @@ fn dirsAsk(making: borrow DirsMaking, mode: i32, look: bool) -> i32 {
 fn dirsMadeMore(raw: *mut FsCall, uv: *mut uv_fs_s, error: i32) -> i32? {
     let call = fsCallOf(raw);
     let making = borrow call.making;
-    let loop_ = match (call.host.eventLoop()) { Ok(found) => found as *mut uv_loop_s, Err(_) => { return Some(UV_ECANCELED as i32); } };
+    let loop_ = match (call.host.eventLoop()) { Ok(found) => found as *mut uv_loop_s, Err(_) => { return Some(UV_ECANCELED() as i32); } };
     if (making.refused.get() == 0) {
         match (dirsAfterMake(making, error)) {
-            Err(_) => { return Some(UV_ENOMEM as i32); }
+            Err(_) => { return Some(UV_ENOMEM() as i32); }
             Ok(DirsStep.End) => { return Some(error); }
             Ok(DirsStep.Look) => {
                 unsafe { uv_fs_req_cleanup(uv); }

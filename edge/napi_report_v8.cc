@@ -5,7 +5,11 @@
 
 #include <cxxabi.h>
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#else
 #include <link.h>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -147,6 +151,13 @@ extern "C" void EdgeCeeSymbol(const void* address, void* to, Said said) {
 }
 
 extern "C" void EdgeCeeLibraries(void* to, void (*each)(void* to, const char* name, const char* none)) {
+#if defined(__APPLE__)
+  const uint32_t count = _dyld_image_count();
+  for (uint32_t i = 0; i < count; ++i) {
+    const char* name = _dyld_get_image_name(i);
+    if (name != nullptr && *name != '\0') each(to, name, "");
+  }
+#else
   struct Taker {
     void* to;
     void (*each)(void* to, const char* name, const char* none);
@@ -158,4 +169,5 @@ extern "C" void EdgeCeeLibraries(void* to, void (*each)(void* to, const char* na
         return 0;
       },
       &taker);
+#endif
 }

@@ -43,7 +43,6 @@ extern "C" {
     fn ECDSA_SIG_get0_r(signature: *ECDSA_SIG_st) -> *bignum_st;
     fn ECDSA_SIG_get0_s(signature: *ECDSA_SIG_st) -> *bignum_st;
     fn ECDSA_SIG_set0(signature: *mut ECDSA_SIG_st, r: *mut bignum_st, s: *mut bignum_st) -> i32;
-    fn d2i_ECDSA_SIG(into: *mut *mut ECDSA_SIG_st, data: *mut *u8, length: i64) -> *mut ECDSA_SIG_st;
     fn i2d_ECDSA_SIG(signature: *ECDSA_SIG_st, out: *mut *mut u8) -> i32;
     fn EC_GROUP_order_bits(group: *ec_group_st) -> i32;
 }
@@ -158,3 +157,9 @@ fn derOfPair(pair: Slice<u8>, size: usize) -> SecretBytes? {
         return Some(out);
     }
 }
+
+extern "C" {
+    fn ceenode_d2i_ECDSA_SIG(into: *mut *mut ECDSA_SIG_st, data: *mut *u8, length: i64) -> *mut ECDSA_SIG_st;
+}
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn d2i_ECDSA_SIG(into: *mut *mut ECDSA_SIG_st, data: *mut *u8, length: i64) -> *mut ECDSA_SIG_st => ceenode_d2i_ECDSA_SIG(into, data, length);

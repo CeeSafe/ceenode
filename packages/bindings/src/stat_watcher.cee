@@ -8,7 +8,7 @@ import napi;
 // holds a handle, and listed by process.getActiveResourcesInfo() while it keeps the loop alive. Its close, hasRef, ref
 // and unref are HandleWrap's, over AsyncWrap.prototype.
 // Where Node stops the process on misuse (arguments of the wrong kinds or counts, a second start), this throws. On a
-// handle that is closing, start returns UV_EBADF.
+// handle that is closing, start returns UV_EBADF().
 
 /// The libuv side of a StatWatcher: a box of its own, whose address libuv keeps from uv_fs_poll_init to the close
 /// callback. It is freed by whichever of the object's drop and the close callback is second.
@@ -247,7 +247,7 @@ fn statStart(call: Call) -> Result<Value, Failure> {
     let interval = exactUint32(call.argument(1))? ?? {
         return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"interval\" argument must be a uint32"));
     };
-    if (poll.phase.get() != Phase.Open) { return env.int32(UV_EBADF as i32); }
+    if (poll.phase.get() != Phase.Open) { return env.int32(UV_EBADF() as i32); }
     if (unsafe { uv_is_active(poll.handle.get() as *uv_handle_s) } != 0) {
         return Err(env.throwError("ERR_INVALID_STATE", "The StatWatcher is already started"));
     }

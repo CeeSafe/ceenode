@@ -75,15 +75,9 @@ const TRACE_HAS_ID: u32 = 2;
 const TRACE_FLOW_IN: u32 = 128;
 const TRACE_FLOW_OUT: u32 = 256;
 
-@header("time.h")
 extern "C" {
-    struct timespec { tv_sec: i64; tv_nsec: i64; }
-    const CLOCK_THREAD_CPUTIME_ID: i32;
-    fn clock_gettime(clock: i32, now: *mut timespec) -> i32;
-}
-
-extern "C" {
-    fn gettid() -> i32;
+    fn ceenode_gettid() -> i32;
+    fn ceenode_thread_cpu_us() -> i64;
     fn EdgeCeeTraceOn(which: i32) -> bool;
     fn EdgeCeeTraceAdd(which: i32, phase: u8, name: *u8, length: usize, id: u64, at: i64, arguments: *TraceGiven, count: usize) -> u64;
     fn EdgeCeeTraceLasted(which: i32, name: *CChar, event: u64);
@@ -259,7 +253,7 @@ fn traceDouble(out: borrow mut Vector<u8>, number: f64) -> Result<void, Failure>
     if (number != number) { out.extend("\"NaN\"".bytes())?; return Ok(); }
     if (number - number != 0.0) { out.extend(if (number < 0.0) "\"-Infinity\"".bytes() else "\"Infinity\"".bytes())?; return Ok(); }
     var room = [0u8; 32];
-    let _ = unsafe { snprintf(borrow mut room[0] as *mut u8 as *mut CChar, room.length, c"%g".ptr(), number) };
+    let _ = unsafe { ceenode_format_f64(borrow mut room[0] as *mut u8 as *mut CChar, room.length, number) };
     let text = upToZero(room[..]);
     var fraction = false;
     for (byte in text) { if (byte == 46 || byte == 101) { fraction = true; } }
@@ -384,7 +378,7 @@ impl TraceAgent {
         }
         path.push(0)?;
         var work = FsWork.of(FsOp.Open, path);
-        work.flags = truncate<i32>(O_CREAT + O_WRONLY + O_TRUNC);
+        work.flags = truncate<i32>(O_CREAT() + O_WRONLY() + O_TRUNC());
         work.mode = 420;
         let fd = fsQuietly(borrow work);
         if (fd < 0) {
@@ -554,12 +548,11 @@ fn traceCategoryTake(agent: borrow mut TraceAgent, name: Slice<u8>) {
 /// Safety: the calls ask for numbers, and write the time into the struct.
 fn traceMetadata(name: StringView, label: StringView, json: Slice<u8>, thread: i32) -> Result<Vector<u8>, Failure> {
     var line = Vector<u8>.create();
-    let here = unsafe { gettid() };
-    var cpu: timespec;
-    let _ = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, borrow mut cpu as *mut timespec) };
+    let here = unsafe { ceenode_gettid() };
+    let cpuUs = unsafe { ceenode_thread_cpu_us() };
     traceHead(
         mut line, unsafe { uv_os_getpid() }, if (thread == 0) here else thread, truncate<i64>(hrtime() / 1000),
-        cpu.tv_sec * 1000000 + cpu.tv_nsec / 1000, 77, "__metadata".bytes(), name.bytes(),
+        cpuUs, 77, "__metadata".bytes(), name.bytes(),
     )?;
     line.extend(",\"dur\":0,\"tdur\":0,\"args\":{".bytes())?;
     jsonTextTo(mut line, label.bytes())?;

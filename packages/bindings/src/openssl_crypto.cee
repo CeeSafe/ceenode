@@ -23,7 +23,6 @@ extern "C" {
     fn EVP_MD_get0_name(md: *evp_md_st) -> *CChar;
     fn EVP_MD_get_type(md: *evp_md_st) -> i32;
     fn EVP_MD_get_size(md: *evp_md_st) -> i32;
-    fn EVP_MD_get_flags(md: *evp_md_st) -> u64;
     fn EVP_MD_names_do_all(md: *evp_md_st, each: extern "C" fn(*CChar, *mut void), data: *mut void) -> i32;
     fn EVP_MD_do_all_sorted(each: extern "C" fn(*evp_md_st, *CChar, *CChar, *mut void), data: *mut void);
     fn EVP_MD_CTX_new() -> *mut evp_md_ctx_st;
@@ -83,7 +82,6 @@ extern "C" {
 
     fn ERR_new();
     fn ERR_set_error(library: i32, reason: i32, format: *CChar, ...);
-    fn ERR_peek_last_error() -> u64;
 
     fn TLS_method() -> *ssl_method_st;
     fn SSL_CTX_new(method: *ssl_method_st) -> *mut ssl_ctx_st;
@@ -183,3 +181,12 @@ unsafe fn randomInto(buffer: *mut u8, size: usize) -> bool {
         if (RAND_poll() != 1) { return false; }
     }
 }
+
+extern "C" {
+    fn ceenode_EVP_MD_get_flags(md: *evp_md_st) -> u64;
+    fn ceenode_ERR_peek_last_error() -> u64;
+}
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn EVP_MD_get_flags(md: *evp_md_st) -> u64 => ceenode_EVP_MD_get_flags(md);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn ERR_peek_last_error() -> u64 => ceenode_ERR_peek_last_error();

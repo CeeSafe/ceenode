@@ -20,25 +20,15 @@ extern "C" {
     fn SSL_CTX_set_cert_store(ctx: *mut ssl_ctx_st, store: *mut x509_store_st);
     fn SSL_CTX_add_client_CA(ctx: *mut ssl_ctx_st, cert: *mut x509_st) -> i32;
     fn SSL_CTX_set_session_id_context(ctx: *mut ssl_ctx_st, id: *u8, length: u32) -> i32;
-    fn SSL_CTX_set_timeout(ctx: *mut ssl_ctx_st, seconds: i64) -> i64;
     fn SSL_CTX_set_client_cert_engine(ctx: *mut ssl_ctx_st, engine: *mut engine_st) -> i32;
     fn SSL_CTX_set_ex_data(ctx: *mut ssl_ctx_st, index: i32, data: *mut void) -> i32;
     fn SSL_CTX_get_ex_data(ctx: *ssl_ctx_st, index: i32) -> *mut void;
-    fn CRYPTO_get_ex_new_index(
-        class: i32,
-        number: i64,
-        pointer: *mut void,
-        made: extern "C" fn(*mut void, *mut void, *mut crypto_ex_data_st, i32, i64, *mut void),
-        copied: extern "C" fn(*mut crypto_ex_data_st, *crypto_ex_data_st, *mut *mut void, i32, i64, *mut void) -> i32,
-        freed: extern "C" fn(*mut void, *mut void, *mut crypto_ex_data_st, i32, i64, *mut void),
-    ) -> i32;
 
     fn X509_STORE_new() -> *mut x509_store_st;
     fn X509_STORE_free(store: *mut x509_store_st);
     fn X509_STORE_up_ref(store: *mut x509_store_st) -> i32;
     fn X509_STORE_add_cert(store: *mut x509_store_st, cert: *mut x509_st) -> i32;
     fn X509_STORE_add_crl(store: *mut x509_store_st, crl: *mut X509_crl_st) -> i32;
-    fn X509_STORE_set_flags(store: *mut x509_store_st, flags: u64) -> i32;
     fn X509_STORE_set_default_paths(store: *mut x509_store_st) -> i32;
     fn X509_get_default_cert_file() -> *CChar;
     fn X509_get_default_cert_file_env() -> *CChar;
@@ -154,3 +144,25 @@ struct Engine {
         return loaded;
     }
 }
+
+extern "C" {
+    fn ceenode_SSL_CTX_set_timeout(ctx: *mut ssl_ctx_st, seconds: i64) -> i64;
+    fn ceenode_CRYPTO_get_ex_new_index(
+        class: i32, number: i64, pointer: *mut void,
+        made: extern "C" fn(*mut void, *mut void, *mut crypto_ex_data_st, i32, i64, *mut void),
+        copied: extern "C" fn(*mut crypto_ex_data_st, *crypto_ex_data_st, *mut *mut void, i32, i64, *mut void) -> i32,
+        freed: extern "C" fn(*mut void, *mut void, *mut crypto_ex_data_st, i32, i64, *mut void),
+    ) -> i32;
+    fn ceenode_X509_STORE_set_flags(store: *mut x509_store_st, flags: u64) -> i32;
+}
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn SSL_CTX_set_timeout(ctx: *mut ssl_ctx_st, seconds: i64) -> i64 => ceenode_SSL_CTX_set_timeout(ctx, seconds);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn CRYPTO_get_ex_new_index(
+    class: i32, number: i64, pointer: *mut void,
+    made: extern "C" fn(*mut void, *mut void, *mut crypto_ex_data_st, i32, i64, *mut void),
+    copied: extern "C" fn(*mut crypto_ex_data_st, *crypto_ex_data_st, *mut *mut void, i32, i64, *mut void) -> i32,
+    freed: extern "C" fn(*mut void, *mut void, *mut crypto_ex_data_st, i32, i64, *mut void),
+) -> i32 => ceenode_CRYPTO_get_ex_new_index(class, number, pointer, made, copied, freed);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn X509_STORE_set_flags(store: *mut x509_store_st, flags: u64) -> i32 => ceenode_X509_STORE_set_flags(store, flags);

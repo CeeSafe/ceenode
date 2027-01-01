@@ -19,20 +19,9 @@ extern "C" {
     const RLIMIT_AS: i32;
 }
 
-@header("sys/syscall.h")
-extern "C" {
-    const SYS_prlimit64: i32;
-}
-
 @header("execinfo.h")
 extern "C" {
     fn backtrace(frames: *mut *mut void, count: i32) -> i32;
-}
-
-@header("time.h")
-extern "C" {
-    struct tm { tm_sec: i32; tm_min: i32; tm_hour: i32; tm_mday: i32; tm_mon: i32; tm_year: i32; }
-    fn localtime_r(time: *i64, into: *mut tm) -> *mut tm;
 }
 
 @header("uv.h")
@@ -49,8 +38,10 @@ extern "C" {
 }
 
 extern "C" {
-    fn syscall(number: CLong, ...) -> CLong;
-    fn snprintf(into: *mut CChar, size: usize, format: *CChar, ...) -> i32;
+    fn ceenode_localtime(seconds: i64, into: *mut i32) -> i32;
+    fn ceenode_rlimit(id: i32, limit: *mut u64) -> i32;
+    fn ceenode_format_f64(into: *mut CChar, size: usize, value: f64) -> i32;
+    fn ceenode_format_frame(into: *mut CChar, size: usize, index: i32, address: *void) -> i32;
     /// The patch's: the names of what is at an address, and the libraries that are loaded.
     fn EdgeCeeSymbol(address: *void, to: *mut void, said: extern "C" fn(*mut void, *CChar, usize) -> bool);
     fn EdgeCeeLibraries(to: *mut void, each: extern "C" fn(*mut void, *CChar, *CChar));
@@ -159,7 +150,7 @@ struct JsonWriter {
     /// Safety: snprintf writes at most `room.length` bytes, with a zero byte last.
     fn real(borrow mut this, name: StringView, value: f64) -> Result<void, Failure> {
         var room = [0u8; 40];
-        let _ = unsafe { snprintf(borrow mut room[0] as *mut u8 as *mut CChar, room.length, c"%g".ptr(), value) };
+        let _ = unsafe { ceenode_format_f64(borrow mut room[0] as *mut u8 as *mut CChar, room.length, value) };
         this.key(name.bytes())?;
         this.out.extend(upToZero(room[..]))?;
         this.follows = true;
@@ -361,10 +352,10 @@ fn reportTime() -> ReportTime {
     now.tv_usec = 0;
     let _ = unsafe { uv_gettimeofday(borrow mut now as *mut uv_timeval64_t) };
     let seconds: i64 = now.tv_sec;
-    var parts: tm;
-    let _ = unsafe { localtime_r(borrow seconds as *i64, borrow mut parts as *mut tm) };
+    var parts = [0i32; 6];
+    let _ = unsafe { ceenode_localtime(seconds, borrow mut parts[0] as *mut i32) };
     return ReportTime {
-        parts: [parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec],
+        parts: [parts[5] + 1900, parts[4] + 1, parts[3], parts[2], parts[1], parts[0]],
         stamp: seconds * 1000 + (now.tv_usec as i64) / 1000,
     };
 }
@@ -525,7 +516,7 @@ fn reportNetwork(to: borrow mut JsonWriter) -> Result<void, Failure> {
 }
 
 /// Safety: `address` is a live socket address of some family.
-fn familyAt(address: *sockaddr) -> i32 => unsafe { ((address as *u8).add(FAMILY_AT) as *u16).read() } as i32;
+fn familyAt(address: *sockaddr) -> i32 => unsafe { ceenode_sockaddr_family(address as *void) };
 
 /// Safety: `address` is a live IPv4 or IPv6 one, and libuv writes at most 46 bytes with a zero byte.
 fn addressBytes(address: *sockaddr) -> [u8; 46] {
@@ -760,7 +751,7 @@ fn reportLimits(to: borrow mut JsonWriter) -> Result<void, Failure> {
 /// Safety: the kernel fills the live local, of two numbers, and is asked to set nothing.
 fn reportLimit(to: borrow mut JsonWriter, name: StringView, id: i32) -> Result<void, Failure> {
     var limit = [0u64; 2];
-    if (unsafe { syscall(SYS_prlimit64 as CLong, 0i32, id, 0 as *void, borrow mut limit[0] as *mut u64) } != 0) { return Ok(); }
+    if (unsafe { ceenode_rlimit(id, borrow mut limit[0] as *mut u64) } != 0) { return Ok(); }
     to.beginAt(name.bytes(), 123)?;
     let endless = 0xffffffffffffffffu64;
     if (limit[0] == endless) { to.text("soft", "unlimited".bytes())?; } else { to.whole("soft", limit[0])?; }
@@ -1236,7 +1227,7 @@ fn stacksShown() {
     commandSays(["----- Native stack trace -----\n\n".bytes()][..]);
     for (i in 1..(if (count == 0) 1 else count)) {
         var line = [0u8; 48];
-        let _ = unsafe { snprintf(borrow mut line[0] as *mut u8 as *mut CChar, line.length, c"%2d: %p ".ptr(), truncate<i32>(i), frames[i] as *void) };
+        let _ = unsafe { ceenode_format_frame(borrow mut line[0] as *mut u8 as *mut CChar, line.length, truncate<i32>(i), frames[i] as *void) };
         var name = Vector<u8>.create();
         unsafe { EdgeCeeSymbol(frames[i] as *void, borrow mut name as *mut Vector<u8> as *mut void, bytesTaken); }
         commandSays([upToZero(line[..]), name.view(), "\n".bytes()][..]);

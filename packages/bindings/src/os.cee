@@ -19,10 +19,12 @@ extern "C" {
     struct sockaddr_in6 {
         sin6_scope_id: u32;
     }
-    @cvalue("offsetof(struct sockaddr, sa_family)")
-    const FAMILY_AT: usize = 0;
     const AF_INET: i32;
     const AF_INET6: i32;
+}
+
+extern "C" {
+    fn ceenode_sockaddr_family(addr: *void) -> i32;
 }
 
 /// The C string at `p` as a string, or as a Buffer of its bytes; empty when it is null.
@@ -195,7 +197,7 @@ fn getInterfaceAddresses(call: Call) -> Result<Value, Failure> {
     let error = unsafe { uv_interface_addresses(
         borrow mut interfaces.first as *mut *mut uv_interface_address_s, borrow mut interfaces.count as *mut i32,
     ) };
-    if (error == UV_ENOSYS as i32) { return env.undefined(); }
+    if (error == UV_ENOSYS() as i32) { return env.undefined(); }
     if (error != 0) { return failed(call.argument(0), "uv_interface_addresses", error); }
     let count = truncate<u32>(interfaces.count);
     let list = env.array(count as usize * 7)?;
@@ -204,7 +206,7 @@ fn getInterfaceAddresses(call: Call) -> Result<Value, Failure> {
         let interface_ = unsafe { Ptr.toBorrow(record) };
         let address = unsafe { (record as *u8).add(ADDRESS_AT) };
         let netmask = unsafe { (record as *u8).add(NETMASK_AT) };
-        let family = unsafe { (address.add(FAMILY_AT) as *u16).read() } as i32;
+        let family = unsafe { ceenode_sockaddr_family(address as *void) };
         let known = family == AF_INET || family == AF_INET6;
         let at = i * 7;
         list.setAt(at, unsafe { given(env, interface_.name, false) }?)?;

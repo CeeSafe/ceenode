@@ -128,10 +128,16 @@ class CountingPlatform final : public v8::Platform {
 
 // The linker leads the provider's call of v8::V8::InitializePlatform() here (--wrap in the patch's CMakeLists.txt). The
 // provider keeps its platform for the process, and so is this one kept.
+#if defined(__APPLE__)
+extern "C" v8::Platform* EdgeCeeWrapPlatform(v8::Platform* platform) {
+  return new CountingPlatform(platform);
+}
+#else
 extern "C" void __real__ZN2v82V818InitializePlatformEPNS_8PlatformE(v8::Platform* platform);
 extern "C" void __wrap__ZN2v82V818InitializePlatformEPNS_8PlatformE(v8::Platform* platform) {
   __real__ZN2v82V818InitializePlatformEPNS_8PlatformE(new CountingPlatform(platform));
 }
+#endif
 
 // For the loop when it has nothing left to do: whether it is to look again, as some of this thread's work ended since it
 // last asked, or is not over yet. It waits a little for that, not to its end: V8 may want something of this thread first.

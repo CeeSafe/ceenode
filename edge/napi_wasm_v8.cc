@@ -44,11 +44,17 @@ void Asked(const v8::FunctionCallbackInfo<v8::Value>& info) {
 // V8 gives a context both functions as it is made, if the host has said by then that it can read a source; the provider
 // makes the main one as soon as it has the isolate. So the linker leads the provider's call of v8::Isolate::Initialize()
 // here (--wrap in the patch's CMakeLists.txt).
+#if defined(__APPLE__)
+extern "C" void EdgeCeeSetupWasm(v8::Isolate* isolate) {
+  isolate->SetWasmStreamingCallback(Asked);
+}
+#else
 extern "C" void __real__ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE(v8::Isolate* isolate, const v8::Isolate::CreateParams& params);
 extern "C" void __wrap__ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE(v8::Isolate* isolate, const v8::Isolate::CreateParams& params) {
   __real__ZN2v87Isolate10InitializeEPS0_RKNS0_12CreateParamsE(isolate, params);
   isolate->SetWasmStreamingCallback(Asked);
 }
+#endif
 
 extern "C" void EdgeCeeWasmFree(void* stream) { delete static_cast<Stream*>(stream); }
 

@@ -52,17 +52,7 @@ extern "C" {
 
     fn BIO_s_mem() -> *bio_method_st;
     fn BIO_new_mem_buf(data: *void, size: i32) -> *mut bio_st;
-    fn BIO_ctrl(bio: *mut bio_st, command: i32, number: i64, pointer: *mut void) -> i64;
 
-    fn PEM_bytes_read_bio(
-        data: *mut *mut u8,
-        length: *mut i64,
-        name: *mut *mut CChar,
-        wanted: *CChar,
-        bio: *mut bio_st,
-        password: extern "C" fn(*mut CChar, i32, i32, *mut void) -> i32,
-        given: *mut void,
-    ) -> i32;
     fn PEM_read_bio_PrivateKey(
         bio: *mut bio_st,
         into: *mut *mut evp_pkey_st,
@@ -95,9 +85,6 @@ extern "C" {
     fn i2d_RSAPublicKey_bio(bio: *mut bio_st, rsa: *rsa_st) -> i32;
     fn i2d_ECPrivateKey_bio(bio: *mut bio_st, ec: *ec_key_st) -> i32;
     fn i2d_PUBKEY_bio(bio: *mut bio_st, key: *evp_pkey_st) -> i32;
-    fn d2i_PUBKEY(into: *mut *mut evp_pkey_st, data: *mut *u8, length: i64) -> *mut evp_pkey_st;
-    fn d2i_PublicKey(kind: i32, into: *mut *mut evp_pkey_st, data: *mut *u8, length: i64) -> *mut evp_pkey_st;
-    fn d2i_X509(into: *mut *mut x509_st, data: *mut *u8, length: i64) -> *mut x509_st;
     fn d2i_PrivateKey_bio(bio: *mut bio_st, into: *mut *mut evp_pkey_st) -> *mut evp_pkey_st;
     fn d2i_PKCS8PrivateKey_bio(
         bio: *mut bio_st,
@@ -211,7 +198,6 @@ extern "C" {
 
     fn BN_new() -> *mut bignum_st;
     fn BN_dup(number: *bignum_st) -> *mut bignum_st;
-    fn BN_set_word(number: *mut bignum_st, word: u64) -> i32;
     fn BN_get_rfc2409_prime_768(into: *mut bignum_st) -> *mut bignum_st;
     fn BN_get_rfc2409_prime_1024(into: *mut bignum_st) -> *mut bignum_st;
     fn BN_get_rfc3526_prime_1536(into: *mut bignum_st) -> *mut bignum_st;
@@ -562,3 +548,24 @@ fn wholePoint(group: *ec_group_st, point: *ec_point_st) -> SecretBytes? {
     let out = room.bytes.viewMut().ptr;
     return if (unsafe { EC_POINT_point2oct(group, point, POINT_WHOLE, out, size, 0 as *mut bignum_ctx) } == size) Some(room) else null;
 }
+
+extern "C" {
+    fn ceenode_BIO_ctrl(bio: *mut bio_st, command: i32, number: i64, pointer: *mut void) -> i64;
+    fn ceenode_PEM_bytes_read_bio(data: *mut *mut u8, length: *mut i64, name: *mut *mut CChar, wanted: *CChar, bio: *mut bio_st, password: extern "C" fn(*mut CChar, i32, i32, *mut void) -> i32, given: *mut void) -> i32;
+    fn ceenode_d2i_PUBKEY(into: *mut *mut evp_pkey_st, data: *mut *u8, length: i64) -> *mut evp_pkey_st;
+    fn ceenode_d2i_PublicKey(kind: i32, into: *mut *mut evp_pkey_st, data: *mut *u8, length: i64) -> *mut evp_pkey_st;
+    fn ceenode_d2i_X509(into: *mut *mut x509_st, data: *mut *u8, length: i64) -> *mut x509_st;
+    fn ceenode_BN_set_word(number: *mut bignum_st, word: u64) -> i32;
+}
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn BIO_ctrl(bio: *mut bio_st, command: i32, number: i64, pointer: *mut void) -> i64 => ceenode_BIO_ctrl(bio, command, number, pointer);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn PEM_bytes_read_bio(data: *mut *mut u8, length: *mut i64, name: *mut *mut CChar, wanted: *CChar, bio: *mut bio_st, password: extern "C" fn(*mut CChar, i32, i32, *mut void) -> i32, given: *mut void) -> i32 => ceenode_PEM_bytes_read_bio(data, length, name, wanted, bio, password, given);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn d2i_PUBKEY(into: *mut *mut evp_pkey_st, data: *mut *u8, length: i64) -> *mut evp_pkey_st => ceenode_d2i_PUBKEY(into, data, length);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn d2i_PublicKey(kind: i32, into: *mut *mut evp_pkey_st, data: *mut *u8, length: i64) -> *mut evp_pkey_st => ceenode_d2i_PublicKey(kind, into, data, length);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn d2i_X509(into: *mut *mut x509_st, data: *mut *u8, length: i64) -> *mut x509_st => ceenode_d2i_X509(into, data, length);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn BN_set_word(number: *mut bignum_st, word: u64) -> i32 => ceenode_BN_set_word(number, word);

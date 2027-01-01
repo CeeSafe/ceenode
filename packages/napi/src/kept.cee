@@ -16,10 +16,27 @@ struct KeptEntry {
     value: Reference;
 }
 
+struct KeptSlot {
+    env: usize;
+    kept: usize;
+}
+
+static KEPT_SLOTS: Mutex<Vector<KeptSlot>> = Mutex<Vector<KeptSlot>>.constant(Vector<KeptSlot>.empty());
+
+fn keptFind(env: *mut napi_env__) -> *mut Kept {
+    let key = env as usize;
+    var guard = KEPT_SLOTS.lock();
+    let slots = guard.data();
+    for (i in 0..slots.length) {
+        if (slots[i].env == key) { return slots[i].kept as *mut Kept; }
+    }
+    return 0 as *mut Kept;
+}
+
 /// Keeps `value` (an object, a function or a symbol, as a Reference does) for the env under K, in place of what was
 /// kept there before.
-/// Safety: the instance data is ours alone (nothing else in Edge.js's runtime sets it); the box lives until the
-/// teardown hook frees it and clears the instance data, after which no JavaScript of the env runs.
+/// Safety: each env's `Kept` is tracked in `KEPT_SLOTS` (without touching `napi_set_instance_data`, which native addons
+/// may use); the box lives until the teardown hook removes it and frees it, after which no JavaScript of the env runs.
 public fn keep<K: Any>(value: Value) -> Result<void, Failure> {
     let key = typeId<K>().bits();
     let env = value.scope.env;
@@ -41,10 +58,9 @@ public fn keep<K: Any>(value: Value) -> Result<void, Failure> {
 /// Safety: as keep.
 public fn kept<region s, K: Any>(env: Env<s>) -> Result<Value<s>?, Failure> {
     let key = typeId<K>().bits();
-    var data = 0 as *mut void;
-    check(unsafe { napi_get_instance_data(env.scope.env, borrow mut data as *mut *mut void) })?;
-    if (data.isNull()) { return Ok(null); }
-    let kept = unsafe { Ptr.toBorrow(data as *Kept) };
+    let raw = keptFind(env.scope.env);
+    if (raw.isNull()) { return Ok(null); }
+    let kept = unsafe { Ptr.toBorrow(raw as *Kept) };
     let guard = kept.entries.read();
     let entries = guard.data();
     for (i in 0..entries.length) {
@@ -54,38 +70,45 @@ public fn kept<region s, K: Any>(env: Env<s>) -> Result<Value<s>?, Failure> {
 }
 
 /// The env's box, made the first time.
-/// Safety: as keep; a box made here is given to N-API with a finalizer that leaves it, and to the teardown hook,
-/// which frees it.
+/// Safety: as keep; a box made here is registered with `KEPT_SLOTS` and the teardown hook, which removes and frees it.
 fn keptOf<region h>(env: *mut napi_env__) -> Result<borrow(h) Kept, Failure> {
-    var data = 0 as *mut void;
-    check(unsafe { napi_get_instance_data(env, borrow mut data as *mut *mut void) })?;
-    if (data.isNull()) {
-        let raw = Box.intoRaw(Box.create(Kept { host: unsafe { Host.of(env as *mut void) }, entries: RefCell.create(Vector<KeptEntry>.create()) })?);
+    var raw = keptFind(env);
+    if (raw.isNull()) {
+        raw = Box.intoRaw(Box.create(Kept { host: unsafe { Host.of(env as *mut void) }, entries: RefCell.create(Vector<KeptEntry>.create()) })?);
         if (unsafe { napi_add_env_cleanup_hook(env, keptTornDown, raw as *mut void) } != napi_ok) {
             let freed: Box<Kept> = unsafe { Box.fromRaw(raw) };
             return Err(Failure.Refused(napi_generic_failure));
         }
-        let set = unsafe { napi_set_instance_data(env, raw as *mut void, keptFinalized, 0 as *mut void) };
-        if (set != napi_ok) {
+        var failed: AllocError? = null;
+        {
+            var guard = KEPT_SLOTS.lock();
+            if (guard.data().push(KeptSlot { env: env as usize, kept: raw as usize }) is Err(error)) {
+                failed = Some(error);
+            }
+        }
+        if (failed is Some(error)) {
             unsafe { napi_remove_env_cleanup_hook(env, keptTornDown, raw as *mut void); }
             let freed: Box<Kept> = unsafe { Box.fromRaw(raw) };
-            return Err(Failure.Refused(set));
+            return Err(Failure.OutOfMemory(error));
         }
-        data = raw as *mut void;
     }
-    return Ok(unsafe { Ptr.toBorrow(data as *Kept) });
+    return Ok(unsafe { Ptr.toBorrow(raw as *Kept) });
 }
 
 /// The env is being torn down: the kept values go, and the box with them.
-/// Safety: `data` is the box keptOf gave to N-API; the instance data is cleared first, so nothing finds it after.
+/// Safety: `data` is the box keptOf created; removing it from `KEPT_SLOTS` first ensures nothing finds it after.
 @callback
 fn keptTornDown(data: *mut void) {
     let raw = data as *mut Kept;
-    let kept = unsafe { Ptr.toBorrow(raw as *Kept) };
-    let _ = unsafe { napi_set_instance_data(kept.host.env, 0 as *mut void, keptFinalized, 0 as *mut void) };
+    {
+        var guard = KEPT_SLOTS.lock();
+        let slots = guard.data();
+        for (i in 0..slots.length) {
+            if (slots[i].kept == raw as usize) {
+                let _ = slots.remove(i);
+                break;
+            }
+        }
+    }
     let freed: Box<Kept> = unsafe { Box.fromRaw(raw) };
 }
-
-/// N-API's finalizer for the instance data, which leaves the box to the teardown hook.
-@callback
-fn keptFinalized(env: *mut napi_env__, data: *mut void, hint: *mut void) {}

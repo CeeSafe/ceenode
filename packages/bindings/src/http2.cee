@@ -936,7 +936,7 @@ fn h2WriteUcs2(call: Call) -> Result<Value, Failure> => streamWriteString(call, 
 fn h2WriteLatin1(call: Call) -> Result<Value, Failure> => streamWriteString(call, h2StreamIn(call)?, BUF_LATIN1);
 
 /// fd: there is none.
-fn h2Fd(call: Call) -> Result<Value, Failure> => call.env().int32(if (streamGone(h2StreamIn(call)?)) UV_EINVAL as i32 else -1);
+fn h2Fd(call: Call) -> Result<Value, Failure> => call.env().int32(if (streamGone(h2StreamIn(call)?)) UV_EINVAL() as i32 else -1);
 
 fn h2External(call: Call) -> Result<Value, Failure> => streamExternalOf(call, h2StreamIn(call)?);
 

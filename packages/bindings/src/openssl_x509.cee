@@ -30,7 +30,6 @@ extern "C" {
     fn d2i_X509_bio(bio: *mut bio_st, into: *mut *mut x509_st) -> *mut x509_st;
     fn X509_get_subject_name(cert: *x509_st) -> *mut X509_name_st;
     fn X509_get_issuer_name(cert: *x509_st) -> *mut X509_name_st;
-    fn X509_NAME_print_ex(bio: *mut bio_st, name: *X509_name_st, indent: i32, flags: u64) -> i32;
     fn X509_NAME_entry_count(name: *X509_name_st) -> i32;
     fn X509_NAME_get_entry(name: *X509_name_st, index: i32) -> *mut X509_name_entry_st;
     fn X509_NAME_ENTRY_get_object(entry: *X509_name_entry_st) -> *mut asn1_object_st;
@@ -63,7 +62,6 @@ extern "C" {
     fn ASN1_STRING_length(text: *asn1_string_st) -> i32;
     fn ASN1_STRING_to_UTF8(out: *mut *mut u8, text: *asn1_string_st) -> i32;
     fn ASN1_TIME_print(bio: *mut bio_st, time: *asn1_string_st) -> i32;
-    fn ASN1_TIME_set(into: *mut asn1_string_st, time: i64) -> *mut asn1_string_st;
     fn ASN1_TIME_diff(days: *mut i32, seconds: *mut i32, from: *asn1_string_st, to: *asn1_string_st) -> i32;
     fn ASN1_TIME_free(time: *mut asn1_string_st);
     fn ASN1_INTEGER_to_BN(number: *asn1_string_st, into: *mut bignum_st) -> *mut bignum_st;
@@ -71,7 +69,6 @@ extern "C" {
 
     fn BN_bn2hex(number: *bignum_st) -> *mut CChar;
     fn BN_print(bio: *mut bio_st, number: *bignum_st) -> i32;
-    fn BN_get_word(number: *bignum_st) -> u64;
     fn i2d_RSA_PUBKEY(rsa: *rsa_st, out: *mut *mut u8) -> i32;
     fn EC_KEY_get_conv_form(key: *ec_key_st) -> u32;
     fn EC_curve_nid2nist(nid: i32) -> *CChar;
@@ -220,3 +217,15 @@ unsafe fn objectText(object: *asn1_object_st, most: usize, numeric: bool, whole:
     text.extend(cText(borrow buffer[0] as *u8 as *CChar))?;
     return Ok(Some(text));
 }
+
+extern "C" {
+    fn ceenode_X509_NAME_print_ex(bio: *mut bio_st, name: *X509_name_st, indent: i32, flags: u64) -> i32;
+    fn ceenode_ASN1_TIME_set(into: *mut asn1_string_st, time: i64) -> *mut asn1_string_st;
+    fn ceenode_BN_get_word(number: *bignum_st) -> u64;
+}
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn X509_NAME_print_ex(bio: *mut bio_st, name: *X509_name_st, indent: i32, flags: u64) -> i32 => ceenode_X509_NAME_print_ex(bio, name, indent, flags);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn ASN1_TIME_set(into: *mut asn1_string_st, time: i64) -> *mut asn1_string_st => ceenode_ASN1_TIME_set(into, time);
+/// Safety: forwards to OpenSSL via `c/openssl_shims.c`.
+unsafe fn BN_get_word(number: *bignum_st) -> u64 => ceenode_BN_get_word(number);

@@ -10,7 +10,7 @@ import napi;
 // getAsyncId, asyncReset and getProviderType; asyncReset is a handle's, whose second argument, an async id to take, is
 // not used, as N-API's contexts make their own.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws. On a handle that
-// is closing, the calls that would use its socket return UV_EBADF.
+// is closing, the calls that would use its socket return UV_EBADF().
 // Not here: the close callback as a property under a symbol (it is kept natively), and trace events.
 
 extern "C" {
@@ -221,7 +221,7 @@ fn callUdp<region s>(env: Env<s>, udp: borrow Udp, object: Value<s>, name: CStr,
 // Receiving.
 
 /// Room for the next datagram: the size libuv suggests, kept from one read to the next; none if it cannot be made,
-/// which libuv reads as UV_ENOBUFS.
+/// which libuv reads as UV_ENOBUFS().
 /// Safety: libuv asks for one buffer at a time for each handle and gives it to `udpReceived` before it asks again; the
 /// room handed out is the vector's spare capacity, which nothing else touches.
 @callback
@@ -306,7 +306,7 @@ unsafe fn addressInfo<region s>(env: Env<s>, address: *sockaddr, into: Value<s>?
         null => env.object()?,
     };
     let base = address as *u8;
-    let family = ((base.add(FAMILY_AT)) as *u16).read() as i32;
+    let family = ceenode_sockaddr_family(base as *void);
     var text = [0u8; 63];
     if (family == AF_INET6) {
         let place = base.add(IN6_ADDRESS_AT);
@@ -385,7 +385,7 @@ fn noTrySend(env: Env) -> Result<bool, Failure> => optionOn(env, "--test-udp-no-
 fn sendWith(call: Call, family: i32) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     let count = call.count();
     if (count != 4 && count != 6) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "send() takes 4 or 6 arguments")); }
     let request = call.argument(0);
@@ -432,9 +432,9 @@ fn sendWith(call: Call, family: i32) -> Result<Value, Failure> {
         if (error != 0) { return env.int32(error); }
         addr = borrow storage as *sockaddr_storage as *sockaddr;
     }
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     if (bufs.length == 0) {
-        // libuv refuses no buffers, with UV_EINVAL after its other checks, where its send that waits would assert.
+        // libuv refuses no buffers, with UV_EINVAL() after its other checks, where its send that waits would assert.
         return env.int32(unsafe { uv_udp_try_send(udp.handle.get(), bufs.view().ptr as *uv_buf_t, 0, addr) });
     }
     var size: usize = 0;
@@ -451,7 +451,7 @@ fn sendWith(call: Call, family: i32) -> Result<Value, Failure> {
             }
             if (first == bufs.length) { return env.int32(truncate<i32>(size + 1)); }
             skip = sent;
-        } else if (tried != UV_ENOSYS as i32 && tried != UV_EAGAIN as i32) {
+        } else if (tried != UV_ENOSYS() as i32 && tried != UV_EAGAIN() as i32) {
             return env.int32(tried);
         }
     }
@@ -570,12 +570,12 @@ fn sendIpv6(call: Call) -> Result<Value, Failure> => sendWith(call, AF_INET6);
 fn bindWith(call: Call, family: i32) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     if (call.count() != 3) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "bind() takes 3 arguments")); }
     let text = jsCString(call.argument(0))?;
     let port = uint32Of(call.argument(1))?;
     let flags = uint32Of(call.argument(2))?;
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     var storage: sockaddr_storage;
     var error = unsafe { addressFor(family, text.view().ptr as *CChar, port, borrow mut storage as *mut sockaddr_storage) };
     if (error == 0) {
@@ -593,11 +593,11 @@ fn bindIpv6(call: Call) -> Result<Value, Failure> => bindWith(call, AF_INET6);
 fn connectWith(call: Call, family: i32) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     if (call.count() != 2) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "connect() takes 2 arguments")); }
     let text = jsCString(call.argument(0))?;
     let port = uint32Of(call.argument(1))?;
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     var storage: sockaddr_storage;
     var error = unsafe { addressFor(family, text.view().ptr as *CChar, port, borrow mut storage as *mut sockaddr_storage) };
     if (error == 0) {
@@ -615,9 +615,9 @@ fn connectIpv6(call: Call) -> Result<Value, Failure> => connectWith(call, AF_INE
 fn disconnectUdp(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     if (call.count() != 0) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "disconnect() takes no arguments")); }
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     return env.int32(unsafe { uv_udp_connect(udp.handle.get(), 0 as *sockaddr) });
 }
 
@@ -626,10 +626,10 @@ fn disconnectUdp(call: Call) -> Result<Value, Failure> {
 fn openUdp(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     let fd = call.argument(0);
     if (!int32Valued(fd)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"fd\" argument must be an int32")); }
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     return env.int32(unsafe { uv_udp_open(udp.handle.get(), fd.asInt32()?) });
 }
 
@@ -638,9 +638,9 @@ fn openUdp(call: Call) -> Result<Value, Failure> {
 fn recvStart(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     let error = unsafe { uv_udp_recv_start(udp.handle.get(), udpRoom, udpReceived) };
-    if (error == UV_EALREADY as i32) { return env.int32(0); }
+    if (error == UV_EALREADY() as i32) { return env.int32(0); }
     return env.int32(error);
 }
 
@@ -648,7 +648,7 @@ fn recvStart(call: Call) -> Result<Value, Failure> {
 fn recvStop(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     return env.int32(unsafe { uv_udp_recv_stop(udp.handle.get()) });
 }
 
@@ -657,7 +657,7 @@ fn recvStop(call: Call) -> Result<Value, Failure> {
 fn nameWith(call: Call, peer: bool) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     let out = call.argument(0);
     if (!objectLike(out)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"out\" argument must be an object")); }
     var storage: sockaddr_storage;
@@ -679,12 +679,12 @@ fn getPeerName(call: Call) -> Result<Value, Failure> => nameWith(call, true);
 fn membershipWith(call: Call, membership: uv_membership) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     if (call.count() != 2) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The membership takes 2 arguments")); }
     let group = jsCString(call.argument(0))?;
     let iface = jsCString(call.argument(1))?;
     let none = nullish(call.argument(1))?;
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     let at = if (none) 0 as *CChar else iface.view().ptr as *CChar;
     return env.int32(unsafe { uv_udp_set_membership(udp.handle.get(), group.view().ptr as *CChar, at, membership) });
 }
@@ -698,13 +698,13 @@ fn dropMembership(call: Call) -> Result<Value, Failure> => membershipWith(call, 
 fn sourceMembershipWith(call: Call, membership: uv_membership) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     if (call.count() != 3) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The membership takes 3 arguments")); }
     let source = jsCString(call.argument(0))?;
     let group = jsCString(call.argument(1))?;
     let iface = jsCString(call.argument(2))?;
     let none = nullish(call.argument(2))?;
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     let at = if (none) 0 as *CChar else iface.view().ptr as *CChar;
     return env.int32(unsafe {
         uv_udp_set_source_membership(udp.handle.get(), group.view().ptr as *CChar, at, source.view().ptr as *CChar, membership)
@@ -720,13 +720,13 @@ fn dropSourceMembership(call: Call) -> Result<Value, Failure> => sourceMembershi
 fn setMulticastInterface(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     if (call.count() != 1) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "setMulticastInterface() takes 1 argument")); }
     if (call.argument(0).kind()? != Kind.String) {
         return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"interface\" argument must be of type string"));
     }
     let iface = jsCString(call.argument(0))?;
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     return env.int32(unsafe { uv_udp_set_multicast_interface(udp.handle.get(), iface.view().ptr as *CChar) });
 }
 
@@ -735,10 +735,10 @@ fn setMulticastInterface(call: Call) -> Result<Value, Failure> {
 fn setOption(call: Call, which: u32) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     if (call.count() != 1) { return Err(env.throwTypeError("ERR_INVALID_ARG_VALUE", "The option takes 1 argument")); }
     let value = call.argument(0).toInt32()?;
-    if (!udpOpen(udp)) { return env.int32(UV_EBADF as i32); }
+    if (!udpOpen(udp)) { return env.int32(UV_EBADF() as i32); }
     let handle = udp.handle.get();
     let error = match (which) {
         0 => unsafe { uv_udp_set_multicast_ttl(handle, value) },
@@ -763,7 +763,7 @@ fn setTtl(call: Call) -> Result<Value, Failure> => setOption(call, 3);
 fn bufferSize(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return env.int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return env.int32(UV_EBADF() as i32); }
     let given = call.argument(0);
     if (!uint32Valued(given)?) { return Err(env.throwTypeError("ERR_INVALID_ARG_TYPE", "The \"size\" argument must be a uint32")); }
     if (call.argument(1).kind()? != Kind.Boolean) {
@@ -773,7 +773,7 @@ fn bufferSize(call: Call) -> Result<Value, Failure> {
     let syscall = if (receive) "uv_recv_buffer_size" else "uv_send_buffer_size";
     let context = call.argument(2);
     if (!int32Valued(given)?) {
-        collectUvError(env, context, UV_EINVAL as i32, syscall)?;
+        collectUvError(env, context, UV_EINVAL() as i32, syscall)?;
         return env.undefined();
     }
     var size = given.asInt32()?;
@@ -800,7 +800,7 @@ fn collectUvError(env: Env, target: Value, code: i32, syscall: StringView) -> Re
 /// Safety: as bindWith.
 fn getSendQueueSize(call: Call) -> Result<Value, Failure> {
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return call.env().int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return call.env().int32(UV_EBADF() as i32); }
     let size = unsafe { uv_udp_get_send_queue_size(udp.handle.get() as *uv_udp_s) };
     return call.env().number(round<f64>(size));
 }
@@ -808,16 +808,16 @@ fn getSendQueueSize(call: Call) -> Result<Value, Failure> {
 /// Safety: as bindWith.
 fn getSendQueueCount(call: Call) -> Result<Value, Failure> {
     let udp = udpIn(call)?;
-    if (udpGone(udp)) { return call.env().int32(UV_EBADF as i32); }
+    if (udpGone(udp)) { return call.env().int32(UV_EBADF() as i32); }
     let count = unsafe { uv_udp_get_send_queue_count(udp.handle.get() as *uv_udp_s) };
     return call.env().number(round<f64>(count));
 }
 
-/// The `fd` getter: the socket's, or UV_EBADF when it has none.
+/// The `fd` getter: the socket's, or UV_EBADF() when it has none.
 /// Safety: as bindWith; libuv writes one int.
 fn udpFd(call: Call) -> Result<Value, Failure> {
     let udp = udpIn(call)?;
-    var fd = UV_EBADF as i32;
+    var fd = UV_EBADF() as i32;
     if (!udpGone(udp)) { let _ = unsafe { uv_fileno(udp.handle.get() as *uv_handle_s, borrow mut fd as *mut i32) }; }
     return call.env().int32(fd);
 }

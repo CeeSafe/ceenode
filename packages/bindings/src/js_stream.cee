@@ -7,13 +7,16 @@ import napi;
 // A JSStream is a stream as a TCP socket is one (libuv_stream.cee), of a kind with no handle. Asked to read, stop, write
 // or shut down, it calls onreadstart, onreadstop, onwrite(req, buffers) or onshutdown(req) on its object, in its async
 // context, whose number is the answer: an error of libuv's, or 0. One that is not there answers 0, and one that throws
-// UV_EPROTO, the exception going to the process. JavaScript then says when a request is over, with finishWrite and
+// UV_EPROTO(), the exception going to the process. JavaScript then says when a request is over, with finishWrite and
 // finishShutdown, and what was read, with readBuffer and emitEOF, and what the callbacks of those throw is theirs.
 // Where Node stops the process on misuse (arguments of the wrong kinds, counts or values), this throws.
 
 extern "C" {
-    fn memmove(to: *mut void, from: *void, size: usize) -> *mut void;
+    fn ceenode_memmove(to: *mut void, from: *void, size: usize) -> *mut void;
 }
+
+/// Safety: forwards to `memmove` via `c/platform.c`.
+unsafe fn memmove(to: *mut void, from: *void, size: usize) -> *mut void => ceenode_memmove(to, from, size);
 
 /// The stream in JavaScript that the call is on; V8's TypeError for any other receiver.
 fn jsStreamIn<region s>(call: Call<s>) -> Result<borrow(s) LibuvStream, Failure> => streamOfClass(call, STREAM_JS);
@@ -46,12 +49,12 @@ impl<region h> Entry for JsAsked<h> {
     }
 }
 
-/// The object's answer, as `n | 0` makes it; UV_EPROTO when it threw, which the process is told, and when no JavaScript
+/// The object's answer, as `n | 0` makes it; UV_EPROTO() when it threw, which the process is told, and when no JavaScript
 /// can run now.
 /// Safety: the stream's env is live and this its thread; the arguments are null or values of the caller's scope.
 fn jsAsk<region h>(own: borrow(h) LibuvStream, name: CStr<h>, first: *mut void, second: *mut void) -> i32 {
-    let asked = JsAsked { own: own, name: name, first: first, second: second, answer: Cell.create(UV_EPROTO as i32) };
-    if (unsafe { EdgeCeeEnvCleanupStarted(own.env) } || unsafe { own.host.unwinding() }) { return UV_EPROTO as i32; }
+    let asked = JsAsked { own: own, name: name, first: first, second: second, answer: Cell.create(UV_EPROTO() as i32) };
+    if (unsafe { EdgeCeeEnvCleanupStarted(own.env) } || unsafe { own.host.unwinding() }) { return UV_EPROTO() as i32; }
     unsafe { own.host.enter(borrow asked); }
     return asked.answer.get();
 }
@@ -159,12 +162,12 @@ fn jsReadBuffer(call: Call) -> Result<Value, Failure> {
         if (left == 0) { break; }
         let room = streamAsk(own, left);
         if (room.base.isNull() || room.len == 0) {
-            streamHand(own, UV_ENOBUFS as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+            streamHand(own, UV_ENOBUFS() as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
             break;
         }
         let bytes = jsBytesFrom(view, at)?;
         let count = least(bytes.length, room.len);
-        unsafe { let _ = memmove(room.base as *mut void, bytes.ptr as *void, count); }
+        unsafe { let _ = ceenode_memmove(room.base as *mut void, bytes.ptr as *void, count); }
         own.bytesRead.set(own.bytesRead.get() + round<f64>(count));
         streamHand(own, truncate<isize>(count), room);
         if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
@@ -187,7 +190,7 @@ fn jsBytesFrom<region s>(view: Value<s>, at: usize) -> Result<Slice<s, u8>, Fail
 fn jsEmitEof(call: Call) -> Result<Value, Failure> {
     let env = call.env();
     let own = jsStreamIn(call)?;
-    streamHand(own, UV_EOF as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+    streamHand(own, UV_EOF() as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
     if (unsafe { env.host().unwinding() }) { return Err(Failure.Pending); }
     return env.undefined();
 }

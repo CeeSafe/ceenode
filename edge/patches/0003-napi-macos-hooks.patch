@@ -1,0 +1,38 @@
+diff --git a/v8/src/unofficial_napi.cc b/v8/src/unofficial_napi.cc
+index 30d52f3..b4c04c7 100644
+--- a/v8/src/unofficial_napi.cc
++++ b/v8/src/unofficial_napi.cc
+@@ -871,6 +871,11 @@ v8::IsolateGroup GetOrCreateIsolateGroup() {
+ // platform's pending tasks.
+ std::mutex g_isolate_lifecycle_mu;
+ 
++#ifdef EDGE_CEESAFE_DIRECT_HOOKS
++extern "C" void EdgeCeeSetupWasm(v8::Isolate*);
++extern "C" v8::Platform* EdgeCeeWrapPlatform(v8::Platform*);
++#endif
++
+ v8::Isolate* CreateIsolateForEnv(EdgeV8Platform* platform,
+                                  const v8::Isolate::CreateParams& params) {
+   std::lock_guard<std::mutex> lock(g_isolate_lifecycle_mu);
+@@ -881,6 +886,9 @@ v8::Isolate* CreateIsolateForEnv(EdgeV8Platform* platform,
+     return nullptr;
+   }
+   v8::Isolate::Initialize(isolate, params);
++#ifdef EDGE_CEESAFE_DIRECT_HOOKS
++  EdgeCeeSetupWasm(isolate);
++#endif
+   return isolate;
+ }
+ 
+@@ -975,7 +983,11 @@ napi_status ConfigureRuntimeLocked(const char* engine_flags,
+   // builds it.
+   g_runtime.platform = EdgeV8Platform::Create(/*standalone_workers=*/false);
+   if (g_runtime.platform == nullptr) return napi_generic_failure;
++#ifdef EDGE_CEESAFE_DIRECT_HOOKS
++  v8::V8::InitializePlatform(EdgeCeeWrapPlatform(g_runtime.platform.get()));
++#else
+   v8::V8::InitializePlatform(g_runtime.platform.get());
++#endif
+   v8::V8::Initialize();
+   g_runtime.engine_flags.assign(engine_flags_length > 0 ? engine_flags : "",
+                                 engine_flags_length);

@@ -93,7 +93,7 @@ fn snapshotReadAsk(own: borrow LibuvStream) -> i32 {
             }
         }
     }
-    if (!unsafe { own.host.unwinding() }) { streamHand(own, UV_EOF as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 }); }
+    if (!unsafe { own.host.unwinding() }) { streamHand(own, UV_EOF() as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 }); }
     if (own.phase.get() == STREAM_OPEN) { own.phase.set(STREAM_CLOSED); }
     return 0;
 }
@@ -110,7 +110,7 @@ fn snapshotGive(own: borrow LibuvStream, piece: Slice<u8>) -> bool {
     while (at < piece.length) {
         let room = streamAsk(own, SNAPSHOT_PIECE);
         if (room.base.isNull() || room.len == 0) {
-            streamHand(own, UV_ENOBUFS as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
+            streamHand(own, UV_ENOBUFS() as i32 as isize, UvBuf { base: 0 as *mut CChar, len: 0 });
             return false;
         }
         let count = least(piece.length - at, room.len);
@@ -136,7 +136,7 @@ fn snapshotWritten(env: *mut void, path: Slice<u8>, internals: bool, numbers: bo
     let fd = unsafe { uv_fs_open(0 as *mut uv_loop_s, borrow mut fs as *mut uv_fs_s, name.view().ptr as *CChar, 577, 384, 0 as extern "C" fn(*mut uv_fs_s)) };
     unsafe { uv_fs_req_cleanup(borrow mut fs as *mut uv_fs_s); }
     if (fd < 0) { return Ok((fd, "open")); }
-    var file = SnapshotFile { fd: fd, error: UV_ENOMEM as i32 };
+    var file = SnapshotFile { fd: fd, error: UV_ENOMEM() as i32 };
     if (snapshotTaken(env, internals, numbers) is Some(snapshot)) {
         file.error = 0;
         let _ = unsafe { EdgeCeeSnapshotWrite(snapshot.raw, borrow mut file as *mut SnapshotFile as *mut void, snapshotFiled) };
